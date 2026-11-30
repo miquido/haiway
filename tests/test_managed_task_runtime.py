@@ -228,7 +228,7 @@ async def test_a_task_returning_none_completes_with_none() -> None:
 @mark.asyncio
 async def test_failed_outcome_holds_the_failure_and_the_attempts() -> None:
     # FR-20.2
-    async with ctx.managed_tasks(TaskRuntime(tasks=(fails,))):
+    async with ctx.managed_tasks(TaskRuntime(tasks=(fails,), retry=TaskRetryPolicy())):
         task = await ManagedTasks.spawn(fails(Request()))
         outcome = await task.outcome()
 
@@ -250,7 +250,7 @@ async def test_a_failing_subtask_gives_its_own_error_type() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(spawning,))):
+    async with ctx.managed_tasks(TaskRuntime(tasks=(spawning,), retry=TaskRetryPolicy())):
         task = await ManagedTasks.spawn(spawning(Request()))
         outcome = await task.outcome()
 
@@ -267,7 +267,7 @@ async def test_a_value_encoding_failure_is_a_failure_of_the_attempt() -> None:
     async def nan(request: Request) -> Floating:
         return Floating(x=float("nan"))
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(nan,))):
+    async with ctx.managed_tasks(TaskRuntime(tasks=(nan,), retry=TaskRetryPolicy())):
         task = await ManagedTasks.spawn(nan(Request()))
         outcome = await task.outcome()
 
@@ -275,6 +275,26 @@ async def test_a_value_encoding_failure_is_a_failure_of_the_attempt() -> None:
         failure=TaskFailureRecord(kind="raised", exception_type="builtins.ValueError"),
         attempts=1,
     )
+
+
+@mark.asyncio
+async def test_a_result_the_store_cannot_keep_fails_the_attempt_and_is_retried() -> None:
+    class Text(State):
+        text: str
+
+    calls: list[int] = []
+
+    @managed_task(name="surrogate", retry=TaskRetryPolicy(delays=(0.0,)))
+    async def surrogate(request: Request) -> Text:
+        calls.append(1)
+        return Text(text="a\ud800" if len(calls) == 1 else "fine")
+
+    async with ctx.managed_tasks(TaskRuntime(tasks=(surrogate,))):
+        task = await ManagedTasks.spawn(surrogate(Request()))
+        outcome = await task.outcome()
+
+    assert outcome == TaskCompleted(Text(text="fine"))
+    assert len(calls) == 2
 
 
 @mark.asyncio
@@ -428,7 +448,7 @@ async def test_time_limit_fails_the_attempt() -> None:
         await asyncio.sleep(1)
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(sleeps,))):
+    async with ctx.managed_tasks(TaskRuntime(tasks=(sleeps,), retry=TaskRetryPolicy())):
         for _ in range(20):
             started = time.monotonic()
             task = await ManagedTasks.spawn(sleeps(Request()), time_limit=0.05)

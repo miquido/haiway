@@ -6,7 +6,7 @@ from uuid import UUID
 
 from haiway.attributes import State
 from haiway.context.managed.attempt import (
-    AttemptCancelledLocally,
+    AttemptInterrupted,
     AttemptRaised,
     AttemptResult,
     AttemptReturned,
@@ -85,6 +85,7 @@ __all__ = (
     "InsertReplied",
     "Interruption",
     "InterruptionRecorded",
+    "LeaseElapsed",
     "Lifecycle",
     "Log",
     "Open",
@@ -169,7 +170,7 @@ class StoreFailure:
 
 type StoreCall = Callable[[], Coroutine[None, None, object]]
 
-type TimerKey = tuple[str] | tuple[str, UUID]
+type TimerKey = tuple[str] | tuple[str, UUID | int]
 
 
 @final
@@ -229,17 +230,29 @@ class Held:
     __slots__ = (
         "claimed",
         "granted",
+        "issued",
     )
 
     def __init__(
         self,
         claimed: ClaimedAttempt,
         granted: int,
+        issued: int,
         /,
     ) -> None:
         self.claimed: ClaimedAttempt = claimed
         # the step of the coordinator which granted, or granted again, the lease
         self.granted: int = granted
+        # the step at which the latest claim or renewal which granted the lease was issued,
+        # the lease is given up a deadline after it
+        self.issued: int = issued
+
+    def extend(
+        self,
+        issued: int,
+        /,
+    ) -> None:
+        self.issued = max(self.issued, issued)
 
     @property
     def attempt(self) -> int:
@@ -572,13 +585,18 @@ class StoreCallAsked:
 
 @final
 class ClaimReplied:
-    __slots__ = ("result",)
+    __slots__ = (
+        "issued",
+        "result",
+    )
 
     def __init__(
         self,
+        issued: int,
         result: Sequence[ClaimedTask] | StoreFailure | CallCancelled,
         /,
     ) -> None:
+        self.issued: int = issued
         self.result: Sequence[ClaimedTask] | StoreFailure | CallCancelled = result
 
 
@@ -917,6 +935,19 @@ class GraceElapsed:
 
 
 @final
+class LeaseElapsed:
+    __slots__ = ("issued",)
+
+    def __init__(
+        self,
+        issued: int,
+        /,
+    ) -> None:
+        # every lease granted by a call issued at this step or before is given up
+        self.issued: int = issued
+
+
+@final
 class TimeLimitElapsed:
     __slots__ = (
         "attempt",
@@ -965,6 +996,7 @@ type Event = (
     | PollDue
     | ChangesRetry
     | GraceElapsed
+    | LeaseElapsed
     | TimeLimitElapsed
 )
 
@@ -974,24 +1006,29 @@ type Event = (
 
 @final
 class Claim:
-    __slots__ = ("limit",)
+    __slots__ = (
+        "issued",
+        "limit",
+    )
 
     def __init__(
         self,
         limit: int | None,
+        issued: int,
         /,
     ) -> None:
         self.limit: int | None = limit
+        self.issued: int = issued
 
     def __eq__(
         self,
         other: object,
         /,
     ) -> bool:
-        return isinstance(other, Claim) and self.limit == other.limit
+        return isinstance(other, Claim) and (self.limit, self.issued) == (other.limit, other.issued)
 
     def __hash__(self) -> int:
-        return hash((self.limit,))
+        return hash((self.limit, self.issued))
 
 
 @final
@@ -1443,6 +1480,10 @@ class _Local:
 
 type _Coordination = _Leased | _Local
 
+# the renewal of the leases: asked for at a tick and issued by the next pump, in flight, or in
+# flight with the next one already asked for
+type _Renewal = Literal["idle", "wanted", "inflight", "inflight_wanted"]
+
 # the retry of a failing wait for changes of a store
 _CHANGES_RETRY: float = 0.1
 
@@ -1493,7 +1534,7 @@ def _failed_end(
 
 def _timer_key(
     kind: str,
-    identifier: UUID | None = None,
+    identifier: UUID | int | None = None,
     /,
 ) -> TimerKey:
     return (kind,) if identifier is None else (kind, identifier)
@@ -1520,6 +1561,7 @@ class Coordinator:
         "_claim_wanted",
         "_coordination",
         "_effects",
+        "_elapsed",
         "_grace_period",
         "_hosts",
         "_interruptions",
@@ -1530,7 +1572,7 @@ class Coordinator:
         "_read_cooling",
         "_read_inflight",
         "_released",
-        "_renew_inflight",
+        "_renewal",
         "_results",
         "_runs",
         "_serials",
@@ -1580,7 +1622,9 @@ class Coordinator:
         self._poll_wanted: bool = False
         self._read_inflight: bool = False
         self._read_cooling: bool = False
-        self._renew_inflight: bool = False
+        self._renewal: _Renewal = "idle"
+        # the latest issue step whose leases passed their local deadline, none yet
+        self._elapsed: int | None = None
         self._changes_inflight: bool = False
         self._changes_seen: int = -1
         self._effects: list[Effect] = []
@@ -1610,6 +1654,13 @@ class Coordinator:
     @property
     def interruptions(self) -> Set[tuple[UUID, int]]:
         return frozenset(self._interruptions)
+
+    def lapsed(
+        self,
+        issued: int,
+        /,
+    ) -> bool:
+        return self._elapsed is not None and issued <= self._elapsed
 
     def phase(
         self,
@@ -1729,8 +1780,20 @@ class Coordinator:
             case PollTick() | RenewalTick() | RetryDue() | PollDue() | ChangesRetry():
                 self._on_tick(event)
 
+            case TimeLimitElapsed() | LeaseElapsed():
+                self._on_deadline(event)
+
+    def _on_deadline(
+        self,
+        event: TimeLimitElapsed | LeaseElapsed,
+        /,
+    ) -> None:
+        match event:
             case TimeLimitElapsed(identifier=identifier, serial=serial, attempt=attempt):
                 self._time_limit_elapsed(identifier, serial, attempt)
+
+            case LeaseElapsed(issued=issued):
+                self._lease_elapsed(issued)
 
     def _on_caller(
         self,
@@ -1769,8 +1832,8 @@ class Coordinator:
         /,
     ) -> None:
         match event:
-            case ClaimReplied(result=result):
-                self._claim_replied(result)
+            case ClaimReplied(issued=issued, result=result):
+                self._claim_replied(issued, result)
 
             case UnsupportedReplied(result=result):
                 self._unsupported_replied(result)
@@ -1856,12 +1919,6 @@ class Coordinator:
         match event:
             case PollTick():
                 self._poll_tick()
-                match self._coordination:
-                    case _Leased(timings=timings):
-                        self._emit(StartTimer(_timer_key("poll"), timings.polling, PollTick()))
-
-                    case _Local():
-                        pass
 
             case RenewalTick():
                 self._renewal_tick()
@@ -2095,6 +2152,12 @@ class Coordinator:
             self._claim_wanted = True
 
         self._poll_wanted = True
+        match self._coordination:
+            case _Leased(timings=timings):
+                self._emit(StartTimer(_timer_key("poll"), timings.polling, PollTick()))
+
+            case _Local():
+                pass
 
     def _renewal_tick(self) -> None:
         for run in self._runs.values():
@@ -2118,22 +2181,62 @@ class Coordinator:
                 self._io += 1
                 self._emit(RecordInterruption(key[0], key[1], interruption.end))
 
-        if not self._renew_inflight:
-            asked: Mapping[UUID, int] = self._leases()
-            if asked:
-                self._renew_inflight = True
-                self._io += 1
-                self._emit(Renew(asked, self._step))
-                # the next tick is counted from the return of the renewal
-                return
+        # issued by the pump, a renewal in flight is followed by one
+        self._renewal = (
+            "inflight_wanted" if self._renewal in ("inflight", "inflight_wanted") else "wanted"
+        )
+        match self._coordination:
+            case _Leased(timings=timings):
+                # at a fixed rate, whatever the renewals returned
+                self._emit(StartTimer(_timer_key("renew"), timings.renewal, RenewalTick()))
 
-        if not self._renew_inflight:
-            match self._coordination:
-                case _Leased(timings=timings):
-                    self._emit(StartTimer(_timer_key("renew"), timings.renewal, RenewalTick()))
+            case _Local():
+                pass
 
-                case _Local():
-                    pass
+    def _lease_timer(self) -> None:
+        # the local deadline of the leases the call issued at this step grants, started before
+        # the call so that no lease is relied on past the time the store keeps it
+        match self._coordination:
+            case _Leased(timings=timings):
+                self._emit(
+                    StartTimer(
+                        _timer_key("lease", self._step),
+                        timings.deadline,
+                        LeaseElapsed(self._step),
+                    )
+                )
+
+            case _Local():
+                pass
+
+    def _lease_elapsed(
+        self,
+        issued: int,
+        /,
+    ) -> None:
+        self._elapsed = issued if self._elapsed is None else max(self._elapsed, issued)
+        # a recording and the record of an interruption are kept: no body runs under them, and
+        # the store fences their records
+        for run in tuple(self._runs.values()):
+            phase: Phase = run.phase
+            if isinstance(phase, Entering | Attempting) and phase.held.issued <= issued:
+                self._lease(run, phase, None)
+
+            elif (
+                isinstance(phase, Discarding)
+                and phase.successor is not None
+                and phase.successor.held.issued <= issued
+            ):
+                self._log(
+                    "warning",
+                    run,
+                    "Managed task %s attempt %d lease lost before it started, it is dropped: %s",
+                    run.task.name,
+                    phase.successor.attempt,
+                    run.task.identifier,
+                )
+                phase.successor = None
+                self._emit(StopTimer(_timer_key("limit", run.task.identifier)))
 
     def _leases(self) -> Mapping[UUID, int]:
         # the leases this runtime holds: attempts being entered, run and recorded, the next
@@ -2161,7 +2264,18 @@ class Coordinator:
 
     # --- the pump ------------------------------------------------------------------------
 
+    def _pump_renewal(self) -> None:
+        if self._renewal == "wanted":
+            asked: Mapping[UUID, int] = self._leases()
+            self._renewal = "idle"
+            if asked:
+                self._renewal = "inflight"
+                self._io += 1
+                self._lease_timer()
+                self._emit(Renew(asked, self._step))
+
     def _pump(self) -> None:
+        self._pump_renewal()
         if (
             isinstance(self._lifecycle, Open)
             and self._claim_wanted
@@ -2177,7 +2291,8 @@ class Coordinator:
                 self._claim_epoch += 1
                 self._io += 1
                 free: int | None = None if self._limit is None else max(self._limit - self.slots, 0)
-                self._emit(Claim(free))
+                self._lease_timer()
+                self._emit(Claim(free, self._step))
 
             if self._unsupported == "fail":
                 self._unsupported_inflight = True
@@ -2224,6 +2339,7 @@ class Coordinator:
         self._lifecycle = _CLOSED
         self._emit(StopTimers("poll"))
         self._emit(StopTimers("renew"))
+        self._emit(StopTimers("lease"))
         self._emit(StopTimers("read"))
         self._emit(StopTimers("retry"))
         self._emit(StopTimers("round"))
@@ -2392,6 +2508,7 @@ class Coordinator:
 
     def _claim_replied(
         self,
+        issued: int,
         result: Sequence[ClaimedTask] | StoreFailure | CallCancelled,
         /,
     ) -> None:
@@ -2417,13 +2534,28 @@ class Coordinator:
             case _:
                 pass
 
+        if self.lapsed(issued):
+            # a reply after the deadline of its own claim: the leases it grants were given up.
+            # They are not released, a release is fenced by the runner and the attempt only and
+            # could take a newer lease of this runtime on the same attempt: they expire in the
+            # store and are claimed as interrupted
+            if result:
+                self._log(
+                    "warning",
+                    None,
+                    "Managed tasks %d claimed leases dropped, the claim returned after their"
+                    " deadline",
+                    len(result),
+                )
+            return
+
         for claimed in result:
             match claimed:
                 case ClaimedAttempt():
-                    self._granted(Held(claimed, self._step))
+                    self._granted(Held(claimed, self._step, issued))
 
                 case ClaimedInterrupted():
-                    self._interrupted(claimed)
+                    self._interrupted(claimed, issued)
 
     def _retry_round(self) -> None:
         # a store whose runtimes wake on its changes has no tick to retry a failed round,
@@ -2595,6 +2727,7 @@ class Coordinator:
         if held.attempt == phase.held.attempt:
             # the same lease, granted again
             phase.held.granted = self._step
+            phase.held.extend(held.issued)
 
         elif held.attempt < phase.held.attempt:
             self._impossible(run, task, held.attempt, "claimed an older attempt")
@@ -2634,6 +2767,7 @@ class Coordinator:
     def _interrupted(
         self,
         claimed: ClaimedInterrupted,
+        issued: int,
         /,
     ) -> None:
         task: NewTask = claimed.task
@@ -2644,6 +2778,7 @@ class Coordinator:
             successor = run.phase.successor
             if successor is not None and successor.attempt == attempt:
                 successor.held.granted = self._step
+                successor.held.extend(issued)
                 if claimed.cancel_requested:
                     successor.termination.request("cancel")
 
@@ -2656,6 +2791,7 @@ class Coordinator:
         ):
             # this runtime still serves the attempt, kept under the renewed lease
             run.phase.held.granted = self._step
+            run.phase.held.extend(issued)
             if claimed.cancel_requested and not isinstance(run.phase, Recording):
                 run.phase.termination.request("cancel")
 
@@ -2859,8 +2995,8 @@ class Coordinator:
             case AttemptRaised(failure=failure):
                 return _failed_end(task, held.attempt, failure)
 
-            case AttemptCancelledLocally():
-                return AttemptCancelled()
+            case AttemptInterrupted():
+                return _failed_end(task, held.attempt, TaskInterrupted())
 
             case AttemptTerminated(reason=reason, discarded=discarded):
                 if discarded is not None:
@@ -3227,15 +3363,7 @@ class Coordinator:
         /,
     ) -> None:
         self._io -= 1
-        self._renew_inflight = False
-        match self._coordination:
-            case _Leased(timings=timings):
-                # a fixed delay after the renewal returns
-                self._emit(StartTimer(_timer_key("renew"), timings.renewal, RenewalTick()))
-
-            case _Local():
-                pass
-
+        self._renewal = "wanted" if self._renewal == "inflight_wanted" else "idle"
         match result:
             case StoreFailure(exception=exception):
                 self._log(
@@ -3252,6 +3380,9 @@ class Coordinator:
             case LeaseRenewal():
                 pass
 
+        for identifier in asked.keys() & result.leases.keys():
+            self._refresh(identifier, issued)
+
         for identifier, attempt in asked.items():
             run: Run | None = self._runs.get(identifier)
             if run is not None and isinstance(run.phase, Discarding):
@@ -3264,6 +3395,22 @@ class Coordinator:
                 and run.phase.held.granted < issued
             ):
                 self._lease(run, run.phase, result.leases.get(identifier))
+
+    def _refresh(
+        self,
+        identifier: UUID,
+        issued: int,
+        /,
+    ) -> None:
+        # the store kept the lease on this task, the holds of the run are as young as the call
+        run: Run | None = self._runs.get(identifier)
+        if run is not None:
+            phase: Phase = run.phase
+            if isinstance(phase, Entering | Attempting | Recording):
+                phase.held.extend(issued)
+
+            elif isinstance(phase, Discarding) and phase.successor is not None:
+                phase.successor.held.extend(issued)
 
     def _successor_lease(
         self,

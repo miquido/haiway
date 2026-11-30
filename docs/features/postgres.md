@@ -124,7 +124,8 @@ options. Mind the consequence: a DSN without `sslmode` connects under `asyncpg`'
 `ssl` argument. State `sslmode` explicitly in every DSN.
 
 Pool behavior is configured by arguments either way - a connection string cannot express it. `of`
-accepts `connection_limit`, `acquire_timeout`, `command_timeout`, `close_timeout` and `initialize`.
+accepts `connection_limit`, `acquire_timeout`, `command_timeout`, `close_timeout`, `initialize` and
+`connection_reset`.
 
 The DSN itself is not inspected, which is what keeps it byte for byte faithful - but it also means a
 pool setting left in one is not caught at construction time:
@@ -166,6 +167,14 @@ an idle timeout on a proxy or NAT in between. A connection killed while pooled -
 server restart - is reported as a `PostgresException` by the first statement that runs on it. That
 failure is not classified as retriable, since `retries` covers transaction aborts rather than a
 broken path to the server, so handle it where re-running the work is safe.
+
+`connection_reset` sets what happens to a connection when it returns to the pool. The default,
+`"full"`, is the reset of `asyncpg`: listeners are cleared, an open transaction is rolled back and a
+reset query runs, which unlocks advisory locks, closes cursors, removes `LISTEN` registrations and
+restores session settings. `"minimal"` keeps the first two steps and skips the reset query, which
+saves one round trip per use. Choose it only for a pool whose users leave no session state behind,
+such as the pool of the [task store](#the-pool). The pool exposes the resolved `connection_limit` as
+a read-only property.
 
 ### Connection pooling proxies
 
@@ -386,9 +395,14 @@ from haiway import ManagedTasks, TaskRuntime, ctx
 from haiway.postgres import PostgresConnectionPool, PostgresTaskStore
 
 store = PostgresTaskStore(
-    PostgresConnectionPool(connection_limit=2),
+    PostgresConnectionPool(
+        connection_limit=4,
+        connection_reset="minimal",
+        acquire_timeout=5.0,
+        command_timeout=5.0,
+    ),
     lease=30.0,
-    lease_renewal=10.0,
+    lease_renewal=5.0,
     polling=1.0,
 )
 
@@ -406,12 +420,45 @@ The three timings have no defaults, the values above are the example's own:
 
 - `lease` - seconds a claim or renewal holds a task for a runtime. A task whose lease expires is
   recovered by another runtime as interrupted, and the retry policy decides what follows.
-- `lease_renewal` - seconds between renewals, above 0 and below `lease`.
+- `lease_renewal` - seconds between renewals, above 0 and at most `lease / 2`; any other value
+  raises `ValueError`.
 - `polling` - seconds between claim rounds and outcome polls.
 
-Renewals run at a fixed delay after each renewal returns, so the gap between two extensions of a
-lease is `lease_renewal` plus the duration of the renewal itself. `lease - lease_renewal` has to
-exceed the expected duration of a renewal, which a slow or contended database lengthens.
+**Renewal.** Renewals tick at a fixed rate of one per `lease_renewal`, whether the previous one
+succeeded or failed, and a failed renewal is retried by the next tick. At most one renewal is in
+flight: a tick which arrives while one is running makes one more renewal follow when that one
+returns or times out. A lease survives one failed renewal only when the next renewal, issued
+`lease_renewal` later, returns before the deadline below, that is when `2 * lease_renewal` plus its
+round trip stays under the deadline: with `lease=30` that holds for `lease_renewal=5` (13.75 s of
+slack), but not reliably for `lease_renewal=10` (5 s of slack).
+
+**Derived timings.** With `S = lease - lease_renewal`, the runtime derives:
+
+| timing         | formula                     | example (30, 5) |
+| -------------- | --------------------------- | --------------- |
+| call timeout   | `min(S / 2, lease_renewal)` | 5 seconds       |
+| margin         | `S / 4`                     | 6.25 seconds    |
+| local deadline | `lease - margin`            | 23.75 seconds   |
+
+Every claim and renewal starts a local deadline timer at the moment it is issued. When the deadline
+of a lease passes without a later successful grant, the runtime cancels the attempts being entered
+or running under it and discards them. An attempt which already finished and is being recorded, and
+the record of an interruption, are kept and retried: the store fences records by owner and attempt.
+Cancellation is therefore delivered at least `margin` before the lease can expire in the database. A
+body which blocks the event loop or swallows `CancelledError` can still overlap with a re-run on
+another runtime, so write task bodies to be idempotent, see
+[Execution guarantees](../guides/managed-tasks.md#execution-guarantees).
+
+**Call timeout.** The calls the lease depends on - claim, renewal, record, record of an
+interruption, release, polling reads and failing unsupported tasks - are bounded by the call
+timeout. A call exceeding it is answered as a store failure (`TimeoutError`), logged and retried. A
+claim answered after its deadline is ignored and its leases are left to expire. A claim which
+commits in the database after its call timed out leaves tasks leased: they expire and are reclaimed
+as interrupted, which costs one attempt each. A release which fails or times out is not retried: its
+lease is left to expire, and the task is then reclaimed as interrupted, which is a counted attempt.
+The calls of callers - spawn, cancel, `status()`, `ManagedTasks.task()` reads and listing - are not
+bounded by the runtime, only by the timeouts of the pool. `outcome()` waits through the polling read
+of the runtime, which is bounded by the call timeout.
 
 ### Schema
 
@@ -433,13 +480,25 @@ versions, so during a rolling deploy a newer replica can migrate first.
 
 ### The Pool
 
-The store owns its pool: opening the store enters it and closing the session exits it. Two rules
-follow:
+The store owns its pool: opening the store enters it and closing the session exits it. Rules:
 
-- the pool needs at least 2 connections, since claims, renewals, records and polls of one runtime
-  queue behind each other on one
+- the pool needs at least 2 connections, and opening the store raises `PostgresException` with
+  fewer. One connection is reserved for renewals, so that nothing delays them; the other operations
+  of the runtime - claims, records, polls - share the remaining `connection_limit - 1`. The inserts,
+  cancels and listings of callers are further limited to `max(1, connection_limit - 2)` at once, so
+  that they cannot starve those. `status()` and `ManagedTasks.task()` reads share the first limit
+  with the runtime's own operations and can occupy it. Use 3 or 4 connections or more.
 - the pool has to be used by nothing else - neither entered by the caller, nor shared with task
   bodies, which could hold every connection while a lease needs renewing
+- create it with `connection_reset="minimal"`: the store leaves no session state behind, so the
+  reset query of every release is a round trip spent for nothing
+- set `acquire_timeout` and `command_timeout` of the pool to no more than the call timeout, see the
+  derived timings above. The runtime bounds its lease calls by the call timeout, so a longer wait
+  for a connection or a statement only outlives the call that was given up. The defaults are 30
+  seconds for the first and no limit for the second. For `lease=30` and `lease_renewal=5` the call
+  timeout is 5 seconds, as in the example above. `migrate()` runs its statements on the pool of the
+  store it is called on, and `command_timeout` bounds each of them, so run it through a separate
+  `PostgresTaskStore` built on a pool without a short `command_timeout`.
 
 The store never uses a connection found in the context, so it works whatever connection the calling
 task holds. Use one store object for each runtime.
@@ -463,6 +522,29 @@ FROM haiway_managed_tasks
 WHERE status <> 'finished' AND NOT (name = ANY($1::text[]))
 ORDER BY created_at;
 ```
+
+### Claiming and Decoding
+
+- A claim takes at most 100 expired leases per round, and failing unsupported tasks takes at most
+  100 per round. A larger backlog drains one batch per polling round.
+- The claim scans the open rows of each listed name through the index of that name, and may lock up
+  to the number of listed names times the claim limit of rows for a moment; other runtimes skip the
+  locked rows for that round.
+- Without a `concurrency_limit` the claim takes every due row in one statement, which is slow on a
+  large backlog. Set a limit.
+- With `unsupported="fail"` every round still scans all due rows of unlisted names, so the cost
+  grows with the backlog of such rows.
+- Claimed rows are decoded one by one. An origin which cannot be decoded is dropped - the task runs
+  without a link to its spawning scope - and a warning is logged. Any other undecodable row is
+  rejected in one fenced statement for the batch, while the rest of the batch runs:
+  - a task with a pending cancel ends cancelled
+  - an undecodable expired row ends as a failure of kind `"preparation"`, with no interrupted record
+    and no retry
+  - a row whose identifier or attempt cannot be read is left to expire
+  - when the statement fails, every rejected row is left to expire
+- A read leaves out a task whose row cannot be decoded, as if the store did not know it, and logs an
+  error. `outcome()` and `status()` of its handle then raise `LookupError`, and
+  `ManagedTasks.task(...)` returns `None`, while a listing shows it as finished and failed.
 
 ### Listing
 

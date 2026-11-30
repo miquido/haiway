@@ -53,9 +53,9 @@ class TaskRuntime:
     tasks : Iterable[RegisteredTask[Never, State | None]], default=()
         The registered tasks this runtime spawns and runs. A stored task of any other
         registered name is never claimed by it. No two may share a registered name.
-    retry : TaskRetryPolicy, default=TaskRetryPolicy()
-        The retry policy of a task whose registered task gives none. The default allows
-        no retry.
+    retry : TaskRetryPolicy, default=TaskRetryPolicy(delays=(1.0, 5.0))
+        The retry policy of a task whose registered task gives none. The default allows 3
+        attempts in all, retried after 1 and 5 seconds. ``TaskRetryPolicy()`` allows no retry.
     grace_period : float, default=0.0
         Seconds for which a close lets running attempts finish before cancelling the
         rest, finite and at least 0. The default cancels them at once. A ``record`` of
@@ -113,7 +113,7 @@ class TaskRuntime:
         *,
         store: TaskStore | None = None,
         tasks: Iterable[RegisteredTask[Never, State | None]] = (),
-        retry: TaskRetryPolicy = TaskRetryPolicy(),  # noqa: B008
+        retry: TaskRetryPolicy = TaskRetryPolicy(delays=(1.0, 5.0)),  # noqa: B008
         grace_period: float = 0.0,
         concurrency_limit: int | None = None,
         observability: Observability | Logger | None = None,

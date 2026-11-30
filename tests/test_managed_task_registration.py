@@ -285,11 +285,18 @@ def test_call_with_nan_raises_value_error() -> None:
         Names(values={"a\x00b": "v"}),
         Names(values={}, items=("fine", "a\x00")),
         Names(values={"\x00": ""}),
+        Names(values={"k": "a\ud800b"}),
+        Names(values={"a\udfff": "v"}),
+        Names(values={}, items=("fine", "\ud83d")),
     ),
 )
-def test_call_with_nul_raises_value_error(argument: Names) -> None:
+def test_call_with_nul_or_unpaired_surrogate_raises_value_error(argument: Names) -> None:
     with raises(ValueError):
         names(argument)
+
+
+def test_call_with_a_paired_surrogate_is_accepted() -> None:
+    assert names(Names(values={"k": "\U0001f600"})).argument is not None
 
 
 def test_call_with_escaped_nul_text_is_accepted() -> None:
@@ -436,6 +443,8 @@ def test_result_encoding(value: State | None, encoded: str) -> None:
         R(x=math.inf),
         Names(values={"k": "a\x00"}),
         Names(values={"a\x00": "v"}),
+        Names(values={"k": "a\ud800"}),
+        Names(values={"\udc00": "v"}),
     ),
 )
 def test_result_encoding_raises_value_error(value: State) -> None:

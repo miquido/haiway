@@ -23,9 +23,45 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   registration for, with `TaskUnsupported`; the default, `"leave"`, leaves them waiting.
 - `ServerContext(tasks=...)` of `haiway.starlette` opens a `TaskRuntime` in the lifespan, after the
   disposables.
+- Managed task retries: a runtime without its own `retry` gives a task 3 attempts - `TaskRetryPolicy`
+  of delays `(1.0, 5.0)`; `TaskRetryPolicy()` means no retry. Every failed attempt is counted and
+  retried, including crashes, lost leases and deterministic errors, except a task failed as
+  unsupported and, with `PostgresTaskStore`, a stored row it cannot decode. Only an explicit cancel
+  ends a task as `TaskCancelled`: a `CancelledError` out of a body nobody asked to cancel is a failed
+  attempt with `TaskInterrupted`. With a store which has leases, an attempt released when the runtime
+  closes is not counted, so a task can be restarted across deploys without limit; a release which
+  fails is not retried, and the task is reclaimed as interrupted, which is counted. With
+  `InMemoryTaskStore`, close finishes released tasks as `TaskCancelled`. A string holding `U+0000`
+  or a lone surrogate is rejected: calling the registered task with it as the argument raises
+  `ValueError`, and in a result the attempt fails.
+- Managed task leases: the runtime gives up a lease locally before it can expire in the store -
+  attempts under a lease past its deadline are cancelled and discarded - and bounds its lease-bound
+  store calls by a call timeout (`min((lease - renewal) / 2, renewal)`), so that a worker cut off
+  from the database stops its tasks before another one runs them. The stored outcome of a task is
+  exactly-once; execution of the body is at-least-once, and a body which blocks the event loop or
+  swallows cancellation can overlap with a re-run, so task bodies should be idempotent. Renewals run
+  at a fixed rate.
+- `PostgresTaskStore`: `lease_renewal` is at most half of `lease`; a lease survives a failed renewal only
+  when `2 * lease_renewal` plus the next renewal's round trip stays under the local deadline. The pool needs at least 2 connections, one reserved for renewals; 3 or
+  4 are recommended. A claim takes at most 100 expired leases per round, and so does failing
+  unsupported tasks. Rows which cannot be decoded do not stop the others: an undecodable origin is
+  dropped, and any other claimed row is rejected - ending cancelled when a cancel is pending, and
+  otherwise as a preparation failure, or left to expire when it cannot be identified or the
+  rejection fails. A read leaves such a task out, so its handle raises `LookupError` and
+  `ManagedTasks.task` returns `None`, while a listing shows it. Partial indexes serve the claim,
+  the unfinished tasks and the finished ones.
+- `PostgresConnectionPool` takes `connection_reset` (`"full"` by default, `"minimal"` skips the
+  reset query on release; recommended for the pool of a task store) and exposes `connection_limit`.
 - `ObservabilityLink` links a scope to the scope that spawned the work, and
   `ObservabilityScopeEntering` receives the links. `LoggerObservability` and the OpenTelemetry
   backend record them.
+
+### Known issues
+
+- On macOS with CPython 3.14.10, 3.15.1 and 3.15.2, a peer resetting connections can leave asyncio
+  unable to open new connections in the process (`File descriptor N is used by transport`,
+  CPython gh-161076, fixed upstream but not in these releases). It is not caused by haiway and does
+  not affect Linux.
 
 ### Removed
 
@@ -44,6 +80,11 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   to run outside of every context scope.
 - A `cache` with an external store called outside of any scope awaits the write of the value in
   place instead of spawning it.
+- Cheaper context access: `ctx.state` (~122 → ~84 ns), `statemethod` called on the class (~320 →
+  ~213 ns) and on an instance (~130 → ~100 ns), discarded `ctx.log_*` (~230 → ~144 ns) and
+  discarded `ctx.record_*` (~307 → ~181 ns). The level gate of the backend is resolved once per
+  scope; a `level_checking` may offer `binding(scope)` (`ObservabilityLevelBinding`) to supply it
+  directly. Changes of the stdlib logger level still apply to the next log.
 
 ### Migration
 
@@ -53,6 +94,9 @@ with `ctx.managed_tasks(TaskRuntime(tasks=(...,)))` - or pass `tasks=TaskRuntime
 `ServerContext` - and start the work with `ManagedTasks.spawn` inside it. Work that has no `State`
 argument, or that is started from another thread, can stay a plain `asyncio` task owned by the
 module that starts it, since a managed task can be spawned from the runtime's event loop only.
+
+Work which ran once as a background task now runs up to 3 attempts by default and at least once, so
+write the task to be idempotent, or give it `TaskRetryPolicy()` to run it once.
 
 ## 0.67.0
 

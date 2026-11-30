@@ -8,13 +8,14 @@ creates a schema of its own, points every connection at it through ``search_path
 it at the end, so nothing else in the database is touched.
 """
 
+import asyncio
 import json
 import os
 import re
 from asyncio import gather, sleep
 from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
@@ -25,6 +26,7 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 
 import asyncpg
 
+from haiway import State, ctx
 from haiway.context.managed import (
     AttemptCancelled,
     AttemptCompleted,
@@ -33,6 +35,7 @@ from haiway.context.managed import (
     ClaimedAttempt,
     ClaimedInterrupted,
     LeasedCoordination,
+    ManagedTasks,
     NewTask,
     StoredCancelled,
     StoredCompleted,
@@ -40,12 +43,15 @@ from haiway.context.managed import (
     StoredFinished,
     StoredQueued,
     StoredRetryPending,
+    StoredRunning,
     StoredTask,
+    TaskFailed,
     TaskFailureRecord,
     TaskFilter,
     TaskInterrupted,
     TaskKeyset,
     TaskRetryPolicy,
+    TaskRuntime,
     TasksFinished,
     TaskStoreSession,
     TaskSummaryFinished,
@@ -55,6 +61,7 @@ from haiway.context.managed import (
     TaskTimeFrom,
     TaskTimeLimitExceeded,
     TaskUnsupported,
+    managed_task,
 )
 from haiway.postgres import PostgresConnectionPool, PostgresException, PostgresTaskStore
 from haiway.postgres import tasks as tasks_module
@@ -91,9 +98,14 @@ class Database:
         lease: float = 30.0,
         renewal: float = 10.0,
         polling: float = 1.0,
+        connection_reset: Literal["full", "minimal"] = "minimal",
     ) -> PostgresTaskStore:
         return PostgresTaskStore(
-            PostgresConnectionPool.of(self.dsn, connection_limit=connections),
+            PostgresConnectionPool.of(
+                self.dsn,
+                connection_limit=connections,
+                connection_reset=connection_reset,
+            ),
             lease=lease,
             lease_renewal=renewal,
             polling=polling,
@@ -373,6 +385,115 @@ async def test_claim_of_a_due_row_writes_the_lease(database: Database) -> None:
         timedelta(seconds=29) < row["lease_expires_at"] - row["started_at"] <= timedelta(seconds=30)
     )
     assert_cleared(row, "cancel_requested_at", "outcome", "result", "finished_at")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection_reset", ["minimal", "full"])
+async def test_store_works_over_a_pool_with_or_without_the_connection_reset(
+    database: Database,
+    connection_reset: Literal["full", "minimal"],
+) -> None:
+    runner = uuid4()
+    # one connection reused by every call but the renewals keeps the released one in play
+    async with database.store(connection_reset=connection_reset).open() as session:
+        identifiers = [await inserted(session) for _ in range(5)]
+        for identifier in identifiers:
+            (claim,) = await claimed(session, runner, limit=1)
+            assert claim.task.identifier == identifier
+
+        assert await claimed(session, runner) == ()
+        listed = await session.query(TaskFilter(), after=None, limit=10)
+
+    assert {summary.identifier for summary in listed} == set(identifiers)
+
+
+async def insert_poison(database: Database, identifier: UUID, origin: str = "NULL") -> None:
+    # the table refuses negative delays, which a task cannot be built with
+    await database.admin.execute(
+        "ALTER TABLE haiway_managed_tasks DROP CONSTRAINT haiway_managed_tasks_retry_delays_check"
+    )
+    await database.admin.execute(
+        "INSERT INTO haiway_managed_tasks"
+        " (id, name, argument, retry_delays, origin, status, due_at, created_at)"
+        " VALUES ($1, 'r', '{}'::jsonb, ARRAY[-1.0]::double precision[],"
+        f" {origin}, 'queued', statement_timestamp(), statement_timestamp())",
+        identifier,
+    )
+
+
+@pytest.mark.asyncio
+async def test_claim_fails_rows_which_cannot_be_decoded_and_returns_the_others(
+    database: Database,
+) -> None:
+    runner = uuid4()
+    poison = uuid4()
+    async with database.store(lease=30.0).open() as session:
+        good = await inserted(session)
+        await insert_poison(database, poison)
+        claim = await claimed(session, runner)
+
+        assert [item.task.identifier for item in claim] == [good]
+        row = await database.task(poison)
+        assert (row["status"], row["outcome"]) == ("finished", "failed")
+        assert_cleared(row, "lease_owner", "lease_expires_at", "started_at")
+        attempts = await database.attempts(poison)
+        assert [(attempt["result"], attempt["failure_kind"]) for attempt in attempts] == [
+            ("failed", "preparation")
+        ]
+        assert attempts[0]["exception_type"] is not None
+        # nothing is left to claim again
+        assert await claimed(session, runner) == ()
+
+
+@pytest.mark.asyncio
+async def test_an_undecodable_origin_does_not_stop_the_task(database: Database) -> None:
+    runner = uuid4()
+    identifier = uuid4()
+    async with database.store(lease=30.0).open() as session:
+        await database.admin.execute(
+            "INSERT INTO haiway_managed_tasks (id, name, argument, retry_delays, origin, status,"
+            " due_at, created_at) VALUES ($1, 'r', '{}'::jsonb, ARRAY[0.0]::double precision[],"
+            " '{\"unknown\": true}'::jsonb, 'queued', statement_timestamp(),"
+            " statement_timestamp())",
+            identifier,
+        )
+        (claim,) = await claimed(session, runner)
+        assert claim.task.identifier == identifier
+        assert claim.task.origin is None
+
+        stored = await session.read({identifier})
+        assert stored[identifier].task.origin is None
+        assert stored[identifier].status == StoredRunning(cancel_requested=False)
+
+
+@pytest.mark.asyncio
+async def test_read_leaves_out_a_task_which_cannot_be_decoded(database: Database) -> None:
+    poison = uuid4()
+    async with database.store().open() as session:
+        good = await inserted(session)
+        await insert_poison(database, poison)
+        stored = await session.read({good, poison})
+
+    assert set(stored) == {good}
+
+
+@pytest.mark.asyncio
+async def test_a_result_the_database_would_refuse_fails_the_task(database: Database) -> None:
+    class Text(State):
+        text: str
+
+    @managed_task(name="r")
+    async def surrogate(request: Text) -> Text:
+        return Text(text="a\ud800")
+
+    async with ctx.managed_tasks(
+        TaskRuntime(store=database.store(), tasks=(surrogate,), retry=TaskRetryPolicy())
+    ):
+        task = await ManagedTasks.spawn(surrogate(Text(text="x")))
+        outcome = await asyncio.wait_for(task.outcome(), 10.0)
+
+    assert isinstance(outcome, TaskFailed)
+    assert outcome.failure == TaskFailureRecord(kind="raised", exception_type="builtins.ValueError")
 
 
 @pytest.mark.asyncio
@@ -693,7 +814,14 @@ async def test_a_stale_record_and_release_waiting_on_the_row_lock_write_nothing(
                 await sleep(0.05)
 
             assert waiting >= 2
-            claim = await holder.fetch(tasks_module.TASK_CLAIM_STATEMENT, ["r"], None, runner, 30.0)
+            claim = await holder.fetch(
+                tasks_module.TASK_CLAIM_STATEMENT,
+                ["r"],
+                None,
+                runner,
+                30.0,
+                tasks_module.TASKS_BATCH_LIMIT,
+            )
             assert [row["attempt"] for row in claim] == [2]
             await transaction.commit()
             assert await stale == [None, None]
@@ -1123,13 +1251,25 @@ async def test_statements_are_served_by_their_indexes(database: Database) -> Non
         for limit in ("10", "NULL", "0"):
             claim = await plan(
                 database,
-                "text[], bigint, uuid, double precision",
+                "text[], bigint, uuid, double precision, bigint",
                 tasks_module.TASK_CLAIM_STATEMENT,
-                f"ARRAY['n1'], {limit}, gen_random_uuid(), 30.0",
+                f"ARRAY['n1'], {limit}, gen_random_uuid(), 30.0, {tasks_module.TASKS_BATCH_LIMIT}",
                 mode,
             )
-            assert "haiway_managed_tasks_open" in claim, claim
-            assert re.search(r"Index Cond:.*due_at <= statement_timestamp\(\)", claim), claim
+            # one index scan of each listed name, which stops at its limit, under the lock rows
+            # and the limit of the inner query - no sort of all the due rows
+            assert "Index Scan using haiway_managed_tasks_open" in claim, claim
+            if limit == "10":
+                assert re.search(
+                    r"->  Limit.*\n\s*->  LockRows.*\n\s*"
+                    r"->  Index Scan using haiway_managed_tasks_open",
+                    claim,
+                ), claim
+            assert re.search(
+                r"Index Cond:.*name = n\.name.*due_at <= statement_timestamp\(\)", claim
+            ), claim
+            assert "Function Scan on unnest" in claim, claim
+            assert "Seq Scan" not in claim, claim
             assert "haiway_managed_tasks_leases" in claim, claim
             assert re.search(r"Index Cond:.*lease_expires_at < statement_timestamp\(\)", claim), (
                 claim
@@ -1137,15 +1277,13 @@ async def test_statements_are_served_by_their_indexes(database: Database) -> Non
 
         unsupported = await plan(
             database,
-            "text[]",
+            "text[], bigint",
             tasks_module.TASK_FAIL_UNSUPPORTED_STATEMENT,
-            "ARRAY['r']",
+            f"ARRAY['r'], {tasks_module.TASKS_BATCH_LIMIT}",
             mode,
         )
         assert "haiway_managed_tasks_open" in unsupported, unsupported
-        assert re.search(r"Index Cond:.*due_at <= statement_timestamp\(\)", unsupported), (
-            unsupported
-        )
+        assert "Seq Scan" not in unsupported, unsupported
 
         statement, _ = tasks_module._query_statement(
             TaskFilter(),
@@ -1161,6 +1299,21 @@ async def test_statements_are_served_by_their_indexes(database: Database) -> Non
         )
         assert "haiway_managed_tasks_created" in listing, listing
         assert re.search(r"created_at, id\) > ", listing), listing
+
+        statement, _ = tasks_module._query_statement(
+            TaskFilter(status=TasksUnfinished(statuses={"queued", "running"})),
+            None,
+            50,
+        )
+        unfinished = await plan(
+            database,
+            "text[], bigint",
+            statement,
+            "ARRAY['queued', 'running'], 50",
+            mode,
+        )
+        assert "haiway_managed_tasks_unfinished" in unfinished, unfinished
+        assert "haiway_managed_tasks_created" not in unfinished, unfinished
 
         statement, _ = tasks_module._query_statement(
             TaskFilter(names={"n7"}),

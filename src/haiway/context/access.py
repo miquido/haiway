@@ -987,7 +987,7 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        _record(
+        ContextObservability.record(
             ObservabilityLevel.ERROR,
             event=event,
             metric=metric,
@@ -1033,7 +1033,7 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        _record(
+        ContextObservability.record(
             ObservabilityLevel.WARNING,
             event=event,
             metric=metric,
@@ -1079,7 +1079,7 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        _record(
+        ContextObservability.record(
             ObservabilityLevel.INFO,
             event=event,
             metric=metric,
@@ -1125,7 +1125,7 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        _record(
+        ContextObservability.record(
             ObservabilityLevel.DEBUG,
             event=event,
             metric=metric,
@@ -1137,42 +1137,3 @@ class ctx:
 
     def __init__(self) -> NoReturn:
         raise RuntimeError("ctx instantiation is forbidden")
-
-
-def _record(
-    level: ObservabilityLevel,
-    /,
-    *,
-    event: str | None,
-    metric: str | None,
-    value: float | int | None,
-    unit: str | None,
-    kind: ObservabilityMetricKind | None,
-    attributes: Mapping[str, ObservabilityAttribute] | None,
-) -> None:
-    # what the level specific helpers of ctx record - the overloads keep the combinations valid
-    if event is not None:
-        assert metric is None  # nosec: B101
-        ContextObservability.record_event(
-            level,
-            event,
-            attributes=attributes or {},
-        )
-
-    elif metric is not None:
-        assert value is not None  # nosec: B101
-        assert kind is not None  # nosec: B101
-        ContextObservability.record_metric(
-            level,
-            metric,
-            value=value,
-            unit=unit,
-            kind=kind,
-            attributes=attributes or {},
-        )
-
-    else:
-        ContextObservability.record_attributes(
-            level,
-            attributes=attributes or {},
-        )

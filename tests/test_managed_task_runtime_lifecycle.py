@@ -42,7 +42,8 @@ async def test_a_lost_record_reply_does_not_run_or_record_an_attempt_twice() -> 
     # B1, FR-82.3, D1
     calls: list[int] = []
     store = LeasedStore(timings=LeaseTimings(lease=5.0, renewal=0.25, polling=0.1))
-    store.record_delay = 0.3
+    # below the call timeout of the lease, which is the renewal
+    store.record_delay = 0.2
     store.record_error_after_commit = 1
 
     @managed_task(name="flaky", retry=TaskRetryPolicy(delays=(0.25, 0.25)))

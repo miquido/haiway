@@ -11,7 +11,7 @@ from haiway.context.managed.types import TaskFailureRecord
 from haiway.context.scope import ContextScope
 
 __all__ = (
-    "AttemptCancelledLocally",
+    "AttemptInterrupted",
     "AttemptRaised",
     "AttemptResult",
     "AttemptReturned",
@@ -122,8 +122,9 @@ class AttemptRaised:
 
 
 @final
-class AttemptCancelledLocally:
-    # the attempt was cancelled while no termination was requested
+class AttemptInterrupted:
+    # the attempt was cancelled while no cancel and no termination was requested: it ended
+    # as interrupted, which is a failure like any
     __slots__ = ()
 
 
@@ -145,7 +146,7 @@ class AttemptTerminated:
         self.discarded: Literal["returned", "raised"] | None = discarded
 
 
-type AttemptResult = AttemptReturned | AttemptRaised | AttemptCancelledLocally | AttemptTerminated
+type AttemptResult = AttemptReturned | AttemptRaised | AttemptInterrupted | AttemptTerminated
 
 
 @final
@@ -264,7 +265,7 @@ async def run_attempt(
         return AttemptReturned(task.result())
 
     if _is_cancellation(exception):
-        return AttemptCancelledLocally()
+        return AttemptInterrupted()
 
     return AttemptRaised(
         TaskFailureRecord(

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pytest import mark, raises
+from pytest import approx, mark, raises
 
 from haiway import State
 from haiway.attributes import ValidationError
@@ -327,6 +327,7 @@ def test_leased_coordination_round_trip() -> None:
         (-1, 1, 1, "lease"),
         (10, 10, 1, "renewal"),
         (10, 11, 1, "renewal"),
+        (10, 5.5, 1, "renewal"),
         (10, 0, 1, "renewal"),
         (10, math.nan, 1, "renewal"),
         (10, 5, 0, "polling"),
@@ -339,6 +340,31 @@ def test_lease_timings_reject_values_out_of_range(
 ) -> None:
     with raises(ValueError, match=setting):
         LeaseTimings(lease=lease, renewal=renewal, polling=polling)
+
+
+def test_lease_timings_accept_a_renewal_of_at_most_half_the_lease() -> None:
+    assert LeaseTimings(lease=10, renewal=5, polling=1).renewal == 5
+
+
+@mark.parametrize(
+    ("lease", "renewal", "call_timeout", "margin", "deadline"),
+    (
+        (10, 5, 2.5, 1.25, 8.75),
+        (1.0, 0.3, 0.3, 0.175, 0.825),
+        (8, 1, 1, 1.75, 6.25),
+        (0.6, 0.2, 0.2, 0.1, 0.5),
+    ),
+)
+def test_lease_timings_derive_the_call_timeout_the_margin_and_the_deadline(
+    lease: float, renewal: float, call_timeout: float, margin: float, deadline: float
+) -> None:
+    timings = LeaseTimings(lease=lease, renewal=renewal, polling=1)
+
+    assert timings.call_timeout == approx(call_timeout)
+    assert timings.margin == approx(margin)
+    assert timings.deadline == approx(deadline)
+    # the deadline falls inside the lease, and a call times out before it
+    assert timings.call_timeout < timings.deadline < timings.lease
 
 
 def test_lease_timings_are_checked_when_decoded() -> None:

@@ -1,5 +1,7 @@
+from asyncio import Semaphore
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from functools import partial
 from re import sub
 from typing import Final, Literal, final
 from uuid import UUID
@@ -19,6 +21,7 @@ from haiway.context.managed.listing import (
     TaskTimeFrom,
     TaskTimeRange,
 )
+from haiway.context.managed.outcomes import exception_type_name
 from haiway.context.managed.store import TaskStoreSession
 from haiway.context.managed.stored import (
     AttemptCancelled,
@@ -126,7 +129,7 @@ CREATE TABLE haiway_managed_tasks (
     CHECK ((outcome IS NOT DISTINCT FROM 'completed') = (result IS NOT NULL))
 );
 
-CREATE INDEX haiway_managed_tasks_open ON haiway_managed_tasks (status, due_at)
+CREATE INDEX haiway_managed_tasks_open ON haiway_managed_tasks (name, due_at, created_at)
     WHERE status IN ('queued', 'retry_pending');
 
 CREATE INDEX haiway_managed_tasks_leases ON haiway_managed_tasks (lease_expires_at)
@@ -135,6 +138,12 @@ CREATE INDEX haiway_managed_tasks_leases ON haiway_managed_tasks (lease_expires_
 CREATE INDEX haiway_managed_tasks_created ON haiway_managed_tasks (created_at, id);
 
 CREATE INDEX haiway_managed_tasks_names ON haiway_managed_tasks (name, created_at, id);
+
+CREATE INDEX haiway_managed_tasks_unfinished ON haiway_managed_tasks (created_at, id)
+    WHERE status <> 'finished';
+
+CREATE INDEX haiway_managed_tasks_finished ON haiway_managed_tasks (finished_at)
+    WHERE status = 'finished';
 
 CREATE TABLE haiway_managed_task_attempts (
     task_id UUID NOT NULL REFERENCES haiway_managed_tasks (id) ON DELETE CASCADE,
@@ -183,22 +192,37 @@ VALUES (
 );\
 """
 
-# $1 names, $2 limit (NULL: all), $3 runner, $4 lease seconds
+# one connection is reserved for the renewals, which no other operation may delay
+_MINIMUM_CONNECTIONS: Final[int] = 2
+
+# the most a statement takes of the interrupted attempts, the ones expired the longest first, or
+# of the unsupported tasks, the ones due the longest first
+TASKS_BATCH_LIMIT: Final[int] = 100
+
+# $1 names, $2 limit (NULL: all), $3 runner, $4 lease seconds, $5 limit of expired
 TASK_CLAIM_STATEMENT: Final[str] = _sql("""\
 WITH due AS (
-    SELECT id FROM haiway_managed_tasks
-    WHERE status IN ('queued', 'retry_pending')
-      AND due_at <= statement_timestamp()
-      AND name = ANY($1::TEXT[])
-    ORDER BY due_at, created_at
+    SELECT d.id
+    FROM unnest($1::TEXT[]) AS n(name)
+    CROSS JOIN LATERAL (
+        SELECT id, due_at, created_at FROM haiway_managed_tasks
+        WHERE status IN ('queued', 'retry_pending')
+          AND due_at <= statement_timestamp()
+          AND name = n.name
+        ORDER BY due_at, created_at
+        LIMIT $2::BIGINT
+        FOR UPDATE SKIP LOCKED
+    ) AS d
+    ORDER BY d.due_at, d.created_at
     LIMIT $2::BIGINT
-    FOR UPDATE SKIP LOCKED
 ),
 expired AS (
     SELECT id FROM haiway_managed_tasks
     WHERE status = 'running'
       AND lease_expires_at < statement_timestamp()
       AND name = ANY($1::TEXT[])
+    ORDER BY lease_expires_at
+    LIMIT $5::BIGINT
     FOR UPDATE SKIP LOCKED
 ),
 claimed AS (
@@ -311,6 +335,56 @@ attempt AS (
 SELECT status, outcome, result FROM updated;\
 """)
 
+# $1 runner, $2 identifiers, $3 attempts, $4 exception types, one of each for every row, each
+# row fenced by its own attempt. Ends the attempts as the record statement does for a failure of
+# kind 'preparation'
+TASK_FAIL_REJECTED_STATEMENT: Final[str] = _sql("""\
+WITH rejected AS (
+    SELECT r.id, r.attempt, r.exception_type
+    FROM unnest($2::UUID[], $3::BIGINT[], $4::TEXT[]) AS r(id, attempt, exception_type)
+),
+held AS (
+    SELECT t.id, t.started_at, t.cancel_requested_at, t.attempts, rejected.exception_type
+    FROM haiway_managed_tasks AS t
+    JOIN rejected ON rejected.id = t.id
+    WHERE t.status = 'running'
+      AND t.lease_owner = $1::UUID
+      AND t.attempts + 1 = rejected.attempt
+    ORDER BY t.id
+    FOR UPDATE OF t
+),
+updated AS (
+    UPDATE haiway_managed_tasks AS t
+    SET status = 'finished',
+        due_at = NULL,
+        attempts = held.attempts + 1,
+        lease_owner = NULL,
+        lease_expires_at = NULL,
+        started_at = NULL,
+        cancel_requested_at = NULL,
+        outcome = CASE WHEN held.cancel_requested_at IS NOT NULL THEN 'cancelled' ELSE 'failed' END,
+        result = NULL,
+        finished_at = statement_timestamp()
+    FROM held
+    WHERE t.id = held.id
+    RETURNING t.id
+),
+attempt AS (
+    INSERT INTO haiway_managed_task_attempts (
+        task_id, number, started_at, ended_at, result, failure_kind, exception_type
+    )
+    SELECT held.id,
+        held.attempts + 1,
+        held.started_at,
+        greatest(statement_timestamp(), held.started_at),
+        CASE WHEN held.cancel_requested_at IS NOT NULL THEN 'cancelled' ELSE 'failed' END,
+        CASE WHEN held.cancel_requested_at IS NULL THEN 'preparation' END,
+        CASE WHEN held.cancel_requested_at IS NULL THEN held.exception_type END
+    FROM held
+)
+SELECT id FROM updated;\
+""")
+
 # $1 runner, $2 identifier, $3 attempt
 TASK_RELEASE_STATEMENT: Final[str] = _sql("""\
 UPDATE haiway_managed_tasks
@@ -376,13 +450,15 @@ WHERE t.id = ANY($1::UUID[])
 ORDER BY t.id, a.number;\
 """
 
-# $1 names, always an array, never NULL
+# $1 names, always an array, never NULL, $2 limit
 TASK_FAIL_UNSUPPORTED_STATEMENT: Final[str] = _sql("""\
 WITH unsupported AS (
     SELECT id, attempts FROM haiway_managed_tasks
     WHERE status IN ('queued', 'retry_pending')
       AND due_at <= statement_timestamp()
       AND NOT (name = ANY($1::TEXT[]))
+    ORDER BY due_at
+    LIMIT $2::BIGINT
     FOR UPDATE SKIP LOCKED
 ),
 failed AS (
@@ -476,6 +552,9 @@ def _require_status(
 ) -> None:
     match matching:
         case TasksUnfinished(statuses=statuses):
+            # the literal condition lets the planner prove the partial index of the unfinished
+            # tasks applies, which it cannot from the bound statuses of a generic plan
+            query.conditions.append("t.status <> 'finished'")
             query.require_any("t.status", sorted(statuses))
 
         case TasksFinished(outcomes=outcomes, finished=finished):
@@ -630,15 +709,34 @@ def _new_task(row: PostgresRow) -> NewTask:
     if not isinstance(delays, Sequence) or isinstance(delays, str | bytes):
         raise _unexpected("retry delays", delays)
 
-    origin: str | None = row.get_str("origin")
+    identifier: UUID = row.get_uuid("id", required=True)
     return NewTask(
-        identifier=row.get_uuid("id", required=True),
+        identifier=identifier,
         name=row.get_str("name", required=True),
         argument=row.get_str("argument", required=True),
         retry=TaskRetryPolicy(delays=tuple(float(delay) for delay in delays)),
         time_limit=row.get_float("time_limit"),
-        origin=None if origin is None else ObservabilityLink.from_json(origin),
+        origin=_origin(identifier, row.get_str("origin")),
     )
+
+
+def _origin(
+    identifier: UUID,
+    origin: str | None,
+) -> ObservabilityLink | None:
+    if origin is None:
+        return None
+
+    # the origin only links observability, a task is as runnable without it
+    try:
+        return ObservabilityLink.from_json(origin)
+
+    except Exception as exc:
+        ctx.log_warning(
+            f"Task store dropped the origin of task {identifier} which cannot be decoded:"
+            f" {exception_type_name(exc)}"
+        )
+        return None
 
 
 def _claimed(row: PostgresRow) -> ClaimedTask:
@@ -682,28 +780,37 @@ def _stored_attempt(row: PostgresRow) -> StoredAttempt:
 
 def _stored_tasks(rows: Sequence[PostgresRow]) -> Mapping[UUID, StoredTask]:
     # rows of one task are adjacent, its attempts in number order
-    grouped: dict[UUID, tuple[PostgresRow, list[StoredAttempt]]] = {}
+    grouped: dict[UUID, list[PostgresRow]] = {}
     for row in rows:
-        identifier: UUID = row.get_uuid("id", required=True)
-        if identifier not in grouped:
-            grouped[identifier] = (row, [])
+        grouped.setdefault(row.get_uuid("id", required=True), []).append(row)
 
-        if row.get_int("attempt_number") is not None:
-            grouped[identifier][1].append(_stored_attempt(row))
+    stored: dict[UUID, StoredTask] = {}
+    for identifier, task_rows in grouped.items():
+        # a task which cannot be decoded is left out as an unknown one is, it must not fail
+        # the read of the others. Names the task and the type of the error, never what it holds
+        try:
+            stored[identifier] = StoredTask(
+                task=_new_task(task_rows[0]),
+                status=_status(
+                    task_rows[0].get_str("status"),
+                    outcome=task_rows[0].get_str("outcome"),
+                    result=task_rows[0].get_str("result"),
+                    cancel_requested=task_rows[0].get_bool("cancel_requested", required=True),
+                ),
+                attempts=[
+                    _stored_attempt(row)
+                    for row in task_rows
+                    if row.get_int("attempt_number") is not None
+                ],
+            )
 
-    return {
-        identifier: StoredTask(
-            task=_new_task(row),
-            status=_status(
-                row.get_str("status"),
-                outcome=row.get_str("outcome"),
-                result=row.get_str("result"),
-                cancel_requested=row.get_bool("cancel_requested", required=True),
-            ),
-            attempts=attempts,
-        )
-        for identifier, (row, attempts) in grouped.items()
-    }
+        except Exception as exc:
+            ctx.log_error(
+                f"Task store read task {identifier} which cannot be decoded, it is left out:"
+                f" {exception_type_name(exc)}"
+            )
+
+    return stored
 
 
 def _summary(row: PostgresRow) -> TaskSummary:
@@ -771,10 +878,15 @@ class PostgresTaskStore:
     ``LeasedCoordination``. Rows are never deleted by the store.
 
     The store owns ``pool``: ``open`` enters it and the session's exit exits it. The pool
-    needs at least 2 connections, since claims, renewals, records and polls of one runtime
-    queue behind each other on one, and has to be used by nothing else: neither entered by
-    the caller, nor shared with task bodies. The store never uses a connection found in the
-    context. Use one store object for each runtime.
+    needs at least 2 connections: one is reserved for lease renewals, which no other
+    operation of the runtime may delay, and with 3 or more one more is kept from the inserts,
+    cancels and listings of callers, so that these cannot starve claims, records and polls.
+    Status and task reads of callers share the gate of the runtime's own operations, and can
+    occupy it. It has to be used by nothing else: neither entered by the caller, nor shared with
+    task bodies. The store never uses a connection found in the context. Create the pool with
+    ``connection_reset="minimal"``: every operation of the store leaves no session state, so
+    the reset query of each release is a round trip spent for nothing. Use one store object
+    for each runtime.
 
     Every operation is one statement on one connection, and so one transaction. Later schema
     versions are additive and compatible with stores of earlier versions: a store opens a
@@ -787,7 +899,7 @@ class PostgresTaskStore:
     lease : float
         Seconds a claim or renewal holds a lease, finite and above 0.
     lease_renewal : float
-        Seconds between renewals, finite, above 0 and below ``lease``.
+        Seconds between renewals, finite, above 0 and at most half of ``lease``.
     polling : float
         Seconds between claim rounds and outcome polls, finite and above 0.
 
@@ -797,7 +909,8 @@ class PostgresTaskStore:
         When a timing is out of its range, and from ``claim`` and ``query`` for a negative
         limit.
     PostgresException
-        From ``open`` when the pool cannot be created, is entered already, or the schema is
+        From ``open`` when the pool has less than 2 connections, cannot be created, is entered
+        already, or the schema is
         missing or older than the store's, from every operation when a statement fails or no
         connection is acquired in time, and from ``insert`` of an identifier the table holds.
     """
@@ -836,8 +949,9 @@ class PostgresTaskStore:
         Raises
         ------
         PostgresException
-            On entry, when the pool cannot be created or is entered already, or when the
-            schema is missing or its version is below the store's latest.
+            On entry, when the pool has less than 2 connections, cannot be created or is
+            entered already, or when the schema is missing or its version is below the store's
+            latest.
         """
         return self._session()
 
@@ -908,8 +1022,9 @@ class PostgresTaskStore:
                     ctx.log_info("...task store migrations completed successfully!")
 
             finally:
-                # best effort: releasing the connection resets both as well, and a failure
-                # here must not replace the failure of the migration
+                # best effort: the pool is closed at the end of the migration, which ends the
+                # session holding both, and a failure here must not replace the failure of the
+                # migration
                 try:
                     await connection.execute(
                         MIGRATIONS_ADVISORY_UNLOCK_STATEMENT,
@@ -927,18 +1042,32 @@ class PostgresTaskStore:
 
     @asynccontextmanager
     async def _session(self) -> AsyncGenerator[TaskStoreSession]:
+        if self._pool.connection_limit < _MINIMUM_CONNECTIONS:
+            message: str = (
+                f"Task store needs a pool of at least {_MINIMUM_CONNECTIONS} connections, one is"
+                f" reserved for renewals: {self._pool.connection_limit}"
+            )
+            ctx.log_error(message)
+            raise PostgresException(message)
+
         async with self._pool:
             await self._check_schema()
+            # every operation but the renewal waits here, so that one connection is always free
+            # for it. Owned by the session, nothing is shared between sessions
+            gate: Semaphore = Semaphore(self._pool.connection_limit - 1)
+            # what callers ask for waits here as well, so that the claims, records and polls of
+            # the runtime keep a connection when the pool has 3 or more
+            callers: Semaphore = Semaphore(max(1, self._pool.connection_limit - 2))
             yield TaskStoreSession(
-                insert=self._insert,
-                claim=self._claim,
+                insert=partial(self._insert, gate, callers),
+                claim=partial(self._claim, gate),
                 renew=self._renew,
-                record=self._record,
-                release=self._release,
-                cancel=self._cancel,
-                read=self._read,
-                fail_unsupported=self._fail_unsupported,
-                query=self._query,
+                record=partial(self._record, gate),
+                release=partial(self._release, gate),
+                cancel=partial(self._cancel, gate, callers),
+                read=partial(self._read, gate),
+                fail_unsupported=partial(self._fail_unsupported, gate),
+                query=partial(self._query, gate, callers),
                 coordination=LeasedCoordination(timings=self._timings),
             )
 
@@ -946,7 +1075,7 @@ class PostgresTaskStore:
         recorded: int | None
         with _operation("schema check"):
             try:
-                rows: Sequence[PostgresRow] = await self._fetch(TASKS_MIGRATIONS_LATEST_STATEMENT)
+                rows: Sequence[PostgresRow] = await self._run(TASKS_MIGRATIONS_LATEST_STATEMENT)
                 recorded = rows[0].get_int("version") if rows else None
 
             except PostgresException as exc:
@@ -964,7 +1093,7 @@ class PostgresTaskStore:
             ctx.log_error(message)
             raise PostgresException(message)
 
-    async def _fetch(
+    async def _run(
         self,
         statement: str,
         /,
@@ -974,14 +1103,26 @@ class PostgresTaskStore:
         async with self._pool.acquire_connection() as connection:
             return await connection.fetch(statement, *args)
 
+    async def _fetch(
+        self,
+        gate: Semaphore,
+        statement: str,
+        /,
+        *args: PostgresValue,
+    ) -> Sequence[PostgresRow]:
+        async with gate:
+            return await self._run(statement, *args)
+
     async def _insert(
         self,
+        gate: Semaphore,
+        callers: Semaphore,
         task: NewTask,
         /,
     ) -> None:
         with _operation("insert", task.identifier):
             connection: PostgresConnection
-            async with self._pool.acquire_connection() as connection:
+            async with callers, gate, self._pool.acquire_connection() as connection:
                 await connection.execute(
                     TASK_INSERT_STATEMENT,
                     task.identifier,
@@ -994,6 +1135,7 @@ class PostgresTaskStore:
 
     async def _claim(
         self,
+        gate: Semaphore,
         runner: UUID,
         names: Set[str],
         *,
@@ -1003,15 +1145,80 @@ class PostgresTaskStore:
             raise ValueError(f"PostgresTaskStore claim limit cannot be negative: {limit}")
 
         with _operation("claim"):
-            return tuple(
-                _claimed(row)
-                for row in await self._fetch(
-                    TASK_CLAIM_STATEMENT,
-                    sorted(names),
-                    limit,
-                    runner,
-                    self._timings.lease,
+            claimed: list[ClaimedTask] = []
+            rejected: list[tuple[PostgresRow, Exception]] = []
+            for row in await self._fetch(
+                gate,
+                TASK_CLAIM_STATEMENT,
+                sorted(names),
+                limit,
+                runner,
+                self._timings.lease,
+                TASKS_BATCH_LIMIT,
+            ):
+                try:
+                    claimed.append(_claimed(row))
+
+                except Exception as exc:
+                    rejected.append((row, exc))
+
+            if rejected:
+                await self._reject(gate, runner, rejected)
+
+            return tuple(claimed)
+
+    async def _reject(
+        self,
+        gate: Semaphore,
+        runner: UUID,
+        rejected: Sequence[tuple[PostgresRow, Exception]],
+        /,
+    ) -> None:
+        # rows which cannot be decoded are failed at once, they would be claimed again and again
+        # otherwise. Names the tasks and the types of the errors, never what the rows hold
+        identifiers: list[UUID] = []
+        attempts: list[int] = []
+        exception_types: list[str] = []
+        for row, exception in rejected:
+            exception_type: str = exception_type_name(exception)
+            try:
+                identifier: UUID = row.get_uuid("id", required=True)
+                attempt: int = row.get_int("attempt", required=True)
+
+            except Exception as failure:
+                ctx.log_error(
+                    "Task store claimed a task which cannot be decoded and has no identifier"
+                    f" or attempt, its lease is left to expire: {exception_type},"
+                    f" {exception_type_name(failure)}"
                 )
+                continue
+
+            ctx.log_error(
+                f"Task store claimed task {identifier} which cannot be decoded,"
+                f" it is failed: {exception_type}"
+            )
+            identifiers.append(identifier)
+            attempts.append(attempt)
+            exception_types.append(exception_type)
+
+        if not identifiers:
+            return
+
+        try:
+            with _operation("reject"):
+                await self._fetch(
+                    gate,
+                    TASK_FAIL_REJECTED_STATEMENT,
+                    runner,
+                    identifiers,
+                    attempts,
+                    exception_types,
+                )
+
+        except Exception as failure:
+            ctx.log_error(
+                "Task store could not fail claimed tasks which cannot be decoded,"
+                f" their leases are left to expire: {exception_type_name(failure)}"
             )
 
     async def _renew(
@@ -1021,7 +1228,7 @@ class PostgresTaskStore:
     ) -> LeaseRenewal:
         with _operation("renew"):
             leases: dict[UUID, LeaseState] = {}
-            for row in await self._fetch(
+            for row in await self._run(
                 TASK_RENEW_STATEMENT,
                 runner,
                 sorted(identifiers),
@@ -1037,6 +1244,7 @@ class PostgresTaskStore:
 
     async def _record(
         self,
+        gate: Semaphore,
         runner: UUID,
         identifier: UUID,
         attempt: int,
@@ -1045,6 +1253,7 @@ class PostgresTaskStore:
     ) -> StoredStatus | None:
         with _operation("record", identifier):
             rows: Sequence[PostgresRow] = await self._fetch(
+                gate,
                 TASK_RECORD_STATEMENT,
                 runner,
                 identifier,
@@ -1063,6 +1272,7 @@ class PostgresTaskStore:
 
     async def _release(
         self,
+        gate: Semaphore,
         runner: UUID,
         identifier: UUID,
         attempt: int,
@@ -1070,6 +1280,7 @@ class PostgresTaskStore:
     ) -> StoredStatus | None:
         with _operation("release", identifier):
             rows: Sequence[PostgresRow] = await self._fetch(
+                gate,
                 TASK_RELEASE_STATEMENT,
                 runner,
                 identifier,
@@ -1087,11 +1298,17 @@ class PostgresTaskStore:
 
     async def _cancel(
         self,
+        gate: Semaphore,
+        callers: Semaphore,
         identifier: UUID,
         /,
     ) -> TaskCancellation | None:
         with _operation("cancel", identifier):
-            rows: Sequence[PostgresRow] = await self._fetch(TASK_CANCEL_STATEMENT, identifier)
+            async with callers:
+                rows: Sequence[PostgresRow] = await self._fetch(
+                    gate, TASK_CANCEL_STATEMENT, identifier
+                )
+
             if not rows:
                 return None
 
@@ -1104,25 +1321,31 @@ class PostgresTaskStore:
 
     async def _read(
         self,
+        gate: Semaphore,
         identifiers: Set[UUID],
         /,
     ) -> Mapping[UUID, StoredTask]:
         with _operation("read"):
-            return _stored_tasks(await self._fetch(TASK_READ_STATEMENT, sorted(identifiers)))
+            return _stored_tasks(await self._fetch(gate, TASK_READ_STATEMENT, sorted(identifiers)))
 
     async def _fail_unsupported(
         self,
+        gate: Semaphore,
         names: Set[str],
         /,
     ) -> Mapping[UUID, str]:
         with _operation("fail_unsupported"):
             return {
                 row.get_uuid("id", required=True): row.get_str("name", required=True)
-                for row in await self._fetch(TASK_FAIL_UNSUPPORTED_STATEMENT, sorted(names))
+                for row in await self._fetch(
+                    gate, TASK_FAIL_UNSUPPORTED_STATEMENT, sorted(names), TASKS_BATCH_LIMIT
+                )
             }
 
     async def _query(
         self,
+        gate: Semaphore,
+        callers: Semaphore,
         matching: TaskFilter,
         /,
         *,
@@ -1134,4 +1357,7 @@ class PostgresTaskStore:
 
         with _operation("query"):
             statement, arguments = _query_statement(matching, after, limit)
-            return tuple(_summary(row) for row in await self._fetch(statement, *arguments))
+            async with callers:
+                rows: Sequence[PostgresRow] = await self._fetch(gate, statement, *arguments)
+
+            return tuple(_summary(row) for row in rows)

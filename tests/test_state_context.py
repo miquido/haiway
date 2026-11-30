@@ -6,6 +6,7 @@ from typing import Any, final
 import pytest
 
 from haiway import (
+    ContextMissing,
     ContextPresets,
     ContextStateMissing,
     Map,
@@ -287,3 +288,47 @@ async def test_a_frozen_record_is_carried_inside_a_state() -> None:
     record = Record(value=1)
     async with ctx.scope("test", Holder(items=(), mapping={}, payload=record)):
         assert ctx.state(Holder).payload is record
+
+
+def test_state_outside_of_a_scope_is_missing_context() -> None:
+    with pytest.raises(ContextMissing):
+        ctx.state(Settings)
+
+    with pytest.raises(ContextMissing):
+        ctx.state(Lazy)  # even when it could be made
+
+    with pytest.raises(ContextMissing):
+        ctx.state(Required)
+
+
+def test_explicit_default_is_returned_outside_of_a_scope() -> None:
+    default = Settings(name="default")
+    assert ctx.state(Settings, default=default) is default
+
+
+@pytest.mark.asyncio
+async def test_explicit_default_is_returned_for_a_state_which_can_not_be_made() -> None:
+    default = Required(value=3)
+    async with ctx.scope("test"):
+        assert ctx.state(Required, default=default) is default
+        assert not ctx.contains_state(Required)
+        with pytest.raises(ContextStateMissing):
+            ctx.state(Required)
+
+
+@pytest.mark.asyncio
+async def test_a_nested_scope_made_default_is_not_shared_with_the_outer_one() -> None:
+    async with ctx.scope("outer"):
+        async with ctx.scope("inner"):
+            inner: Lazy = ctx.state(Lazy)
+
+        assert ctx.state(Lazy) is not inner
+        assert ctx.state(Lazy) is ctx.state(Lazy)
+
+
+@pytest.mark.asyncio
+async def test_a_state_made_by_the_outer_scope_is_inherited_by_the_nested_one() -> None:
+    async with ctx.scope("outer"):
+        made: Lazy = ctx.state(Lazy)
+        async with ctx.scope("inner"):
+            assert ctx.state(Lazy) is made

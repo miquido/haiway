@@ -73,6 +73,7 @@ from haiway.context.managed.coordinator import (
     Insert,
     InsertReplied,
     InterruptionRecorded,
+    LeaseElapsed,
     Log,
     Open,
     Opened,
@@ -471,7 +472,20 @@ class Sim:
         event: Event,
     ) -> None:
         parked: dict[UUID, int] = self._parked(runtime)
+        # a claim answered after its deadline: its leases are given up, left to expire
+        late: bool = isinstance(event, ClaimReplied) and runtime.coordinator.lapsed(event.issued)
         effects: Sequence[Effect] = runtime.coordinator.handle(event)
+        if isinstance(event, LeaseElapsed) or late:
+            # what passed its local deadline is left to expire in the store
+            for identifier, entry in self.store.entries.items():
+                if entry.status == "running" and entry.owner == runtime.name:
+                    attempt: int = len(entry.attempts) + 1
+                    phase = runtime.coordinator.phase(identifier)
+                    if not self._accounted(runtime, identifier, attempt) or (
+                        isinstance(phase, Discarding) and phase.attempt == attempt
+                    ):
+                        runtime.lost.add((identifier, attempt))
+
         if isinstance(event, ReadReplied):
             self._own_unparks(runtime, event, parked)
 
@@ -686,12 +700,12 @@ class Sim:
     ) -> None:
         store: SimStore = self.store
         match effect:
-            case Claim(limit=limit):
+            case Claim(limit=limit, issued=issued):
                 self.io(
                     runtime,
                     "claim",
                     lambda: store.claim(runtime.name, limit),
-                    ClaimReplied,
+                    lambda result: ClaimReplied(issued, result),
                     lambda claimed: runtime.lost.update(
                         (item.task.identifier, item.attempt) for item in claimed
                     ),
@@ -938,7 +952,13 @@ class Sim:
             self.feed(runtime, StoreCallAsked(store_call, Reply(), copy_context()))
 
         elif roll < 0.80 and self.expiring:
-            self.store.now += LEASE * 1.5
+            # a blackout: time passes, timers fire, no call of a store moves
+            target: float = self.store.now + LEASE * 1.5
+            while self.timers and self.timers[0][0] <= target:
+                self.fire_timer()
+                self.covered()
+
+            self.store.now = target
 
         elif roll < 0.88 and self.expiring and known:
             self.store.steal(self.random.choice(known))
@@ -1027,7 +1047,28 @@ class Sim:
 
         return False
 
+    def covered(self) -> None:
+        # no attempt is run past the expiry of the lease its runtime still owns in the store
+        if not self.expiring:
+            return
+
+        for runtime in self.runtimes:
+            for identifier, entry in self.store.entries.items():
+                phase = runtime.coordinator.phase(identifier)
+                if (
+                    isinstance(phase, Attempting)
+                    and entry.status == "running"
+                    and entry.owner == runtime.name
+                    and len(entry.attempts) + 1 == phase.held.attempt
+                    and entry.expiry <= self.store.now
+                ):
+                    raise Violation(
+                        f"{runtime.name} runs {identifier}#{phase.held.attempt} past its lease:"
+                        f" expired {entry.expiry}, now {self.store.now}"
+                    )
+
     def check(self) -> None:
+        self.covered()
         for runtime in self.runtimes:
             self.accounting(runtime)
 

@@ -1,6 +1,7 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from enum import IntEnum
+from functools import partial
 from logging import DEBUG as DEBUG_LOGGING
 from logging import ERROR as ERROR_LOGGING
 from logging import INFO as INFO_LOGGING
@@ -37,6 +38,7 @@ __all__ = (
     "ObservabilityAttributesRecording",
     "ObservabilityEventRecording",
     "ObservabilityLevel",
+    "ObservabilityLevelBinding",
     "ObservabilityLevelChecking",
     "ObservabilityLink",
     "ObservabilityLogRecording",
@@ -146,6 +148,24 @@ class ObservabilityLevelChecking(Protocol):
         /,
         level: ObservabilityLevel,
     ) -> bool: ...
+
+
+@runtime_checkable
+class ObservabilityLevelBinding(Protocol):
+    """
+    Level checking which can be asked once for the check of a single scope.
+
+    Implemented by an ``ObservabilityLevelChecking`` which resolves the scope to something
+    it then asks for the level - binding does that part once, when the scope is entered,
+    instead of with every recording. What it returns has to stay live: it is asked with
+    every recording, so a level changed later is the one it answers with.
+    """
+
+    def binding(
+        self,
+        scope: ContextIdentifier,
+        /,
+    ) -> Callable[[ObservabilityLevel], bool]: ...
 
 
 @runtime_checkable
@@ -568,6 +588,45 @@ class ScopeStore:
         return True  # successfully completed
 
 
+@final
+class _LoggerLevelChecking:
+    __slots__ = ("_scopes",)
+
+    def __init__(
+        self,
+        scopes: Mapping[int, ScopeStore],
+    ) -> None:
+        self._scopes: Mapping[int, ScopeStore] = scopes
+
+    def __call__(
+        self,
+        scope: ContextIdentifier,
+        /,
+        level: ObservabilityLevel,
+    ) -> bool:
+        store: ScopeStore | None = self._scopes.get(scope.scope_id.int)
+        return store is not None and store.logger.isEnabledFor(level)
+
+    def binding(
+        self,
+        scope: ContextIdentifier,
+        /,
+    ) -> Callable[[ObservabilityLevel], bool]:
+        store: ScopeStore | None = self._scopes.get(scope.scope_id.int)
+        if store is None:
+            return _nothing_kept
+
+        # the logger answers with its level of the moment, so one changed later applies
+        return store.logger.isEnabledFor
+
+
+def _nothing_kept(
+    level: ObservabilityLevel,
+    /,
+) -> bool:
+    return False
+
+
 def LoggerObservability(  # noqa: C901, PLR0915
     logger: Logger | None = None,
     /,
@@ -633,13 +692,7 @@ def LoggerObservability(  # noqa: C901, PLR0915
 
         return store.trace_id
 
-    def level_checking(
-        scope: ContextIdentifier,
-        /,
-        level: ObservabilityLevel,
-    ) -> bool:
-        store: ScopeStore | None = scopes.get(scope.scope_id.int)
-        return store is not None and store.logger.isEnabledFor(level)
+    level_checking: _LoggerLevelChecking = _LoggerLevelChecking(scopes)
 
     def log_recording(
         scope: ContextIdentifier,
@@ -1037,7 +1090,8 @@ class ContextObservability:
             return
 
         try:
-            if context._discards(level):
+            keeping: Callable[[ObservabilityLevel], bool] | None = context._keeping
+            if keeping is not None and not keeping(level):
                 return  # discarded by the backend
 
             context.observability.log_recording(
@@ -1063,52 +1117,20 @@ class ContextObservability:
             )
 
     @classmethod
-    def record_event(
+    def record(
         cls,
         level: ObservabilityLevel,
-        event: str,
         /,
         *,
-        attributes: Mapping[str, ObservabilityAttribute],
-    ) -> None:
-        context: Self
-        try:  # resolve the context separately - LookupError raised by the
-            # observability implementation itself is not a missing context
-            context = cls._context.get()
-
-        except LookupError:
-            return  # no observability out of context - nothing to record within
-
-        try:  # catch exceptions - we don't want to blow up on observability
-            if context._discards(level):
-                return  # discarded by the backend
-
-            context.observability.event_recording(
-                context._scope,
-                level=level,
-                event=event,
-                attributes=attributes,
-            )
-
-        except Exception as exc:
-            cls.record_log(
-                ObservabilityLevel.ERROR,
-                f"Failed to record event: {event}",
-                exception=exc,
-            )
-
-    @classmethod
-    def record_metric(
-        cls,
-        level: ObservabilityLevel,
-        metric: str,
-        /,
-        *,
-        value: float | int,
+        event: str | None,
+        metric: str | None,
+        value: float | int | None,
         unit: str | None,
-        kind: ObservabilityMetricKind,
-        attributes: Mapping[str, ObservabilityAttribute],
+        kind: ObservabilityMetricKind | None,
+        attributes: Mapping[str, ObservabilityAttribute] | None,
     ) -> None:
+        # what the level specific helpers of ctx record - their overloads keep the
+        # combinations valid
         context: Self
         try:  # resolve the context separately - LookupError raised by the
             # observability implementation itself is not a missing context
@@ -1118,69 +1140,59 @@ class ContextObservability:
             return  # no observability out of context - nothing to record within
 
         try:  # catch exceptions - we don't want to blow up on observability
-            if context._discards(level):
-                return  # discarded by the backend
+            keeping: Callable[[ObservabilityLevel], bool] | None = context._keeping
+            if keeping is not None and not keeping(level):
+                return  # discarded by the backend - before anything is passed on
 
-            context.observability.metric_recording(
-                context._scope,
-                level=level,
-                metric=metric,
-                value=value,
-                unit=unit,
-                kind=kind,
-                attributes=attributes,
-            )
+            if event is not None:
+                assert metric is None  # nosec: B101
+                context.observability.event_recording(
+                    context._scope,
+                    level=level,
+                    event=event,
+                    attributes=attributes or {},
+                )
 
-        except Exception as exc:
-            cls.record_log(
-                ObservabilityLevel.ERROR,
-                f"Failed to record metric: {metric}",
-                exception=exc,
-            )
+            elif metric is not None:
+                assert value is not None  # nosec: B101
+                assert kind is not None  # nosec: B101
+                context.observability.metric_recording(
+                    context._scope,
+                    level=level,
+                    metric=metric,
+                    value=value,
+                    unit=unit,
+                    kind=kind,
+                    attributes=attributes or {},
+                )
 
-    @classmethod
-    def record_attributes(
-        cls,
-        level: ObservabilityLevel,
-        /,
-        *,
-        attributes: Mapping[str, ObservabilityAttribute],
-    ) -> None:
-        context: Self
-        try:  # resolve the context separately - LookupError raised by the
-            # observability implementation itself is not a missing context
-            context = cls._context.get()
-
-        except LookupError:
-            return  # no observability out of context - nothing to record within
-
-        try:  # catch exceptions - we don't want to blow up on observability
-            if context._discards(level):
-                return  # discarded by the backend
-
-            context.observability.attributes_recording(
-                context._scope,
-                level=level,
-                attributes=attributes,
-            )
+            else:
+                context.observability.attributes_recording(
+                    context._scope,
+                    level=level,
+                    attributes=attributes or {},
+                )
 
         except Exception as exc:
+            failure: str
+            if event is not None:
+                failure = f"Failed to record event: {event}"
+
+            elif metric is not None:
+                failure = f"Failed to record metric: {metric}"
+
+            else:
+                failure = "Failed to record attributes"
+
             cls.record_log(
                 ObservabilityLevel.ERROR,
-                "Failed to record attributes",
+                failure,
                 exception=exc,
             )
-
-    def _discards(
-        self,
-        level: ObservabilityLevel,
-        /,
-    ) -> bool:
-        checking: ObservabilityLevelChecking | None = self.observability.level_checking
-        return checking is not None and not checking(self._scope, level)
 
     _context: ClassVar[ContextVar[Self]] = ContextVar("ContextObservability")
     __slots__ = (
+        "_keeping",
         "_links",
         "_scope",
         "_token",
@@ -1197,12 +1209,26 @@ class ContextObservability:
         self._scope: ContextIdentifier = scope
         self._links: Sequence[ObservabilityLink] = links
         self._token: Token[ContextObservability] | None = None
+        # the level check of the backend resolved for this scope when it is entered - until
+        # then, and without one, every recording is passed on to the backend
+        self._keeping: Callable[[ObservabilityLevel], bool] | None = None
 
     def __enter__(self) -> str:
         assert self._token is None, "Context reentrance is not allowed"  # nosec: B101
         self._token = ContextObservability._context.set(self)
         try:
-            return self.observability.scope_entering(self._scope, links=self._links)
+            entered: str = self.observability.scope_entering(self._scope, links=self._links)
+            checking: ObservabilityLevelChecking | None = self.observability.level_checking
+            if checking is None:
+                self._keeping = None
+
+            elif isinstance(checking, ObservabilityLevelBinding):
+                self._keeping = checking.binding(self._scope)
+
+            else:
+                self._keeping = partial(checking, self._scope)
+
+            return entered
 
         except BaseException:
             # __exit__ is never called when __enter__ raises, so the context

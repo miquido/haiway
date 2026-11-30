@@ -532,9 +532,9 @@ def _check_lease_timings(
     if not isfinite(lease) or lease <= 0:
         raise ValueError(f"LeaseTimings lease has to be finite and above 0: {lease}")
 
-    if not isfinite(renewal) or renewal <= 0 or renewal >= lease:
+    if not isfinite(renewal) or renewal <= 0 or renewal > lease / 2:
         raise ValueError(
-            f"LeaseTimings renewal has to be finite, above 0 and below lease: {renewal}"
+            f"LeaseTimings renewal has to be finite, above 0 and at most half of lease: {renewal}"
         )
 
     if not isfinite(polling) or polling <= 0:
@@ -552,7 +552,7 @@ class LeaseTimings(State):
     lease : float
         Seconds a claim or renewal holds a lease, finite and above 0.
     renewal : float
-        Seconds between renewals, finite, above 0 and below ``lease``.
+        Seconds between renewals, finite, above 0 and at most half of ``lease``.
     polling : float
         Seconds between claim rounds and outcome polls, finite and above 0.
 
@@ -565,6 +565,26 @@ class LeaseTimings(State):
     lease: float
     renewal: float
     polling: float
+
+    @property
+    def call_timeout(self) -> float:
+        """
+        Seconds a call of a lease may take before it is answered as failed.
+
+        At most half of the time left to the lease after a renewal, and at most ``renewal``,
+        so that slow renewals which succeed still follow each other closely enough.
+        """
+        return min((self.lease - self.renewal) / 2, self.renewal)
+
+    @property
+    def margin(self) -> float:
+        """Seconds before the lease ends, from which a holder stops relying on it."""
+        return (self.lease - self.renewal) / 4
+
+    @property
+    def deadline(self) -> float:
+        """Seconds after a call was issued at which the lease it granted is given up."""
+        return self.lease - self.margin
 
     if not TYPE_CHECKING:
 

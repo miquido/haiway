@@ -91,6 +91,7 @@ from haiway.context.managed.registration import RegisteredTask, RegisteredTaskCa
 from haiway.context.managed.root import TaskRoot
 from haiway.context.managed.state import ManagedTasks
 from haiway.context.managed.store import (
+    LeasedCoordination,
     LocalCoordination,
     TaskStore,
     TaskStoreSession,
@@ -160,6 +161,7 @@ class RuntimeSession:
     """
 
     __slots__ = (
+        "_abandoned",
         "_backend",
         "_changes",
         "_commands",
@@ -219,6 +221,8 @@ class RuntimeSession:
         self._commands: dict[int, Queue[RunAttempt | ExitHost]] = {}
         self._changes: Task[int | StoreFailure] | None = None
         self._timers: dict[TimerKey, TimerHandle] = {}
+        # the calls of the store which were answered as failed when they timed out and not yet ended
+        self._abandoned: set[Task[object]] = set()
         # what callers wait for and no reply reached yet, failed when the coordinator fails
         self._replies: set[_FutureReply[object]] = set()
 
@@ -337,6 +341,10 @@ class RuntimeSession:
                 self._ready.set_result(None)
 
             cancelled = await self._events(coordinator)
+            # a call which held on to its first cancellation is cancelled again, the group
+            # waits for it otherwise
+            for abandoned in tuple(self._abandoned):
+                abandoned.cancel()
 
         if cancelled is not None:
             raise cancelled
@@ -503,9 +511,18 @@ class RuntimeSession:
     def _replied[T](
         self,
         reply: Callable[[T | StoreFailure | CallCancelled], StoreReply],
+        timer: TimerHandle | None,
         task: Task[T | StoreFailure],
         /,
     ) -> None:
+        if timer is not None:
+            timer.cancel()
+
+        if task in self._abandoned:
+            # answered when it timed out
+            self._abandoned.discard(task)
+            return
+
         # from the done-callback of the call, never from inside its coroutine. A call which
         # ended cancelled, by the group of the session or the shutdown of the loop, is answered
         # too, or the runtime would wait for it forever
@@ -522,11 +539,62 @@ class RuntimeSession:
         context: Context | None,
         /,
     ) -> None:
+        # what a caller asked for runs until the store returns or fails
+        self._start(None, call, reply, context)
+
+    def _leased_io[T](
+        self,
+        operation: str,
+        call: Callable[[], Coroutine[None, None, T]],
+        reply: Callable[[T | StoreFailure | CallCancelled], StoreReply],
+        context: Context | None,
+        /,
+    ) -> None:
+        # a call a lease depends on: with leases, one which does not return in time is
+        # answered as failed, the lease is not waited for past its deadline
+        self._start(operation, call, reply, context)
+
+    def _start[T](
+        self,
+        operation: str | None,
+        call: Callable[[], Coroutine[None, None, T]],
+        reply: Callable[[T | StoreFailure | CallCancelled], StoreReply],
+        context: Context | None,
+        /,
+    ) -> None:
         task: Task[T | StoreFailure] = self._task_group().create_task(
             self._guarded(call),
             context=context,
         )
-        task.add_done_callback(partial(self._replied, reply))
+        timer: TimerHandle | None = None
+        coordination = self._store_session().coordination
+        if operation is not None and isinstance(coordination, LeasedCoordination):
+            timer = self._loop.call_later(
+                coordination.timings.call_timeout,
+                self._timed_out,
+                operation,
+                reply,
+                task,
+            )
+
+        task.add_done_callback(partial(self._replied, reply, timer))
+
+    def _timed_out[T](
+        self,
+        operation: str,
+        reply: Callable[[T | StoreFailure | CallCancelled], StoreReply],
+        task: Task[T | StoreFailure],
+        /,
+    ) -> None:
+        if task.done():
+            return
+
+        # answered now, what the call does from here on is not waited for
+        self._abandoned.add(task)
+        task.cancel()
+        self._post(
+            reply(StoreFailure(TimeoutError(f"Task store {operation} did not return in time")))
+        )
 
     def _store_effect(
         self,
@@ -535,29 +603,33 @@ class RuntimeSession:
     ) -> None:
         session: TaskStoreSession = self._store_session()
         match effect:
-            case Claim(limit=limit):
-                self._io(
+            case Claim(limit=limit, issued=issued):
+                self._leased_io(
+                    "claim",
                     lambda: session.claim(self._runner, frozenset(self._tasks), limit=limit),
-                    ClaimReplied,
+                    lambda result: ClaimReplied(issued, result),
                     None,
                 )
 
             case FailUnsupported(names=names):
-                self._io(
+                self._leased_io(
+                    "fail_unsupported",
                     lambda: session.fail_unsupported(names),
                     UnsupportedReplied,
                     None,
                 )
 
             case Renew(asked=asked, issued=issued):
-                self._io(
+                self._leased_io(
+                    "renew",
                     lambda: session.renew(self._runner, frozenset(asked)),
                     lambda result: RenewReplied(asked, issued, result),
                     None,
                 )
 
             case Read(identifiers=identifiers, parks=parks, epoch=epoch):
-                self._io(
+                self._leased_io(
+                    "read",
                     lambda: session.read(identifiers),
                     lambda result: ReadReplied(identifiers, parks, epoch, result),
                     None,
@@ -570,21 +642,24 @@ class RuntimeSession:
                 end=end,
                 context=ctx,
             ):
-                self._io(
+                self._leased_io(
+                    "record",
                     lambda: session.record(self._runner, identifier, attempt, end),
                     lambda result: RecordReplied(identifier, serial, attempt, result),
                     None if ctx is None else ctx.copy(),
                 )
 
             case RecordInterruption(identifier=identifier, attempt=attempt, end=end):
-                self._io(
+                self._leased_io(
+                    "record",
                     lambda: session.record(self._runner, identifier, attempt, end),
                     lambda result: InterruptionRecorded(identifier, attempt, result),
                     None,
                 )
 
             case Release(identifier=identifier, serial=serial, attempt=attempt, context=ctx):
-                self._io(
+                self._leased_io(
+                    "release",
                     lambda: session.release(self._runner, identifier, attempt),
                     lambda result: ReleaseReplied(identifier, serial, attempt, result),
                     None if ctx is None else ctx.copy(),

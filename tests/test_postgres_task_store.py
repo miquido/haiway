@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Callable, Generator, Mapping, Sequence
 from datetime import UTC, datetime
 from types import TracebackType
@@ -108,6 +109,8 @@ class _Connection:
         self.rows: list[Mapping[str, Any]] = []
         self.schema_rows: list[Mapping[str, Any]] = []
         self.errors: dict[str, BaseException] = {}
+        # when set, the statements of the tables of tasks wait for it
+        self.hold: asyncio.Event | None = None
 
     def _answer(self, statement: str, args: tuple[Any, ...]) -> None:
         self.calls.append((statement, args))
@@ -117,6 +120,9 @@ class _Connection:
 
     async def fetch(self, statement: str, *args: Any) -> list[_Record]:
         self._answer(statement, args)
+        if self.hold is not None and "haiway_managed_tasks_migrations" not in statement:
+            await self.hold.wait()
+
         rows = self.schema_rows if "max(version)" in statement else self.rows
         return [_Record(row) for row in rows]
 
@@ -408,7 +414,7 @@ def test_no_session_statement_reads_the_volatile_clock() -> None:
         and (name.endswith("_STATEMENT") or name.startswith("TASK_QUERY_"))
         and isinstance(value, str)
     ]
-    assert len(statements) == 10
+    assert len(statements) == 11
     assert all("clock_timestamp" not in statement for statement in statements)
 
 
@@ -478,13 +484,14 @@ async def test_undecodable_values_are_reported_as_postgres_exception(
 ) -> None:
     store, pool = _store(monkeypatch)
     async with store.open() as session:
+        # a claimed row is decoded on its own, the one which cannot be is failed
         pool.connection.rows = [_task_columns(claim="attempt", attempt=0)]
-        with raises(PostgresException, match="claim"):
-            await session.claim(RUNNER, {"task"}, limit=None)
+        assert await session.claim(RUNNER, {"task"}, limit=None) == ()
+        assert _statements(pool)[-1][0] == tasks_module.TASK_FAIL_REJECTED_STATEMENT
 
-        pool.connection.rows = [_task_columns(origin="not json")]
-        with raises(PostgresException, match="read"):
-            await session.read({IDENTIFIER})
+        # a task which cannot be decoded is left out of a read
+        pool.connection.rows = [_task_columns(retry_delays="not delays")]
+        assert await session.read({IDENTIFIER}) == {}
 
 
 def test_record_clamps_the_attempt_end_to_its_start() -> None:
@@ -499,9 +506,95 @@ async def test_claim_passes_sorted_names_limit_runner_and_lease(monkeypatch: Mon
         await session.claim(RUNNER, set(), limit=None)
 
     assert [args for _, args in _statements(pool)] == [
-        (["a", "b"], 0, RUNNER, 30.0),
-        ([], None, RUNNER, 30.0),
+        (["a", "b"], 0, RUNNER, 30.0, tasks_module.TASKS_BATCH_LIMIT),
+        ([], None, RUNNER, 30.0, tasks_module.TASKS_BATCH_LIMIT),
     ]
+
+
+def test_claim_takes_the_expired_the_longest_first_up_to_a_bound_limit() -> None:
+    statement = tasks_module.TASK_CLAIM_STATEMENT
+    expired = statement[statement.index("expired AS") : statement.index("claimed AS")]
+
+    assert "ORDER BY lease_expires_at\n    LIMIT $5::BIGINT" in expired
+    assert tasks_module.TASKS_BATCH_LIMIT == 100
+
+
+@pytest.mark.asyncio
+async def test_open_refuses_a_pool_of_one_connection_before_entering_it(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    pool = _Pool()
+    monkeypatch.setattr(client_module, "create_pool", lambda *_, **__: pool)
+    store = PostgresTaskStore(
+        PostgresConnectionPool(connection_limit=1),
+        lease=30.0,
+        lease_renewal=10.0,
+        polling=1.0,
+    )
+
+    with raises(PostgresException, match="at least 2 connections"):
+        async with store.open():
+            pass
+
+    assert pool.created == 0
+
+
+@pytest.mark.asyncio
+async def test_callers_leave_a_connection_to_the_claims_of_the_runtime(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    pool = _Pool()
+    pool.connection.schema_rows = [{"version": tasks_module.TASKS_LATEST_VERSION}]
+    monkeypatch.setattr(client_module, "create_pool", lambda *_, **__: pool)
+    store = PostgresTaskStore(
+        PostgresConnectionPool(connection_limit=4),
+        lease=30.0,
+        lease_renewal=10.0,
+        polling=1.0,
+    )
+    async with store.open() as session:
+        pool.connection.hold = asyncio.Event()
+        cancels = [asyncio.create_task(session.cancel(UUID(int=n))) for n in range(5)]
+        claim = asyncio.create_task(session.claim(RUNNER, {"a"}, limit=None))
+        await asyncio.sleep(0.05)
+
+        # of 3 connections for the operations, callers hold 2 at most
+        started = [statement for statement, _ in _statements(pool)]
+        assert started.count(tasks_module.TASK_CANCEL_STATEMENT) == 2
+        assert started.count(tasks_module.TASK_CLAIM_STATEMENT) == 1
+
+        pool.connection.hold.set()
+        await asyncio.gather(claim, *cancels)
+
+
+def test_a_pool_exposes_its_connection_limit() -> None:
+    assert PostgresConnectionPool(connection_limit=3).connection_limit == 3
+
+
+@pytest.mark.asyncio
+async def test_a_connection_stays_free_for_renewals_while_the_others_queue(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)  # a pool of 2
+    async with store.open() as session:
+        pool.connection.hold = asyncio.Event()
+        reads = [
+            asyncio.create_task(session.read({IDENTIFIER})),
+            asyncio.create_task(session.read({IDENTIFIER})),
+            asyncio.create_task(session.claim(RUNNER, {"a"}, limit=None)),
+        ]
+        renewal = asyncio.create_task(session.renew(RUNNER, {IDENTIFIER}))
+        await asyncio.sleep(0.05)
+
+        # one statement of the others and the renewal are issued, the rest wait for the first
+        started = [statement for statement, _ in _statements(pool)]
+        assert len(started) == 2
+        assert sum(statement == tasks_module.TASK_RENEW_STATEMENT for statement in started) == 1
+
+        pool.connection.hold.set()
+        await asyncio.gather(renewal, *reads)
+
+    assert len(_statements(pool)) == 4
 
 
 @pytest.mark.asyncio
@@ -653,7 +746,55 @@ async def test_fail_unsupported_passes_an_array_never_null(monkeypatch: MonkeyPa
         assert await session.fail_unsupported(set()) == {IDENTIFIER: "x"}
         await session.fail_unsupported({"b", "a"})
 
-    assert [args for _, args in _statements(pool)] == [([],), (["a", "b"],)]
+    assert [args for _, args in _statements(pool)] == [
+        ([], tasks_module.TASKS_BATCH_LIMIT),
+        (["a", "b"], tasks_module.TASKS_BATCH_LIMIT),
+    ]
+
+
+def test_fail_unsupported_takes_the_longest_due_first_up_to_a_bound_limit() -> None:
+    statement = tasks_module.TASK_FAIL_UNSUPPORTED_STATEMENT
+    unsupported = statement[statement.index("unsupported AS") : statement.index("failed AS")]
+
+    assert "ORDER BY due_at\n    LIMIT $2::BIGINT" in unsupported
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_row_which_cannot_be_decoded_is_failed_and_the_others_returned(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    poison, good = UUID(int=7), UUID(int=8)
+    async with store.open() as session:
+        pool.connection.rows = [
+            _task_columns(id=poison, claim="attempt", attempt=3, retry_delays="not delays"),
+            _task_columns(id=good, claim="attempt", attempt=1),
+        ]
+        claimed = await session.claim(RUNNER, {"task"}, limit=None)
+
+    assert [item.task.identifier for item in claimed] == [good]
+    statements = _statements(pool)
+    assert statements[0][0] == tasks_module.TASK_CLAIM_STATEMENT
+    assert statements[1][0] == tasks_module.TASK_FAIL_REJECTED_STATEMENT
+    # fenced by this runner for the attempt of each row
+    assert statements[1][1] == (RUNNER, [poison], [3], ["haiway.postgres.types.PostgresException"])
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_row_which_cannot_be_failed_is_left_to_expire(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    good = UUID(int=8)
+    async with store.open() as session:
+        pool.connection.rows = [
+            _task_columns(id=UUID(int=7), claim="attempt", attempt=3, retry_delays="not delays"),
+            _task_columns(id=good, claim="attempt", attempt=1),
+        ]
+        pool.connection.errors = {"held.cancel_requested_at": OSError("record failed")}
+        claimed = await session.claim(RUNNER, {"task"}, limit=None)
+
+    assert [item.task.identifier for item in claimed] == [good]
 
 
 # read decoding
@@ -727,14 +868,13 @@ async def test_read_groups_attempts_and_decodes_every_variant(monkeypatch: Monke
 
 
 @pytest.mark.asyncio
-async def test_read_of_unexpected_column_value_raises_postgres_exception(
+async def test_read_leaves_out_a_task_with_an_unexpected_column_value(
     monkeypatch: MonkeyPatch,
 ) -> None:
     store, pool = _store(monkeypatch)
     async with store.open() as session:
         pool.connection.rows = [_task_columns(status="bogus")]
-        with raises(PostgresException):
-            await session.read({IDENTIFIER})
+        assert await session.read({IDENTIFIER}) == {}
 
 
 # query, FR-24
@@ -853,3 +993,37 @@ def test_attempt_number_is_read_from_the_task_row() -> None:
     assert "attempts = t.attempts + 1" in tasks_module.TASK_FAIL_UNSUPPORTED_STATEMENT
     assert "count(*)" not in tasks_module.TASKS_SCHEMA_VERSION_1
     assert "WHERE status IN ('queued', 'retry_pending')" in tasks_module.TASKS_SCHEMA_VERSION_1
+
+
+@pytest.mark.asyncio
+async def test_rejected_claims_are_failed_by_one_statement(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch)
+    first, second, good = UUID(int=7), UUID(int=8), UUID(int=9)
+    async with store.open() as session:
+        pool.connection.rows = [
+            _task_columns(id=first, claim="attempt", attempt=3, retry_delays="x"),
+            _task_columns(id=good, claim="attempt", attempt=1),
+            _task_columns(id=second, claim="attempt", attempt=2, name=None),
+        ]
+        claimed = await session.claim(RUNNER, {"task"}, limit=None)
+
+    assert [item.task.identifier for item in claimed] == [good]
+    statements = _statements(pool)
+    assert [statement for statement, _ in statements] == [
+        tasks_module.TASK_CLAIM_STATEMENT,
+        tasks_module.TASK_FAIL_REJECTED_STATEMENT,
+    ]
+    assert statements[1][1][:3] == (RUNNER, [first, second], [3, 2])
+
+
+@pytest.mark.asyncio
+async def test_an_undecodable_origin_is_dropped_and_the_task_stays_claimable(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        pool.connection.rows = [_task_columns(claim="attempt", attempt=1, origin="not json")]
+        claimed = await session.claim(RUNNER, {"task"}, limit=None)
+
+    assert [(item.task.identifier, item.task.origin) for item in claimed] == [(IDENTIFIER, None)]
+    assert [statement for statement, _ in _statements(pool)] == [tasks_module.TASK_CLAIM_STATEMENT]

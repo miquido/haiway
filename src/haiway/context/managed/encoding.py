@@ -19,15 +19,21 @@ def _decoded_json(text: str) -> Any:
     )
 
 
-def _reject_nul(decoded: Any) -> None:
-    # checks the decoded strings, not the text, so the six characters backslash-u-0-0-0-0
-    # written as `"\\u0000"` stay valid
+def _reject_unstorable(decoded: Any) -> None:
+    # what JSONB refuses: U+0000 and a surrogate with no pair. Checks the decoded strings, not
+    # the text, so the six characters backslash-u-0-0-0-0 written as `"\\u0000"` stay valid
     pending: list[Any] = [decoded]
     while pending:
         element: Any = pending.pop()
         if isinstance(element, str):
             if "\x00" in element:
                 raise ValueError("A string holding U+0000 is not accepted")
+
+            try:
+                element.encode("utf-8")
+
+            except UnicodeEncodeError:
+                raise ValueError("A string holding an unpaired surrogate is not accepted") from None
 
         elif isinstance(element, dict):
             for key, value in cast(dict[Any, Any], element).items():
@@ -47,7 +53,7 @@ def encode_task_argument(
     text: str = argument.to_json()
     # the argument has to survive the round trip the task depends on
     decoding.from_json(text)
-    _reject_nul(_decoded_json(text))
+    _reject_unstorable(_decoded_json(text))
     return text
 
 
@@ -59,7 +65,7 @@ def encode_task_result(
         return "null"
 
     text: str = value.to_json()
-    _reject_nul(_decoded_json(text))
+    _reject_unstorable(_decoded_json(text))
     return text
 
 

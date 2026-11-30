@@ -206,14 +206,26 @@ class Gate:
         self,
         *,
         after: bool,
+        stubborn: bool = False,
     ) -> None:
         self.after: bool = after
+        # holds on to its first cancellation, as a call shielding its cleanup does
+        self.stubborn: bool = stubborn
+        self.cancellations: int = 0
         self.arrived: asyncio.Event = asyncio.Event()
         self._released: asyncio.Event = asyncio.Event()
 
     async def hold(self) -> None:
         self.arrived.set()
-        await self._released.wait()
+        while True:
+            try:
+                await self._released.wait()
+                return
+
+            except asyncio.CancelledError:
+                self.cancellations += 1
+                if not self.stubborn or self.cancellations > 1:
+                    raise
 
     def release(self) -> None:
         self._released.set()
@@ -247,6 +259,10 @@ class LeasedStore:
         self.record_error_after_commit: int = 0
         self.record_delay: float = 0.0
         self.claim_failures: int = 0
+        self.renew_failing: bool = False
+        self.renew_hanging: bool = False
+        # when the store last kept a lease for this runtime, on the clock of the loop
+        self.last_renewed: float | None = None
         self.fail_unsupported_failures: int = 0
         self.query_failures: int = 0
         self.read_delay: float = 0.0
@@ -432,7 +448,14 @@ class _LeasedSession:
         store.runner = runner
         store.calls["renew"] += 1
         store.renewals.append(frozenset(identifiers))
+        if store.renew_failing:
+            raise OSError("renew failed")
+
+        while store.renew_hanging:
+            await asyncio.sleep(0.01)
+
         renewal = await self._real.renew(runner, identifiers)
+        store.last_renewed = asyncio.get_running_loop().time()
         if store.renew_gate is not None:
             gate, store.renew_gate = store.renew_gate, None
             await gate.hold()

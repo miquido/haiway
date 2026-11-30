@@ -1,10 +1,11 @@
 from collections.abc import Callable, MutableMapping
 from functools import update_wrapper
 from inspect import iscoroutinefunction, markcoroutinefunction
+from types import MethodType
 from typing import Any, Concatenate
 
 from haiway.attributes import State
-from haiway.context.access import ctx
+from haiway.context.state import ContextState
 
 __all__ = ("statemethod",)
 
@@ -45,6 +46,8 @@ class statemethod[Subject: State, **Arguments, Result]:
         "_class_cache",
         "_method",
         "_name",
+        "_owner",
+        "_owner_method",
     )
 
     def __init__(
@@ -54,6 +57,10 @@ class statemethod[Subject: State, **Arguments, Result]:
         self._name: str | None = None
         self._method: Callable[Concatenate[Subject, Arguments], Result] = method
         self._class_cache: MutableMapping[type[State], Callable[Arguments, Result]] = {}
+        # the class it is defined in, and what is called through it - the common access,
+        # answered without the lookup the classes inheriting it need
+        self._owner: type[Any] | None = None
+        self._owner_method: Callable[Arguments, Result] | None = None
 
     def _bind_class_method(
         self,
@@ -61,11 +68,14 @@ class statemethod[Subject: State, **Arguments, Result]:
     ) -> Callable[Arguments, Result]:
         assert issubclass(owner, State)  # nosec: B101
 
+        method: Callable[Concatenate[Subject, Arguments], Result] = self._method
+        resolve: Callable[[type[Subject]], Subject] = ContextState.state
+
         def class_method(
             *args: Arguments.args,
             **kwargs: Arguments.kwargs,
         ) -> Result:
-            return self._method(ctx.state(owner), *args, **kwargs)
+            return method(resolve(owner), *args, **kwargs)
 
         update_wrapper(class_method, self._method)
         if iscoroutinefunction(self._method):
@@ -80,7 +90,8 @@ class statemethod[Subject: State, **Arguments, Result]:
         name: str,
     ) -> None:
         self._name = name
-        self._class_cache[owner] = self._bind_class_method(owner)
+        self._owner = owner
+        self._owner_method = self._class_cache[owner] = self._bind_class_method(owner)
 
     def __get__(
         self,
@@ -89,7 +100,11 @@ class statemethod[Subject: State, **Arguments, Result]:
     ) -> Callable[Arguments, Result]:
         if obj is not None:
             # Instance access
-            return self._method.__get__(obj, owner)
+            bound: Callable[Arguments, Result] = MethodType(self._method, obj)
+            return bound
+
+        if owner is self._owner and self._owner_method is not None:
+            return self._owner_method
 
         assert owner is not None  # nosec: B101
 

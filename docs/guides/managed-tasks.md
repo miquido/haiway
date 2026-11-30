@@ -77,7 +77,10 @@ async def cleanup(request: CleanupRequest) -> None: ...
 
 Calling the registered task with an argument does not run anything. It validates the argument,
 encodes it and returns a call which `ManagedTasks.spawn(...)` stores. Passing an argument of another
-class raises `TypeError`, an argument which cannot be encoded raises `ValueError`.
+class raises `TypeError`, an argument which cannot be encoded raises `ValueError`. A string holding
+`U+0000` or a lone surrogate (`U+D800` to `U+DFFF` without its pair) cannot be stored, so calling
+the task with it raises `ValueError` too; a valid surrogate pair is accepted. The same strings in a
+result fail the attempt as raised, with a `ValueError`, and the retry policy applies.
 
 A runtime spawns and runs only the tasks listed in `TaskRuntime(tasks=...)`. Spawning a call of a
 task which the runtime does not list raises `ValueError` and stores nothing. Two tasks of one
@@ -105,15 +108,15 @@ and selects a [context preset](../features/context-presets.md) of the same name 
 
 `TaskRuntime` holds the settings of one `ctx.managed_tasks` block. Its arguments are keyword-only:
 
-| setting             | default                   | meaning                                                              |
-| ------------------- | ------------------------- | -------------------------------------------------------------------- |
-| `store`             | new `InMemoryTaskStore()` | where tasks are kept, see [Stores](#stores)                          |
-| `tasks`             | `()`                      | the registered tasks this runtime spawns and runs                    |
-| `retry`             | `TaskRetryPolicy()`       | the retry policy of tasks which bring none, no retry                 |
-| `grace_period`      | `0.0`                     | seconds running attempts get to finish when the block closes         |
-| `concurrency_limit` | `None`                    | the most attempts run at once, unlimited when absent                 |
-| `unsupported`       | `"leave"`                 | what to do with due stored tasks of a name it does not list          |
-| `observability`     | `None`                    | the backend recording the tasks, see [Observability](#observability) |
+| setting             | default                              | meaning                                                              |
+| ------------------- | ------------------------------------ | -------------------------------------------------------------------- |
+| `store`             | new `InMemoryTaskStore()`            | where tasks are kept, see [Stores](#stores)                          |
+| `tasks`             | `()`                                 | the registered tasks this runtime spawns and runs                    |
+| `retry`             | `TaskRetryPolicy(delays=(1.0, 5.0))` | the retry policy of tasks which bring none, 3 attempts               |
+| `grace_period`      | `0.0`                                | seconds running attempts get to finish when the block closes         |
+| `concurrency_limit` | `None`                               | the most attempts run at once, unlimited when absent                 |
+| `unsupported`       | `"leave"`                            | what to do with due stored tasks of a name it does not list          |
+| `observability`     | `None`                               | the backend recording the tasks, see [Observability](#observability) |
 
 A runtime object is entered once: entering it again raises `RuntimeError`. Everything it serves runs
 on the event loop its block was entered on.
@@ -143,7 +146,8 @@ With the default `unsupported="leave"`, a stored task of a name the runtime does
 claimed by it and stays as it is. With `unsupported="fail"`, every claim round of the open runtime
 also finishes every due `queued` or `retry_pending` task of an unlisted name as failed with
 `TaskUnsupported`. It is never retried, a cancel requested before still wins, and each failed task
-is logged at ERROR. A `running` task is never taken.
+is logged at ERROR. The PostgreSQL store fails up to a batch of 100 per round, see
+[Postgres](../features/postgres.md#claiming-and-decoding). A `running` task is never taken.
 
 `unsupported="fail"` is a warning, not a convenience. The runtime fails every due stored task of a
 name it does not list - also one that another runtime on the same store lists and would run:
@@ -233,9 +237,11 @@ The identifier is an identifier, not a credential: it comes from a generator whi
 cryptographic, and anyone able to look tasks up in a runtime or read its store can use it. Code
 exposing tasks to remote callers has to map them to identifiers of its own.
 
-`ManagedTasks.task(identifier)` returns `None` only when the store does not hold the task. Otherwise
-it returns a handle, also for a task of a name the runtime does not list: for such a task `status()`
-works, and `outcome()` raises `ValueError`, as no result class is known.
+`ManagedTasks.task(identifier)` returns `None` only when the store does not hold the task, or holds
+a row the PostgreSQL store cannot decode, see
+[Postgres](../features/postgres.md#claiming-and-decoding). Otherwise it returns a handle, also for a
+task of a name the runtime does not list: for such a task `status()` works, and `outcome()` raises
+`ValueError`, as no result class is known.
 
 When the store no longer holds a task, its handle raises `LookupError` from `status()`, `outcome()`
 and `cancel()`.
@@ -281,7 +287,8 @@ outcome was fixed before the cancel arrived, and `outcome()` returns it. No retr
 
 ## Retries and Time Limits
 
-A retry policy is the list of delays before each retry; its length is the number of retries.
+A retry policy is the list of delays before each retry; its length is the number of retries. The
+attempts of a task are its retries plus one.
 
 ```python
 from haiway import TaskRetryPolicy, managed_task
@@ -292,11 +299,27 @@ async def deliver(request: DeliveryRequest) -> None: ...
 ```
 
 The policy of a task is the one of its `managed_task(retry=...)` when given, and otherwise
-`TaskRuntime(retry=...)`; it is stored with the task at spawn. After a failed attempt the task goes
-to `retry_pending` and its next attempt becomes due after the matching delay. Every kind of attempt
-failure is retried - an exception, a preparation failure, a time limit, an interruption. A task
-whose retries are used up finishes as `TaskFailed`. A cancel is never retried, and neither is a task
-failed as unsupported.
+`TaskRuntime(retry=...)`, which defaults to `TaskRetryPolicy(delays=(1.0, 5.0))`: 3 attempts in all.
+`TaskRetryPolicy()` means no retry. The policy is stored with the task at spawn. After a failed
+attempt the task goes to `retry_pending` and its next attempt becomes due after the matching delay.
+Every kind of attempt failure is counted and retried - an exception, a preparation failure, a time
+limit, an interruption - including the ones which will fail the same way every time, such as a
+`ValueError` of the function. Give a task which must not run again `TaskRetryPolicy()`. A task whose
+retries are used up finishes as `TaskFailed`. A cancel is never retried. Neither is a task failed as
+unsupported, nor a stored row the PostgreSQL store cannot decode, which it fails as a preparation
+failure.
+
+**Cancellation which nobody requested.** Only an explicit cancel, `ManagedTask.cancel()`, ends a
+task as `TaskCancelled`. A `CancelledError` coming out of the function while no cancel and no
+termination - time limit or close - was requested is a failed attempt with `TaskInterrupted`, which
+the retry policy retries.
+
+**Close does not count.** With a store which has leases, an attempt released when the runtime closes
+is not counted as an attempt and its retries are untouched. A task can therefore be restarted any
+number of times by the deploys of a worker which never lets it finish. This is intended: a release
+is not a failure of the task. It holds only when the release succeeds: a release which fails or
+times out is not retried, the lease is left to expire, and the task is reclaimed as interrupted,
+which is counted. With the in-memory store, close finishes the released tasks as `TaskCancelled`.
 
 `time_limit` of `spawn` bounds each attempt, in seconds, counted from the moment the runtime claims
 the attempt: time spent queued, waiting for a retry, or released by a close does not count. When it
@@ -317,7 +340,7 @@ itself, at ERROR, as it leaves the attempt scope.
 | `TaskFailureRecord`     | `kind="raised"`: the function, or the exit of its attempt scope, raised      |
 | `TaskFailureRecord`     | `kind="preparation"`: preparing the attempt, its presets for example, raised |
 | `TaskTimeLimitExceeded` | the time limit elapsed first, `time_limit` holds it                          |
-| `TaskInterrupted`       | the runtime which ran the attempt stopped without closing                    |
+| `TaskInterrupted`       | the attempt did not end through the task, see below                          |
 | `TaskUnsupported`       | a runtime with `unsupported="fail"` found the task due and did not list it   |
 
 `TaskFailureRecord.exception_type` holds the `__module__` and `__qualname__` of the exception joined
@@ -325,9 +348,32 @@ by `.`, for example `builtins.ValueError`. Failures are stored as that name alon
 the traceback are not stored, and are recorded only by the observability backend as the exception
 leaves the attempt scope.
 
-`TaskInterrupted` needs a store whose leases expire, see [PostgreSQL Store](#postgresql-store): when
-a process dies while running a task, another runtime records the attempt as interrupted once its
-lease expires, and the retry policy decides what follows.
+`TaskInterrupted` carries nothing and has two causes. The runtime which ran the attempt stopped
+without closing: with a store whose leases expire, see [PostgreSQL Store](#postgresql-store), when a
+process dies, loses its lease or its claim timed out, another runtime records the attempt as
+interrupted once the lease expires. Or the body was cancelled although no cancel, time limit or
+close was requested, see [Retries and Time Limits](#retries-and-time-limits). The retry policy
+decides what follows in both cases.
+
+## Execution Guarantees
+
+- **The stored outcome is exactly-once.** The store fences every record by the runtime and the
+  attempt which holds the task, so one outcome is stored for a task, and an attempt which lost its
+  lease cannot overwrite it.
+- **Execution of the body is at-least-once.** A body can run more than once, and two runs can
+  overlap in time: after a crash, a lost lease, an interpreter exit or a release at close, the next
+  attempt runs elsewhere or after the restart.
+- **An attempt can be lost without a run.** A claim which timed out in the runtime but committed in
+  the database leaves a leased task to expire and be recovered as interrupted, counted as an
+  attempt. Under `TaskRetryPolicy()` such a task can end as `TaskFailed` with `TaskInterrupted` and
+  `attempts=1` without its body having run.
+- **Cancellation is delivered before the lease expires.** A runtime which cannot confirm its lease
+  cancels the attempt at least a margin before the lease can expire in the store, see
+  [Postgres](../features/postgres.md#task-store). A body which blocks the event loop, or swallows
+  `CancelledError`, is not stopped by it and can still overlap with a re-run elsewhere.
+
+Write task bodies to be idempotent: a repeated or overlapping run has to leave the same result.
+Leases expire only in a store which has them; the leases of the in-memory store never expire.
 
 ## Closing
 
@@ -457,7 +503,8 @@ runtime = TaskRuntime(store=InMemoryTaskStore(retention=600.0), tasks=(build_rep
   and a handle raises `LookupError`.
 - It binds to the event loop of its first opening for good: a store object cannot be reused across
   separate `asyncio.run` calls.
-- Its leases never expire, so no attempt is ever recovered as interrupted.
+- Its leases never expire and it has no lease deadline, so no attempt is ever recovered as
+  interrupted. Retry and time-limit timers run as with any store.
 
 ### PostgreSQL Store
 

@@ -359,3 +359,63 @@ async def test_a_failed_claim_round_of_a_local_store_is_retried_without_a_change
             task = await ManagedTasks.task(identifier)
             assert task is not None
             assert await asyncio.wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=1))
+
+
+# --- an attempt does not outlive its lease --------------------------------------------------
+
+
+@mark.parametrize("mode", ["failing", "hanging"])
+@mark.asyncio
+async def test_an_attempt_does_not_outlive_its_lease_when_renewals_stop(mode: str) -> None:
+    timings = LeaseTimings(lease=0.6, renewal=0.2, polling=0.05)
+    inner = InMemoryTaskStore()
+    first = LeasedStore(inner, timings=timings)
+    second = LeasedStore(inner, timings=timings)
+    running: int = 0
+    most: int = 0
+    started: list[float] = []
+    ended: list[float] = []
+
+    @managed_task(name="work", retry=TaskRetryPolicy(delays=(0.0, 0.0)))
+    async def work(request: Request) -> Output:
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        started.append(time.monotonic())
+        try:
+            await asyncio.sleep(1.5)
+            return Output(n=1)
+
+        finally:
+            running -= 1
+            ended.append(time.monotonic())
+
+    async with ctx.managed_tasks(TaskRuntime(store=first, tasks=(work,), grace_period=0)):
+        task = await ManagedTasks.spawn(work(Request()))
+        await eventually(lambda: len(started) == 1)
+        await eventually(lambda: first.calls["renew"] >= 1)
+        # from now no renewal of the first runtime succeeds: the store keeps its lease
+        # for ``lease`` seconds from the last renewal at most
+        if mode == "failing":
+            first.renew_failing = True
+
+        else:
+            first.renew_hanging = True
+
+        cut: float = time.monotonic()
+        last_renewed: float | None = first.last_renewed
+        await asyncio.sleep(max(0.0, cut + timings.lease - time.monotonic()))
+        expired: float = time.monotonic()
+        async with ctx.managed_tasks(TaskRuntime(store=second, tasks=(work,), grace_period=0)):
+            second.expire(task.identifier)
+            await eventually(lambda: len(started) == 2, timeout=2.0)
+            overlap: int = most
+            first_ended: float | None = ended[0] if ended else None
+            # a hung call which is not answered would keep the close from ending
+            first.renew_hanging = False
+
+    assert overlap == 1, f"two attempts ran at once, first ended: {first_ended}, expired: {expired}"
+    assert first_ended is not None and first_ended < expired
+    # given up before the lease it relied on ended, within the margin the timers need to fire
+    assert last_renewed is not None
+    assert first_ended < last_renewed + timings.lease - timings.margin / 2

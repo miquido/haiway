@@ -44,7 +44,7 @@ from haiway.context.managed import (
     TaskTimeLimitExceeded,
 )
 from haiway.context.managed.attempt import (
-    AttemptCancelledLocally,
+    AttemptInterrupted,
     AttemptRaised,
     AttemptResult,
     AttemptReturned,
@@ -77,6 +77,7 @@ from haiway.context.managed.coordinator import (
     Insert,
     InsertReplied,
     InterruptionRecorded,
+    LeaseElapsed,
     Log,
     Open,
     Opened,
@@ -115,6 +116,7 @@ from haiway.context.managed.coordinator import (
     StoreCallReplied,
     StoreFailure,
     TimeLimitElapsed,
+    TimerKey,
     UnsupportedReplied,
     Waiting,
 )
@@ -176,6 +178,8 @@ class Harness:
             unsupported=unsupported,
         )
         self.claims: int = 0
+        # the step of the latest claim, which its reply carries back
+        self.claim_issued: int = 0
         self.failings: int = 0
         self.history: list[Effect] = []
         self.tasks: int = 0
@@ -199,6 +203,7 @@ class Harness:
         for effect in effects:
             if isinstance(effect, Claim):
                 self.claims += 1
+                self.claim_issued = effect.issued
 
             elif isinstance(effect, FailUnsupported):
                 self.failings += 1
@@ -245,7 +250,7 @@ class Harness:
             self.feed(RetryDue())
 
         assert self.claims == 1
-        return self.feed(ClaimReplied(items))
+        return self.feed(ClaimReplied(self.claim_issued, items))
 
     def grant(
         self,
@@ -338,7 +343,7 @@ class Harness:
 
     def settle_claims(self) -> None:
         while self.claims:
-            self.feed(ClaimReplied(()))
+            self.feed(ClaimReplied(self.claim_issued, ()))
 
     def await_outcome(
         self,
@@ -354,6 +359,19 @@ def of[T](
     kind: type[T],
 ) -> list[T]:
     return [effect for effect in effects if isinstance(effect, kind)]
+
+
+def armed(
+    effects: Sequence[Effect],
+    *,
+    leases: bool = False,
+) -> list[tuple[TimerKey, float]]:
+    # the timers started, the ones of the lease deadlines only when asked for
+    return [
+        (effect.key, effect.delay)
+        for effect in effects
+        if isinstance(effect, StartTimer) and (leases or effect.key[0] != "lease")
+    ]
 
 
 def logs(
@@ -579,8 +597,12 @@ def test_a_claim_while_releasing_is_released() -> None:
     assert isinstance(harness.phase(task), Releasing)
 
     harness.feed(RetryDue())
-    harness.feed(ClaimReplied(()))  # a claim in flight may come back with a grant
-    effects = harness.coordinator.handle(ClaimReplied((ClaimedAttempt(task=task, attempt=2),)))
+    harness.feed(
+        ClaimReplied(harness.claim_issued, ())
+    )  # a claim in flight may come back with a grant
+    effects = harness.coordinator.handle(
+        ClaimReplied(harness.claim_issued, (ClaimedAttempt(task=task, attempt=2),))
+    )
 
     assert of(effects, Release) == [Release(task.identifier, None, 2, None)]
 
@@ -760,7 +782,7 @@ def test_a_scope_failure_in_another_phase_drops_the_host_only() -> None:
     [
         (AttemptReturned("null"), AttemptCompleted(result="null")),
         (AttemptRaised(FAILURE), AttemptFailed(failure=FAILURE)),
-        (AttemptCancelledLocally(), AttemptCancelled()),
+        (AttemptInterrupted(), AttemptFailed(failure=TaskInterrupted())),
         (AttemptTerminated("cancel", None), AttemptCancelled()),
         (
             AttemptTerminated("time_limit", "raised"),
@@ -990,15 +1012,12 @@ def test_a_retry_pending_parks_the_run_only_while_open_and_hosted(state: str) ->
     assert len(logs(effects, "warning")) == 1
     if state == "open":
         assert isinstance(harness.phase(task), Parked)
-        timers = of(effects, StartTimer)
-        assert [(timer.key, timer.delay) for timer in timers] == [
-            (("retry", task.identifier), 0.25)
-        ]
+        assert armed(effects) == [(("retry", task.identifier), 0.25)]
         assert harness.coordinator.slots == 0
 
     else:
         assert harness.phase(task) is None
-        assert of(effects, StartTimer) == []
+        assert armed(effects) == []
 
 
 @mark.parametrize("state", ["open_retried", "open_completed", "closing", "no_host"])
@@ -1025,7 +1044,7 @@ def test_a_record_which_was_not_held_leaves_the_outcome_to_the_store(state: str)
         assert isinstance(harness.phase(task), Parked)
         assert of(effects, Read) == []
         assert len(of(effects, Claim)) == 1
-        assert len(of(harness.feed(ClaimReplied(())), Read)) == 1
+        assert len(of(harness.feed(ClaimReplied(harness.claim_issued, ())), Read)) == 1
 
     else:
         assert harness.phase(task) is None
@@ -1283,7 +1302,7 @@ def test_a_renewal_does_not_decide_a_run_which_is_recording() -> None:
     assert isinstance(harness.phase(task), Recording)
 
 
-def test_a_failing_renewal_is_logged_and_the_next_one_counted_from_its_return() -> None:
+def test_a_failing_renewal_is_logged_and_retried_at_the_next_tick() -> None:
     harness = Harness()
     task = harness.new()
     harness.attempting(task)
@@ -1292,7 +1311,9 @@ def test_a_failing_renewal_is_logged_and_the_next_one_counted_from_its_return() 
     effects = harness.feed(RenewReplied(renew.asked, renew.issued, StoreFailure(OSError())))
 
     assert len(logs(effects, "error")) == 1
-    assert [(timer.key, timer.delay) for timer in of(effects, StartTimer)] == [(("renew",), 0.3)]
+    # the ticks do not wait for the reply
+    assert armed(effects, leases=True) == []
+    assert len(of(harness.feed(RenewalTick()), Renew)) == 1
 
 
 @mark.parametrize(
@@ -1330,7 +1351,7 @@ def parked_with_read(
 ) -> Read:
     harness.parked(task)
     # the park wants a claim, and a read is held back while one is in flight
-    effects = harness.feed(ClaimReplied(())) if harness.claims else []
+    effects = harness.feed(ClaimReplied(harness.claim_issued, ())) if harness.claims else []
     return of(effects, Read)[0]
 
 
@@ -1470,8 +1491,8 @@ def test_a_read_waits_for_a_claim_in_flight_while_a_run_is_parked() -> None:
     assert of(harness.feed(PollTick()), Read) == []
 
     # the tick wanted another claim, which holds the read back again
-    assert of(harness.feed(ClaimReplied(())), Read) == []
-    assert len(of(harness.feed(ClaimReplied(())), Read)) == 1
+    assert of(harness.feed(ClaimReplied(harness.claim_issued, ())), Read) == []
+    assert len(of(harness.feed(ClaimReplied(harness.claim_issued, ())), Read)) == 1
 
 
 def test_a_cancel_of_an_unknown_task_raises_lookup_error() -> None:
@@ -1657,12 +1678,12 @@ def test_a_poll_tick_wants_a_claim_while_open_and_arms_the_next_tick(open_: bool
     # a close with nothing to wait for is over at once, and nothing is served after it
     assert len(of(effects, Claim)) == (1 if open_ else 0)
     expected = [(("poll",), 0.1)] if open_ else []
-    assert [(timer.key, timer.delay) for timer in of(effects, StartTimer)] == expected
+    assert armed(effects) == expected
 
 
 def test_a_retry_due_wants_a_claim() -> None:
     harness = Harness()
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
 
     effects = harness.feed(RetryDue())
 
@@ -1684,8 +1705,12 @@ def test_a_renewal_tick_issues_the_records_waiting_and_a_renewal() -> None:
     renews = of(effects, Renew)
     assert len(renews) == 1
     assert renews[0].asked == {task.identifier: 1, other.identifier: 1}
-    # the next tick is counted from the return of the renewal
-    assert of(effects, StartTimer) == []
+    # the next tick is at a fixed rate, and the deadline of the lease is started before the call
+    assert armed(effects, leases=True) == [
+        (("renew",), 0.3),
+        (("lease", renews[0].issued), LEASED.deadline),
+    ]
+    assert effects.index(of(effects, StartTimer)[1]) < effects.index(renews[0])
 
 
 def test_a_renewal_tick_with_nothing_to_renew_arms_the_next_one() -> None:
@@ -1694,7 +1719,7 @@ def test_a_renewal_tick_with_nothing_to_renew_arms_the_next_one() -> None:
     effects = harness.feed(RenewalTick())
 
     assert of(effects, Renew) == []
-    assert [(timer.key, timer.delay) for timer in of(effects, StartTimer)] == [(("renew",), 0.3)]
+    assert armed(effects, leases=True) == [(("renew",), 0.3)]
 
 
 def test_a_change_of_a_local_store_is_the_polling_and_the_renewal_tick() -> None:
@@ -1896,7 +1921,7 @@ def test_the_close_ends_once_everything_is_done() -> None:
 
 def test_a_wait_for_changes_cancelled_by_the_close_counts_as_ended() -> None:
     harness = Harness(timings=None, grace=0.0)
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
 
     effects = harness.feed(CloseRequested())
     assert len(of(effects, StopChanges)) == 1
@@ -1909,7 +1934,7 @@ def test_a_wait_for_changes_cancelled_by_the_close_counts_as_ended() -> None:
 
 def test_what_is_posted_after_the_close_ended_is_refused_or_dropped() -> None:
     harness = Harness(grace=0.0)
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
     harness.feed(CloseRequested())
     assert isinstance(harness.coordinator.lifecycle, Closed)
     task = harness.new()
@@ -1971,7 +1996,7 @@ def test_an_abandoned_awaiter_is_not_resolved() -> None:
 def test_a_claim_reply_which_failed_is_logged_and_claims_nothing() -> None:
     harness = Harness()
 
-    effects = harness.feed(ClaimReplied(StoreFailure(OSError())))
+    effects = harness.feed(ClaimReplied(harness.claim_issued, StoreFailure(OSError())))
 
     assert len(logs(effects, "error")) == 1
     assert of(effects, Claim) == []
@@ -1983,12 +2008,14 @@ def test_a_claim_reply_which_failed_is_logged_and_claims_nothing() -> None:
 def test_a_failed_round_of_a_local_store_is_retried_by_a_timer(failing: str) -> None:
     harness = Harness(timings=None, unsupported="fail")
     reply: Event = (
-        ClaimReplied(StoreFailure(OSError()))
+        ClaimReplied(harness.claim_issued, StoreFailure(OSError()))
         if failing == "claim"
         else UnsupportedReplied(StoreFailure(OSError()))
     )
     # the other call of the round is answered first
-    harness.feed(UnsupportedReplied({}) if failing == "claim" else ClaimReplied(()))
+    harness.feed(
+        UnsupportedReplied({}) if failing == "claim" else ClaimReplied(harness.claim_issued, ())
+    )
 
     effects = harness.feed(reply)
 
@@ -2006,7 +2033,7 @@ def test_a_failed_round_of_a_local_store_is_not_retried_while_closing() -> None:
     harness.feed(RetryDue())
     harness.feed(CloseRequested())
 
-    effects = harness.feed(ClaimReplied(StoreFailure(OSError())))
+    effects = harness.feed(ClaimReplied(harness.claim_issued, StoreFailure(OSError())))
 
     assert [timer for timer in of(effects, StartTimer) if timer.key == ("round",)] == []
 
@@ -2014,7 +2041,7 @@ def test_a_failed_round_of_a_local_store_is_not_retried_while_closing() -> None:
 @mark.parametrize(
     "replied",
     [
-        ClaimReplied(CallCancelled()),
+        ClaimReplied(1, CallCancelled()),
         UnsupportedReplied(CallCancelled()),
     ],
 )
@@ -2036,7 +2063,7 @@ def test_every_call_cancelled_lets_a_close_end() -> None:
     harness.feed(CloseRequested())
     assert not isinstance(harness.coordinator.lifecycle, Closed)
 
-    harness.feed(ClaimReplied(CallCancelled()))
+    harness.feed(ClaimReplied(harness.claim_issued, CallCancelled()))
     harness.feed(UnsupportedReplied(CallCancelled()))
     harness.feed(ChangedReplied(ChangesCancelled()))
 
@@ -2113,7 +2140,7 @@ def test_a_cancelled_record_of_an_interruption_is_retried_without_a_failure_log(
     assert len(of(harness.feed(RenewalTick()), RecordInterruption)) == 1
 
 
-def test_a_cancelled_renewal_is_not_logged_and_the_next_one_is_counted_from_its_return() -> None:
+def test_a_cancelled_renewal_is_not_logged_and_retried_at_the_next_tick() -> None:
     harness = Harness()
     task = harness.new()
     harness.attempting(task)
@@ -2122,7 +2149,8 @@ def test_a_cancelled_renewal_is_not_logged_and_the_next_one_is_counted_from_its_
     effects = harness.feed(RenewReplied(renew.asked, renew.issued, CallCancelled()))
 
     assert logs(effects, "error") == []
-    assert [(timer.key, timer.delay) for timer in of(effects, StartTimer)] == [(("renew",), 0.3)]
+    assert armed(effects, leases=True) == []
+    assert len(of(harness.feed(RenewalTick()), Renew)) == 1
 
 
 def test_a_cancelled_read_is_not_logged_and_asked_again_at_the_next_tick() -> None:
@@ -2171,7 +2199,7 @@ def test_a_limit_is_the_number_of_free_slots_of_the_next_claim() -> None:
     assert harness.claims == 0
 
     assert [effect.limit for effect in of(harness.feed(RetryDue()), Claim)] == [1]
-    harness.feed(ClaimReplied((ClaimedAttempt(task=second, attempt=1),)))
+    harness.feed(ClaimReplied(harness.claim_issued, (ClaimedAttempt(task=second, attempt=1),)))
     harness.feed(ScopeEntered(second.identifier, harness.serial(second), copy_context()))
 
     assert [effect.limit for effect in of(harness.feed(RetryDue()), Claim)] == [0]
@@ -2254,11 +2282,24 @@ def test_the_retry_timer_of_a_park_stops_when_the_park_ends_or_is_granted() -> N
     assert StopTimer(("retry", task.identifier)) in other.grant(task, 2)
 
 
+def test_an_attempt_cancelled_without_a_request_is_retried_like_a_failure() -> None:
+    harness = Harness()
+    task = harness.new(delays=(0.5,))
+    harness.attempting(task)
+
+    effects = harness.ended(task, AttemptInterrupted())
+
+    assert [effect.end for effect in of(effects, Record)] == [
+        AttemptRetried(failure=TaskInterrupted(), delay=0.5)
+    ]
+
+
 def test_events_and_effects_of_different_types_are_never_equal() -> None:
-    assert ExitHost(1) != Claim(1)
+    assert ExitHost(1) != Claim(1, 1)
     assert PollTick() != GraceElapsed()
     assert PollTick() == PollTick()
-    assert Claim(1) == Claim(1)
+    assert Claim(1, 1) == Claim(1, 1)
+    assert Claim(1, 1) != Claim(1, 2)
 
 
 # --- unsupported tasks (FR-92, FR-93) ------------------------------------------------------
@@ -2266,7 +2307,7 @@ def test_events_and_effects_of_different_types_are_never_equal() -> None:
 
 def settled(harness: Harness) -> Harness:
     # the round of the opening answered
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
     harness.feed(UnsupportedReplied({}))
     return harness
 
@@ -2283,7 +2324,7 @@ def test_a_runtime_failing_unsupported_tasks_runs_a_claim_and_a_failing_in_its_f
 
 def test_a_runtime_leaving_unsupported_tasks_never_fails_them() -> None:
     harness = Harness(unsupported="leave")
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
 
     harness.feed(RetryDue())
     harness.feed(PollTick())
@@ -2327,7 +2368,7 @@ def test_rounds_do_not_overlap() -> None:
     harness = Harness(unsupported="fail")
 
     assert of(harness.feed(RetryDue()), FailUnsupported) == []
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
     # the claim is back, the failing is not: the round is not over
     assert of(harness.feed(RetryDue()), Claim) == []
     effects = harness.feed(UnsupportedReplied({}))
@@ -2357,7 +2398,7 @@ def test_a_call_failing_unsupported_tasks_in_flight_holds_the_close() -> None:
     harness = Harness(unsupported="fail")
 
     harness.feed(CloseRequested())
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
     assert not isinstance(harness.coordinator.lifecycle, Closed)
 
     effects = harness.feed(UnsupportedReplied({}))
@@ -2369,7 +2410,7 @@ def test_a_call_failing_unsupported_tasks_in_flight_holds_the_close() -> None:
 def test_each_task_failed_is_logged_in_the_scope_of_the_runtime() -> None:
     harness = Harness(unsupported="fail")
     first, second = UUID(int=100), UUID(int=101)
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
 
     effects = harness.feed(UnsupportedReplied({first: "x", second: "y"}))
 
@@ -2386,10 +2427,294 @@ def test_a_failing_of_unsupported_tasks_which_raised_is_logged_and_retried_at_th
     None
 ):
     harness = Harness(unsupported="fail")
-    harness.feed(ClaimReplied(()))
+    harness.feed(ClaimReplied(harness.claim_issued, ()))
 
     effects = harness.feed(UnsupportedReplied(StoreFailure(OSError("secret"))))
 
     assert logs(effects, "error") == ["Managed tasks claim round failed: builtins.OSError"]
     assert of(effects, FailUnsupported) == []
     assert len(of(harness.feed(PollTick()), FailUnsupported)) == 1
+
+
+# --- the local deadline of a lease -------------------------------------------------------------
+
+
+def held_at(
+    harness: Harness,
+    task: NewTask,
+) -> int:
+    phase = harness.phase(task)
+    assert isinstance(phase, Entering | Attempting | Recording)
+    return phase.held.issued
+
+
+def test_a_claim_starts_the_deadline_of_its_lease_before_it_is_issued() -> None:
+    harness = Harness()
+
+    claim = of(harness.history, Claim)[0]
+
+    timer = next(
+        effect
+        for effect in of(harness.history, StartTimer)
+        if effect.key == ("lease", claim.issued)
+    )
+    assert timer.delay == LEASED.deadline
+    assert isinstance(timer.event, LeaseElapsed) and timer.event.issued == claim.issued
+    assert harness.history.index(timer) < harness.history.index(claim)
+
+
+def test_a_renewal_starts_the_deadline_of_its_lease_before_it_is_issued() -> None:
+    harness = Harness()
+    harness.attempting(harness.new())
+
+    effects = harness.feed(RenewalTick())
+
+    renew = of(effects, Renew)[0]
+    timers = [timer for timer in of(effects, StartTimer) if timer.key[0] == "lease"]
+    assert [timer.key for timer in timers] == [("lease", renew.issued)]
+    assert timers[0].delay == LEASED.deadline
+    assert isinstance(timers[0].event, LeaseElapsed) and timers[0].event.issued == renew.issued
+    assert effects.index(timers[0]) < effects.index(renew)
+
+
+def test_a_store_with_changes_has_no_deadline_of_a_lease() -> None:
+    harness = Harness(timings=None)
+    task = harness.new()
+    harness.attempting(task)
+    harness.feed(ChangedReplied(1))
+
+    assert armed(harness.history, leases=True) == []
+    assert of(harness.history, Renew) != []
+
+
+def test_a_close_stops_the_deadlines_of_the_leases() -> None:
+    harness = Harness()
+    harness.settle_claims()
+
+    effects = harness.feed(CloseRequested())
+
+    assert StopTimers("lease") in effects
+
+
+def test_a_lease_elapsed_before_the_attempt_started_ends_the_run() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.entering(task)
+
+    effects = harness.feed(LeaseElapsed(held_at(harness, task)))
+
+    assert harness.phase(task) is None
+    assert len(of(effects, ExitHost)) == 1
+    assert len(logs(effects, "warning")) == 1
+
+
+def test_a_lease_elapsed_during_an_attempt_discards_it() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.attempting(task)
+
+    effects = harness.feed(LeaseElapsed(held_at(harness, task)))
+
+    phase = harness.phase(task)
+    assert isinstance(phase, Discarding) and phase.successor is None
+    assert harness.stubs[task.identifier].cancellations == 1
+    assert StopTimer(("limit", task.identifier)) in effects
+    assert len(logs(effects, "warning")) == 1
+    assert of(effects, Record) == []
+
+
+def test_a_lease_elapsed_keeps_a_recording_which_goes_on_retrying() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.recording(task)
+    harness.recorded(task, StoreFailure(OSError()))
+
+    effects = harness.feed(LeaseElapsed(held_at(harness, task)))
+
+    assert isinstance(harness.phase(task), Recording)
+    assert logs(effects, "warning") == []
+    ticked = harness.feed(RenewalTick())
+    assert len(of(ticked, Record)) == 1
+    assert of(ticked, Renew)[0].asked == {task.identifier: 1}
+
+
+def test_a_lease_elapsed_drops_the_next_attempt_of_a_discarded_one() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.discarding(task)
+    phase = harness.phase(task)
+    assert isinstance(phase, Discarding) and phase.successor is not None
+
+    effects = harness.feed(LeaseElapsed(phase.successor.held.issued))
+
+    phase = harness.phase(task)
+    assert isinstance(phase, Discarding) and phase.successor is None
+    assert StopTimer(("limit", task.identifier)) in effects
+    assert len(logs(effects, "warning")) == 1
+
+
+@mark.parametrize("state", ["in_flight", "waiting"])
+def test_a_lease_elapsed_keeps_an_interruption_which_goes_on_retrying(state: str) -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.interrupt(task)
+    if state == "waiting":
+        harness.feed(InterruptionRecorded(task.identifier, 1, StoreFailure(OSError())))
+
+    effects = harness.feed(LeaseElapsed(harness.claim_issued))
+
+    assert harness.coordinator.interruptions == {(task.identifier, 1)}
+    assert logs(effects, "warning") == []
+    if state == "waiting":
+        ticked = harness.feed(RenewalTick())
+        assert len(of(ticked, RecordInterruption)) == 1
+        assert of(ticked, Renew)[0].asked == {task.identifier: 1}
+
+
+def test_a_lease_elapsed_leaves_the_leases_granted_by_later_calls() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.attempting(task)
+    issued = held_at(harness, task)
+    harness.feed(RetryDue())
+    harness.claim(ClaimedAttempt(task=task, attempt=1))
+    refreshed = held_at(harness, task)
+    assert refreshed > issued
+
+    effects = harness.feed(LeaseElapsed(issued))
+
+    assert isinstance(harness.phase(task), Attempting)
+    assert logs(effects, "warning") == []
+
+    harness.feed(LeaseElapsed(refreshed))
+
+    assert isinstance(harness.phase(task), Discarding)
+
+
+def test_a_renewal_refreshes_the_lease_of_the_run() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.recording(task)
+    harness.recorded(task, StoreFailure(OSError()))
+    issued = held_at(harness, task)
+    renew = of(harness.feed(RenewalTick()), Renew)[0]
+
+    harness.feed(
+        RenewReplied(renew.asked, renew.issued, LeaseRenewal(leases={task.identifier: "held"}))
+    )
+
+    assert held_at(harness, task) == renew.issued > issued
+
+
+def test_a_renewal_refreshes_the_next_attempt_of_a_discarded_one() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.discarding(task)
+    phase = harness.phase(task)
+    assert isinstance(phase, Discarding) and phase.successor is not None
+    renew = of(harness.feed(RenewalTick()), Renew)[0]
+
+    harness.feed(
+        RenewReplied(renew.asked, renew.issued, LeaseRenewal(leases={task.identifier: "held"}))
+    )
+
+    assert phase.successor is not None and phase.successor.held.issued == renew.issued
+    harness.feed(LeaseElapsed(renew.issued - 1))
+    assert phase.successor is not None
+
+
+def test_a_renewal_which_did_not_return_a_lease_does_not_refresh_it() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.recording(task)
+    issued = held_at(harness, task)
+    renew = of(harness.feed(RenewalTick()), Renew)[0]
+
+    harness.feed(RenewReplied(renew.asked, renew.issued, LeaseRenewal(leases={})))
+
+    assert held_at(harness, task) == issued
+
+
+def test_a_claim_of_the_attempt_in_hand_as_interrupted_refreshes_its_lease() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.attempting(task)
+    issued = held_at(harness, task)
+    harness.feed(RetryDue())
+
+    harness.interrupt(task, 1)
+
+    assert held_at(harness, task) > issued
+    assert harness.coordinator.interruptions == frozenset()
+
+
+def test_a_claim_answered_after_its_deadline_is_ignored_with_one_warning() -> None:
+    harness = Harness()
+    attempt, interrupted = harness.new(), harness.new()
+    harness.feed(LeaseElapsed(harness.claim_issued))
+
+    effects = harness.claim(
+        ClaimedAttempt(task=attempt, attempt=1),
+        ClaimedInterrupted(task=interrupted, attempt=1, cancel_requested=False),
+    )
+
+    # no release either: it could take a newer lease of this runtime on the same attempt
+    assert of(effects, Release) == []
+    assert of(effects, StartHost) == []
+    assert of(effects, RecordInterruption) == []
+    assert harness.phase(attempt) is None
+    assert harness.coordinator.interruptions == frozenset()
+    assert len(logs(effects, "warning")) == 1
+
+
+def test_a_claim_issued_after_the_deadline_is_served() -> None:
+    harness = Harness()
+    harness.feed(LeaseElapsed(harness.claim_issued))
+    harness.settle_claims()
+    task = harness.new()
+    harness.feed(RetryDue())
+
+    effects = harness.grant(task)
+
+    assert len(of(effects, StartHost)) == 1
+    assert isinstance(harness.phase(task), Entering)
+
+
+def test_a_renewal_asked_during_one_in_flight_is_followed_by_one() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.attempting(task)
+    first = of(harness.feed(RenewalTick()), Renew)[0]
+    harness.feed(RenewalTick())
+    harness.feed(RenewalTick())
+
+    effects = harness.feed(
+        RenewReplied(first.asked, first.issued, LeaseRenewal(leases={task.identifier: "held"}))
+    )
+
+    assert len(of(effects, Renew)) == 1
+
+
+def test_a_change_of_a_local_store_during_a_renewal_is_followed_by_one() -> None:
+    harness = Harness(timings=None)
+    task = harness.new()
+    harness.attempting(task)
+    first = of(harness.feed(ChangedReplied(1)), Renew)[0]
+    assert of(harness.feed(ChangedReplied(2)), Renew) == []
+
+    effects = harness.feed(
+        RenewReplied(first.asked, first.issued, LeaseRenewal(leases={task.identifier: "held"}))
+    )
+
+    assert len(of(effects, Renew)) == 1
+
+
+def test_the_renewal_ticks_go_on_when_the_renewals_fail() -> None:
+    harness = Harness()
+    task = harness.new()
+    harness.attempting(task)
+    for _ in range(3):
+        tick = harness.feed(RenewalTick())
+        assert armed(tick) == [(("renew",), LEASED.renewal)]
+        renew = of(tick, Renew)[0]
+        harness.feed(RenewReplied(renew.asked, renew.issued, StoreFailure(OSError())))

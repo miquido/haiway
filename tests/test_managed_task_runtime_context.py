@@ -421,7 +421,7 @@ async def test_a_time_limit_cancels_the_subtree_of_the_attempt() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(subtree,))):
+    async with ctx.managed_tasks(TaskRuntime(tasks=(subtree,), retry=TaskRetryPolicy())):
         task = await ManagedTasks.spawn(subtree(Request()), time_limit=0.05)
         outcome = await task.outcome()
 
@@ -476,7 +476,7 @@ async def test_a_task_spawned_by_a_task_outlives_it() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(parent, child))):
+    async with ctx.managed_tasks(TaskRuntime(tasks=(parent, child), retry=TaskRetryPolicy())):
         task = await ManagedTasks.spawn(parent(Request()), time_limit=0.05)
         await task.outcome()
         release.set()
@@ -494,7 +494,9 @@ async def test_a_task_spawned_by_a_task_outlives_it() -> None:
         children.append(await ManagedTasks.spawn(blocked_child(Request())))
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(blocked_parent, blocked_child))):
+    async with ctx.managed_tasks(
+        TaskRuntime(tasks=(blocked_parent, blocked_child), retry=TaskRetryPolicy())
+    ):
         task = await ManagedTasks.spawn(blocked_parent(Request()))
         await task.outcome()
         await eventually(lambda: len(children) == 2)
@@ -549,7 +551,7 @@ async def test_an_error_of_the_attempt_scope_exit_fails_the_attempt() -> None:
     with ctx.presets(
         ContextPresets.of("exits_badly", disposables=(counting_disposable(counts, fail_exit=True),))
     ):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(exits_badly,))):
+        async with ctx.managed_tasks(TaskRuntime(tasks=(exits_badly,), retry=TaskRetryPolicy())):
             task = await ManagedTasks.spawn(exits_badly(Request()))
             outcome = await task.outcome()
 
@@ -579,7 +581,7 @@ async def test_a_failed_preparation_runs_nothing_and_releases_what_was_entered()
         ),
     )
     with ctx.presets(preset):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(prepared,))):
+        async with ctx.managed_tasks(TaskRuntime(tasks=(prepared,), retry=TaskRetryPolicy())):
             task = await ManagedTasks.spawn(prepared(Request()))
             outcome = await task.outcome()
 
@@ -632,7 +634,9 @@ async def test_presets_are_released_before_the_outcome_for_every_ending() -> Non
         ContextPresets.of(name, disposables=(counting_disposable(counts[name]),)) for name in counts
     ]
     with ctx.presets(*presets):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(returning, raising, limited))):
+        async with ctx.managed_tasks(
+            TaskRuntime(tasks=(returning, raising, limited), retry=TaskRetryPolicy())
+        ):
             outcomes: list[TaskOutcome[Output]] = []
             for call, time_limit in (
                 (returning(Request()), None),
@@ -662,7 +666,9 @@ async def test_a_function_swallowing_the_time_limit_still_fails_by_it() -> None:
         return Output(n=1)
 
     async with ctx.managed_tasks(
-        TaskRuntime(tasks=(swallows,), observability=recording.observability)
+        TaskRuntime(
+            tasks=(swallows,), retry=TaskRetryPolicy(), observability=recording.observability
+        )
     ):
         task = await ManagedTasks.spawn(swallows(Request()), time_limit=0.05)
         outcome = await task.outcome()

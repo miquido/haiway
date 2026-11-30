@@ -69,7 +69,10 @@ class TaskTimeLimitExceeded(State):
 
 @final
 class TaskInterrupted(State):
-    """Failure of an attempt whose runtime stopped without closing. Carries nothing."""
+    """
+    Failure of an attempt which did not end through the task: its runtime stopped without
+    closing, or its body was cancelled although no cancel was requested. Carries nothing.
+    """
 
     kind: Literal["interrupted"] = "interrupted"
 

@@ -12,6 +12,8 @@ from haiway.context.managed import (
     ManagedTasks,
     TaskCancelled,
     TaskCompleted,
+    TaskFailed,
+    TaskInterrupted,
     TaskRetryPolicy,
     TaskRuntime,
     managed_task,
@@ -337,3 +339,44 @@ async def test_a_cancel_carried_by_a_claim_of_the_own_lease_reaches_the_attempt(
 
         assert await wait_for(task.outcome(), 2.0) == TaskCancelled()
         assert loop.time() - asked < 0.4
+
+
+# --- a cancellation nobody asked for -----------------------------------------------------------
+
+
+@mark.asyncio
+@mark.parametrize("leased", [False, True])
+async def test_a_body_cancelled_without_a_request_is_retried_like_a_failure(leased: bool) -> None:
+    calls: list[int] = []
+
+    @managed_task(name="strays", retry=TaskRetryPolicy(delays=(0.0,)))
+    async def strays(request: Request) -> Output:
+        calls.append(1)
+        if len(calls) == 1:
+            raise asyncio.CancelledError
+
+        return Output(n=len(calls))
+
+    store = LeasedStore() if leased else InMemoryTaskStore()
+    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(strays,))):
+        task = await ManagedTasks.spawn(strays(Request()))
+        assert await wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=2))
+
+    assert len(calls) == 2
+
+
+@mark.asyncio
+@mark.parametrize("leased", [False, True])
+async def test_a_body_cancelled_without_a_request_fails_when_no_retry_is_left(
+    leased: bool,
+) -> None:
+    @managed_task(name="strays", retry=TaskRetryPolicy())
+    async def strays(request: Request) -> Output:
+        raise asyncio.CancelledError
+
+    store = LeasedStore() if leased else InMemoryTaskStore()
+    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(strays,))):
+        task = await ManagedTasks.spawn(strays(Request()))
+        assert await wait_for(task.outcome(), 2.0) == TaskFailed(
+            failure=TaskInterrupted(), attempts=1
+        )

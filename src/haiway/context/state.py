@@ -1,13 +1,29 @@
-from collections.abc import Collection, Iterable, Mapping, MutableMapping
+from collections.abc import Collection, Iterable, Mapping
 from contextvars import Context, ContextVar, Token
 from threading import Lock
 from types import TracebackType
-from typing import ClassVar, Self, cast, final
+from typing import ClassVar, Protocol, Self, cast, final
 
 from haiway.attributes import State
 from haiway.context.types import ContextMissing, ContextStateMissing
 
 __all__ = ("ContextState",)
+
+
+class _States(Protocol):
+    # each state under its own type - what an annotation of a `dict` can not say, so the
+    # reads are typed here, and the one cast is where the mapping is made
+    def __getitem__[StateType: State](self, key: type[StateType], /) -> StateType: ...
+
+    def __setitem__[StateType: State](self, key: type[StateType], value: StateType, /) -> None: ...
+
+    def __contains__(self, key: object, /) -> bool: ...
+
+    def values(self) -> Iterable[State]: ...
+
+    def copy(self) -> Self: ...
+
+    def update(self, other: Mapping[type[State], State], /) -> None: ...
 
 
 @final
@@ -51,9 +67,23 @@ class ContextState:
         default: StateType | None = None,
     ) -> StateType:
         try:
+            # what nearly every call ends with - the state is in the scope. Both a missing
+            # scope (LookupError) and a missing state (KeyError) leave it to the full path
+            return cls._context.get()._state[state]
+
+        except LookupError:
+            return cls._state_missing(state, default)
+
+    @classmethod
+    def _state_missing[StateType: State](
+        cls,
+        state: type[StateType],
+        default: StateType | None,
+    ) -> StateType:
+        try:
             current: Self = cls._context.get()
             if state in current._state:
-                return cast(StateType, current._state[state])
+                return current._state[state]
 
             if default is not None:
                 return default  # do not store default
@@ -70,7 +100,7 @@ class ContextState:
 
             with _DEFAULTS_LOCK:
                 if state in current._state:  # check again under lock
-                    return cast(StateType, current._state[state])
+                    return current._state[state]
 
                 current._state[state] = initialized
                 return initialized
@@ -119,7 +149,8 @@ class ContextState:
             type(element): element for element in state if element is not None
         }
         updated: Self = object.__new__(cls)  # always provide a copy
-        updated._state = {**current._state, **resolved}
+        updated._state = current._state.copy()
+        updated._state.update(resolved)
         updated._token = None
         return updated
 
@@ -162,9 +193,10 @@ class ContextState:
         self,
         state: Iterable[State | None],
     ) -> None:
-        self._state: MutableMapping[type[State], State] = {
-            type(element): element for element in state if element is not None
-        }
+        self._state: _States = cast(
+            _States,
+            {type(element): element for element in state if element is not None},
+        )
         self._token: Token[ContextState] | None = None
 
     def __enter__(self) -> None:
