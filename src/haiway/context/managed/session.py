@@ -378,7 +378,7 @@ class RuntimeSession:
         try:
             # a future which the last step resolved wakes its caller one iteration of the loop
             # later: yielding once lets every caller a status, outcome or store call was
-            # answered to return while the store session is still open (FR-29.6)
+            # answered to return while the store session is still open
             await sleep(0)
 
         except CancelledError as exc:

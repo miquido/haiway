@@ -232,9 +232,6 @@ def _new_task() -> NewTask:
     )
 
 
-# FR-4
-
-
 def test_settings_are_validated_at_construction() -> None:
     with raises(ValueError, match="renewal"):
         PostgresTaskStore(
@@ -267,7 +264,7 @@ async def test_session_coordination_is_leased_with_the_given_timings(
         assert coordination.timings.polling == 1.0
 
 
-# pool ownership, FR-18, FR-22
+# pool ownership
 
 
 @pytest.mark.asyncio
@@ -346,9 +343,6 @@ async def test_open_accepts_a_newer_schema(monkeypatch: MonkeyPatch) -> None:
         pass
 
 
-# FR-1
-
-
 @pytest.mark.asyncio
 async def test_migrate_runs_unrecorded_versions_under_a_lock(monkeypatch: MonkeyPatch) -> None:
     store, pool = _store(monkeypatch, version=None)
@@ -401,9 +395,6 @@ def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
         "haiway_managed_tasks_names",
     ):
         assert index in tasks_module.TASKS_SCHEMA_VERSION_1
-
-
-# FR-20, NFR-1
 
 
 def test_no_session_statement_reads_the_volatile_clock() -> None:
@@ -877,7 +868,7 @@ async def test_read_leaves_out_a_task_with_an_unexpected_column_value(
         assert await session.read({IDENTIFIER}) == {}
 
 
-# query, FR-24
+# query
 
 
 def _query(matching: TaskFilter, after: TaskKeyset | None = None, limit: int = 10) -> Any:

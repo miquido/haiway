@@ -126,7 +126,6 @@ async def availability(request: HTTPRequest) -> Response:
 
 @mark.asyncio
 async def test_a_request_spawns_a_task_which_runs_in_the_state_of_the_server() -> None:
-    # FR-35.1
     handles.clear()
     log: MutableSequence[str] = []
     app: Starlette = application(
@@ -148,7 +147,6 @@ async def test_a_request_spawns_a_task_which_runs_in_the_state_of_the_server() -
 
 @mark.asyncio
 async def test_a_task_still_running_at_shutdown_is_cut_off_before_the_disposables_exit() -> None:
-    # FR-35.2
     handles.clear()
     log: MutableSequence[str] = []
     app: Starlette = application(
@@ -166,7 +164,6 @@ async def test_a_task_still_running_at_shutdown_is_cut_off_before_the_disposable
 
 @mark.asyncio
 async def test_a_route_of_a_mounted_sub_application_reaches_the_managed_tasks() -> None:
-    # FR-35.3
     sub = Starlette(routes=[Route("/available", availability)])
     app: Starlette = application(
         ServerContext(tasks=TaskRuntime(tasks=(work,))),
@@ -181,7 +178,6 @@ async def test_a_route_of_a_mounted_sub_application_reaches_the_managed_tasks() 
 
 @mark.asyncio
 async def test_without_a_runtime_no_managed_tasks_are_available() -> None:
-    # FR-35.4
     app: Starlette = application(
         ServerContext(),
         routes=[Route("/available", availability)],
@@ -195,7 +191,6 @@ async def test_without_a_runtime_no_managed_tasks_are_available() -> None:
 
 @mark.asyncio
 async def test_a_preset_of_the_server_is_entered_by_the_attempt_scope_of_a_task() -> None:
-    # FR-35.4
     runtime = TaskRuntime(tasks=(with_preset,))
     context = ServerContext(
         presets=(ContextPresets.of("preset", PresetState(value="from preset")),),
@@ -210,7 +205,6 @@ async def test_a_preset_of_the_server_is_entered_by_the_attempt_scope_of_a_task(
 
 @mark.asyncio
 async def test_the_backend_a_preparing_returns_without_trace_headers_records_the_tasks() -> None:
-    # FR-35.5
     recordings: list[tuple[Recording, str | None, str | None]] = []
 
     def preparing(*, traceparent: str | None, tracestate: str | None) -> Observability:
@@ -230,7 +224,6 @@ async def test_the_backend_a_preparing_returns_without_trace_headers_records_the
 
 @mark.asyncio
 async def test_the_backend_of_the_runtime_wins_over_the_one_of_the_server() -> None:
-    # FR-35.5
     own, declared = Recording(), Recording()
     context = ServerContext(
         observability=declared.observability,
@@ -247,7 +240,6 @@ async def test_the_backend_of_the_runtime_wins_over_the_one_of_the_server() -> N
 async def test_the_default_observability_gives_the_tasks_one_backend_without_a_summary(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    # FR-35.6
     created: list[bool] = []
     original = server_context_module.LoggerObservability
 

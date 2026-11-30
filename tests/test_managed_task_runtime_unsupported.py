@@ -113,12 +113,11 @@ def errors(
     return recording.messages(level=ObservabilityLevel.ERROR)
 
 
-# --- FR-45, FR-92: the setting ----------------------------------------------------------
+# --- the setting ------------------------------------------------------------------------
 
 
 @mark.parametrize("value", ["drop", "", "FAIL", None, True])
 def test_an_unknown_unsupported_setting_is_rejected(value: object) -> None:
-    # FR-45.3
     with raises(ValueError, match="unsupported"):
         TaskRuntime(**{"unsupported": value})
 
@@ -129,7 +128,6 @@ def test_the_two_unsupported_settings_are_accepted(value: Literal["leave", "fail
 
 
 def test_the_runtime_documents_what_failing_unsupported_tasks_does() -> None:
-    # FR-92.2
     doc: str = TaskRuntime.__doc__ or ""
     assert "unsupported" in doc
     assert "every due" in doc
@@ -137,7 +135,6 @@ def test_the_runtime_documents_what_failing_unsupported_tasks_does() -> None:
 
 @mark.asyncio
 async def test_by_default_a_due_task_of_an_unlisted_name_is_left_and_the_store_not_asked() -> None:
-    # FR-92.1
     store = CountingStore()
     async with holding(store.inner) as holder:
         task = waiting_task("x")
@@ -149,12 +146,11 @@ async def test_by_default_a_due_task_of_an_unlisted_name_is_left_and_the_store_n
     assert store.unsupported_calls == 0
 
 
-# --- FR-93: failing unsupported tasks ---------------------------------------------------------
+# --- failing unsupported tasks ----------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_a_runtime_failing_unsupported_tasks_fails_what_another_leaves_unrun() -> None:
-    # FR-93.1, FR-93.7, FR-92
     shared = InMemoryTaskStore()
     leaving, failing = CountingStore(shared), CountingStore(shared)
     recording = Recording()
@@ -206,7 +202,7 @@ async def test_a_runtime_failing_unsupported_tasks_fails_what_another_leaves_unr
 
 @mark.asyncio
 async def test_the_opening_round_fails_an_unsupported_task_without_a_tick() -> None:
-    # FR-93.1, FR-55: the polling tick of the store is far away, the opening round did it
+    # the polling tick of the store is far away, the opening round did it
     store = LeasedStore(timings=LeaseTimings(lease=20.0, renewal=10.0, polling=10.0))
     async with holding(store.inner) as holder:
         task = waiting_task("x")
@@ -219,7 +215,6 @@ async def test_the_opening_round_fails_an_unsupported_task_without_a_tick() -> N
 
 @mark.asyncio
 async def test_a_retry_pending_task_which_becomes_due_is_failed_after_its_attempts() -> None:
-    # FR-93.2
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         task = await retry_pending(holder, "x", 0.0)
@@ -244,7 +239,6 @@ async def _until_finished(
 
 @mark.asyncio
 async def test_a_retry_pending_task_is_failed_when_its_delay_has_passed_and_not_before() -> None:
-    # FR-93.3
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         task = await retry_pending(holder, "x", 0.4)
@@ -256,7 +250,6 @@ async def test_a_retry_pending_task_is_failed_when_its_delay_has_passed_and_not_
 
 @mark.asyncio
 async def test_a_due_task_of_a_listed_name_is_run_not_failed() -> None:
-    # FR-93.4
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         task = waiting_task("r")
@@ -270,7 +263,6 @@ async def test_a_due_task_of_a_listed_name_is_run_not_failed() -> None:
 
 @mark.asyncio
 async def test_a_running_task_with_an_expired_lease_is_not_taken() -> None:
-    # FR-93.5, D-116
     shared = InMemoryTaskStore()
     owner, failing = LeasedStore(shared, timings=FAST), LeasedStore(shared, timings=FAST)
     release = asyncio.Event()
@@ -306,7 +298,6 @@ async def test_a_running_task_with_an_expired_lease_is_not_taken() -> None:
 
 @mark.asyncio
 async def test_a_task_cancelled_before_the_runtime_opens_stays_cancelled() -> None:
-    # FR-93.6
     store = LeasedStore(timings=FAST)
     async with holding(store.inner) as holder:
         task = waiting_task("x")
@@ -322,7 +313,6 @@ async def test_a_task_cancelled_before_the_runtime_opens_stays_cancelled() -> No
 
 @mark.asyncio
 async def test_a_raising_call_is_logged_in_the_runtime_scope_and_the_next_round_retries() -> None:
-    # FR-93.8, FR-82.2
     store = LeasedStore(timings=FAST)
     store.fail_unsupported_failures = 1
     recording = Recording()
@@ -351,7 +341,7 @@ async def test_a_raising_call_is_logged_in_the_runtime_scope_and_the_next_round_
 
 @mark.asyncio
 async def test_a_full_round_still_fails_unsupported_tasks() -> None:
-    # FR-93: rounds with limit=0 included
+    # rounds with limit=0 included
     store = CountingStore()
     release = asyncio.Event()
 
@@ -374,7 +364,7 @@ async def test_a_full_round_still_fails_unsupported_tasks() -> None:
 
 @mark.asyncio
 async def test_a_runtime_listing_no_task_fails_every_due_task() -> None:
-    # FR-92: tasks=()
+    # tasks=()
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         task = waiting_task("x")
@@ -385,7 +375,7 @@ async def test_a_runtime_listing_no_task_fails_every_due_task() -> None:
 
 @mark.asyncio
 async def test_no_call_is_made_once_the_block_is_exited() -> None:
-    # FR-93: never while closing or closed
+    # never while closing or closed
     store = CountingStore()
     async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(listed,), unsupported="fail")):
         await eventually(lambda: store.unsupported_calls >= 1)

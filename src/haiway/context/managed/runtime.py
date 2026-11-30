@@ -31,54 +31,36 @@ OPENING: _Opening = _Opening()
 @final
 class TaskRuntime:
     """
-    The runtime of managed tasks, the settings of one ``ctx.managed_tasks`` block.
+    The settings of managed tasks kept for a block entered later.
 
-    The runtime owns scheduling, the queue, concurrency, retries, time limits, attempt
-    scopes, telemetry links, close and the handle API. The only part which can be swapped
-    is the task store, which holds the tasks: the in-memory store by default, or any
-    other implementing ``TaskStore``. Every runtime opening one store is a worker of one
-    shared queue, claiming any due task whose registered name it lists.
+    ``ctx.managed_tasks`` takes these settings directly. ``TaskRuntime`` holds them for
+    an integration which enters the block itself, ``ServerContext(tasks=...)`` of the
+    Starlette integration, which opens it in its lifespan. The parameters are the ones of
+    ``ctx.managed_tasks`` and mean the same, except that a runtime given no
+    ``observability`` records through the backend of the integration.
 
-    Without ``concurrency_limit``, every attempt starts as soon as it is due: the first
-    runtime to claim from a shared store takes every due task, so a limit is recommended
-    for runtimes sharing a store, and for any application which spawns without bound.
-
-    A runtime object is entered once. Everything is served on the event loop its block was
-    entered on.
+    A runtime object is entered once.
 
     Parameters
     ----------
     store : TaskStore | None, default=None
         Where the tasks are kept. A new ``InMemoryTaskStore`` when absent.
     tasks : Iterable[RegisteredTask[Never, State | None]], default=()
-        The registered tasks this runtime spawns and runs. A stored task of any other
-        registered name is never claimed by it. No two may share a registered name.
+        The registered tasks the block spawns and runs.
     retry : TaskRetryPolicy, default=TaskRetryPolicy(delays=(1.0, 5.0))
-        The retry policy of a task whose registered task gives none. The default allows 3
-        attempts in all, retried after 1 and 5 seconds. ``TaskRetryPolicy()`` allows no retry.
+        The retry policy of a task whose registered task gives none.
     grace_period : float, default=0.0
         Seconds for which a close lets running attempts finish before cancelling the
-        rest, finite and at least 0. The default cancels them at once. A ``record`` of
-        the store failing when a close begins is retried only until the grace period has
-        elapsed from the close, so with the default grace period it is abandoned at once,
-        and the task, still running in the store, is recovered as interrupted once its
-        lease expires.
+        rest, finite and at least 0.
     concurrency_limit : int | None, default=None
-        The largest number of attempts this runtime runs at the same time, at least 1.
-        Due tasks beyond it wait in the store as queued, in the order they became due.
+        The largest number of attempts the block runs at the same time, at least 1.
         Unlimited when absent.
     observability : Observability | Logger | None, default=None
-        The backend recording every task and the runtime itself. A ``Logger`` is wrapped
-        in a ``LoggerObservability``. When absent, the one given to ``ctx.managed_tasks``,
-        and else a ``LoggerObservability`` created when the block is entered.
+        The backend recording every task and the block itself. A ``Logger`` is wrapped
+        in a ``LoggerObservability``. When absent, the backend of the integration.
     unsupported : Literal["leave", "fail"], default="leave"
-        What the runtime does with a due stored task whose registered name it does not
-        list. With ``"leave"`` it never claims it and the task stays as it is. With
-        ``"fail"`` every claim round of the runtime, while it is open, also finishes every
-        due ``queued`` or ``retry_pending`` task of an unlisted name as failed with
-        ``TaskUnsupported``, never retried, and logs one ERROR record for each in the
-        runtime scope. A cancel requested before still wins, and no ``running`` task is
-        taken, expired lease or not.
+        What the block does with a due stored task whose registered name it does not
+        list, as described for ``ctx.managed_tasks``.
 
     Raises
     ------
@@ -86,15 +68,6 @@ class TaskRuntime:
         When ``grace_period`` is not finite or is below 0, ``concurrency_limit`` is below
         1, ``tasks`` holds two tasks of one registered name, or ``unsupported`` is neither
         ``"leave"`` nor ``"fail"``.
-
-    Warnings
-    --------
-    With ``unsupported="fail"``, a runtime fails every due stored task of a name it does not
-    list, also one which another runtime on the same store lists and would run. Runtimes of
-    different applications or worker kinds sharing one database fail each other's tasks;
-    during a rolling deploy, older replicas fail tasks of names only newer ones list; a
-    runtime given ``tasks=()`` fails every due task; and tasks of a renamed function are
-    failed, as the registered name is the name of the function unless given.
     """
 
     __slots__ = (
@@ -121,20 +94,20 @@ class TaskRuntime:
     ) -> None:
         if isinstance(grace_period, bool) or not isfinite(grace_period) or grace_period < 0:
             raise ValueError(
-                f"TaskRuntime grace_period has to be finite and at least 0: {grace_period}"
+                f"Managed tasks grace_period has to be finite and at least 0: {grace_period}"
             )
 
         if concurrency_limit is not None and (
             isinstance(concurrency_limit, bool) or concurrency_limit < 1
         ):
             raise ValueError(
-                f"TaskRuntime concurrency_limit has to be an integer of at least 1: "
+                f"Managed tasks concurrency_limit has to be an integer of at least 1: "
                 f"{concurrency_limit}"
             )
 
         if unsupported not in ("leave", "fail"):
             raise ValueError(
-                f"TaskRuntime unsupported has to be 'leave' or 'fail': {unsupported!r}"
+                f"Managed tasks unsupported has to be 'leave' or 'fail': {unsupported!r}"
             )
 
         self._tasks: Mapping[str, RegisteredTask[Never, State | None]]
@@ -162,15 +135,15 @@ class TaskRuntime:
         /,
     ) -> AsyncGenerator[ManagedTasks]:
         """
-        Open the runtime, for ``ctx.managed_tasks`` only.
+        Open the runtime, for the managed tasks block only.
 
         Public in name since pyright forbids private access across modules, guarded by a
-        token only ``ctx.managed_tasks`` holds: anything else gets ``TypeError``.
+        token only the block holds: anything else gets ``TypeError``.
 
         Parameters
         ----------
         opening : _Opening
-            The token of ``ctx.managed_tasks``.
+            The token of the managed tasks block.
         observability : Observability | None
             The backend recording the runtime, when it is given one.
 
@@ -184,12 +157,12 @@ class TaskRuntime:
         Raises
         ------
         TypeError
-            When the token is not the one of ``ctx.managed_tasks``.
+            When the token is not the one of the managed tasks block.
         RuntimeError
             When the runtime object was entered before.
         """
         if opening is not OPENING:
-            raise TypeError("TaskRuntime is entered by ctx.managed_tasks")
+            raise TypeError("TaskRuntime is entered by the managed tasks block")
 
         root: TaskRoot = take_root_snapshot()
         if self._entered:

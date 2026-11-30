@@ -39,7 +39,6 @@ from tests.managed_helpers import (
 
 @mark.asyncio
 async def test_a_lost_record_reply_does_not_run_or_record_an_attempt_twice() -> None:
-    # B1, FR-82.3, D1
     calls: list[int] = []
     store = LeasedStore(timings=LeaseTimings(lease=5.0, renewal=0.25, polling=0.1))
     # below the call timeout of the lease, which is the renewal
@@ -227,7 +226,6 @@ async def test_an_outcome_asked_while_a_run_ends_never_hangs() -> None:
 
 @mark.asyncio
 async def test_a_failing_wait_for_changes_is_retried() -> None:
-    # m3, FR-82
     store = CountingStore()
     store.failing_waits = 1
     recording = Recording()
@@ -251,7 +249,6 @@ async def test_a_failing_wait_for_changes_is_retried() -> None:
 async def test_a_failing_close_does_not_swallow_the_cancellation_of_the_exit(
     caplog: LogCaptureFixture,
 ) -> None:
-    # m4, FR-29
     inner = InMemoryTaskStore()
 
     class Failing:

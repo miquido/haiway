@@ -227,7 +227,7 @@ def registered_tasks_by_name(
     by_name: dict[str, RegisteredTask[Never, State | None]] = {}
     for task in tasks:
         if task.name in by_name:
-            raise ValueError(f"TaskRuntime tasks hold more than one task named '{task.name}'")
+            raise ValueError(f"Managed tasks hold more than one task named '{task.name}'")
 
         by_name[task.name] = task
 

@@ -27,12 +27,11 @@ from tests.managed_helpers import (
     holding,
 )
 
-# --- FR-21: waking awaiters -----------------------------------------------------------------
+# --- waking awaiters ------------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_outcomes_of_another_runtime_are_read_once_for_each_polling_interval() -> None:
-    # FR-21.3
     inner = InMemoryTaskStore()
     running = LeasedStore(inner)
     awaiting = LeasedStore(inner)
@@ -79,7 +78,6 @@ async def test_outcomes_of_another_runtime_are_read_once_for_each_polling_interv
 
 @mark.asyncio
 async def test_an_awaiter_is_woken_when_a_committed_record_raised() -> None:
-    # FR-21.4, FR-82.3
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.1))
     store.record_error_after_commit = 1
 
@@ -98,14 +96,13 @@ async def test_an_awaiter_is_woken_when_a_committed_record_raised() -> None:
     assert len(store.recorded) == 1
 
 
-# --- FR-82: failures of the store ------------------------------------------------------------
+# --- failures of the store -------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_a_record_failing_repeatedly_keeps_the_lease_and_the_outcome(
     caplog: LogCaptureFixture,
 ) -> None:
-    # FR-82.2
     store = LeasedStore(timings=LeaseTimings(lease=0.5, renewal=0.1, polling=0.05))
     store.record_failures = 3
     recording = Recording()
@@ -130,7 +127,6 @@ async def test_a_record_failing_repeatedly_keeps_the_lease_and_the_outcome(
 async def test_a_failing_claim_round_is_logged_and_the_next_one_claims(
     caplog: LogCaptureFixture,
 ) -> None:
-    # FR-82.1, FR-88.1
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.05))
     store.claim_failures = 1
     recording = Recording()
@@ -166,12 +162,11 @@ async def test_a_failing_claim_round_is_logged_and_the_next_one_claims(
         assert caplog.records == []
 
 
-# --- FR-85: claim rounds and ticks -----------------------------------------------------------
+# --- claim rounds and ticks ------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_a_task_of_another_runtime_is_claimed_at_the_polling_tick() -> None:
-    # FR-85.1
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.1))
     async with holding(store.inner) as holder:
         started = asyncio.Event()
@@ -198,7 +193,6 @@ async def test_a_task_of_another_runtime_is_claimed_at_the_polling_tick() -> Non
 
 @mark.asyncio
 async def test_a_spawn_with_a_free_slot_starts_without_waiting_for_a_tick() -> None:
-    # FR-85.3
     store = LeasedStore(timings=LeaseTimings(lease=20.0, renewal=10.0, polling=10.0))
     started = asyncio.Event()
 
@@ -212,7 +206,7 @@ async def test_a_spawn_with_a_free_slot_starts_without_waiting_for_a_tick() -> N
         await asyncio.wait_for(started.wait(), 0.1)
 
 
-# --- FR-29, FR-77: close with a store with leases ---------------------------------------------
+# --- close with a store with leases -----------------------------------------------------------
 
 
 @mark.asyncio
@@ -228,7 +222,6 @@ async def test_a_failing_record_bounds_the_close_by_the_grace_period(
     lower: float,
     upper: float,
 ) -> None:
-    # FR-29.5, FR-82.3 (D-99)
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.1))
     store.record_failures = 10_000
     finished = asyncio.Event()
@@ -253,7 +246,6 @@ async def test_a_failing_record_bounds_the_close_by_the_grace_period(
 
 @mark.asyncio
 async def test_a_status_call_in_progress_returns_before_the_session_closes() -> None:
-    # FR-29.6
     store = LeasedStore()
     closed_when_returned: list[bool] = []
 
@@ -279,7 +271,6 @@ async def test_a_status_call_in_progress_returns_before_the_session_closes() -> 
 
 @mark.asyncio
 async def test_an_awaiter_of_a_task_left_resumable_raises_at_the_close() -> None:
-    # FR-77.1
     store = LeasedStore()
     store.release_leaves_queued = True
     started = asyncio.Event()
@@ -305,7 +296,7 @@ async def test_an_awaiter_of_a_task_left_resumable_raises_at_the_close() -> None
 
 @mark.asyncio
 async def test_a_retry_claimed_before_a_lost_record_reply_keeps_slots_and_records() -> None:
-    # FR-82.3, FR-33: the record of attempt 1 committed, the retry was claimed again
+    # the record of attempt 1 committed, the retry was claimed again
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.05))
     store.record_error_after_commit = 1
     attempts: list[int] = []
@@ -335,7 +326,7 @@ async def test_a_retry_claimed_before_a_lost_record_reply_keeps_slots_and_record
 
 @mark.asyncio
 async def test_a_failed_claim_round_of_a_local_store_is_retried_without_a_change() -> None:
-    # FR-82.2, FR-85: no change of the store is coming to wake the runtime
+    # no change of the store is coming to wake the runtime
     store = CountingStore()
     store.claim_failures = 1
 

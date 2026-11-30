@@ -361,7 +361,7 @@ async def test_a_task_failing_during_the_grace_period_leaves_no_timer_and_no_cla
     assert isinstance(stored.status, StoredRetryPending)
 
 
-# --- a cancel which lands after the function returned (FR-26) -------------------------------
+# --- a cancel which lands after the function returned ---------------------------------------
 
 
 @mark.asyncio
@@ -391,7 +391,7 @@ async def test_a_cancel_after_the_function_returned_wins_and_logs_the_lost_value
     assert recording.messages(level=ObservabilityLevel.ERROR) == []
 
 
-# --- a lease handed to another runner (FR-83) -----------------------------------------------
+# --- a lease handed to another runner -------------------------------------------------------
 
 
 @mark.asyncio
@@ -455,7 +455,7 @@ async def test_a_lease_lost_cancels_the_attempt_without_a_record_and_the_next_cl
     assert task_scopes(recording, "work") == 1
 
 
-# --- the lease of an attempt this runtime runs expires (FR-84, own) -------------------------
+# --- the lease of an attempt this runtime runs expires -------------------------
 
 
 @mark.asyncio
@@ -487,7 +487,7 @@ async def test_an_expired_lease_claimed_back_by_its_own_runtime_records_no_inter
     assert [type(end) for end in store.recorded] == [AttemptCompleted]
 
 
-# --- the lease of an attempt of another runtime expires (FR-84, other) ----------------------
+# --- the lease of an attempt of another runtime expires ----------------------
 
 
 @mark.asyncio

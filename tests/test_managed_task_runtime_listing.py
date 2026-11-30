@@ -85,12 +85,11 @@ def identifiers(
     return [summary.identifier for page in pages for summary in page]
 
 
-# --- FR-94: the call ------------------------------------------------------------------------
+# --- the call -------------------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_listing_outside_any_scope_raises_state_missing() -> None:
-    # FR-94.1
     with raises(ContextStateMissing):
         await ManagedTasks.tasks(Pagination.of(limit=10))
 
@@ -116,7 +115,6 @@ async def test_listing_outside_any_scope_raises_state_missing() -> None:
 )
 @mark.asyncio
 async def test_invalid_pagination_is_refused_before_the_store(pagination: Pagination) -> None:
-    # FR-94.2, FR-94.7
     store = CountingStore()
     async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
         with raises(ValueError):
@@ -128,14 +126,12 @@ async def test_invalid_pagination_is_refused_before_the_store(pagination: Pagina
 @mark.parametrize("limit", [1, 1000])
 @mark.asyncio
 async def test_the_limits_of_a_page_are_accepted(limit: int) -> None:
-    # FR-94.2, D-115
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
         assert len(await ManagedTasks.tasks(Pagination.of(limit=limit))) == 0
 
 
 @mark.asyncio
 async def test_retention_drops_a_finished_task_from_the_listing() -> None:
-    # FR-94.3
     async with ctx.managed_tasks(
         TaskRuntime(store=InMemoryTaskStore(retention=0.05), tasks=(work,))
     ):
@@ -150,7 +146,6 @@ async def test_retention_drops_a_finished_task_from_the_listing() -> None:
 
 @mark.asyncio
 async def test_a_task_of_an_unlisted_name_spawned_by_another_runtime_is_listed() -> None:
-    # FR-94.4
     store = InMemoryTaskStore()
     async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(other,))):
         spawned = await ManagedTasks.spawn(other(Request()))
@@ -163,7 +158,6 @@ async def test_a_task_of_an_unlisted_name_spawned_by_another_runtime_is_listed()
 
 @mark.asyncio
 async def test_a_partial_page_has_no_token() -> None:
-    # FR-94.5
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
         spawned = await spawn_in_order(3)
         page = await ManagedTasks.tasks(Pagination.of(limit=10))
@@ -176,7 +170,6 @@ async def test_a_partial_page_has_no_token() -> None:
 
 @mark.asyncio
 async def test_a_page_of_summaries_holds_listing_data_only() -> None:
-    # FR-98
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
         done = await ManagedTasks.spawn(work(Request(n=1)))
         await done.outcome()
@@ -198,7 +191,6 @@ async def test_a_page_of_summaries_holds_listing_data_only() -> None:
 
 @mark.asyncio
 async def test_a_kept_instance_raises_once_the_block_is_exited() -> None:
-    # FR-94.6
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))) as tasks:
         pass
 
@@ -209,7 +201,6 @@ async def test_a_kept_instance_raises_once_the_block_is_exited() -> None:
 
 @mark.asyncio
 async def test_listing_from_another_event_loop_raises() -> None:
-    # FR-34, FR-94
     errors: list[BaseException] = []
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))) as tasks:
 
@@ -233,7 +224,6 @@ async def test_listing_from_another_event_loop_raises() -> None:
 
 @mark.asyncio
 async def test_a_store_error_reaches_the_caller_unchanged() -> None:
-    # FR-94, FR-82.1
     store = LeasedStore()
     store.query_failures = 1
     async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
@@ -245,7 +235,6 @@ async def test_a_store_error_reaches_the_caller_unchanged() -> None:
 
 @mark.asyncio
 async def test_a_listing_is_served_while_closing_and_prolongs_the_close() -> None:
-    # FR-94, D-139, D-142
     store = LeasedStore()
     gate = Gate(after=False)
     store.query_gate = gate
@@ -273,12 +262,11 @@ async def test_a_listing_is_served_while_closing_and_prolongs_the_close() -> Non
     assert store.closed
 
 
-# --- FR-97: order and pages -----------------------------------------------------------------
+# --- order and pages ------------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_pages_follow_the_creation_order_with_a_token_for_each_full_page() -> None:
-    # FR-97.1
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
         spawned = await spawn_in_order(5)
         pages = await traversal(2)
@@ -291,7 +279,6 @@ async def test_pages_follow_the_creation_order_with_a_token_for_each_full_page()
 
 @mark.asyncio
 async def test_a_full_last_page_leads_to_one_empty_page() -> None:
-    # FR-97.2
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
         spawned = await spawn_in_order(4)
         pages = await traversal(2)
@@ -304,7 +291,6 @@ async def test_a_full_last_page_leads_to_one_empty_page() -> None:
 
 @mark.asyncio
 async def test_the_token_is_the_position_of_the_last_task_listed() -> None:
-    # FR-97
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
         spawned = await spawn_in_order(3)
         page = await ManagedTasks.tasks(Pagination.of(limit=2))
@@ -317,7 +303,7 @@ async def test_the_token_is_the_position_of_the_last_task_listed() -> None:
 
 @mark.asyncio
 async def test_tasks_inserted_by_other_runtimes_are_listed_once_each_across_pages() -> None:
-    # FR-97.3 (equal creation times: test_managed_task_store_memory.py)
+    # equal creation times are covered in test_managed_task_store_memory.py
     store = InMemoryTaskStore()
     created = [
         NewTask(
@@ -346,7 +332,6 @@ async def test_tasks_inserted_by_other_runtimes_are_listed_once_each_across_page
 async def test_tasks_created_at_one_instant_are_listed_by_identifier_across_pages(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    # FR-97.3
     instant = datetime(2026, 1, 1, tzinfo=UTC)
     monkeypatch.setattr("haiway.context.managed.memory._wall_now", lambda: instant)
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
@@ -359,7 +344,6 @@ async def test_tasks_created_at_one_instant_are_listed_by_identifier_across_page
 
 @mark.asyncio
 async def test_a_traversal_returns_every_task_present_throughout_once() -> None:
-    # FR-97.4
     async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
         initial = await spawn_in_order(50)
         returned: list[UUID] = []
@@ -382,7 +366,6 @@ async def test_a_traversal_returns_every_task_present_throughout_once() -> None:
 
 @mark.asyncio
 async def test_a_token_continues_a_listing_with_another_filter() -> None:
-    # FR-97.5, FR-95
     async with ctx.managed_tasks(TaskRuntime(tasks=(work, other))):
         spawned = await spawn_in_order(4)
         await (await ManagedTasks.spawn(other(Request()))).outcome()
@@ -397,12 +380,11 @@ async def test_a_token_continues_a_listing_with_another_filter() -> None:
     assert len(everything) == 5
 
 
-# --- FR-95: filters through the runtime -----------------------------------------------------
+# --- filters through the runtime ------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_filters_select_by_name_status_and_outcome() -> None:
-    # FR-95.1
     release = asyncio.Event()
 
     @managed_task(name="held")

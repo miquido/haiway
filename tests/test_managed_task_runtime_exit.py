@@ -30,7 +30,7 @@ def test_an_interpreter_exit_is_raised_unchanged_and_the_shutdown_of_asyncio_com
     exception: BaseException,
     source: Source,
 ) -> None:
-    # FR-40.3: nothing is recorded, and the runtime and everything else is torn down as the
+    # nothing is recorded, and the runtime and everything else is torn down as the
     # interpreter exit leaves the loop
     store = LeasedStore()
     events: list[str] = []

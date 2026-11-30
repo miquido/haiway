@@ -1,5 +1,5 @@
 """
-Acceptance tests of ``PostgresTaskStore`` against a PostgreSQL server (TDS-002 NFR-3).
+Acceptance tests of ``PostgresTaskStore`` against a PostgreSQL server.
 
 They run only when ``HAIWAY_TEST_POSTGRES_DSN`` holds the DSN of a server whose role may
 create schemas and tables, for example
@@ -222,9 +222,6 @@ def assert_cleared(row: asyncpg.Record, *columns: str) -> None:
         assert row[column] is None, column
 
 
-# FR-1, FR-22, FR-4
-
-
 @pytest.mark.asyncio
 async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None:
     store = blank.store()
@@ -304,7 +301,7 @@ async def test_open_refuses_a_table_below_the_latest_version(blank: Database) ->
             pass
 
 
-# FR-2: constraints
+# constraints
 
 
 @pytest.mark.asyncio
@@ -935,9 +932,6 @@ async def test_cancel_racing_a_claim_never_violates_a_constraint(database: Datab
                 assert row["outcome"] == "cancelled"
 
 
-# FR-23
-
-
 @pytest.mark.asyncio
 async def test_fail_unsupported_finishes_due_rows_of_unlisted_names(database: Database) -> None:
     runner = uuid4()
@@ -1041,9 +1035,6 @@ async def claim_all(
     return taken
 
 
-# FR-11, FR-21, FR-15
-
-
 @pytest.mark.asyncio
 async def test_read_returns_what_another_runtime_recorded(database: Database) -> None:
     runner = uuid4()
@@ -1113,9 +1104,6 @@ async def test_deleted_finished_tasks_leave_no_attempts(database: Database) -> N
         assert await session.read({identifier}) == {}
 
     assert await database.attempts(identifier) == []
-
-
-# FR-24
 
 
 @pytest.mark.asyncio
@@ -1198,9 +1186,6 @@ async def test_query_filters_and_summaries(database: Database) -> None:
             TaskFilter(created=TaskTimeFrom(start=start)), after=None, limit=10
         )
         assert len(recent) == 4
-
-
-# FR-5 acceptance 4, FR-23 acceptance 6, FR-24 acceptance 5 and 6
 
 
 async def plan(

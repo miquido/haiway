@@ -150,7 +150,7 @@ def test_retention_accepts_zero() -> None:
     InMemoryTaskStore(retention=0.0)
 
 
-# --- insert and read (FR-78) -----------------------------------------------------------------
+# --- insert and read -------------------------------------------------------------------------
 
 
 @mark.asyncio
@@ -190,7 +190,7 @@ async def test_stored_task_keeps_status_through_json(session: TaskStoreSession) 
     assert StoredTask.from_json(stored.to_json()) == stored
 
 
-# --- claim (FR-78) -------------------------------------------------------------------------
+# --- claim ---------------------------------------------------------------------------------
 
 
 @mark.asyncio
@@ -328,7 +328,7 @@ async def test_renew_ignores_leases_of_other_runners(session: TaskStoreSession) 
     assert (await session.renew(uuid4(), {task.identifier})).leases == {}
 
 
-# --- record (FR-78, FR-65 store side) ------------------------------------------------------
+# --- record --------------------------------------------------------------------------------
 
 
 @mark.parametrize(
@@ -510,7 +510,7 @@ async def test_cancelled_task_is_not_claimed(session: TaskStoreSession) -> None:
     assert await session.claim(uuid4(), {"r"}, limit=None) == []
 
 
-# --- fail_unsupported (FR-93 store side, D-116) ----------------------------------------------
+# --- fail_unsupported ------------------------------------------------------------------------
 
 
 @mark.asyncio
@@ -599,7 +599,7 @@ async def test_fail_unsupported_after_cancel_keeps_cancelled(session: TaskStoreS
     assert (await _read(session, task)).status == StoredFinished(outcome=StoredCancelled())
 
 
-# --- query (FR-95, FR-96, FR-97, FR-98 store side) ---------------------------------------------
+# --- query -------------------------------------------------------------------------------------
 
 
 @mark.asyncio
@@ -834,7 +834,7 @@ async def test_task_created_between_wall_readings_is_listed() -> None:
         assert summary.created.utcoffset() == timedelta(0)
 
 
-# --- retention (FR-32, FR-96) --------------------------------------------------------------
+# --- retention -----------------------------------------------------------------------------
 
 
 @mark.asyncio
@@ -917,7 +917,7 @@ async def test_retention_with_real_clock() -> None:
         assert await session.read({task.identifier}) == {}
 
 
-# --- change counter (FR-78, D-103) -----------------------------------------------------------
+# --- change counter --------------------------------------------------------------------------
 
 
 @mark.asyncio
@@ -1061,7 +1061,7 @@ async def test_cancelled_wait_leaves_store_usable(session: TaskStoreSession) -> 
     assert await asyncio.wait_for(changed(seen), 1.0) == seen + 1
 
 
-# --- sharing (FR-46, FR-79 store side) -------------------------------------------------------
+# --- sharing ---------------------------------------------------------------------------------
 
 
 @mark.asyncio
@@ -1126,7 +1126,7 @@ async def test_tasks_stay_after_session_closes() -> None:
         assert task.identifier in await second.read({task.identifier})
 
 
-# --- event loop (FR-34 store side) -----------------------------------------------------------
+# --- event loop ------------------------------------------------------------------------------
 
 
 def _run_on_other_loop(coroutine: Coroutine[Any, Any, object]) -> Coroutine[Any, Any, object]:

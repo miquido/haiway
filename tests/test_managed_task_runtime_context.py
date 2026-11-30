@@ -57,7 +57,7 @@ class Ping(State):
     n: int
 
 
-# --- FR-9, FR-56: the state of a task ----------------------------------------------------
+# --- the state of a task -----------------------------------------------------------------
 
 
 @managed_task(name="reads")
@@ -67,7 +67,6 @@ async def reads(request: Request) -> Output:
 
 @mark.asyncio
 async def test_a_task_reads_the_snapshot_and_the_preset_of_its_name() -> None:
-    # FR-9.1
     preset = ContextPresets.of("reads", Number(n=1), Other(n=7))
     async with ctx.scope("app", Number(n=0)):
         with ctx.presets(preset):
@@ -82,7 +81,6 @@ async def test_a_task_reads_the_snapshot_and_the_preset_of_its_name() -> None:
 
 @mark.asyncio
 async def test_state_of_the_spawning_scope_does_not_reach_the_task() -> None:
-    # FR-9.2
     @managed_task(name="needs")
     async def needs(request: Request) -> Output:
         try:
@@ -102,7 +100,6 @@ async def test_state_of_the_spawning_scope_does_not_reach_the_task() -> None:
 
 @mark.asyncio
 async def test_preset_resources_are_entered_for_each_attempt() -> None:
-    # FR-9.3
     counts = Counts()
 
     @managed_task(name="counted", retry=TaskRetryPolicy(delays=(0.0, 0.0)))
@@ -119,7 +116,6 @@ async def test_preset_resources_are_entered_for_each_attempt() -> None:
 
 @mark.asyncio
 async def test_state_merged_in_the_body_does_not_reach_tasks() -> None:
-    # FR-56.1
     @managed_task(name="inner_state")
     async def inner_state(request: Request) -> Output:
         try:
@@ -139,7 +135,6 @@ async def test_state_merged_in_the_body_does_not_reach_tasks() -> None:
 
 @mark.asyncio
 async def test_presets_entered_in_the_body_are_not_resolved_by_tasks() -> None:
-    # FR-56.2
     async with ctx.scope("app", Number(n=0)):
         async with ctx.managed_tasks(TaskRuntime(tasks=(reads,))):
             with ctx.presets(ContextPresets.of("reads", Number(n=9))):
@@ -147,14 +142,13 @@ async def test_presets_entered_in_the_body_are_not_resolved_by_tasks() -> None:
                 assert await task.outcome() == TaskCompleted(Output(n=0))
 
 
-# --- FR-10: the task context -------------------------------------------------------------
+# --- the task context --------------------------------------------------------------------
 
 _APPLICATION_VARIABLE: ContextVar[int] = ContextVar("application_variable")
 
 
 @mark.asyncio
 async def test_application_context_variables_are_not_passed() -> None:
-    # FR-10.1
     @managed_task(name="variable")
     async def variable(request: Request) -> Output:
         return Output(n=_APPLICATION_VARIABLE.get(-1))
@@ -171,7 +165,6 @@ async def test_application_context_variables_are_not_passed() -> None:
 
 @mark.asyncio
 async def test_the_task_scope_is_the_root_of_its_tree() -> None:
-    # FR-10.2, FR-74.1
     recording = Recording()
     seen: list[ContextIdentifier] = []
 
@@ -193,7 +186,6 @@ async def test_the_task_scope_is_the_root_of_its_tree() -> None:
 
 @mark.asyncio
 async def test_concurrent_tasks_resolve_a_preset_each() -> None:
-    # FR-10.3
     barrier = asyncio.Barrier(2)
 
     @managed_task(name="shared_preset")
@@ -209,12 +201,11 @@ async def test_concurrent_tasks_resolve_a_preset_each() -> None:
             assert await second.outcome() == TaskCompleted(Output(n=3))
 
 
-# --- FR-11, FR-12, FR-13, FR-16: backend, origin, names ----------------------------------
+# --- backend, origin, names --------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_a_task_records_through_the_backend_of_the_runtime_only() -> None:
-    # FR-11.1
     spawning = Recording()
     runtime_backend = Recording()
     seen: list[ContextIdentifier] = []
@@ -241,7 +232,6 @@ async def test_a_task_records_through_the_backend_of_the_runtime_only() -> None:
 
 @mark.asyncio
 async def test_a_task_is_linked_to_the_spawning_scope_in_a_new_trace() -> None:
-    # FR-12.1, FR-13.2
     recording = Recording()
     spawning = Recording()
     traces: list[str] = []
@@ -272,7 +262,6 @@ async def test_a_task_is_linked_to_the_spawning_scope_in_a_new_trace() -> None:
 
 @mark.asyncio
 async def test_a_task_spawned_outside_any_scope_has_no_link() -> None:
-    # FR-12.2
     recording = Recording()
     async with ctx.managed_tasks(
         TaskRuntime(tasks=(reads,), observability=recording.observability)
@@ -285,7 +274,6 @@ async def test_a_task_spawned_outside_any_scope_has_no_link() -> None:
 
 @mark.asyncio
 async def test_task_scopes_are_named_by_the_registered_name() -> None:
-    # FR-16.1
     recording = Recording()
 
     @managed_task(name="reports.build")
@@ -310,7 +298,6 @@ async def test_task_scopes_are_named_by_the_registered_name() -> None:
 
 @mark.asyncio
 async def test_a_retried_task_keeps_one_task_scope_and_one_scope_per_attempt() -> None:
-    # FR-74.1, FR-13.2
     recording = Recording()
     counts = Counts()
 
@@ -329,16 +316,15 @@ async def test_a_retried_task_keeps_one_task_scope_and_one_scope_per_attempt() -
     scopes = recording.scopes("twice")
     assert [entered.scope.is_root for entered in scopes] == [True, False, False]
     assert all(entered.links == () for entered in scopes[1:])
-    # FR-74.2: entered by each attempt scope, never by the task scope
+    # entered by each attempt scope, never by the task scope
     assert (counts.entered, counts.exited) == (2, 2)
 
 
-# --- FR-17, FR-37, FR-54: work inside a task, separate trees -----------------------------
+# --- work inside a task, separate trees --------------------------------------------------
 
 
 @mark.asyncio
 async def test_scoped_work_inside_a_task() -> None:
-    # FR-17.1, FR-17.2, FR-17.3
     @managed_task(name="inner")
     async def inner(request: Request) -> Output:
         return Output(n=request.n + 1)
@@ -364,7 +350,6 @@ async def test_scoped_work_inside_a_task() -> None:
 
 @mark.asyncio
 async def test_spawning_is_allowed_while_a_disposable_is_prepared() -> None:
-    # FR-37.1
     recording = Recording()
     entered_scope: list[ContextIdentifier] = []
 
@@ -404,7 +389,6 @@ async def test_spawning_is_allowed_while_a_disposable_is_prepared() -> None:
 
 @mark.asyncio
 async def test_a_time_limit_cancels_the_subtree_of_the_attempt() -> None:
-    # FR-54.1
     cancelled = asyncio.Event()
 
     @managed_task(name="subtree")
@@ -431,7 +415,6 @@ async def test_a_time_limit_cancels_the_subtree_of_the_attempt() -> None:
 
 @mark.asyncio
 async def test_cancelling_the_spawning_scope_leaves_the_task_running() -> None:
-    # FR-54.2
     release = asyncio.Event()
     spawned = asyncio.Event()
     handles: list[Any] = []
@@ -461,7 +444,6 @@ async def test_cancelling_the_spawning_scope_leaves_the_task_running() -> None:
 
 @mark.asyncio
 async def test_a_task_spawned_by_a_task_outlives_it() -> None:
-    # FR-54.3
     release = asyncio.Event()
     children: list[Any] = []
 
@@ -505,12 +487,11 @@ async def test_a_task_spawned_by_a_task_outlives_it() -> None:
     assert (await children[1].outcome()).__class__.__name__ == "TaskCancelled"
 
 
-# --- FR-58: nested blocks ----------------------------------------------------------------
+# --- nested blocks -----------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_a_nested_block_is_a_separate_block() -> None:
-    # FR-58.1
     release = asyncio.Event()
     owners: list[ManagedTasks] = []
 
@@ -536,12 +517,11 @@ async def test_a_nested_block_is_a_separate_block() -> None:
     assert inner_task.identifier != outer_task.identifier
 
 
-# --- FR-20, FR-40, FR-47, FR-48: failures and releases ------------------------------------
+# --- failures and releases ----------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_an_error_of_the_attempt_scope_exit_fails_the_attempt() -> None:
-    # FR-20.4
     counts = Counts()
 
     @managed_task(name="exits_badly")
@@ -563,7 +543,6 @@ async def test_an_error_of_the_attempt_scope_exit_fails_the_attempt() -> None:
 
 @mark.asyncio
 async def test_a_failed_preparation_runs_nothing_and_releases_what_was_entered() -> None:
-    # FR-47.1
     entered = Counts()
     failing = Counts()
     called: list[int] = []
@@ -595,7 +574,6 @@ async def test_a_failed_preparation_runs_nothing_and_releases_what_was_entered()
 
 @mark.asyncio
 async def test_a_preparation_failure_is_retried() -> None:
-    # FR-47.2
     counts = Counts()
 
     @managed_task(name="prepared_once", retry=TaskRetryPolicy(delays=(0.0,)))
@@ -614,7 +592,7 @@ async def test_a_preparation_failure_is_retried() -> None:
 
 @mark.asyncio
 async def test_presets_are_released_before_the_outcome_for_every_ending() -> None:
-    # FR-48.1 (a task cancelled through its handle is covered with the handle, phase 4b)
+    # a task cancelled through its handle is covered with the handle tests
     counts = {name: Counts() for name in ("returning", "raising", "limited")}
 
     @managed_task(name="returning")
@@ -652,7 +630,6 @@ async def test_presets_are_released_before_the_outcome_for_every_ending() -> Non
 
 @mark.asyncio
 async def test_a_function_swallowing_the_time_limit_still_fails_by_it() -> None:
-    # FR-40.1
     recording = Recording()
 
     @managed_task(name="swallows")
@@ -677,12 +654,11 @@ async def test_a_function_swallowing_the_time_limit_still_fails_by_it() -> None:
     assert len(recording.messages(level=ObservabilityLevel.WARNING)) == 1
 
 
-# --- FR-24, FR-42, NFR-4: records ----------------------------------------------------------
+# --- records -------------------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_failures_are_recorded_without_their_content() -> None:
-    # FR-24.1, NFR-4
     recording = Recording()
 
     @managed_task(name="leaks", retry=TaskRetryPolicy(delays=(0.01,)))
@@ -705,7 +681,6 @@ async def test_failures_are_recorded_without_their_content() -> None:
 
 @mark.asyncio
 async def test_records_hold_no_argument_and_no_value() -> None:
-    # FR-42.1, NFR-4
     recording = Recording()
     spawning = Recording()
 
@@ -727,14 +702,13 @@ async def test_records_hold_no_argument_and_no_value() -> None:
     assert spawning.messages(level=ObservabilityLevel.DEBUG, containing=str(task.identifier))
 
 
-# --- FR-52: the backend --------------------------------------------------------------------
+# --- the backend ---------------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_default_backend_is_one_logger_backend_without_context(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    # FR-52.1
     created: list[bool] = []
     original = runtime_module.LoggerObservability
 
@@ -754,7 +728,6 @@ async def test_default_backend_is_one_logger_backend_without_context(
 
 @mark.asyncio
 async def test_the_backend_of_the_runtime_wins_over_the_one_of_the_block() -> None:
-    # FR-52.2
     own = Recording()
     block = Recording()
 
@@ -782,12 +755,11 @@ async def test_the_backend_of_the_runtime_wins_over_the_one_of_the_block() -> No
     assert own.messages(containing="from-the-body") == ["from-the-body"]  # nothing was added
 
 
-# --- FR-89: the message of a rejected spawn ------------------------------------------------
+# --- the message of a rejected spawn -------------------------------------------------------
 
 
 @mark.asyncio
 async def test_ctx_spawn_while_disposables_are_prepared_names_managed_spawn() -> None:
-    # FR-89.1
     errors: list[RuntimeError] = []
 
     async def work() -> None:
@@ -821,6 +793,6 @@ async def test_ctx_spawn_while_disposables_are_prepared_names_managed_spawn() ->
 
 
 def test_context_missing_is_not_a_missing_managed_tasks() -> None:
-    # FR-5: both are context errors, the spawn raises the latter
+    # both are context errors, the spawn raises the latter
     assert not issubclass(ContextMissing, ContextStateMissing)
     _ = InMemoryTaskStore

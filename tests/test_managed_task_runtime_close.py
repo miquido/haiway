@@ -32,12 +32,11 @@ from tests.managed_helpers import (
     holding,
 )
 
-# --- FR-29, FR-30: close -------------------------------------------------------------------
+# --- close ---------------------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_close_cancels_running_tasks_at_once_with_the_default_grace_period() -> None:
-    # FR-29.1, FR-30.1
     started = asyncio.Event()
     count = 0
 
@@ -66,7 +65,6 @@ async def test_close_cancels_running_tasks_at_once_with_the_default_grace_period
 
 @mark.asyncio
 async def test_close_waits_for_the_grace_period() -> None:
-    # FR-29.2
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         started = asyncio.Event()
@@ -100,7 +98,6 @@ async def test_close_waits_for_the_grace_period() -> None:
 
 @mark.asyncio
 async def test_a_task_failing_during_the_grace_period_keeps_its_retry() -> None:
-    # FR-29.3
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         started = asyncio.Event()
@@ -123,7 +120,6 @@ async def test_a_task_failing_during_the_grace_period_keeps_its_retry() -> None:
 
 @mark.asyncio
 async def test_a_task_sees_the_close_and_cannot_spawn_during_it() -> None:
-    # FR-3.3, FR-31.1
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         seen: list[Any] = []
@@ -166,7 +162,7 @@ async def test_a_task_sees_the_close_and_cannot_spawn_during_it() -> None:
 
 @mark.asyncio
 async def test_cancelling_the_exit_does_not_abandon_the_close() -> None:
-    # FR-29 (the exit itself is cancelled)
+    # the exit itself is cancelled
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         started = asyncio.Event()
@@ -204,12 +200,11 @@ async def test_cancelling_the_exit_does_not_abandon_the_close() -> None:
         assert stored.status.outcome.outcome == "cancelled"
 
 
-# --- FR-57: the lifetime of the snapshot ---------------------------------------------------
+# --- the lifetime of the snapshot ----------------------------------------------------------
 
 
 @mark.asyncio
 async def test_tasks_are_cut_off_before_the_resources_around_the_block_exit() -> None:
-    # FR-57.1
     order: list[str] = []
     started = asyncio.Event()
 
@@ -245,12 +240,11 @@ async def test_tasks_are_cut_off_before_the_resources_around_the_block_exit() ->
     assert order == ["task cut off", "pool exit"]
 
 
-# --- FR-61: the close log ------------------------------------------------------------------
+# --- the close log -------------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_close_logs_each_cut_off_task_without_its_argument() -> None:
-    # FR-61.1
     recording = Recording()
     started: list[Any] = []
 
@@ -285,7 +279,6 @@ async def test_close_logs_each_cut_off_task_without_its_argument() -> None:
 
 @mark.asyncio
 async def test_a_task_finishing_within_the_grace_period_is_not_logged() -> None:
-    # FR-61.2
     recording = Recording()
     started = asyncio.Event()
 
@@ -304,12 +297,11 @@ async def test_a_task_finishing_within_the_grace_period_is_not_logged() -> None:
     assert recording.messages(level=ObservabilityLevel.ERROR) == []
 
 
-# --- FR-70, FR-77: handles after the close -------------------------------------------------
+# --- handles after the close ---------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_handles_after_the_close_keep_the_cancellation_it_fixed() -> None:
-    # FR-77.2, FR-70.5
     started = asyncio.Event()
 
     @managed_task(name="waits")
@@ -333,7 +325,6 @@ async def test_handles_after_the_close_keep_the_cancellation_it_fixed() -> None:
 
 @mark.asyncio
 async def test_status_after_the_close_raises_for_a_task_finished_before() -> None:
-    # FR-77.4
     @managed_task(name="quick")
     async def quick(request: Request) -> Output:
         return Output()
@@ -349,12 +340,11 @@ async def test_status_after_the_close_raises_for_a_task_finished_before() -> Non
         await task.outcome()
 
 
-# --- FR-46, FR-79, FR-85: runtimes sharing a store -----------------------------------------
+# --- runtimes sharing a store --------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_a_runtime_object_is_entered_once() -> None:
-    # FR-46.1
     runtime = TaskRuntime()
     async with ctx.managed_tasks(runtime):
         with raises(RuntimeError):
@@ -370,7 +360,6 @@ async def test_a_runtime_object_is_entered_once() -> None:
 
 @mark.asyncio
 async def test_two_runtimes_on_one_store_both_run_tasks() -> None:
-    # FR-46.2, FR-85.2
     store = InMemoryTaskStore()
     release = asyncio.Event()
     runners: list[str] = []
@@ -399,7 +388,6 @@ async def eventually_both(runners: list[str]) -> None:
 
 @mark.asyncio
 async def test_an_awaiter_in_another_runtime_receives_the_outcome() -> None:
-    # FR-21.5
     store = InMemoryTaskStore()
     release = asyncio.Event()
     blocked = asyncio.Event()
@@ -436,7 +424,7 @@ async def test_an_awaiter_in_another_runtime_receives_the_outcome() -> None:
             await asyncio.sleep(0.02)
             release.set()
             begun = time.monotonic()
-            # FR-20.1: equal to the outcome in the runtime which ran the task
+            # equal to the outcome in the runtime which ran the task
             assert await asyncio.wait_for(awaiting, 1.0) == await task.outcome()
             assert await task.outcome() == TaskCompleted(Output(n=1))
             assert time.monotonic() - begun < 0.1
@@ -444,7 +432,6 @@ async def test_an_awaiter_in_another_runtime_receives_the_outcome() -> None:
 
 @mark.asyncio
 async def test_closing_a_runtime_cancels_its_task_and_leaves_its_queue_to_the_other() -> None:
-    # FR-79.3
     store = InMemoryTaskStore()
     first_started = asyncio.Event()
     second_started = asyncio.Event()
@@ -487,7 +474,6 @@ async def test_closing_a_runtime_cancels_its_task_and_leaves_its_queue_to_the_ot
 
 @mark.asyncio
 async def test_a_retry_of_a_closed_runtime_starts_in_the_other_one_when_due() -> None:
-    # FR-85.5
     store = InMemoryTaskStore()
     failed_at: list[float] = []
     started_at: list[float] = []
@@ -527,7 +513,6 @@ async def test_a_retry_of_a_closed_runtime_starts_in_the_other_one_when_due() ->
 
 @mark.asyncio
 async def test_a_runtime_with_no_free_slot_does_not_spin_on_an_overdue_task() -> None:
-    # FR-85.6
     store = CountingStore()
     async with holding(store.inner) as holder:
 

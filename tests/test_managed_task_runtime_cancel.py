@@ -20,12 +20,12 @@ from haiway.context.managed import (
 )
 from tests.managed_helpers import LeasedStore, Output, Recording, Request, holding, wait_for
 
-# --- FR-25, FR-26: the handle cancels a task ------------------------------------------------
+# --- the handle cancels a task --------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_cancelling_a_running_task_returns_pending_and_the_outcome_follows() -> None:
-    # FR-25.1, FR-86.3: no retry follows a cancel the caller asked for
+    # no retry follows a cancel the caller asked for
     started = asyncio.Event()
 
     @managed_task(name="sleeps", retry=TaskRetryPolicy(delays=(0.0,)))
@@ -48,7 +48,6 @@ async def test_cancelling_a_running_task_returns_pending_and_the_outcome_follows
 
 @mark.asyncio
 async def test_cancelling_a_finished_task_changes_nothing() -> None:
-    # FR-26.1
     @managed_task(name="quick")
     async def quick(request: Request) -> Output:
         return Output(n=3)
@@ -63,7 +62,6 @@ async def test_cancelling_a_finished_task_changes_nothing() -> None:
 
 @mark.asyncio
 async def test_two_cancels_of_a_running_task_are_both_pending() -> None:
-    # FR-26.2
     started = asyncio.Event()
 
     @managed_task(name="sleeps")
@@ -82,7 +80,6 @@ async def test_two_cancels_of_a_running_task_are_both_pending() -> None:
 
 @mark.asyncio
 async def test_cancelling_a_queued_task_finishes_it_at_once_and_logs_it_for_the_caller() -> None:
-    # FR-26.3, FR-41.1, FR-41.2
     recording = Recording()
     started = asyncio.Event()
     calls: list[int] = []
@@ -121,7 +118,6 @@ async def test_cancelling_a_queued_task_finishes_it_at_once_and_logs_it_for_the_
 
 @mark.asyncio
 async def test_a_cancel_during_the_cleanup_of_a_time_limit_is_the_outcome() -> None:
-    # FR-26.5
     @managed_task(name="slow_cleanup")
     async def slow_cleanup(request: Request) -> Output:
         try:
@@ -143,7 +139,6 @@ async def test_a_cancel_during_the_cleanup_of_a_time_limit_is_the_outcome() -> N
 
 @mark.asyncio
 async def test_a_time_limit_elapsing_during_the_cleanup_of_a_cancel_is_the_cancellation() -> None:
-    # FR-40.2
     cancelled = asyncio.Event()
 
     @managed_task(name="slow_cleanup")
@@ -169,7 +164,7 @@ async def test_a_time_limit_elapsing_during_the_cleanup_of_a_cancel_is_the_cance
 
 @mark.asyncio
 async def test_a_cancel_while_the_attempt_scope_is_released_after_the_function_returned() -> None:
-    # FR-26.4: the value which the function returned is lost, the outcome is the cancellation
+    # the value which the function returned is lost, the outcome is the cancellation
     recording = Recording()
     releasing = asyncio.Event()
     finish = asyncio.Event()
@@ -205,7 +200,6 @@ async def test_a_cancel_while_the_attempt_scope_is_released_after_the_function_r
 
 @mark.asyncio
 async def test_a_cancel_of_a_task_the_store_does_not_hold_raises_lookup_error() -> None:
-    # FR-26
     store = InMemoryTaskStore(retention=0.05)
 
     @managed_task(name="quick")
@@ -223,7 +217,6 @@ async def test_a_cancel_of_a_task_the_store_does_not_hold_raises_lookup_error() 
 
 @mark.asyncio
 async def test_a_cancel_after_the_close_is_finished_only_for_what_the_close_cancelled() -> None:
-    # FR-77
     started = asyncio.Event()
 
     @managed_task(name="sleeps")
@@ -247,12 +240,11 @@ async def test_a_cancel_after_the_close_is_finished_only_for_what_the_close_canc
         await done.cancel()
 
 
-# --- FR-86: a cancel reaches the runtime which runs the task ---------------------------------
+# --- a cancel reaches the runtime which runs the task ----------------------------------------
 
 
 @mark.asyncio
 async def test_a_cancel_from_another_runtime_of_one_in_memory_store_reaches_the_attempt() -> None:
-    # FR-86.2, FR-26.6
     store = InMemoryTaskStore()
     started = asyncio.Event()
 
@@ -283,7 +275,6 @@ async def test_a_cancel_from_another_runtime_of_one_in_memory_store_reaches_the_
 
 @mark.asyncio
 async def test_a_cancel_from_another_runtime_of_a_leased_store_arrives_at_a_renewal() -> None:
-    # FR-86.1
     timings = LeaseTimings(lease=1.0, renewal=0.2, polling=0.05)
     inner = InMemoryTaskStore()
     running, cancelling = LeasedStore(inner, timings=timings), LeasedStore(inner, timings=timings)
@@ -316,7 +307,7 @@ async def test_a_cancel_from_another_runtime_of_a_leased_store_arrives_at_a_rene
 
 @mark.asyncio
 async def test_a_cancel_carried_by_a_claim_of_the_own_lease_reaches_the_attempt() -> None:
-    # FR-84: a cancel request is delivered to the run which still holds the attempt, before the
+    # a cancel request is delivered to the run which still holds the attempt, before the
     # next renewal would deliver it
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.5, polling=0.05))
     started = asyncio.Event()

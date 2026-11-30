@@ -2302,7 +2302,7 @@ def test_events_and_effects_of_different_types_are_never_equal() -> None:
     assert Claim(1, 1) != Claim(1, 2)
 
 
-# --- unsupported tasks (FR-92, FR-93) ------------------------------------------------------
+# --- unsupported tasks ---------------------------------------------------------------------
 
 
 def settled(harness: Harness) -> Harness:

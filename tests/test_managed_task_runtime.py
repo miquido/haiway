@@ -33,7 +33,7 @@ class Floating(State):
     x: float
 
 
-# --- FR-2, FR-3, FR-5: availability and a missing ManagedTasks ---------------------------
+# --- availability and a missing ManagedTasks ---------------------------------------------
 
 
 @managed_task(name="double")
@@ -48,7 +48,6 @@ async def fails(request: Request) -> Output:
 
 @mark.asyncio
 async def test_missing_managed_tasks_is_never_constructed() -> None:
-    # FR-2.1
     async with ctx.scope("s"):
         with raises(ContextStateMissing):
             ctx.state(ManagedTasks)
@@ -58,7 +57,6 @@ async def test_missing_managed_tasks_is_never_constructed() -> None:
 
 @mark.asyncio
 async def test_available_is_false_without_a_block() -> None:
-    # FR-3.1
     assert await ManagedTasks.available() is False
     async with ctx.scope("s"):
         assert await ManagedTasks.available() is False
@@ -66,7 +64,6 @@ async def test_available_is_false_without_a_block() -> None:
 
 @mark.asyncio
 async def test_available_in_a_block_only() -> None:
-    # FR-3.2
     async with ctx.managed_tasks(TaskRuntime(tasks=(double,))):
         assert await ManagedTasks.available() is True
 
@@ -75,7 +72,6 @@ async def test_available_in_a_block_only() -> None:
 
 @mark.asyncio
 async def test_spawn_without_a_block_raises_and_calls_nothing() -> None:
-    # FR-5.1
     called: list[Request] = []
 
     @managed_task(name="report")
@@ -92,26 +88,23 @@ async def test_spawn_without_a_block_raises_and_calls_nothing() -> None:
 
 @mark.asyncio
 async def test_lookup_outside_any_scope_raises() -> None:
-    # FR-5.2
     with raises(ContextStateMissing):
         await ManagedTasks.task(uuid4())
 
 
 @mark.asyncio
 async def test_block_yields_the_state_it_puts_into_the_body() -> None:
-    # FR-55.1
     async with ctx.managed_tasks(TaskRuntime()) as tasks:
         assert ctx.state(ManagedTasks) is tasks
 
     assert not ctx.contains_state(ManagedTasks)
 
 
-# --- FR-4, FR-18, FR-62, FR-99: spawning --------------------------------------------------
+# --- spawning -----------------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_spawn_returns_before_the_task_ends_and_stores_it() -> None:
-    # FR-4.1, FR-4.2
     release = asyncio.Event()
 
     @managed_task(name="waits")
@@ -137,13 +130,11 @@ async def test_spawn_returns_before_the_task_ends_and_stores_it() -> None:
 
 
 def test_spawn_docstring_mentions_transactions() -> None:
-    # FR-4.3
     assert "transaction" in (ManagedTasks.spawn.__doc__ or "")
 
 
 @mark.asyncio
 async def test_identifiers_are_distinct() -> None:
-    # FR-18.1
     async with ctx.managed_tasks(TaskRuntime(tasks=(double,))):
         tasks = [await ManagedTasks.spawn(double(Request(n=1))) for _ in range(1000)]
         assert len({task.identifier for task in tasks}) == 1000
@@ -152,13 +143,11 @@ async def test_identifiers_are_distinct() -> None:
 
 
 def test_identifier_docstring_says_it_is_not_a_credential() -> None:
-    # FR-18.2
     assert "not a credential" in (ManagedTask.identifier.__doc__ or "")
 
 
 @mark.asyncio
 async def test_spawn_of_an_unlisted_task_raises_and_stores_nothing() -> None:
-    # FR-62.3
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(double,))):
@@ -170,7 +159,6 @@ async def test_spawn_of_an_unlisted_task_raises_and_stores_nothing() -> None:
 
 @mark.asyncio
 async def test_spawn_of_another_task_under_a_listed_name_raises() -> None:
-    # FR-99.1, FR-62.3
     @managed_task(name="double")
     async def impostor(request: Request) -> Output:
         return Output(n=-1)
@@ -181,7 +169,6 @@ async def test_spawn_of_another_task_under_a_listed_name_raises() -> None:
             with raises(ValueError, match="double"):
                 await ManagedTasks.spawn(impostor(Request()))
 
-            # FR-99.2
             task = await ManagedTasks.spawn(double(Request(n=2)))
             assert await task.outcome() == TaskCompleted(Output(n=4))
 
@@ -191,18 +178,16 @@ async def test_spawn_of_another_task_under_a_listed_name_raises() -> None:
 @mark.asyncio
 @mark.parametrize("limit", [0, -1, float("nan"), float("inf")])
 async def test_invalid_time_limit_raises(limit: float) -> None:
-    # FR-27.4
     async with ctx.managed_tasks(TaskRuntime(tasks=(double,))):
         with raises(ValueError):
             await ManagedTasks.spawn(double(Request()), time_limit=limit)
 
 
-# --- FR-19, FR-20, FR-21, FR-76: status and outcomes -------------------------------------
+# --- status and outcomes -----------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_completed_outcome_holds_the_decoded_value() -> None:
-    # FR-20.1, FR-70.2
     async with ctx.managed_tasks(TaskRuntime(tasks=(double,))):
         task = await ManagedTasks.spawn(double(Request(n=5)))
         assert await task.outcome() == TaskCompleted(Output(n=10))
@@ -215,7 +200,6 @@ async def test_completed_outcome_holds_the_decoded_value() -> None:
 
 @mark.asyncio
 async def test_a_task_returning_none_completes_with_none() -> None:
-    # FR-76
     @managed_task(name="nothing")
     async def nothing(request: Request) -> None:
         return None
@@ -227,7 +211,6 @@ async def test_a_task_returning_none_completes_with_none() -> None:
 
 @mark.asyncio
 async def test_failed_outcome_holds_the_failure_and_the_attempts() -> None:
-    # FR-20.2
     async with ctx.managed_tasks(TaskRuntime(tasks=(fails,), retry=TaskRetryPolicy())):
         task = await ManagedTasks.spawn(fails(Request()))
         outcome = await task.outcome()
@@ -240,7 +223,6 @@ async def test_failed_outcome_holds_the_failure_and_the_attempts() -> None:
 
 @mark.asyncio
 async def test_a_failing_subtask_gives_its_own_error_type() -> None:
-    # FR-20.3
     @managed_task(name="spawning")
     async def spawning(request: Request) -> Output:
         async def failing() -> None:
@@ -262,7 +244,6 @@ async def test_a_failing_subtask_gives_its_own_error_type() -> None:
 
 @mark.asyncio
 async def test_a_value_encoding_failure_is_a_failure_of_the_attempt() -> None:
-    # FR-76.2
     @managed_task(name="nan")
     async def nan(request: Request) -> Floating:
         return Floating(x=float("nan"))
@@ -299,7 +280,6 @@ async def test_a_result_the_store_cannot_keep_fails_the_attempt_and_is_retried()
 
 @mark.asyncio
 async def test_two_awaiters_receive_equal_outcomes() -> None:
-    # FR-21.1
     async with ctx.managed_tasks(TaskRuntime(tasks=(fails,))):
         task = await ManagedTasks.spawn(fails(Request()))
         first, second = await asyncio.gather(task.outcome(), task.outcome())
@@ -310,7 +290,6 @@ async def test_two_awaiters_receive_equal_outcomes() -> None:
 
 @mark.asyncio
 async def test_cancelling_an_awaiter_leaves_the_task_running() -> None:
-    # FR-21.2
     release = asyncio.Event()
 
     @managed_task(name="waits")
@@ -336,7 +315,6 @@ async def test_cancelling_an_awaiter_leaves_the_task_running() -> None:
 
 @mark.asyncio
 async def test_status_follows_the_queue_under_a_concurrency_limit() -> None:
-    # FR-19.1, FR-33.1
     release = asyncio.Event()
 
     @managed_task(name="waits")
@@ -359,7 +337,6 @@ async def test_status_follows_the_queue_under_a_concurrency_limit() -> None:
 
 @mark.asyncio
 async def test_a_second_task_runs_once_the_first_finished() -> None:
-    # FR-19.1
     release = asyncio.Event()
     started = asyncio.Event()
 
@@ -385,7 +362,6 @@ async def test_a_second_task_runs_once_the_first_finished() -> None:
 
 @mark.asyncio
 async def test_retry_pending_status_during_the_delay() -> None:
-    # FR-19.2
     @managed_task(name="fails_once")
     async def fails_once(request: Request) -> Output:
         raise ValueError
@@ -401,12 +377,11 @@ async def test_retry_pending_status_during_the_delay() -> None:
         assert outcome.attempts == 2
 
 
-# --- FR-23: failure isolation ------------------------------------------------------------
+# --- failure isolation -------------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_a_failing_task_does_not_affect_another() -> None:
-    # FR-23.1
     async with ctx.managed_tasks(TaskRuntime(tasks=(fails, double))):
         failing = await ManagedTasks.spawn(fails(Request()))
         returning = await ManagedTasks.spawn(double(Request(n=1)))
@@ -416,7 +391,6 @@ async def test_a_failing_task_does_not_affect_another() -> None:
 
 @mark.asyncio
 async def test_a_task_in_a_retry_delay_does_not_delay_another() -> None:
-    # FR-23.2
     @managed_task(name="flaky")
     async def flaky(request: Request) -> Output:
         raise ValueError
@@ -437,12 +411,11 @@ async def test_a_task_in_a_retry_delay_does_not_delay_another() -> None:
         assert await retrying.status() in ("retry_pending", "queued", "running")
 
 
-# --- FR-27, FR-66, NFR-3: time limit and retries -----------------------------------------
+# --- time limit and retries --------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_time_limit_fails_the_attempt() -> None:
-    # FR-27.1, NFR-3
     @managed_task(name="sleeps")
     async def sleeps(request: Request) -> Output:
         await asyncio.sleep(1)
@@ -463,7 +436,6 @@ async def test_time_limit_fails_the_attempt() -> None:
 
 @mark.asyncio
 async def test_time_limit_is_counted_per_attempt() -> None:
-    # FR-27.2
     @managed_task(name="slow_first")
     async def slow_first(request: Request) -> Output:
         if request.n == 0:
@@ -488,7 +460,6 @@ async def test_time_limit_is_counted_per_attempt() -> None:
 
 @mark.asyncio
 async def test_time_limit_does_not_count_the_queue() -> None:
-    # FR-27.3
     release = asyncio.Event()
 
     @managed_task(name="waits")
@@ -511,7 +482,6 @@ async def test_time_limit_does_not_count_the_queue() -> None:
 
 @mark.asyncio
 async def test_retries_follow_the_policy() -> None:
-    # FR-66.1
     async with ctx.managed_tasks(
         TaskRuntime(tasks=(fails,), retry=TaskRetryPolicy(delays=(0.05, 0.1)))
     ):
@@ -524,7 +494,6 @@ async def test_retries_follow_the_policy() -> None:
 
 @mark.asyncio
 async def test_a_task_override_wins_over_the_runtime_default() -> None:
-    # FR-66.2
     runs: list[int] = []
 
     @managed_task(name="override", retry=TaskRetryPolicy(delays=(0.0,)))
@@ -543,7 +512,6 @@ async def test_a_task_override_wins_over_the_runtime_default() -> None:
 
 @mark.asyncio
 async def test_attempt_records_hold_no_messages() -> None:
-    # FR-65.1
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         async with ctx.managed_tasks(
@@ -558,12 +526,11 @@ async def test_attempt_records_hold_no_messages() -> None:
         assert "secret" not in stored.to_json()
 
 
-# --- FR-33, FR-34, FR-45, FR-81: concurrency, loops, settings ----------------------------
+# --- concurrency, loops, settings --------------------------------------------------------
 
 
 @mark.asyncio
 async def test_queue_keeps_the_order_and_the_limit() -> None:
-    # FR-33.1
     running = 0
     peak = 0
     order: list[int] = []
@@ -589,20 +556,17 @@ async def test_queue_keeps_the_order_and_the_limit() -> None:
 
 @mark.parametrize("limit", [0, -1])
 def test_concurrency_limit_below_one_raises(limit: int) -> None:
-    # FR-33.2, FR-45.1
     with raises(ValueError, match="concurrency_limit"):
         TaskRuntime(concurrency_limit=limit)
 
 
 def test_runtime_docstring_recommends_a_limit() -> None:
-    # FR-33.3
     doc = TaskRuntime.__doc__ or ""
     assert "concurrency_limit" in doc
     assert "shared store" in doc
 
 
 def test_settings_out_of_range_raise() -> None:
-    # FR-30.2, FR-45.1
     with raises(ValueError, match="grace_period"):
         TaskRuntime(grace_period=-0.1)
 
@@ -611,7 +575,6 @@ def test_settings_out_of_range_raise() -> None:
 
 
 def test_two_tasks_of_one_name_raise() -> None:
-    # FR-45.1, FR-45.2
     @managed_task(name="r")
     async def first(request: Request) -> Output:
         return Output()
@@ -625,14 +588,12 @@ def test_two_tasks_of_one_name_raise() -> None:
 
 
 def test_a_lease_setting_is_not_accepted() -> None:
-    # FR-81.1
     with raises(TypeError):
         TaskRuntime(**{"lease": 1.0})
 
 
 @mark.asyncio
 async def test_default_store_is_in_memory() -> None:
-    # FR-81.1
     async with ctx.managed_tasks(TaskRuntime(tasks=(double,))):
         task = await ManagedTasks.spawn(double(Request(n=1)))
         assert await task.outcome() == TaskCompleted(Output(n=2))
@@ -640,7 +601,6 @@ async def test_default_store_is_in_memory() -> None:
 
 @mark.asyncio
 async def test_spawn_from_another_event_loop_raises() -> None:
-    # FR-34.2
     errors: list[BaseException] = []
 
     async with ctx.managed_tasks(TaskRuntime(tasks=(double,))) as tasks:
@@ -666,7 +626,6 @@ async def test_spawn_from_another_event_loop_raises() -> None:
 
 @mark.asyncio
 async def test_concurrent_spawns_each_yield_one_outcome() -> None:
-    # FR-34.1, NFR-1
     async def spawn_ten(offset: int) -> list[ManagedTask[Output]]:
         async with ctx.scope(f"spawner-{offset}"):
             return [
@@ -691,7 +650,6 @@ async def test_concurrent_spawns_each_yield_one_outcome() -> None:
 
 @mark.asyncio
 async def test_spawning_scope_exit_does_not_wait() -> None:
-    # NFR-2
     @managed_task(name="sleeps")
     async def sleeps(request: Request) -> Output:
         await asyncio.sleep(1)
@@ -707,19 +665,17 @@ async def test_spawning_scope_exit_does_not_wait() -> None:
             assert time.monotonic() - started < 0.010
 
 
-# --- FR-32, FR-70: lookup and missing tasks ----------------------------------------------
+# --- lookup and missing tasks ------------------------------------------------------------
 
 
 @mark.asyncio
 async def test_unknown_identifier_gives_none() -> None:
-    # FR-70.1
     async with ctx.managed_tasks(TaskRuntime(tasks=(double,))):
         assert await ManagedTasks.task(uuid4()) is None
 
 
 @mark.asyncio
 async def test_unlisted_name_gives_a_status_only_handle() -> None:
-    # FR-70.3
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         identifier: UUID = uuid4()
@@ -743,7 +699,6 @@ async def test_unlisted_name_gives_a_status_only_handle() -> None:
 
 @mark.asyncio
 async def test_retention_drops_the_task_from_lookup_and_handles() -> None:
-    # FR-32.1, FR-70.4
     store = InMemoryTaskStore(retention=0.05)
     async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(double,))):
         task = await ManagedTasks.spawn(double(Request(n=1)))
@@ -758,12 +713,11 @@ async def test_retention_drops_the_task_from_lookup_and_handles() -> None:
             await task.status()
 
 
-# --- FR-63: argument decoding at the attempt ---------------------------------------------
+# --- argument decoding at the attempt ----------------------------------------------------
 
 
 @mark.asyncio
 async def test_a_stored_argument_with_an_unknown_key_runs() -> None:
-    # FR-63.3
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         identifier: UUID = uuid4()
@@ -785,7 +739,6 @@ async def test_a_stored_argument_with_an_unknown_key_runs() -> None:
 
 @mark.asyncio
 async def test_a_stored_argument_violating_its_schema_is_a_preparation_failure() -> None:
-    # FR-47 (decoding), FR-63.2
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         identifier: UUID = uuid4()
@@ -812,7 +765,6 @@ async def test_a_stored_argument_violating_its_schema_is_a_preparation_failure()
 
 @mark.asyncio
 async def test_a_task_left_in_a_store_runs_when_the_block_opens() -> None:
-    # FR-55.3, FR-85.4
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         done = asyncio.Event()
@@ -838,7 +790,6 @@ async def test_a_task_left_in_a_store_runs_when_the_block_opens() -> None:
 
 @mark.asyncio
 async def test_a_store_failing_to_open_raises_from_the_block() -> None:
-    # FR-55.2
     class Failing:
         def open(self) -> AbstractAsyncContextManager[TaskStoreSession]:
             raise OSError("open failed")
@@ -851,7 +802,6 @@ async def test_a_store_failing_to_open_raises_from_the_block() -> None:
 
 
 def test_block_docstring_states_what_entering_does() -> None:
-    # FR-55.4, FR-57.2
     doc = ctx.managed_tasks.__doc__ or ""
     assert "starts executing" in doc
     assert "connection" in doc
@@ -859,7 +809,7 @@ def test_block_docstring_states_what_entering_does() -> None:
 
 @mark.asyncio
 async def test_stored_result_text_is_the_completed_outcome_of_the_store() -> None:
-    # FR-4.2, FR-20.1: what the store holds is what handles see
+    # what the store holds is what handles see
     store = InMemoryTaskStore()
     async with holding(store) as holder:
         async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(double,))):
