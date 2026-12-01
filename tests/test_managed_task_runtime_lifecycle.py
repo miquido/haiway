@@ -16,6 +16,9 @@ from haiway.context.managed import (
     ManagedTask,
     ManagedTasks,
     NewTask,
+    StoredCompleted,
+    StoredFinished,
+    StoredRaised,
     TaskCancelled,
     TaskRuntime,
     managed_task,
@@ -23,11 +26,6 @@ from haiway.context.managed import (
 from haiway.context.managed.coordinator import Coordinator
 from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
 from haiway.context.managed.store import TaskStoreSession
-from haiway.context.managed.stored import (
-    StoredCompleted,
-    StoredFinished,
-    StoredRaised,
-)
 from tests.managed_helpers import (
     CountingStore,
     LeasedStore,

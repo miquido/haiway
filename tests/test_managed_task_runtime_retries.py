@@ -5,7 +5,7 @@ from typing import Any
 
 from pytest import mark
 
-from haiway import ObservabilityLevel
+from haiway import ObservabilityLevel, State
 from haiway.context.managed import (
     InMemoryTaskStore,
     ManagedTasks,
@@ -276,3 +276,56 @@ async def test_failed_results_of_two_runtimes_are_equal() -> None:
     assert read == finished
     assert read.content == finished.content
     assert hash(read) == hash(finished)
+
+
+@mark.asyncio
+async def test_a_result_the_store_cannot_keep_fails_the_attempt_and_is_retried() -> None:
+    class Text(State):
+        text: str
+
+    calls: list[int] = []
+
+    @managed_task(name="surrogate", retry_limit=1)
+    async def surrogate(request: Request) -> Text:
+        calls.append(1)
+        return Text(text="a\ud800" if len(calls) == 1 else "fine")
+
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(surrogate,))):
+        handle = await ManagedTasks.spawn(surrogate(Request()))
+        result = await wait_for(handle.outcome(), 5.0)
+
+    assert result.content == Text(text="fine")
+    assert len(calls) == 2
+
+
+@mark.asyncio
+@mark.parametrize("text", ("a\x00b", "a\ud800"))
+async def test_a_result_with_nul_or_a_lone_surrogate_ends_as_raised(text: str) -> None:
+    class Text(State):
+        text: str
+
+    @managed_task(name="unstorable")
+    async def unstorable(request: Request) -> Text:
+        return Text(text=text)
+
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(unstorable,))):
+        handle = await ManagedTasks.spawn(unstorable(Request()))
+        result = await wait_for(handle.outcome(), 5.0)
+
+    assert result.content == TaskRaised("builtins.ValueError")
+
+
+@mark.asyncio
+async def test_escaped_nul_text_in_a_result_is_kept() -> None:
+    class Text(State):
+        text: str
+
+    @managed_task(name="escaped")
+    async def escaped(request: Request) -> Text:
+        return Text(text="\\u0000")
+
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(escaped,))):
+        handle = await ManagedTasks.spawn(escaped(Request()))
+        result = await wait_for(handle.outcome(), 5.0)
+
+    assert result.content == Text(text="\\u0000")

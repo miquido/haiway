@@ -5,7 +5,7 @@ from typing import Literal, Never, cast, final
 from haiway.attributes import State
 from haiway.context.disposables import Disposables
 from haiway.context.managed.outcomes import exception_type_name
-from haiway.context.managed.registration import RegisteredTask
+from haiway.context.managed.registration import RegisteredTask, reject_unstorable
 from haiway.context.managed.stored import StoredPreparationFailed, StoredRaised
 from haiway.context.scope import ContextScope
 
@@ -16,12 +16,25 @@ __all__ = (
     "AttemptReturned",
     "AttemptTerminated",
     "AttemptTermination",
+    "RaisedStage",
     "Termination",
+    "TimeLimitTermination",
     "is_interpreter_exit",
+    "raised_failure",
     "run_attempt",
 )
 
-type Termination = Literal["cancel", "time_limit", "close"]
+
+@final
+class TimeLimitTermination(State):
+    # the time limit of the attempt elapsed, the termination carries the limit it elapsed at
+    limit: float
+
+    def __str__(self) -> str:
+        return "time_limit"
+
+
+type Termination = Literal["cancel", "close"] | TimeLimitTermination
 
 
 @final
@@ -101,11 +114,28 @@ class AttemptReturned(State):
     text: str
 
 
+type RaisedStage = Literal["preparation", "raised"]
+
+
 @final
 class AttemptRaised(State):
     # the exception is what the retry decision of the task receives, it is never recorded
-    failure: StoredRaised | StoredPreparationFailed
+    stage: RaisedStage
     exception: BaseException
+
+
+def raised_failure(
+    stage: RaisedStage,
+    exception: BaseException,
+    /,
+) -> StoredRaised | StoredPreparationFailed:
+    # the one place where what an attempt raised becomes its stored failure
+    match stage:
+        case "preparation":
+            return StoredPreparationFailed(exception_type=exception_type_name(exception))
+
+        case "raised":
+            return StoredRaised(exception_type=exception_type_name(exception))
 
 
 @final
@@ -161,7 +191,12 @@ async def _attempt(
         if not isinstance(value, registered.result):
             raise TypeError(f"Managed task '{name}' returned a value of an unexpected class")
 
-        return "null" if value is None else value.to_json()
+        if value is None:
+            return "null"
+
+        text: str = value.to_json()
+        reject_unstorable(text)
+        return text
 
 
 def _leaves(
@@ -245,11 +280,7 @@ async def run_attempt(
     if _is_cancellation(exception):
         return AttemptInterrupted()
 
-    failure: StoredRaised | StoredPreparationFailed
-    if preparation.completed:
-        failure = StoredRaised(exception_type=exception_type_name(exception))
-
-    else:
-        failure = StoredPreparationFailed(exception_type=exception_type_name(exception))
-
-    return AttemptRaised(failure=failure, exception=exception)
+    return AttemptRaised(
+        stage="raised" if preparation.completed else "preparation",
+        exception=exception,
+    )

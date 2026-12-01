@@ -134,7 +134,7 @@ def retry[**Args, Result](
     """
 
     catch_check: Callable[[Exception], bool] = retry_catching_predicate(catching)
-    make_delay: Callable[[int, Exception], float] | None = retry_delay_function(delay)
+    make_delay: Callable[[int, Exception], float] = retry_delay_function(delay)
 
     def _wrap(
         function: Callable[Args, Result],
@@ -170,7 +170,7 @@ def _wrap_sync[**Args, Result](
     function: Callable[Args, Result],
     *,
     limit: int,
-    delay: Callable[[int, Exception], float] | None,
+    delay: Callable[[int, Exception], float],
     catching: Callable[[Exception], bool],
 ) -> Callable[Args, Result]:
     assert limit > 0, "Limit has to be greater than zero"  # nosec: B101
@@ -197,8 +197,9 @@ def _wrap_sync[**Args, Result](
                         exception=exc,
                     )
 
-                    if delay is not None:
-                        sleep_sync(delay(attempt, exc))
+                    seconds: float = delay(attempt, exc)
+                    if seconds != 0:
+                        sleep_sync(seconds)
 
                 else:
                     raise
@@ -210,7 +211,7 @@ def _wrap_async[**Args, Result](
     function: Callable[Args, Coroutine[None, None, Result]],
     *,
     limit: int,
-    delay: Callable[[int, Exception], float] | None,
+    delay: Callable[[int, Exception], float],
     catching: Callable[[Exception], bool],
 ) -> Callable[Args, Coroutine[None, None, Result]]:
     assert limit > 0, "Limit has to be greater than zero"  # nosec: B101
@@ -237,8 +238,9 @@ def _wrap_async[**Args, Result](
                         exception=exc,
                     )
 
-                    if delay is not None:
-                        await sleep(delay(attempt, exc))
+                    seconds: float = delay(attempt, exc)
+                    if seconds != 0:
+                        await sleep(seconds)
 
                 else:
                     raise

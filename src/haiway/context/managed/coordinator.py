@@ -2,7 +2,6 @@ from asyncio import CancelledError
 from collections.abc import Callable, Coroutine, Mapping, Sequence, Set
 from contextvars import Context
 from datetime import datetime
-from math import isfinite
 from typing import Literal, Never, Protocol, TypeIs, final, runtime_checkable
 from uuid import UUID
 
@@ -14,9 +13,17 @@ from haiway.context.managed.attempt import (
     AttemptReturned,
     AttemptTerminated,
     AttemptTermination,
+    TimeLimitTermination,
     is_interpreter_exit,
+    raised_failure,
 )
-from haiway.context.managed.outcomes import exception_type_name, stored_result, task_result
+from haiway.context.managed.outcomes import (
+    cancelled_result,
+    exception_type_name,
+    stored_result,
+    task_error,
+    task_result,
+)
 from haiway.context.managed.registration import RegisteredTask
 from haiway.context.managed.store import LocalCoordination, StoreCoordination
 from haiway.context.managed.stored import (
@@ -30,7 +37,6 @@ from haiway.context.managed.stored import (
     ClaimedTask,
     LeasedCoordination,
     LeaseRenewal,
-    LeaseState,
     LeaseTimings,
     NewTask,
     StoredAttemptFailure,
@@ -39,21 +45,17 @@ from haiway.context.managed.stored import (
     StoredFailure,
     StoredFinished,
     StoredInterrupted,
-    StoredPreparationFailed,
     StoredQueued,
-    StoredRaised,
     StoredRetryPending,
     StoredRunning,
     StoredStatus,
     StoredTask,
     StoredTimeLimit,
-    StoredUnsupported,
 )
 from haiway.context.managed.types import (
-    TaskCancelled,
-    TaskInterrupted,
+    TaskCancelAnswer,
     TaskResult,
-    TaskTimeLimitExceeded,
+    TaskUnsupportedPolicy,
 )
 from haiway.context.observability import ContextObservability, ObservabilityLevel
 
@@ -77,14 +79,17 @@ __all__ = (
     "ExitHost",
     "Fail",
     "FailUnsupported",
+    "GlobalTimer",
     "GraceElapsed",
     "Insert",
     "InsertReplied",
     "InterruptionRecorded",
     "LeaseElapsed",
+    "LeaseTimer",
     "Opened",
     "OutcomeAbandoned",
     "OutcomeAsked",
+    "Park",
     "Parked",
     "Phase",
     "PollDue",
@@ -120,6 +125,7 @@ __all__ = (
     "StoreCallReplied",
     "StoreFailure",
     "StoreReply",
+    "TaskTimer",
     "TimeLimitElapsed",
     "TimerKey",
     "UnsupportedReplied",
@@ -154,11 +160,34 @@ class StoreFailure(State):
 
 type StoreCall = Callable[[], Coroutine[None, None, object]]
 
-type TimerKind = Literal[
-    "poll", "renew", "read", "changes", "round", "grace", "lease", "limit", "retry"
-]
+type GlobalTimerKind = Literal["poll", "renew", "read", "changes", "round", "grace"]
 
-type TimerKey = tuple[TimerKind] | tuple[TimerKind, UUID | int]
+type TaskTimerKind = Literal["limit", "retry"]
+
+type TimerKind = GlobalTimerKind | TaskTimerKind | Literal["lease"]
+
+
+@final
+class GlobalTimer(State):
+    # a timer of the runtime, one at a time
+    kind: GlobalTimerKind
+
+
+@final
+class TaskTimer(State):
+    # a timer of one task
+    kind: TaskTimerKind
+    identifier: UUID
+
+
+@final
+class LeaseTimer(State):
+    # the deadline of the leases granted by the call issued at this step
+    kind: Literal["lease"] = "lease"
+    step: int
+
+
+type TimerKey = GlobalTimer | TaskTimer | LeaseTimer
 
 
 @final
@@ -215,6 +244,9 @@ class Held(State):
 # again at the next renewal tick
 type CallState = Literal["in_flight", "waiting"]
 
+# the same for the record of an attempt, which can be asked again after a failure
+type RecordCall = Literal["in_flight", "retrying", "waiting"]
+
 
 @final
 class Entering(State):
@@ -254,9 +286,9 @@ class Discarding(State):
 class Recording(State):
     held: Held
     end: AttemptEnd
-    call: CallState = "in_flight"
-    # a record of this attempt failed, awaiters read the store from then on
-    failed: bool = False
+    # a record of this attempt failed once it is no more "in_flight": awaiters read the store
+    # from then on, and the record is "waiting" for the next renewal tick, or "retrying"
+    call: RecordCall = "in_flight"
 
 
 @final
@@ -319,7 +351,7 @@ class Interruption(State):
     # an interrupted attempt of another runtime, recorded by this one: it has no slot,
     # no scope and no host, and its lease is renewed and its record retried like any
     claimed: ClaimedInterrupted
-    end: AttemptEnd
+    end: AttemptRetried | AttemptFailed
     call: CallState = "in_flight"
 
 
@@ -388,9 +420,16 @@ class RenewReplied(State):
 
 
 @final
+class Park(State):
+    # a parked run as a read is asked for it: its serial and attempts
+    serial: int
+    attempts: int
+
+
+@final
 class ReadReplied(State):
     asked: Set[UUID]
-    parks: Mapping[UUID, tuple[int, int]]
+    parks: Mapping[UUID, Park]
     epoch: int | None
     result: Mapping[UUID, StoredTask] | StoreFailure | CallCancelled
 
@@ -428,7 +467,7 @@ class InsertReplied(State):
 class CancelReplied(State):
     identifier: UUID
     reply: Reply
-    result: datetime | Literal["pending", "finished"] | StoreFailure | CallCancelled | None
+    result: datetime | TaskCancelAnswer | StoreFailure | CallCancelled | None
 
 
 @final
@@ -526,6 +565,7 @@ class TimeLimitElapsed(State):
     identifier: UUID
     serial: int
     attempt: int
+    limit: float
 
 
 type Event = (
@@ -586,8 +626,8 @@ class Renew(State):
 @final
 class Read(State):
     identifiers: Set[UUID]
-    # the parked runs the read is asked for: their serial and attempts
-    parks: Mapping[UUID, tuple[int, int]]
+    # the parked runs the read is asked for
+    parks: Mapping[UUID, Park]
     # the claim epoch the read was issued at, none when a claim was in flight
     epoch: int | None
 
@@ -640,7 +680,7 @@ class StoreCallEffect(State):
 
 @final
 class StartChanges(State):
-    seen: int
+    seen: int | None
 
 
 @final
@@ -740,33 +780,12 @@ def _cancelled_call() -> RuntimeError:
     return RuntimeError("A call of the store was cancelled")
 
 
-def _failure_description(
+def _describe(
     failure: StoredFailure,
+    task: NewTask,
     /,
 ) -> str:
-    match failure:
-        case StoredRaised(exception_type=exception_type):
-            return f"raised {exception_type}"
-
-        case StoredPreparationFailed(exception_type=exception_type):
-            return f"preparation {exception_type}"
-
-        case StoredTimeLimit(time_limit=time_limit):
-            return f"time limit {time_limit}"
-
-        case StoredInterrupted():
-            return "interrupted"
-
-        case StoredUnsupported():
-            return "unsupported"
-
-
-def _timer_key(
-    kind: TimerKind,
-    identifier: UUID | int | None = None,
-    /,
-) -> TimerKey:
-    return (kind,) if identifier is None else (kind, identifier)
+    return str(task_error(failure, time_limit=task.time_limit))
 
 
 @final
@@ -817,7 +836,7 @@ class Coordinator:
         limit: int | None,
         grace_period: float,
         coordination: StoreCoordination,
-        unsupported: Literal["leave", "fail"],
+        unsupported: TaskUnsupportedPolicy,
     ) -> None:
         # the registered tasks the runtime lists, which hold the result class and the retry
         # policy of a name. A claim is limited to these names, so every task which reaches a
@@ -826,7 +845,7 @@ class Coordinator:
         self._limit: int | None = limit
         self._grace_period: float = grace_period
         self._coordination: StoreCoordination = coordination
-        self._unsupported: Literal["leave", "fail"] = unsupported
+        self._unsupported: TaskUnsupportedPolicy = unsupported
         self._lifecycle: Lifecycle = "open"
         self._runs: dict[UUID, Run] = {}
         self._interruptions: dict[tuple[UUID, int], Interruption] = {}
@@ -851,7 +870,7 @@ class Coordinator:
         # the latest issue step whose leases passed their local deadline, none yet
         self._elapsed: int | None = None
         self._changes_inflight: bool = False
-        self._changes_seen: int = -1
+        self._changes_seen: int | None = None
         self._effects: list[Effect] = []
 
     # --- what is visible from outside ----------------------------------------------------
@@ -859,6 +878,10 @@ class Coordinator:
     @property
     def lifecycle(self) -> Lifecycle:
         return self._lifecycle
+
+    @property
+    def tasks(self) -> Mapping[str, RegisteredTask[Never, State | None]]:
+        return self._tasks
 
     @property
     def runs(self) -> Set[UUID]:
@@ -1305,15 +1328,15 @@ class Coordinator:
             case Entering() | Attempting() | Releasing():
                 return True
 
-            case Recording(failed=failed):
-                return not failed
+            case Recording(call=call):
+                return call == "in_flight"
 
             case Discarding() | Parked():
                 return False
 
-    def _parks(self) -> Mapping[UUID, tuple[int, int]]:
+    def _parks(self) -> Mapping[UUID, Park]:
         return {
-            identifier: (run.serial, run.phase.attempts)
+            identifier: Park(serial=run.serial, attempts=run.phase.attempts)
             for identifier, run in self._runs.items()
             if isinstance(run.phase, Parked)
         }
@@ -1366,9 +1389,9 @@ class Coordinator:
     ) -> None:
         # the logs of the run are emitted before, none is delivered once its scope exited
         del self._runs[run.task.identifier]
-        self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
+        self._emit(StopTimer(key=TaskTimer(kind="limit", identifier=run.task.identifier)))
         if isinstance(run.phase, Parked):
-            self._emit(StopTimer(key=_timer_key("retry", run.task.identifier)))
+            self._emit(StopTimer(key=TaskTimer(kind="retry", identifier=run.task.identifier)))
 
         if isinstance(run.host, HostLive):
             self._emit(ExitHost(serial=run.serial))
@@ -1414,9 +1437,13 @@ class Coordinator:
             self._start_changes()
 
         else:
-            self._emit(StartTimer(key=_timer_key("poll"), delay=timings.polling, event=PollTick()))
             self._emit(
-                StartTimer(key=_timer_key("renew"), delay=timings.renewal, event=RenewalTick())
+                StartTimer(key=GlobalTimer(kind="poll"), delay=timings.polling, event=PollTick())
+            )
+            self._emit(
+                StartTimer(
+                    key=GlobalTimer(kind="renew"), delay=timings.renewal, event=RenewalTick()
+                )
             )
 
     def _start_changes(self) -> None:
@@ -1448,7 +1475,9 @@ class Coordinator:
                 if self._lifecycle == "open":
                     self._emit(
                         StartTimer(
-                            key=_timer_key("changes"), delay=_CHANGES_RETRY, event=ChangesRetry()
+                            key=GlobalTimer(kind="changes"),
+                            delay=_CHANGES_RETRY,
+                            event=ChangesRetry(),
                         )
                     )
 
@@ -1467,13 +1496,15 @@ class Coordinator:
         self._poll_wanted = True
         timings: LeaseTimings | None = self._timings()
         if timings is not None:
-            self._emit(StartTimer(key=_timer_key("poll"), delay=timings.polling, event=PollTick()))
+            self._emit(
+                StartTimer(key=GlobalTimer(kind="poll"), delay=timings.polling, event=PollTick())
+            )
 
     def _renewal_tick(self) -> None:
         for run in self._runs.values():
             phase: Phase = run.phase
             if isinstance(phase, Recording) and phase.call == "waiting":
-                run.phase = phase.updating(call="in_flight")
+                run.phase = phase.updating(call="retrying")
                 self._io += 1
                 self._emit(
                     Record(
@@ -1501,7 +1532,9 @@ class Coordinator:
         if timings is not None:
             # at a fixed rate, whatever the renewals returned
             self._emit(
-                StartTimer(key=_timer_key("renew"), delay=timings.renewal, event=RenewalTick())
+                StartTimer(
+                    key=GlobalTimer(kind="renew"), delay=timings.renewal, event=RenewalTick()
+                )
             )
 
     def _lease_timer(self) -> None:
@@ -1511,7 +1544,7 @@ class Coordinator:
         if timings is not None:
             self._emit(
                 StartTimer(
-                    key=_timer_key("lease", self._step),
+                    key=LeaseTimer(step=self._step),
                     delay=timings.deadline,
                     event=LeaseElapsed(issued=self._step),
                 )
@@ -1600,7 +1633,7 @@ class Coordinator:
                 self._emit(FailUnsupported(names=frozenset(self._tasks)))
 
         if self._poll_wanted and not self._read_inflight and not self._read_cooling:
-            parks: Mapping[UUID, tuple[int, int]] = self._parks()
+            parks: Mapping[UUID, Park] = self._parks()
             wanted: set[UUID] = set(parks) | {
                 identifier for identifier in self._awaiters if not self._local(identifier)
             }
@@ -1621,7 +1654,9 @@ class Coordinator:
                     # one read for each polling interval at most, whoever asks for it
                     self._read_cooling = True
                     self._emit(
-                        StartTimer(key=_timer_key("read"), delay=timings.polling, event=PollDue())
+                        StartTimer(
+                            key=GlobalTimer(kind="read"), delay=timings.polling, event=PollDue()
+                        )
                     )
 
         if (
@@ -1702,7 +1737,7 @@ class Coordinator:
 
             case datetime() as finished:
                 self._emit(Resolve(reply=reply, value="cancelled"))
-                self._resolve(identifier, TaskResult(finished=finished, content=TaskCancelled()))
+                self._resolve(identifier, cancelled_result(finished))
                 if run is not None and isinstance(run.phase, Parked):
                     self._end(run)
 
@@ -1729,7 +1764,7 @@ class Coordinator:
 
             elif isinstance(phase, Entering):
                 # nothing was run, the claim is given back
-                self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
+                self._emit(StopTimer(key=TaskTimer(kind="limit", identifier=run.task.identifier)))
                 run.phase = Releasing(held=phase.held)
                 self._io += 1
                 self._emit(
@@ -1750,7 +1785,9 @@ class Coordinator:
 
         else:
             self._emit(
-                StartTimer(key=_timer_key("grace"), delay=self._grace_period, event=GraceElapsed())
+                StartTimer(
+                    key=GlobalTimer(kind="grace"), delay=self._grace_period, event=GraceElapsed()
+                )
             )
 
     def _cut_off(self) -> None:
@@ -1842,7 +1879,9 @@ class Coordinator:
         # a store whose runtimes wake on its changes has no tick to retry a failed round,
         # and a change may never come
         if self._timings() is None and self._lifecycle == "open":
-            self._emit(StartTimer(key=_timer_key("round"), delay=_CHANGES_RETRY, event=RetryDue()))
+            self._emit(
+                StartTimer(key=GlobalTimer(kind="round"), delay=_CHANGES_RETRY, event=RetryDue())
+            )
 
     def _unsupported_replied(
         self,
@@ -1917,13 +1956,17 @@ class Coordinator:
         /,
     ) -> None:
         # counted from the claim of the attempt
-        if run.task.time_limit is not None:
+        limit: float | None = run.task.time_limit
+        if limit is not None:
             self._emit(
                 StartTimer(
-                    key=_timer_key("limit", run.task.identifier),
-                    delay=run.task.time_limit,
+                    key=TaskTimer(kind="limit", identifier=run.task.identifier),
+                    delay=limit,
                     event=TimeLimitElapsed(
-                        identifier=run.task.identifier, serial=run.serial, attempt=held.attempt
+                        identifier=run.task.identifier,
+                        serial=run.serial,
+                        attempt=held.attempt,
+                        limit=limit,
                     ),
                 )
             )
@@ -1982,7 +2025,7 @@ class Coordinator:
         /,
     ) -> None:
         if held.attempt > phase.attempts:
-            self._emit(StopTimer(key=_timer_key("retry", run.task.identifier)))
+            self._emit(StopTimer(key=TaskTimer(kind="retry", identifier=run.task.identifier)))
             self._new_attempt(run, held)
 
         else:
@@ -2060,8 +2103,8 @@ class Coordinator:
         if (task.identifier, attempt) in self._interruptions:
             return
 
-        end: AttemptEnd = self._failed_end(
-            run, task, attempt, StoredInterrupted(), TaskInterrupted()
+        end: AttemptRetried | AttemptFailed = self._failed_end(
+            run, task, attempt, StoredInterrupted()
         )
         self._interruptions[task.identifier, attempt] = Interruption(claimed=claimed, end=end)
         self._io += 1
@@ -2123,9 +2166,7 @@ class Coordinator:
             run,
             phase.held,
             AttemptRaised(
-                failure=StoredPreparationFailed(
-                    exception_type=exception_type_name(event.exception)
-                ),
+                stage="preparation",
                 exception=event.exception,
             ),
         )
@@ -2213,7 +2254,7 @@ class Coordinator:
         result: AttemptResult,
         /,
     ) -> None:
-        self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
+        self._emit(StopTimer(key=TaskTimer(kind="limit", identifier=run.task.identifier)))
         end: AttemptEnd | None = self._attempt_end(run, held, result)
         if end is None:
             run.phase = Releasing(held=held)
@@ -2246,27 +2287,40 @@ class Coordinator:
         run: Run | None,
         task: NewTask,
         attempt: int,
-        failure: StoredAttemptFailure,
-        error: BaseException,
+        cause: AttemptRaised | TimeLimitTermination | StoredInterrupted,
         /,
-    ) -> AttemptEnd:
+    ) -> AttemptRetried | AttemptFailed:
         # decides by the policy of the registered task, which a retry decision of the user
-        # shapes: it is given the original exception, never recorded, and when it raises or
-        # gives a delay which is no finite number of at least 0 the task fails as it did
+        # shapes: it is given the original exception of what was raised, otherwise the error
+        # of the failure, never recorded, and when it raises or gives a delay which is no
+        # finite number of at least 0 the task fails as it did
+        failure: StoredAttemptFailure
+        error: BaseException
+        match cause:
+            case AttemptRaised(stage=stage, exception=exception):
+                failure = raised_failure(stage, exception)
+                error = exception
+
+            case TimeLimitTermination(limit=limit):
+                failure = StoredTimeLimit()
+                error = task_error(failure, time_limit=limit)
+
+            case StoredInterrupted():
+                failure = cause
+                error = task_error(failure, time_limit=None)
+
         registered: RegisteredTask[Never, State | None] = self._tasks[task.name]
         if attempt > registered.retry_limit or not isinstance(error, Exception):
             # an error which is not an `Exception`, a group holding a cancellation, is
             # never caught, as `retry` does
             return AttemptFailed(failure=failure)
 
-        delay: float = 0.0
+        delay: float
         try:
             if not registered.retry_catching(error):
                 return AttemptFailed(failure=failure)
 
-            delay_of = registered.retry_delay
-            if delay_of is not None:
-                delay = float(delay_of(attempt, error))
+            delay = float(registered.retry_delay(attempt, error))
 
         except Exception as exc:
             self._log(
@@ -2279,7 +2333,10 @@ class Coordinator:
             )
             return AttemptFailed(failure=failure)
 
-        if not isfinite(delay) or delay < 0:
+        try:
+            return AttemptRetried(failure=failure, delay=delay)
+
+        except ValueError:
             self._log(
                 ObservabilityLevel.ERROR,
                 run,
@@ -2288,8 +2345,6 @@ class Coordinator:
                 task.identifier,
             )
             return AttemptFailed(failure=failure)
-
-        return AttemptRetried(failure=failure, delay=delay)
 
     def _attempt_end(
         self,
@@ -2304,13 +2359,11 @@ class Coordinator:
             case AttemptReturned(text=text):
                 return AttemptCompleted(result=text)
 
-            case AttemptRaised(failure=failure, exception=exception):
-                return self._failed_end(run, task, held.attempt, failure, exception)
+            case AttemptRaised() as raised:
+                return self._failed_end(run, task, held.attempt, raised)
 
             case AttemptInterrupted():
-                return self._failed_end(
-                    run, task, held.attempt, StoredInterrupted(), TaskInterrupted()
-                )
+                return self._failed_end(run, task, held.attempt, StoredInterrupted())
 
             case AttemptTerminated(reason=reason, discarded=discarded):
                 if discarded is not None:
@@ -2329,15 +2382,8 @@ class Coordinator:
                     case "cancel":
                         return AttemptCancelled()
 
-                    case "time_limit":
-                        assert task.time_limit is not None  # nosec: B101
-                        return self._failed_end(
-                            run,
-                            task,
-                            held.attempt,
-                            StoredTimeLimit(time_limit=task.time_limit),
-                            TaskTimeLimitExceeded(task.time_limit),
-                        )
+                    case TimeLimitTermination():
+                        return self._failed_end(run, task, held.attempt, reason)
 
                     case "close":
                         return None
@@ -2353,14 +2399,14 @@ class Coordinator:
 
         phase: Phase = run.phase
         if isinstance(phase, Entering | Attempting) and phase.held.attempt == event.attempt:
-            phase.termination.request("time_limit")
+            phase.termination.request(TimeLimitTermination(limit=event.limit))
 
         elif (
             isinstance(phase, Discarding)
             and phase.successor is not None
             and phase.successor.attempt == event.attempt
         ):
-            phase.successor.termination.request("time_limit")
+            phase.successor.termination.request(TimeLimitTermination(limit=event.limit))
 
     # --- store replies -------------------------------------------------------------------
 
@@ -2413,7 +2459,7 @@ class Coordinator:
             self._end(run)
 
         else:
-            run.phase = phase.updating(failed=True, call="waiting")
+            run.phase = phase.updating(call="waiting")
 
     def _record_unheld(
         self,
@@ -2484,14 +2530,16 @@ class Coordinator:
             attempt,
             "failed, retrying in %s s: %s, %s",
             end.delay,
-            _failure_description(end.failure),
+            _describe(end.failure, task),
             task.identifier,
         )
         if self._can_park(run):
             run.phase = Parked(attempts=attempt)
             self._emit(
                 StartTimer(
-                    key=_timer_key("retry", task.identifier), delay=end.delay, event=RetryDue()
+                    key=TaskTimer(kind="retry", identifier=task.identifier),
+                    delay=end.delay,
+                    event=RetryDue(),
                 )
             )
             self._poll_wanted = True
@@ -2537,6 +2585,7 @@ class Coordinator:
             result: TaskResult[State | None] = task_result(
                 finished,
                 result=self._tasks[task.name].result,
+                time_limit=task.time_limit,
             )
 
         except Exception as exc:
@@ -2550,7 +2599,7 @@ class Coordinator:
                 "Managed task %s failed after %d attempts, last: %s: %s",
                 task.name,
                 attempts,
-                _failure_description(finished.outcome.failure),
+                result.content,
                 task.identifier,
             )
 
@@ -2600,14 +2649,14 @@ class Coordinator:
         del self._interruptions[identifier, attempt]
         run: Run | None = self._runs.get(identifier)
         parked: Run | None = run if run is not None and isinstance(run.phase, Parked) else None
-        match result:
-            case StoredFinished() as finished:
+        match (result, interruption.end):
+            case (StoredFinished() as finished, _):
                 self._fix_result(None, task, finished, attempt)
                 if parked is not None:
                     self._end(parked)
 
-            case StoredRetryPending():
-                self._interruption_retried(parked, interruption, attempt)
+            case (StoredRetryPending(), AttemptRetried() as retried):
+                self._interruption_retried(parked, task, retried, attempt)
 
             case _:
                 pass  # taken by another runtime, or nothing to wait for
@@ -2615,15 +2664,11 @@ class Coordinator:
     def _interruption_retried(
         self,
         parked: Run | None,
-        interruption: Interruption,
+        task: NewTask,
+        end: AttemptRetried,
         attempt: int,
         /,
     ) -> None:
-        task: NewTask = interruption.claimed.task
-        end: AttemptEnd = interruption.end
-        if not isinstance(end, AttemptRetried):
-            return
-
         self._log_attempt(
             ObservabilityLevel.WARNING,
             None,
@@ -2631,7 +2676,7 @@ class Coordinator:
             attempt,
             "failed, retrying in %s s: %s, %s",
             end.delay,
-            _failure_description(end.failure),
+            _describe(end.failure, task),
             task.identifier,
         )
         if parked is not None and isinstance(parked.phase, Parked):
@@ -2641,7 +2686,9 @@ class Coordinator:
         if self._lifecycle == "open":
             self._emit(
                 StartTimer(
-                    key=_timer_key("retry", task.identifier), delay=end.delay, event=RetryDue()
+                    key=TaskTimer(kind="retry", identifier=task.identifier),
+                    delay=end.delay,
+                    event=RetryDue(),
                 )
             )
 
@@ -2669,10 +2716,7 @@ class Coordinator:
             pass  # the lease is left to expire, nothing the store did
 
         elif isinstance(result, StoredFinished) and isinstance(result.outcome, StoredCancelled):
-            cancelled: TaskResult[State | None] = TaskResult(
-                finished=result.finished,
-                content=TaskCancelled(),
-            )
+            cancelled: TaskResult[State | None] = cancelled_result(result.finished)
             self._released[identifier] = cancelled
             name: str = "?" if run is None else run.task.name
             self._log(
@@ -2783,19 +2827,20 @@ class Coordinator:
             run.task.identifier,
         )
         run.phase = phase.updating(successor=None)
-        self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
+        self._emit(StopTimer(key=TaskTimer(kind="limit", identifier=run.task.identifier)))
 
     def _lease(
         self,
         run: Run,
         phase: Entering | Attempting,
-        state: LeaseState | None,
+        cancel_requested: bool | None,
         /,
     ) -> None:
-        if state is None:
+        # none when the lease is not held any more
+        if cancel_requested is None:
             self._discard_attempt(run, phase, None)
 
-        elif state == "cancel_requested":
+        elif cancel_requested:
             phase.termination.request("cancel")
 
     def _discard_attempt(
@@ -2820,7 +2865,7 @@ class Coordinator:
             return
 
         phase.termination.deliver()
-        self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
+        self._emit(StopTimer(key=TaskTimer(kind="limit", identifier=run.task.identifier)))
         run.phase = Discarding(
             attempt=phase.held.attempt, termination=phase.termination, successor=successor
         )
@@ -2846,7 +2891,7 @@ class Coordinator:
     def _unpark(
         self,
         identifier: UUID,
-        park: tuple[int, int] | None,
+        park: Park | None,
         item: StoredTask | None,
         stable: bool,
         /,
@@ -2857,15 +2902,19 @@ class Coordinator:
             run is None
             or park is None
             or not isinstance(run.phase, Parked)
-            or run.serial != park[0]
-            or run.phase.attempts != park[1]
+            or run.serial != park.serial
+            or run.phase.attempts != park.attempts
         ):
             return
 
-        if item is None or len(item.failures) != park[1] or isinstance(item.status, StoredFinished):
+        if (
+            item is None
+            or len(item.failures) != park.attempts
+            or isinstance(item.status, StoredFinished)
+        ):
             self._end(run)  # run elsewhere, finished, or no more
 
-        elif item.status.status == "running":
+        elif isinstance(item.status, StoredRunning):
             # a read which could have been issued before a claim committed is not trusted
             if stable and not any(key[0] == identifier for key in self._interruptions):
                 self._end(run)

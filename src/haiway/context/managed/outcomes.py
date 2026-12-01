@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from haiway.attributes import State
 from haiway.context.managed.stored import (
     StoredCancelled,
@@ -17,7 +19,7 @@ from haiway.context.managed.stored import (
 )
 from haiway.context.managed.types import (
     TaskCancelled,
-    TaskError,
+    TaskFailure,
     TaskInterrupted,
     TaskPreparationFailed,
     TaskRaised,
@@ -27,6 +29,7 @@ from haiway.context.managed.types import (
 )
 
 __all__ = (
+    "cancelled_result",
     "exception_type_name",
     "stored_result",
     "task_error",
@@ -44,8 +47,11 @@ def exception_type_name(
 def task_error(
     failure: StoredFailure,
     /,
-) -> TaskError:
-    # the one place where a stored failure becomes the error of a result
+    *,
+    time_limit: float | None,
+) -> TaskFailure:
+    # the one place where a stored failure becomes the error of a result. The time limit is
+    # the one of the task, which a time limit failure is of
     match failure:
         case StoredRaised(exception_type=exception_type):
             return TaskRaised(exception_type)
@@ -53,7 +59,10 @@ def task_error(
         case StoredPreparationFailed(exception_type=exception_type):
             return TaskPreparationFailed(exception_type)
 
-        case StoredTimeLimit(time_limit=time_limit):
+        case StoredTimeLimit():
+            if time_limit is None:
+                raise ValueError("A time limit failure is stored for a task without a time limit")
+
             return TaskTimeLimitExceeded(time_limit)
 
         case StoredInterrupted():
@@ -63,15 +72,26 @@ def task_error(
             return TaskUnsupported()
 
 
+def cancelled_result(
+    finished: datetime,
+    /,
+) -> TaskResult[State | None]:
+    return TaskResult(
+        finished=finished,
+        content=TaskCancelled(),
+    )
+
+
 def task_result(
     finished: StoredFinished,
     /,
     *,
     result: type[State] | type[None],
+    time_limit: float | None,
 ) -> TaskResult[State | None]:
     # derives the result of a finished task from what its store fixed, the one place results
     # are built, so that every handle sees equal ones
-    content: State | TaskError | None
+    content: State | TaskFailure | None
     match finished.outcome:
         case StoredCompleted(result=text):
             if result is type(None):
@@ -84,10 +104,10 @@ def task_result(
                 content = result.from_json(text)
 
         case StoredFailed(failure=failure):
-            content = task_error(failure)
+            content = task_error(failure, time_limit=time_limit)
 
         case StoredCancelled():
-            content = TaskCancelled()
+            return cancelled_result(finished.finished)
 
     return TaskResult(
         finished=finished.finished,
@@ -104,7 +124,7 @@ def stored_result(
     # none while the task is not finished
     match stored.status:
         case StoredFinished() as finished:
-            return task_result(finished, result=result)
+            return task_result(finished, result=result, time_limit=stored.task.time_limit)
 
         case StoredQueued() | StoredRunning() | StoredRetryPending():
             return None

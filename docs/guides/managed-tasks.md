@@ -96,11 +96,9 @@ async def cleanup(request: CleanupRequest) -> None: ...
 Calling the registered task with an argument does not run anything. It validates the argument,
 encodes it and returns a call which `ManagedTasks.spawn(...)` stores. Passing an argument of another
 class raises `TypeError`, an argument which cannot be encoded raises `ValueError`. A string holding
-`U+0000` or a lone surrogate (`U+D800` to `U+DFFF` without its pair) is a limit of the store, not of
-the call: the in-memory store keeps it, while PostgreSQL's `JSONB` refuses it, so `spawn` with such
-an argument fails at the insert with the error of the PostgreSQL store. A result holding such a
-string is recorded by the PostgreSQL store as a failure of the attempt with a `ValueError`, which
-ends the task as `TaskRaised` without a retry.
+`U+0000` or a lone surrogate (`U+D800` to `U+DFFF` without its pair) is rejected by every store: a
+call with such an argument raises `ValueError`, and a result holding one fails the attempt with a
+`ValueError`, which the retry settings of the task treat like any other raised error.
 
 The store lists the tasks: `InMemoryTaskStore(tasks=...)`, `PostgresTaskStore(..., tasks=...)` or
 the `tasks` of any other `TaskStore`. A runtime spawns and runs only the tasks its store lists,
@@ -277,8 +275,10 @@ and `cancel()`.
 
 `TaskError` is the base class of the errors, which are exceptions: narrow `content` with
 `isinstance(result.content, TaskError)`, or `match` on the error classes; anything else is the value
-the task returned. The number of counted attempts is not part of the result, it is listed as
-`TaskSummary.attempts` and held by the store.
+the task returned. `TaskFailure` is the closed union of the six error classes below, which is what
+`content` holds besides the value, so a `match` over it can be checked for exhaustiveness. The
+number of counted attempts is not part of the result, it is listed as `TaskSummary.attempts` and
+held by the store.
 
 It never raises the exception of the task: that is reported as a `TaskError` in `content`.
 Cancelling the awaiting coroutine does not affect the task, and every awaiter receives an equal
@@ -296,9 +296,16 @@ match result.content:
     case TaskTimeLimitExceeded(time_limit=time_limit):
         ctx.log_error("Report took more than %s s", time_limit)
 
-    case TaskError() as error:
-        ctx.log_error("Report failed: %s", error)
+    case TaskRaised(exception_type=exception_type) | TaskPreparationFailed(
+        exception_type=exception_type
+    ):
+        ctx.log_error("Report raised %s", exception_type)
+
+    case TaskInterrupted() | TaskUnsupported():
+        ctx.log_error("Report did not run to its end")
 ```
+
+The cases cover `TaskFailure` completely, so a type checker reports a case added to it later.
 
 ### Cancelling
 
@@ -397,7 +404,8 @@ The `content` of a failed task is a `TaskError`, an exception class of one of th
 stored as that name alone: the message and the traceback are not stored, are not in the message of
 the error, and are recorded only by the observability backend as the exception leaves the attempt
 scope. Errors are immutable, and equal when they have the same type and fields, so every handle of
-one task returns an equal result.
+one task returns an equal result. A time limit failure is stored as its kind alone: the limit is the
+`time_limit` of the task.
 
 `TaskInterrupted` carries nothing and has two causes. The runtime which ran the attempt stopped
 without closing: with a store whose leases expire, see [PostgreSQL Store](#postgresql-store), when a

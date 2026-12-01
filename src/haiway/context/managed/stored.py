@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Literal, final
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.context.managed.types import checks, require_aware
+from haiway.context.managed.types import checks, require_aware, require_delay, require_time_limit
 from haiway.context.observability import ObservabilityLink
 
 __all__ = (
@@ -18,7 +18,6 @@ __all__ = (
     "ClaimedInterrupted",
     "ClaimedTask",
     "LeaseRenewal",
-    "LeaseState",
     "LeaseTimings",
     "LeasedCoordination",
     "NewTask",
@@ -76,23 +75,19 @@ class StoredPreparationFailed(State):
 @final
 class StoredTimeLimit(State):
     """
-    Failure of an attempt whose time limit elapsed first.
-
-    Parameters
-    ----------
-    time_limit : float
-        The limit in seconds, as given at spawn.
+    Failure of an attempt whose time limit elapsed first. Carries nothing, the limit being
+    the ``time_limit`` of the task.
     """
 
     kind: Literal["time_limit"] = "time_limit"
-    time_limit: float
 
 
 @final
 class StoredInterrupted(State):
     """
     Failure of an attempt which did not end through the task: its runtime stopped without
-    closing, or its body was cancelled although no cancel was requested. Carries nothing.
+    closing, its lease expired, or its body was cancelled although no cancel was requested.
+    Carries nothing.
     """
 
     kind: Literal["interrupted"] = "interrupted"
@@ -231,8 +226,8 @@ def _check_new_task(
     /,
 ) -> None:
     time_limit: float | None = checked.time_limit
-    if time_limit is not None and (not isfinite(time_limit) or time_limit <= 0):
-        raise ValueError(f"NewTask time_limit has to be finite and above 0: {time_limit}")
+    if time_limit is not None:
+        require_time_limit(time_limit, name="time_limit", owner="NewTask")
 
 
 @final
@@ -336,7 +331,7 @@ class ClaimedAttempt(State):
     task : NewTask
         The claimed task.
     attempt : int
-        Number of the attempt, ``len(attempts) + 1``.
+        Number of the attempt, ``len(failures) + 1``.
     Raises
     ------
     ValueError
@@ -368,7 +363,7 @@ class ClaimedInterrupted(State):
     task : NewTask
         The claimed task.
     attempt : int
-        Number of the interrupted attempt, ``len(attempts) + 1``.
+        Number of the interrupted attempt, ``len(failures) + 1``.
     cancel_requested : bool
         Whether a cancel was requested for the task.
     Raises
@@ -388,8 +383,6 @@ class ClaimedInterrupted(State):
 
 type ClaimedTask = ClaimedAttempt | ClaimedInterrupted
 
-type LeaseState = Literal["held", "cancel_requested"]
-
 
 @final
 class LeaseRenewal(State):
@@ -398,12 +391,12 @@ class LeaseRenewal(State):
 
     Parameters
     ----------
-    leases : Mapping[UUID, LeaseState]
-        The requested leases still held, by task identifier. A task which is absent
-        is not held.
+    leases : Mapping[UUID, bool]
+        The requested leases still held, by task identifier, each with whether a cancel was
+        requested for the task. A task which is absent is not held.
     """
 
-    leases: Mapping[UUID, LeaseState]
+    leases: Mapping[UUID, bool]
 
 
 @final
@@ -426,8 +419,7 @@ def _check_attempt_retried(
     checked: AttemptRetried,
     /,
 ) -> None:
-    if not isfinite(checked.delay) or checked.delay < 0:
-        raise ValueError(f"AttemptRetried delay has to be finite and at least 0: {checked.delay}")
+    require_delay(checked.delay, name="delay", owner="AttemptRetried")
 
 
 @final

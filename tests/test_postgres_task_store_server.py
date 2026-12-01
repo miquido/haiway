@@ -41,10 +41,15 @@ from haiway.context.managed import (
     StoredCompleted,
     StoredFailed,
     StoredFinished,
+    StoredInterrupted,
+    StoredPreparationFailed,
     StoredQueued,
+    StoredRaised,
     StoredRetryPending,
     StoredRunning,
     StoredTask,
+    StoredTimeLimit,
+    StoredUnsupported,
     TaskFilter,
     TaskKeyset,
     TaskRaised,
@@ -59,13 +64,6 @@ from haiway.context.managed import (
     managed_task,
 )
 from haiway.context.managed.registration import RegisteredTask
-from haiway.context.managed.stored import (
-    StoredInterrupted,
-    StoredPreparationFailed,
-    StoredRaised,
-    StoredTimeLimit,
-    StoredUnsupported,
-)
 from haiway.postgres import PostgresConnectionPool, PostgresException, PostgresTaskStore
 from haiway.postgres import tasks as tasks_module
 
@@ -617,7 +615,7 @@ async def test_renew_extends_held_leases_only(database: Database) -> None:
         before = await database.task(held)
         renewal = await session.renew(runner, {held, marked, stolen})
 
-    assert renewal.leases == {held: "held", marked: "cancel_requested"}
+    assert renewal.leases == {held: False, marked: True}
     row = await database.task(held)
     assert row["lease_expires_at"] > before["lease_expires_at"]
     for column in ("status", "due_at", "lease_owner", "started_at", "cancel_requested_at"):
@@ -687,12 +685,12 @@ async def test_record_writes_each_end(
 async def test_record_stores_every_failure_kind(database: Database) -> None:
     runner = uuid4()
     failures = (
-        (RAISED, ("raised", "builtins.ValueError", None)),
-        (StoredTimeLimit(time_limit=3.0), ("time_limit", None, 3.0)),
-        (StoredInterrupted(), ("interrupted", None, None)),
+        (RAISED, ("raised", "builtins.ValueError")),
+        (StoredTimeLimit(), ("time_limit", None)),
+        (StoredInterrupted(), ("interrupted", None)),
         (
             StoredPreparationFailed(exception_type="x.Error"),
-            ("preparation", "x.Error", None),
+            ("preparation", "x.Error"),
         ),
     )
     async with database.store().open() as session:
@@ -700,11 +698,7 @@ async def test_record_stores_every_failure_kind(database: Database) -> None:
             identifier = await running(database, session, runner)
             await session.record(runner, identifier, 1, AttemptFailed(failure=failure))
             (attempt,) = await database.attempts(identifier)
-            assert (
-                attempt["failure_kind"],
-                attempt["exception_type"],
-                attempt["time_limit"],
-            ) == expected
+            assert (attempt["failure_kind"], attempt["exception_type"]) == expected
 
 
 @pytest.mark.asyncio
@@ -730,7 +724,7 @@ async def test_record_after_cancel_finishes_the_task_cancelled(
     (attempt,) = await database.attempts(identifier)
     assert attempt["result"] == "cancelled"
     assert attempt["started_at"] == started_at
-    assert_cleared(attempt, "failure_kind", "exception_type", "time_limit")
+    assert_cleared(attempt, "failure_kind", "exception_type")
 
 
 @pytest.mark.asyncio
@@ -795,7 +789,6 @@ async def test_a_stale_record_and_release_waiting_on_the_row_lock_write_nothing(
                 0.0,
                 "raised",
                 "builtins.ValueError",
-                None,
             )
             assert len(recorded) == 1
             stale = gather(
@@ -1063,14 +1056,14 @@ async def test_read_returns_what_another_runtime_recorded(database: Database) ->
             runner,
             identifier,
             1,
-            AttemptRetried(failure=StoredTimeLimit(time_limit=1.5), delay=0.0),
+            AttemptRetried(failure=StoredTimeLimit(), delay=0.0),
         )
         await claimed(writer, runner)
         await writer.record(runner, identifier, 2, AttemptCompleted(result='{"v": [1]}'))
         stored = (await reader.read({identifier}))[identifier]
 
     assert json.loads(stored.task.argument) == {"a": {"b": [1, {"c": None}]}}
-    assert stored.failures == (StoredTimeLimit(time_limit=1.5),)
+    assert stored.failures == (StoredTimeLimit(),)
     assert isinstance(stored.status, StoredFinished)
     assert isinstance(stored.status.outcome, StoredCompleted)
     assert json.loads(stored.status.outcome.result) == {"v": [1]}

@@ -3,12 +3,13 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from logging import Logger
 from math import isfinite
 from types import TracebackType
-from typing import Literal, final
+from typing import final
 
 from haiway.context.managed.root import TaskRoot, take_root_snapshot
 from haiway.context.managed.session import RuntimeSession
 from haiway.context.managed.state import ManagedTasks
 from haiway.context.managed.store import TaskStore
+from haiway.context.managed.types import TaskUnsupportedPolicy
 from haiway.context.observability import LoggerObservability, Observability
 
 __all__ = ("TaskRuntime",)
@@ -101,7 +102,7 @@ class TaskRuntime:
         in a ``LoggerObservability``. When absent, the backend of the integration which
         enters the block, or a ``LoggerObservability`` created when it is entered with
         ``async with``.
-    unsupported : Literal["leave", "fail"], default="leave"
+    unsupported : TaskUnsupportedPolicy, default="leave"
         What the block does with a due stored task whose registered name its store does
         not list. With ``"leave"`` it never claims it and the task stays as it is. With
         ``"fail"`` every claim round of the block, while it is open, also finishes
@@ -155,7 +156,7 @@ class TaskRuntime:
         grace_period: float = 0.0,
         concurrency_limit: int | None = None,
         observability: Observability | Logger | None = None,
-        unsupported: Literal["leave", "fail"] = "leave",
+        unsupported: TaskUnsupportedPolicy = "leave",
     ) -> None:
         if isinstance(grace_period, bool) or not isfinite(grace_period) or grace_period < 0:
             raise ValueError(
@@ -179,7 +180,7 @@ class TaskRuntime:
         self._grace_period: float = float(grace_period)
         self._concurrency_limit: int | None = concurrency_limit
         self._observability: Observability | Logger | None = observability
-        self._unsupported: Literal["leave", "fail"] = unsupported
+        self._unsupported: TaskUnsupportedPolicy = unsupported
         self._entered: bool = False
         self._block: AbstractAsyncContextManager[ManagedTasks] | None = None
 
@@ -294,7 +295,6 @@ class TaskRuntime:
 
         async with RuntimeSession.running(
             store=self._store,
-            tasks=self._store.tasks,
             grace_period=self._grace_period,
             concurrency_limit=self._concurrency_limit,
             backend=backend,

@@ -1,10 +1,11 @@
 import inspect
+import json
 from collections.abc import Callable, Coroutine, Iterable, Mapping
-from math import isfinite
 from typing import Any, Never, cast, final
 from uuid import UUID, uuid4
 
 from haiway.attributes import State
+from haiway.context.managed.types import require_delay
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
 
@@ -13,6 +14,7 @@ __all__ = (
     "RegisteredTaskCall",
     "managed_task",
     "registered_tasks_by_name",
+    "reject_unstorable",
 )
 
 
@@ -114,7 +116,7 @@ class RegisteredTask[Argument: State, Result: State | None]:
         *,
         name: str,
         retry_limit: int,
-        retry_delay: Callable[[int, Exception], float] | None,
+        retry_delay: Callable[[int, Exception], float],
         retry_catching: Callable[[Exception], bool],
         result: type[Result],
         registration: UUID,
@@ -129,7 +131,7 @@ class RegisteredTask[Argument: State, Result: State | None]:
         object.__setattr__(self, "_name", name)
         self._retry_limit: int
         object.__setattr__(self, "_retry_limit", retry_limit)
-        self._retry_delay: Callable[[int, Exception], float] | None
+        self._retry_delay: Callable[[int, Exception], float]
         object.__setattr__(self, "_retry_delay", retry_delay)
         self._retry_catching: Callable[[Exception], bool]
         object.__setattr__(self, "_retry_catching", retry_catching)
@@ -153,8 +155,8 @@ class RegisteredTask[Argument: State, Result: State | None]:
         return self._retry_limit
 
     @property
-    def retry_delay(self) -> Callable[[int, Exception], float] | None:
-        """Seconds before a retry from its number and the failure, ``None`` for no delay."""
+    def retry_delay(self) -> Callable[[int, Exception], float]:
+        """Seconds before a retry from its number and the failure, 0 for none."""
         return self._retry_delay
 
     @property
@@ -238,6 +240,33 @@ class RegisteredTask[Argument: State, Result: State | None]:
     __deepcopy__ = same_deepcopy
 
 
+def reject_unstorable(
+    text: str,
+    /,
+) -> None:
+    # what every store refuses: U+0000 and a surrogate with no pair. Checks the decoded
+    # strings, not the text, so the six characters backslash-u-0-0-0-0 stay valid
+    pending: list[Any] = [json.loads(text)]
+    while pending:
+        element: Any = pending.pop()
+        if isinstance(element, str):
+            if "\x00" in element:
+                raise ValueError("A string holding U+0000 is not accepted")
+
+            try:
+                element.encode("utf-8")
+
+            except UnicodeEncodeError:
+                raise ValueError("A string holding an unpaired surrogate is not accepted") from None
+
+        elif isinstance(element, dict):
+            pending.extend(cast(dict[Any, Any], element).keys())
+            pending.extend(cast(dict[Any, Any], element).values())
+
+        elif isinstance(element, list):
+            pending.extend(cast(list[Any], element))
+
+
 def registered_tasks_by_name(
     tasks: Iterable[RegisteredTask[Never, State | None]],
     /,
@@ -259,8 +288,8 @@ def _check_retry(
     if limit < 0:
         raise ValueError(f"managed_task retry_limit must be at least 0: {limit}")
 
-    if isinstance(delay, float | int) and (not isfinite(delay) or delay < 0):
-        raise ValueError(f"managed_task retry_delay must be finite and at least 0: {delay}")
+    if isinstance(delay, float | int):
+        require_delay(delay, name="retry_delay", owner="managed_task")
 
 
 def managed_task[Argument: State, Result: State | None](
@@ -329,7 +358,7 @@ def managed_task[Argument: State, Result: State | None](
         raise ValueError("managed_task name must not be empty")
 
     _check_retry(retry_limit, retry_delay)
-    delay_function: Callable[[int, Exception], float] | None = retry_delay_function(retry_delay)
+    delay_function: Callable[[int, Exception], float] = retry_delay_function(retry_delay)
     catching_predicate: Callable[[Exception], bool] = retry_catching_predicate(retry_catching)
 
     def register(
@@ -366,6 +395,7 @@ def managed_task[Argument: State, Result: State | None](
             text: str = argument.to_json()
             # the argument has to survive the round trip the task depends on
             argument_class.from_json(text)
+            reject_unstorable(text)
             return text
 
         def bind(argument: str, /) -> Callable[[], Coroutine[None, None, Result]]:

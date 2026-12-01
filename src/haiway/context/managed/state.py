@@ -1,5 +1,4 @@
 from contextvars import Context, ContextVar, Token
-from math import isfinite
 from types import TracebackType
 from typing import TYPE_CHECKING, ClassVar, Final, final
 from uuid import UUID
@@ -8,6 +7,7 @@ from haiway.attributes import State
 from haiway.context.managed.handle import ManagedTask
 from haiway.context.managed.listing import TaskFilter, TaskSummary
 from haiway.context.managed.registration import RegisteredTaskCall
+from haiway.context.managed.types import require_time_limit
 from haiway.context.observability import ContextObservability, ObservabilityLevel, ObservabilityLink
 from haiway.context.types import ContextMissing, ManagedTasksMissing
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
@@ -147,10 +147,8 @@ class ManagedTasks:
             the block was entered on.
         """
         tasks: ManagedTasks = cls._current()
-        if time_limit is not None and (
-            isinstance(time_limit, bool) or not isfinite(time_limit) or time_limit <= 0
-        ):
-            raise ValueError(f"time_limit has to be a finite number above 0: {time_limit}")
+        if time_limit is not None:
+            require_time_limit(time_limit, name="time_limit", owner="spawn")
 
         origin: ObservabilityLink | None
         try:

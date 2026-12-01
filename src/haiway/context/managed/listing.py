@@ -4,7 +4,12 @@ from typing import TYPE_CHECKING, Literal, final
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.context.managed.types import checks, require_aware
+from haiway.context.managed.types import (
+    TaskOutcomeKind,
+    TaskUnfinishedStatus,
+    checks,
+    require_aware,
+)
 
 __all__ = (
     "TaskFilter",
@@ -131,12 +136,12 @@ class TasksUnfinished(State):
 
     Parameters
     ----------
-    statuses : Set[Literal["queued", "running", "retry_pending"]]
+    statuses : Set[TaskUnfinishedStatus]
         The statuses to match. An empty set matches no task.
     """
 
     status: Literal["unfinished"] = "unfinished"
-    statuses: Set[Literal["queued", "running", "retry_pending"]]
+    statuses: Set[TaskUnfinishedStatus]
 
 
 @final
@@ -146,14 +151,14 @@ class TasksFinished(State):
 
     Parameters
     ----------
-    outcomes : Set[Literal["completed", "failed", "cancelled"]]
+    outcomes : Set[TaskOutcomeKind]
         The outcomes to match. An empty set matches no task.
     finished : TaskTimeRange | None, default=None
         Range of the finish time. When absent, any finish time matches.
     """
 
     status: Literal["finished"] = "finished"
-    outcomes: Set[Literal["completed", "failed", "cancelled"]]
+    outcomes: Set[TaskOutcomeKind]
     finished: TaskTimeRange | None = None
 
 
@@ -194,11 +199,11 @@ class TaskSummaryUnfinished(State):
 
     Parameters
     ----------
-    status : Literal["queued", "running", "retry_pending"]
+    status : TaskUnfinishedStatus
         The status of the task.
     """
 
-    status: Literal["queued", "running", "retry_pending"]
+    status: TaskUnfinishedStatus
 
 
 def _check_task_summary_finished(
@@ -216,7 +221,7 @@ class TaskSummaryFinished(State):
 
     Parameters
     ----------
-    outcome : Literal["completed", "failed", "cancelled"]
+    outcome : TaskOutcomeKind
         The kind of the outcome.
     finished : datetime
         Finish time as the listing timestamp of the store, timezone-aware.
@@ -228,7 +233,7 @@ class TaskSummaryFinished(State):
     """
 
     status: Literal["finished"] = "finished"
-    outcome: Literal["completed", "failed", "cancelled"]
+    outcome: TaskOutcomeKind
     finished: datetime
 
     if not TYPE_CHECKING:

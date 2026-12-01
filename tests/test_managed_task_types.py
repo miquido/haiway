@@ -2,14 +2,19 @@ import copy
 import math
 import pickle
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, get_args
 
 from pytest import mark, raises
 
 from haiway import State
 from haiway.context.managed import (
+    StoredInterrupted,
+    StoredRaised,
+    StoredTimeLimit,
+    StoredUnsupported,
     TaskCancelled,
     TaskError,
+    TaskFailure,
     TaskInterrupted,
     TaskPreparationFailed,
     TaskRaised,
@@ -17,6 +22,7 @@ from haiway.context.managed import (
     TaskTimeLimitExceeded,
     TaskUnsupported,
 )
+from haiway.context.managed.outcomes import cancelled_result, task_error
 
 
 class Result(State):
@@ -26,7 +32,7 @@ class Result(State):
 FINISHED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
-def result_of(content: Result | TaskError | None) -> TaskResult[Result | None]:
+def result_of(content: Result | TaskFailure | None) -> TaskResult[Result | None]:
     return TaskResult(finished=FINISHED, content=content)
 
 
@@ -243,3 +249,34 @@ def test_error_instances_narrow_the_content_of_a_result() -> None:
     for content in (*_ERRORS, Result(n=1), None):
         narrowed = result_of(content).content
         assert isinstance(narrowed, TaskError) is isinstance(content, TaskError)
+
+
+def test_task_failure_is_the_closed_union_of_the_errors() -> None:
+    assert set(get_args(TaskFailure.__value__)) == {type(error) for error in _ERRORS}
+    assert all(issubclass(kind, TaskError) for kind in get_args(TaskFailure.__value__))
+
+
+@mark.parametrize(
+    ("failure", "time_limit", "expected"),
+    (
+        (StoredRaised(exception_type="x.Error"), None, TaskRaised("x.Error")),
+        (StoredTimeLimit(), 2.5, TaskTimeLimitExceeded(2.5)),
+        (StoredInterrupted(), None, TaskInterrupted()),
+        (StoredUnsupported(), None, TaskUnsupported()),
+    ),
+)
+def test_a_stored_failure_becomes_its_error(
+    failure: Any,
+    time_limit: float | None,
+    expected: TaskError,
+) -> None:
+    assert task_error(failure, time_limit=time_limit) == expected
+
+
+def test_a_time_limit_failure_of_a_task_without_a_limit_is_refused() -> None:
+    with raises(ValueError):
+        task_error(StoredTimeLimit(), time_limit=None)
+
+
+def test_a_cancelled_result_holds_the_finish_time() -> None:
+    assert cancelled_result(FINISHED) == result_of(TaskCancelled())

@@ -18,17 +18,15 @@ from haiway.context.managed import (
     StoredFailed,
     StoredFinished,
     StoredQueued,
+    StoredRaised,
     StoredRetryPending,
     StoredRunning,
     StoredTask,
+    StoredUnsupported,
     TaskRuntime,
     TaskStoreSession,
     TaskUnsupported,
     managed_task,
-)
-from haiway.context.managed.stored import (
-    StoredRaised,
-    StoredUnsupported,
 )
 from tests.managed_helpers import (
     CountingStore,

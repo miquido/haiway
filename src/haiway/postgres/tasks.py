@@ -1,33 +1,15 @@
-import json
 from asyncio import Semaphore
 from collections.abc import AsyncGenerator, Generator, Iterable, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from datetime import datetime
 from functools import partial
 from re import sub
-from typing import Any, Final, Literal, Never, cast, final
+from typing import Final, Literal, Never, final
 from uuid import UUID
 
 from haiway.attributes import State
 from haiway.context import ctx
-from haiway.context.managed.listing import (
-    TaskFilter,
-    TaskKeyset,
-    TasksFinished,
-    TaskStatusFilter,
-    TaskSummary,
-    TaskSummaryFinished,
-    TaskSummaryUnfinished,
-    TasksUnfinished,
-    TaskTimeBefore,
-    TaskTimeBetween,
-    TaskTimeFrom,
-    TaskTimeRange,
-)
-from haiway.context.managed.outcomes import exception_type_name
-from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
-from haiway.context.managed.store import TaskStoreSession
-from haiway.context.managed.stored import (
+from haiway.context.managed import (
     AttemptCancelled,
     AttemptCompleted,
     AttemptEnd,
@@ -38,7 +20,6 @@ from haiway.context.managed.stored import (
     ClaimedTask,
     LeasedCoordination,
     LeaseRenewal,
-    LeaseState,
     LeaseTimings,
     NewTask,
     StoredAttemptFailure,
@@ -57,7 +38,25 @@ from haiway.context.managed.stored import (
     StoredTask,
     StoredTimeLimit,
     StoredUnsupported,
+    TaskCancelAnswer,
 )
+from haiway.context.managed.listing import (
+    TaskFilter,
+    TaskKeyset,
+    TasksFinished,
+    TaskStatusFilter,
+    TaskSummary,
+    TaskSummaryFinished,
+    TaskSummaryUnfinished,
+    TasksUnfinished,
+    TaskTimeBefore,
+    TaskTimeBetween,
+    TaskTimeFrom,
+    TaskTimeRange,
+)
+from haiway.context.managed.outcomes import exception_type_name
+from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
+from haiway.context.managed.store import TaskStoreSession
 from haiway.context.observability import ObservabilityLink
 from haiway.postgres.client import PostgresConnectionPool
 from haiway.postgres.state import (
@@ -150,11 +149,9 @@ CREATE TABLE haiway_managed_task_attempts (
             failure_kind IN ('raised', 'preparation', 'time_limit', 'interrupted', 'unsupported')
         ),
     exception_type TEXT,
-    time_limit DOUBLE PRECISION,
     PRIMARY KEY (task_id, number),
     CHECK ((result = 'failed') = (failure_kind IS NOT NULL)),
-    CHECK (((failure_kind IN ('raised', 'preparation')) IS TRUE) = (exception_type IS NOT NULL)),
-    CHECK (((failure_kind = 'time_limit') IS TRUE) = (time_limit IS NOT NULL))
+    CHECK (((failure_kind IN ('raised', 'preparation')) IS TRUE) = (exception_type IS NOT NULL))
 );\
 """
 
@@ -253,7 +250,7 @@ RETURNING id, cancel_requested_at IS NOT NULL AS cancel_requested;\
 """)
 
 # $1 runner, $2 identifier, $3 attempt, $4 end ('completed', 'retried', 'failed', 'cancelled'),
-# $5 result JSON, $6 retry delay seconds, $7 failure kind, $8 exception type, $9 failure time limit
+# $5 result JSON, $6 retry delay seconds, $7 failure kind, $8 exception type
 TASK_RECORD_STATEMENT: Final[str] = _sql("""\
 WITH held AS (
     SELECT id, started_at, cancel_requested_at, attempts FROM haiway_managed_tasks
@@ -298,7 +295,7 @@ updated AS (
 ),
 attempt AS (
     INSERT INTO haiway_managed_task_attempts (
-        task_id, number, started_at, ended_at, result, failure_kind, exception_type, time_limit
+        task_id, number, started_at, ended_at, result, failure_kind, exception_type
     )
     SELECT held.id,
         held.attempts + 1,
@@ -317,11 +314,6 @@ attempt AS (
         CASE
             WHEN held.cancel_requested_at IS NULL AND $4::TEXT IN ('retried', 'failed')
                 THEN $8::TEXT
-            ELSE NULL
-        END,
-        CASE
-            WHEN held.cancel_requested_at IS NULL AND $4::TEXT IN ('retried', 'failed')
-                THEN $9::DOUBLE PRECISION
             ELSE NULL
         END
     FROM held
@@ -438,7 +430,7 @@ SELECT t.id, t.name, t.argument::TEXT AS argument, t.time_limit,
     t.origin::TEXT AS origin, t.status, t.outcome, t.finished_at,
     t.cancel_requested_at IS NOT NULL AS cancel_requested, t.result::TEXT AS result,
     a.number AS attempt_number, a.result AS attempt_result, a.failure_kind,
-    a.exception_type, a.time_limit AS attempt_time_limit
+    a.exception_type
 FROM haiway_managed_tasks AS t
 LEFT JOIN haiway_managed_task_attempts AS a ON a.task_id = t.id
 WHERE t.id = ANY($1::UUID[])
@@ -604,7 +596,6 @@ def _unexpected(
 def _failure(
     kind: str | None,
     exception_type: str | None,
-    time_limit: float | None,
 ) -> StoredFailure:
     match kind:
         case "raised" if exception_type is not None:
@@ -613,8 +604,8 @@ def _failure(
         case "preparation" if exception_type is not None:
             return StoredPreparationFailed(exception_type=exception_type)
 
-        case "time_limit" if time_limit is not None:
-            return StoredTimeLimit(time_limit=time_limit)
+        case "time_limit":
+            return StoredTimeLimit()
 
         case "interrupted":
             return StoredInterrupted()
@@ -628,65 +619,36 @@ def _failure(
 
 def _attempt_failure(
     failure: StoredAttemptFailure,
-) -> tuple[str, str | None, float | None]:
+) -> tuple[str, str | None]:
     match failure:
         case StoredRaised(kind=kind, exception_type=exception_type):
-            return kind, exception_type, None
+            return kind, exception_type
 
         case StoredPreparationFailed(kind=kind, exception_type=exception_type):
-            return kind, exception_type, None
+            return kind, exception_type
 
-        case StoredTimeLimit(time_limit=time_limit):
-            return "time_limit", None, time_limit
-
-        case StoredInterrupted():
-            return "interrupted", None, None
-
-
-def _unstorable(text: str) -> bool:
-    # what JSONB refuses in a string: U+0000 and a surrogate without its pair. Checks the
-    # decoded strings, not the text, so the six characters backslash-u-0-0-0-0 stay valid
-    pending: list[Any] = [json.loads(text)]
-    while pending:
-        element: Any = pending.pop()
-        if isinstance(element, str):
-            if "\x00" in element:
-                return True
-
-            try:
-                element.encode("utf-8")
-
-            except UnicodeEncodeError:
-                return True
-
-        elif isinstance(element, dict):
-            pending.extend(cast(dict[Any, Any], element).keys())
-            pending.extend(cast(dict[Any, Any], element).values())
-
-        elif isinstance(element, list):
-            pending.extend(cast(list[Any], element))
-
-    return False
+        case StoredTimeLimit(kind=kind) | StoredInterrupted(kind=kind):
+            return kind, None
 
 
 def _end_arguments(
     end: AttemptEnd,
 ) -> tuple[PostgresValue, ...]:
-    # end, result, delay, failure kind, exception type, failure time limit
+    # end, result, delay, failure kind, exception type
     match end:
         case AttemptCompleted(result=result):
-            return "completed", result, None, None, None, None
+            return "completed", result, None, None, None
 
         case AttemptRetried(failure=failure, delay=delay):
-            kind, exception_type, time_limit = _attempt_failure(failure)
-            return "retried", None, delay, kind, exception_type, time_limit
+            kind, exception_type = _attempt_failure(failure)
+            return "retried", None, delay, kind, exception_type
 
         case AttemptFailed(failure=failure):
-            kind, exception_type, time_limit = _attempt_failure(failure)
-            return "failed", None, None, kind, exception_type, time_limit
+            kind, exception_type = _attempt_failure(failure)
+            return "failed", None, None, kind, exception_type
 
         case AttemptCancelled():
-            return "cancelled", None, None, None, None, None
+            return "cancelled", None, None, None, None
 
 
 def _outcome(
@@ -798,7 +760,6 @@ def _ended_failure(row: PostgresRow) -> StoredFailure | None:
             return _failure(
                 row.get_str("failure_kind"),
                 row.get_str("exception_type"),
-                row.get_float("attempt_time_limit"),
             )
 
         case result:
@@ -1289,17 +1250,15 @@ class PostgresTaskStore:
         identifiers: Set[UUID],
     ) -> LeaseRenewal:
         with _operation("renew"):
-            leases: dict[UUID, LeaseState] = {}
+            leases: dict[UUID, bool] = {}
             for row in await self._run(
                 TASK_RENEW_STATEMENT,
                 runner,
                 sorted(identifiers),
                 self._timings.lease,
             ):
-                leases[row.get_uuid("id", required=True)] = (
-                    "cancel_requested"
-                    if row.get_bool("cancel_requested", required=True)
-                    else "held"
+                leases[row.get_uuid("id", required=True)] = row.get_bool(
+                    "cancel_requested", required=True
                 )
 
             return LeaseRenewal(leases=leases)
@@ -1314,15 +1273,6 @@ class PostgresTaskStore:
         /,
     ) -> StoredStatus | None:
         with _operation("record", identifier):
-            if isinstance(end, AttemptCompleted) and _unstorable(end.result):
-                # a record JSONB would refuse can never be written, so it would be retried
-                # until the lease is lost: the attempt is recorded as the failure it is
-                ctx.log_error(
-                    f"Task store refused the result of task {identifier}, which holds"
-                    " a string JSONB cannot keep: it is recorded as failed"
-                )
-                end = AttemptFailed(failure=StoredRaised(exception_type="builtins.ValueError"))
-
             rows: Sequence[PostgresRow] = await self._fetch(
                 gate,
                 TASK_RECORD_STATEMENT,
@@ -1378,7 +1328,7 @@ class PostgresTaskStore:
         callers: Semaphore,
         identifier: UUID,
         /,
-    ) -> datetime | Literal["pending", "finished"] | None:
+    ) -> datetime | TaskCancelAnswer | None:
         with _operation("cancel", identifier):
             async with callers:
                 rows: Sequence[PostgresRow] = await self._fetch(

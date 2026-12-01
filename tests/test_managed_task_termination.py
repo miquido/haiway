@@ -3,7 +3,7 @@ import asyncio
 from pytest import mark, raises
 
 from haiway.context.managed import InMemoryTaskStore, TaskRuntime
-from haiway.context.managed.attempt import AttemptTermination
+from haiway.context.managed.attempt import AttemptTermination, TimeLimitTermination
 
 
 async def never_ends() -> str:
@@ -19,9 +19,9 @@ async def ends() -> str:
 async def test_a_request_before_the_task_is_bound_decides_and_is_delivered_at_the_binding() -> None:
     termination = AttemptTermination()
 
-    assert termination.request("time_limit") is True
+    assert termination.request(TimeLimitTermination(limit=1.0)) is True
     assert termination.request("cancel") is False  # the first request decides the end
-    assert termination.reason == "time_limit"
+    assert termination.reason == TimeLimitTermination(limit=1.0)
     task = asyncio.create_task(never_ends())
     termination.bind(task)
 
@@ -87,13 +87,13 @@ async def test_a_request_which_follows_a_decided_one_is_delivered_again() -> Non
     termination.bind(task)
     await asyncio.sleep(0)
 
-    assert termination.request("time_limit") is True
+    assert termination.request(TimeLimitTermination(limit=1.0)) is True
     await asyncio.sleep(0)
     assert termination.request("close") is False
 
     assert await task == "done"
     assert cancellations == [1, 1]
-    assert termination.reason == "time_limit"
+    assert termination.reason == TimeLimitTermination(limit=1.0)
 
 
 @mark.asyncio

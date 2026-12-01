@@ -15,7 +15,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequen
 from contextlib import asynccontextmanager
 from contextvars import Context, copy_context
 from functools import partial
-from typing import Literal, Never, cast, final
+from typing import Never, cast, final
 from uuid import UUID, uuid4
 
 from haiway.attributes import State
@@ -96,6 +96,7 @@ from haiway.context.managed.types import (
     TaskCancellation,
     TaskResult,
     TaskStatus,
+    TaskUnsupportedPolicy,
 )
 from haiway.context.observability import (
     ContextObservability,
@@ -173,7 +174,6 @@ class RuntimeSession:
         "_root",
         "_runner",
         "_session",
-        "_tasks",
         "_timers",
     )
 
@@ -183,7 +183,6 @@ class RuntimeSession:
         session: TaskStoreSession,
         coordinator: Coordinator,
         group: TaskGroup,
-        tasks: Mapping[str, RegisteredTask[Never, State | None]],
         backend: Observability,
         root: TaskRoot,
     ) -> None:
@@ -191,7 +190,6 @@ class RuntimeSession:
         self._coordinator: Coordinator = coordinator
         # a coordinator which fails ends the group: everything it runs is cancelled and awaited
         self._group: TaskGroup = group
-        self._tasks: Mapping[str, RegisteredTask[Never, State | None]] = tasks
         self._backend: Observability = backend
         self._root: TaskRoot = root
         self._owner: ManagedTasks = ManagedTasks(session=self)
@@ -216,12 +214,11 @@ class RuntimeSession:
         cls,
         *,
         store: TaskStore,
-        tasks: Mapping[str, RegisteredTask[Never, State | None]],
         grace_period: float,
         concurrency_limit: int | None,
         backend: Observability,
         root: TaskRoot,
-        unsupported: Literal["leave", "fail"],
+        unsupported: TaskUnsupportedPolicy,
     ) -> AsyncGenerator[ManagedTasks]:
         loop = get_running_loop()
         # only ever completed with a result, the block waits for it together with the main task
@@ -241,14 +238,13 @@ class RuntimeSession:
                     opened: RuntimeSession = cls(
                         session=session,
                         coordinator=Coordinator(
-                            tasks=tasks,
+                            tasks=store.tasks,
                             limit=concurrency_limit,
                             grace_period=grace_period,
                             coordination=session.coordination,
                             unsupported=unsupported,
                         ),
                         group=TaskGroup(),
-                        tasks=tasks,
                         backend=backend,
                         root=root,
                     )
@@ -511,7 +507,9 @@ class RuntimeSession:
             case Claim(limit=limit, issued=issued):
                 self._start(
                     "claim",
-                    lambda: session.claim(self._runner, frozenset(self._tasks), limit=limit),
+                    lambda: session.claim(
+                        self._runner, frozenset(self._coordinator.tasks), limit=limit
+                    ),
                     lambda result: ClaimReplied(issued=issued, result=result),
                     None,
                 )
@@ -651,7 +649,7 @@ class RuntimeSession:
                 self._stop_timer(key)
 
             case StopTimers(kind=kind):
-                for key in [key for key in self._timers if key[0] == kind]:
+                for key in [key for key in self._timers if key.kind == kind]:
                     self._stop_timer(key)
 
             case StopAllTimers():
@@ -757,7 +755,7 @@ class RuntimeSession:
                             serial=serial,
                             attempt=claimed.attempt,
                             result=await run_attempt(
-                                self._tasks[task.name],
+                                self._coordinator.tasks[task.name],
                                 claimed.task.argument,
                                 name=task.name,
                                 termination=termination,
@@ -818,7 +816,9 @@ class RuntimeSession:
         if self._coordinator.lifecycle != "open":
             raise RuntimeError("ManagedTasks runtime is closing or closed, nothing is spawned")
 
-        registered: RegisteredTask[Never, State | None] | None = self._tasks.get(call.name)
+        registered: RegisteredTask[Never, State | None] | None = self._coordinator.tasks.get(
+            call.name
+        )
         if registered is None:
             raise ValueError(
                 f"Managed task '{call.name}' is not listed by the task store of this runtime"
@@ -932,7 +932,7 @@ class RuntimeSession:
 
             return released
 
-        if name not in self._tasks:
+        if name not in self._coordinator.tasks:
             raise ValueError(
                 f"Managed task '{name}' is not listed by the task store of this runtime,"
                 " its result is unknown"

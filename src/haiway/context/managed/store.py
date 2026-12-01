@@ -16,6 +16,7 @@ from haiway.context.managed.stored import (
     StoredStatus,
     StoredTask,
 )
+from haiway.context.managed.types import TaskCancelAnswer
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
 __all__ = (
@@ -49,7 +50,7 @@ class ChangeWaiting(Protocol):
 
     async def __call__(
         self,
-        seen: int,
+        seen: int | None,
         /,
     ) -> int:
         """
@@ -57,8 +58,8 @@ class ChangeWaiting(Protocol):
 
         Parameters
         ----------
-        seen : int
-            The counter last returned, ``-1`` before the first call.
+        seen : int | None
+            The counter last returned, ``None`` before the first call.
 
         Returns
         -------
@@ -200,8 +201,8 @@ class LeaseRenewing(Protocol):
     Returns
     -------
     LeaseRenewal
-        The leases the runner holds among ``identifiers``, each ``"cancel_requested"`` when a
-        cancel was requested and ``"held"`` otherwise.
+        The leases the runner holds among ``identifiers``, each with whether a cancel was
+        requested.
     """
 
     async def __call__(
@@ -300,7 +301,7 @@ class CancelRequesting(Protocol):
 
     Returns
     -------
-    datetime | Literal["pending", "finished"] | None
+    datetime | TaskCancelAnswer | None
         The finish time the store fixed, timezone-aware, for a task which was not running and
         finished as cancelled now, ``"pending"`` for a running one, ``"finished"`` for a task
         which was already finished, and ``None`` when the store holds no such task.
@@ -310,7 +311,7 @@ class CancelRequesting(Protocol):
         self,
         identifier: UUID,
         /,
-    ) -> datetime | Literal["pending", "finished"] | None: ...
+    ) -> datetime | TaskCancelAnswer | None: ...
 
 
 class UnsupportedFailing(Protocol):

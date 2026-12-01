@@ -29,14 +29,15 @@ from haiway.context.managed import (
     ClaimedInterrupted,
     ClaimedTask,
     LeaseRenewal,
-    LeaseState,
     LeaseTimings,
     NewTask,
+    StoredAttemptFailure,
     StoredCancelled,
     StoredCompleted,
     StoredFailed,
     StoredFinished,
     StoredQueued,
+    StoredRaised,
     StoredRetryPending,
     StoredRunning,
     StoredStatus,
@@ -104,10 +105,10 @@ from haiway.context.managed.coordinator import (
     StoreCallEffect,
     StoreCallReplied,
     StoreFailure,
+    TimerKey,
 )
 from haiway.context.managed.outcomes import task_error
 from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
-from haiway.context.managed.stored import StoredAttemptFailure, StoredRaised
 from haiway.context.observability import ContextObservability, ObservabilityLevel
 from tests.managed_helpers import coordination_of
 
@@ -301,12 +302,12 @@ class SimStore:
         runner: str,
         identifiers: Set[UUID],
     ) -> LeaseRenewal:
-        leases: dict[UUID, LeaseState] = {}
+        leases: dict[UUID, bool] = {}
         for identifier in identifiers:
             entry: Entry | None = self.entries.get(identifier)
             if entry is not None and entry.status == "running" and entry.owner == runner:
                 entry.expiry = self.now + LEASE
-                leases[identifier] = "cancel_requested" if entry.cancel else "held"
+                leases[identifier] = entry.cancel
 
         return LeaseRenewal(leases=leases)
 
@@ -464,7 +465,7 @@ class Runtime:
         self.changes: Step | None = None
         self.limit: int | None = limit
         self.hosts: dict[int, Host] = {}
-        self.timers: dict[tuple[object, ...], int] = {}
+        self.timers: dict[TimerKey, int] = {}
         self.lost: set[tuple[UUID, int]] = set()
         self.abandoned: set[tuple[UUID, int]] = set()
         self.own_unparks: list[tuple[UUID, int]] = []
@@ -497,7 +498,7 @@ class Sim:
             ),
         ]
         self.pending: list[Step] = []
-        self.timers: list[tuple[float, int, Runtime, tuple[object, ...], Event]] = []
+        self.timers: list[tuple[float, int, Runtime, TimerKey, Event]] = []
         self.counter: int = 0
         self.faults: bool = True
         self.tasks: int = 0
@@ -573,7 +574,7 @@ class Sim:
     def timer(
         self,
         runtime: Runtime,
-        key: tuple[object, ...],
+        key: TimerKey,
         delay: float,
         event: Event,
     ) -> None:
@@ -711,7 +712,7 @@ class Sim:
                 runtime.timers.pop(key, None)
 
             case StopTimers(kind=kind):
-                for key in [key for key in runtime.timers if key[0] == kind]:
+                for key in [key for key in runtime.timers if key.kind == kind]:
                     del runtime.timers[key]
 
             case StopAllTimers():
@@ -954,9 +955,7 @@ class Sim:
             result = AttemptReturned(text="null")
 
         else:
-            result = AttemptRaised(
-                failure=StoredRaised(exception_type="x"), exception=RuntimeError("x")
-            )
+            result = AttemptRaised(stage="raised", exception=RuntimeError("x"))
 
         self.pending.append(
             Step(
@@ -1219,7 +1218,7 @@ class Sim:
                 return content == TaskCancelled()
 
             case StoredFailed(failure=failure):
-                return content == task_error(failure)
+                return content == task_error(failure, time_limit=entry.task.time_limit)
 
             case StoredCompleted():
                 return not isinstance(content, TaskError)

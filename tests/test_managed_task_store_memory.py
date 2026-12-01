@@ -21,10 +21,12 @@ from haiway.context.managed import (
     StoredFailed,
     StoredFinished,
     StoredQueued,
+    StoredRaised,
     StoredRetryPending,
     StoredRunning,
     StoredStatus,
     StoredTask,
+    StoredUnsupported,
     TaskFilter,
     TaskKeyset,
     TasksFinished,
@@ -37,10 +39,6 @@ from haiway.context.managed import (
 )
 from haiway.context.managed.memory import InMemoryTaskStore
 from haiway.context.managed.store import LocalCoordination, TaskStoreSession
-from haiway.context.managed.stored import (
-    StoredRaised,
-    StoredUnsupported,
-)
 
 _FAILURE = StoredRaised(exception_type="builtins.ValueError")
 _WALL_START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -297,7 +295,7 @@ async def test_lease_never_expires(session: TaskStoreSession, clock: Clock) -> N
     clock.advance(10.0)
 
     assert await session.claim(uuid4(), {"r"}, limit=None) == []
-    assert (await session.renew(runner, {task.identifier})).leases == {task.identifier: "held"}
+    assert (await session.renew(runner, {task.identifier})).leases == {task.identifier: False}
     assert _content(
         await session.record(runner, task.identifier, 1, AttemptCompleted(result="null"))
     ) == StoredCompleted(result="null")
@@ -321,8 +319,8 @@ async def test_renew_maps_held_and_cancel_requested(session: TaskStoreSession) -
     )
 
     assert renewal.leases == {
-        held.identifier: "held",
-        cancelled.identifier: "cancel_requested",
+        held.identifier: False,
+        cancelled.identifier: True,
     }
 
 
@@ -952,7 +950,7 @@ async def test_changed_returns_counter_at_once_when_it_differs(
     assert isinstance(session.coordination, LocalCoordination)
     changed = session.coordination.changed
 
-    first: int = await asyncio.wait_for(changed(-1), 1.0)
+    first: int = await asyncio.wait_for(changed(None), 1.0)
     await session.insert(_task())
     second: int = await asyncio.wait_for(changed(first), 1.0)
 
@@ -966,7 +964,7 @@ async def test_changed_returns_counter_at_once_when_it_differs(
 async def test_changed_waits_until_next_change(session: TaskStoreSession) -> None:
     assert isinstance(session.coordination, LocalCoordination)
     changed = session.coordination.changed
-    seen: int = await changed(-1)
+    seen: int = await changed(None)
     waiting = asyncio.create_task(changed(seen))
 
     await asyncio.sleep(0.02)
@@ -999,7 +997,7 @@ async def test_changed_counts_every_operation_once(
     task: NewTask = await _running(session, runner)
     finished: NewTask = await _running(session, runner)
     await session.record(runner, finished.identifier, 1, AttemptCompleted(result="null"))
-    seen: int = await session.coordination.changed(-1)
+    seen: int = await session.coordination.changed(None)
 
     match operation:
         case "insert":
@@ -1035,7 +1033,7 @@ async def test_fail_unsupported_counts_only_when_it_finished_a_task(
 ) -> None:
     assert isinstance(session.coordination, LocalCoordination)
     changed = session.coordination.changed
-    seen: int = await changed(-1)
+    seen: int = await changed(None)
 
     assert await session.fail_unsupported({"r"}) == {}
     waiting = asyncio.create_task(changed(seen))
@@ -1058,7 +1056,7 @@ async def test_changed_returns_when_due_moment_of_retry_passes(
     runner: UUID = uuid4()
     task: NewTask = await _running(session, runner)
     await session.record(runner, task.identifier, 1, AttemptRetried(failure=_FAILURE, delay=0.2))
-    seen: int = await changed(-1)
+    seen: int = await changed(None)
     loop = asyncio.get_running_loop()
 
     started: float = loop.time()
@@ -1074,7 +1072,7 @@ async def test_changed_returns_when_due_moment_of_retry_passes(
 async def test_cancelled_wait_leaves_store_usable(session: TaskStoreSession) -> None:
     assert isinstance(session.coordination, LocalCoordination)
     changed = session.coordination.changed
-    seen: int = await changed(-1)
+    seen: int = await changed(None)
     waiting = asyncio.create_task(changed(seen))
     await asyncio.sleep(0.01)
 
@@ -1111,7 +1109,7 @@ async def test_sessions_of_one_store_share_changes() -> None:
     async with store.open() as first, store.open() as second:
         assert isinstance(first.coordination, LocalCoordination)
         assert isinstance(second.coordination, LocalCoordination)
-        seen: int = await first.coordination.changed(-1)
+        seen: int = await first.coordination.changed(None)
         waiting = asyncio.create_task(first.coordination.changed(seen))
         await asyncio.sleep(0.01)
 
@@ -1189,7 +1187,7 @@ async def test_operations_on_another_event_loop_raise(session: TaskStoreSession)
         lambda: session.read({task.identifier}),
         lambda: session.fail_unsupported(set()),
         lambda: session.query(_EVERYTHING, after=None, limit=1),
-        lambda: changed(-1),
+        lambda: changed(None),
     )
     for call in calls:
 
@@ -1225,7 +1223,7 @@ async def test_insert_of_held_identifier_raises_and_changes_nothing(
 
     before: StoredTask = await _read(session, task)
     listed_before = await session.query(_EVERYTHING, after=None, limit=10)
-    seen: int = await session.coordination.changed(-1)
+    seen: int = await session.coordination.changed(None)
 
     with raises(ValueError, match=str(task.identifier)):
         await session.insert(_task(identifier=task.identifier))
@@ -1351,7 +1349,7 @@ async def test_many_retained_finished_tasks_keep_operations_cheap() -> None:
         loop = asyncio.get_running_loop()
         started: float = loop.time()
         operations: int = 200
-        seen: int = await session.coordination.changed(-1)
+        seen: int = await session.coordination.changed(None)
         for _ in range(operations):
             task = _task()
             await session.insert(task)
@@ -1391,7 +1389,7 @@ async def test_claim_bumps_the_change_counter_when_it_claimed(session: TaskStore
     coordination = session.coordination
     assert isinstance(coordination, LocalCoordination)
     await session.insert(_task())
-    seen: int = await coordination.changed(-1)
+    seen: int = await coordination.changed(None)
     assert await session.claim(uuid4(), {"r"}, limit=None) != []
     assert await coordination.changed(seen) == seen + 1
     seen += 1

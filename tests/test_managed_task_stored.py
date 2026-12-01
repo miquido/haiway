@@ -22,25 +22,22 @@ from haiway.context.managed import (
     ClaimedTask,
     LeasedCoordination,
     LeaseRenewal,
-    LeaseState,
     LeaseTimings,
     NewTask,
+    StoredAttemptFailure,
     StoredCancelled,
     StoredCompleted,
     StoredFailed,
+    StoredFailure,
     StoredFinished,
+    StoredInterrupted,
+    StoredPreparationFailed,
     StoredQueued,
+    StoredRaised,
     StoredRetryPending,
     StoredRunning,
     StoredStatus,
     StoredTask,
-)
-from haiway.context.managed.stored import (
-    StoredAttemptFailure,
-    StoredFailure,
-    StoredInterrupted,
-    StoredPreparationFailed,
-    StoredRaised,
     StoredTimeLimit,
     StoredUnsupported,
 )
@@ -149,7 +146,7 @@ def test_stored_task_unsupported_is_carried_by_the_outcome_alone() -> None:
     (
         _stored(StoredQueued()),
         _stored(StoredQueued(), _RAISED, StoredInterrupted()),
-        _stored(StoredRunning(cancel_requested=True), StoredTimeLimit(time_limit=1)),
+        _stored(StoredRunning(cancel_requested=True), StoredTimeLimit()),
         _stored(StoredRetryPending(), _RAISED),
         _stored(_COMPLETED, _RAISED),
         _stored(_FAILED),
@@ -187,7 +184,7 @@ def test_stored_status_union_round_trip(status: StoredStatus) -> None:
     (
         _RAISED,
         StoredPreparationFailed(exception_type="x.Y"),
-        StoredTimeLimit(time_limit=0.5),
+        StoredTimeLimit(),
         StoredInterrupted(),
         StoredUnsupported(),
     ),
@@ -215,7 +212,7 @@ def test_completed_result_accepts_an_object_or_null(
         AttemptCompleted(result="null"),
         AttemptRetried(failure=_RAISED, delay=0.5),
         AttemptRetried(failure=StoredInterrupted(), delay=0.0),
-        AttemptFailed(failure=StoredTimeLimit(time_limit=1.0)),
+        AttemptFailed(failure=StoredTimeLimit()),
         AttemptCancelled(),
     ),
 )
@@ -254,7 +251,7 @@ def test_claimed_task_union_round_trip(claimed: ClaimedTask) -> None:
 
 
 def test_lease_renewal_round_trip() -> None:
-    leases: Mapping[UUID, LeaseState] = {uuid4(): "held", uuid4(): "cancel_requested"}
+    leases: Mapping[UUID, bool] = {uuid4(): False, uuid4(): True}
     renewal = LeaseRenewal(leases=leases)
 
     assert LeaseRenewal.from_json(renewal.to_json()) == renewal
@@ -405,7 +402,7 @@ class _FailureHolder(State):
 _ATTEMPT_FAILURES: tuple[StoredAttemptFailure, ...] = (
     StoredRaised(exception_type="builtins.ValueError"),
     StoredPreparationFailed(exception_type="builtins.ValueError"),
-    StoredTimeLimit(time_limit=1.5),
+    StoredTimeLimit(),
     StoredInterrupted(),
 )
 
@@ -449,7 +446,7 @@ def test_stored_failure_kind_is_closed() -> None:
             '{"kind":"preparation","exception_type":"builtins.OSError"}',
             StoredPreparationFailed(exception_type="builtins.OSError"),
         ),
-        ('{"kind":"time_limit","time_limit":0.5}', StoredTimeLimit(time_limit=0.5)),
+        ('{"kind":"time_limit"}', StoredTimeLimit()),
         ('{"kind":"interrupted"}', StoredInterrupted()),
         ('{"kind":"unsupported"}', StoredUnsupported()),
     ),

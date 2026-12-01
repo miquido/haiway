@@ -20,6 +20,7 @@ from haiway.context.managed import (
     LeaseTimings,
     ManagedTasks,
     NewTask,
+    StoredInterrupted,
     StoredRetryPending,
     TaskCancelled,
     TaskInterrupted,
@@ -27,9 +28,6 @@ from haiway.context.managed import (
     managed_task,
 )
 from haiway.context.managed.session import RuntimeSession
-from haiway.context.managed.stored import (
-    StoredInterrupted,
-)
 from tests.managed_helpers import (
     Gate,
     LeasedStore,

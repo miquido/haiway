@@ -1,20 +1,26 @@
 from collections.abc import Callable
 from datetime import datetime
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, final
 
 from haiway.attributes import State
 
 __all__ = (
+    "TaskCancelAnswer",
     "TaskCancellation",
     "TaskCancelled",
     "TaskError",
+    "TaskFailure",
     "TaskInterrupted",
+    "TaskOutcomeKind",
     "TaskPreparationFailed",
     "TaskRaised",
     "TaskResult",
     "TaskStatus",
     "TaskTimeLimitExceeded",
+    "TaskUnfinishedStatus",
     "TaskUnsupported",
+    "TaskUnsupportedPolicy",
 )
 
 
@@ -26,6 +32,26 @@ def require_aware(
 ) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{owner} {name} has to be timezone-aware")
+
+
+def require_delay(
+    value: float,
+    *,
+    name: str,
+    owner: str,
+) -> None:
+    if not isfinite(value) or value < 0:
+        raise ValueError(f"{owner} {name} has to be finite and at least 0: {value}")
+
+
+def require_time_limit(
+    value: float,
+    *,
+    name: str,
+    owner: str,
+) -> None:
+    if isinstance(value, bool) or not isfinite(value) or value <= 0:
+        raise ValueError(f"{owner} {name} has to be finite and above 0: {value}")
 
 
 def checks[Checked: State](
@@ -47,9 +73,18 @@ def checks[Checked: State](
     return (__init__, updating, updating)
 
 
-type TaskStatus = Literal["queued", "running", "retry_pending", "finished"]
+type TaskUnfinishedStatus = Literal["queued", "running", "retry_pending"]
 
-type TaskCancellation = Literal["cancelled", "pending", "finished"]
+type TaskOutcomeKind = Literal["completed", "failed", "cancelled"]
+
+# what a store answers to a cancel which did not finish the task at once
+type TaskCancelAnswer = Literal["pending", "finished"]
+
+type TaskUnsupportedPolicy = Literal["leave", "fail"]
+
+type TaskStatus = TaskUnfinishedStatus | Literal["finished"]
+
+type TaskCancellation = Literal["cancelled"] | TaskCancelAnswer
 
 
 class TaskError(Exception):
@@ -200,6 +235,19 @@ class TaskCancelled(TaskError):
         return "Managed task was cancelled"
 
 
+type TaskFailure = (
+    TaskRaised
+    | TaskPreparationFailed
+    | TaskTimeLimitExceeded
+    | TaskInterrupted
+    | TaskUnsupported
+    | TaskCancelled
+)
+"""
+The errors a task ends with, closed, for an exhaustive ``match`` over ``TaskResult.content``.
+Every one is a ``TaskError``.
+"""
+
 Result_co = TypeVar("Result_co", bound=State | None, covariant=True)
 
 
@@ -222,7 +270,7 @@ class TaskResult(State, Generic[Result_co]):  # noqa: UP046 - PEP 695 parameters
     ----------
     finished : datetime
         Finish time of the task as fixed by its store, timezone-aware.
-    content : Result_co | TaskError
+    content : Result_co | TaskFailure
         The value decoded from the store, or the error the task ended with: the error
         of its last attempt, or ``TaskCancelled``. Read only, which keeps the result type
         covariant.
@@ -234,7 +282,7 @@ class TaskResult(State, Generic[Result_co]):  # noqa: UP046 - PEP 695 parameters
     """
 
     finished: datetime
-    content: Result_co | TaskError
+    content: Result_co | TaskFailure
 
     if not TYPE_CHECKING:
         __init__, updating, __replace__ = checks(_check_task_result)

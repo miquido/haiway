@@ -235,7 +235,7 @@ def test_retry_defaults_to_none() -> None:
         return None
 
     assert plain.retry_limit == 0
-    assert plain.retry_delay is None
+    assert plain.retry_delay(1, ValueError()) == 0.0
     assert plain.retry_catching(ValueError()) is True
 
 
@@ -245,7 +245,6 @@ def test_retry_settings_are_kept() -> None:
         return None
 
     assert retried.retry_limit == 2
-    assert retried.retry_delay is not None
     assert retried.retry_delay(1, ValueError()) == 0.5
     assert retried.retry_catching(ConnectionError()) is True
     assert retried.retry_catching(ValueError()) is False
@@ -260,7 +259,6 @@ def test_retry_delay_and_catching_accept_callables() -> None:
     async def retried(argument: A) -> None:
         return None
 
-    assert retried.retry_delay is not None
     assert retried.retry_delay(3, ValueError()) == 6.0
     assert retried.retry_catching(ValueError("again")) is True
     assert retried.retry_catching(ValueError("no")) is False
@@ -315,6 +313,23 @@ def test_call_with_nan_raises_value_error() -> None:
 
     with raises(ValueError):
         floating(Floating(x=math.nan))
+
+
+@mark.parametrize(
+    "argument",
+    (
+        Names(values={"k": "a\x00b"}),
+        Names(values={"a\x00b": "v"}),
+        Names(values={}, items=("fine", "a\x00")),
+        Names(values={"\x00": ""}),
+        Names(values={"k": "a\ud800b"}),
+        Names(values={"a\udfff": "v"}),
+        Names(values={}, items=("fine", "\ud83d")),
+    ),
+)
+def test_call_with_nul_or_unpaired_surrogate_raises_value_error(argument: Names) -> None:
+    with raises(ValueError):
+        names(argument)
 
 
 def test_call_with_a_paired_surrogate_is_accepted() -> None:
