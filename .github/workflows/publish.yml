@@ -21,16 +21,17 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
 
       - name: Install uv and set the python version
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4
         with:
-          version: "0.13.9"
+          version: "0.13.10"
           python-version: "3.15"
 
       - name: Install
         run: uv sync --all-groups --all-extras --frozen
 
       - name: Lint
-        run: uv run bandit -q -r ./src && uv run ruff check --output-format=github ./src ./tests
+        run:
+          uv run bandit -q -r ./src && uv run ruff check --output-format=github ./src ./tests
           && uv run pyright --project ./
 
       - name: Test
@@ -50,9 +51,9 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4
         with:
-          version: "0.13.9"
+          version: "0.13.10"
           python-version: "3.15"
 
       - name: Build
@@ -85,9 +86,9 @@ jobs:
 
       # cibuildwheel uses an external uv outside of the linux containers
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4
         with:
-          version: "0.13.9"
+          version: "0.13.10"
 
       - name: Build wheels
         uses: pypa/cibuildwheel@v4.3.5
@@ -110,9 +111,9 @@ jobs:
 
     steps:
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4
         with:
-          version: "0.13.9"
+          version: "0.13.10"
 
       - name: Download distributions
         uses: actions/download-artifact@v8
