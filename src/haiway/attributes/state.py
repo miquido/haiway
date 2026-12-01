@@ -193,7 +193,15 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
     __SPECIALIZATIONS__: MutableMapping[tuple[Any, ...], Any]
     __VARIANCES__: VariancesCell
     __slots__: tuple[str, ...]
-    __match_args__: tuple[str, ...]
+    if TYPE_CHECKING:
+        # pyright infers every generic subclass invariant when the metaclass declares a
+        # variable of this name - an accessor pair declares the same
+        @property
+        def __match_args__(cls) -> tuple[str, ...]: ...
+
+        @__match_args__.setter
+        def __match_args__(cls, value: tuple[str, ...]) -> None: ...
+
     # declared by a specialization alone - `__SPECIALIZED__` tells whether the
     # class itself has them, as opposed to inheriting them from one
     __origin__: type[Any]
