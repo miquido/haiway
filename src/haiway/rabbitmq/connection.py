@@ -19,6 +19,7 @@ from typing import Any, Final, final
 from pika import BaseConnection, BasicProperties, DeliveryMode, URLParameters
 from pika.adapters.asyncio_connection import AsyncioConnection
 from pika.channel import Channel
+from pika.connection import Connection as PikaConnection
 from pika.connection import Parameters
 from pika.exceptions import AMQPError
 from pika.frame import Method
@@ -133,19 +134,19 @@ class RabbitMQConnection:
 
     def _connection_blocked(
         self,
-        _connection: BaseConnection,
+        _connection: PikaConnection,
         frame: Method[Connection.Blocked],
         /,
     ) -> None:
         # the broker stops reading from the socket under a resource alarm, so
         # everything published from here on waits for the alarm to clear
-        reason: str = frame.method.reason or "unspecified"
+        reason: str = _text(frame.method.reason) or "unspecified"
         self._blocked = reason
         ctx.log_warning(f"RabbitMQ broker applied flow control: {reason}")
 
     def _connection_unblocked(
         self,
-        _connection: BaseConnection,
+        _connection: PikaConnection,
         _frame: Method[Connection.Unblocked],
         /,
     ) -> None:
@@ -337,7 +338,7 @@ class RabbitMQConnection:
         state: _ChannelState = _ChannelState(channel, queue=queue)
         # a single close hook spans the whole channel lifetime, the open
         # included, so nothing awaited on it can outlive the channel
-        channel.add_on_close_callback(  # pyright: ignore[reportUnknownMemberType]
+        channel.add_on_close_callback(
             partial(_channel_aborted, state),
         )
         # the channel number is allocated from here on, so every failure has to
@@ -401,7 +402,7 @@ class RabbitMQConnection:
                 callback=_resolver_for(confirmed),
             )
             if self._mandatory:
-                channel.add_on_return_callback(  # pyright: ignore[reportUnknownMemberType]
+                channel.add_on_return_callback(
                     partial(_publish_returned, state),
                 )
 
@@ -438,7 +439,7 @@ class RabbitMQConnection:
                 self._blocked = None
 
             ctx.log_info("Opening rabbitmq connection...")
-            connected: Future[BaseConnection] = loop.create_future()
+            connected: Future[None] = loop.create_future()
             # pika reports the completed close through a callback, which is the
             # only way to tell an initiated close from a finished one
             disconnected: Future[None] = loop.create_future()
@@ -446,7 +447,7 @@ class RabbitMQConnection:
             try:
                 connection = AsyncioConnection(
                     parameters=self._parameters,
-                    on_open_callback=_resolver_for(connected),
+                    on_open_callback=lambda _connection: _resolve(connected, value=None),
                     # without this pika raises inside a loop callback, where the
                     # awaiting coroutine would never see the cause
                     on_open_error_callback=lambda _connection, exc: _reject(
@@ -563,6 +564,14 @@ def _resolve[Value](
     future.set_result(value)
 
 
+def _text(
+    value: str | bytes,
+    /,
+) -> str:
+    # pika types frame and property text as either, AMQP short strings are UTF-8
+    return value if isinstance(value, str) else value.decode("utf-8")
+
+
 def _resolver_for[Value](
     future: Future[Value],
 ) -> Callable[[Value], None]:
@@ -655,7 +664,7 @@ def _publish_returned(
     # Basic.Return carries no delivery tag, but it does echo the properties of
     # the returned message, so the publish tag travels back in message_id -
     # application attributes are published as headers, leaving that field free
-    message_id: str | None = properties.message_id
+    message_id: str | None = None if properties.message_id is None else _text(properties.message_id)
     if not message_id:
         return  # published by something else
 
@@ -1178,10 +1187,10 @@ class _QueueAccess[Content]:
             return channel  # opened while waiting for the lock
 
         channel = await self._opening()
-        channel.channel.add_on_close_callback(  # pyright: ignore[reportUnknownMemberType]
+        channel.channel.add_on_close_callback(
             partial(self._channel_closed, channel),
         )
-        channel.channel.add_on_cancel_callback(  # pyright: ignore[reportUnknownMemberType]
+        channel.channel.add_on_cancel_callback(
             partial(self._consumer_cancelled, channel),
         )
         self._channel = channel
@@ -1213,7 +1222,10 @@ class _QueueAccess[Content]:
         # the broker cancels a consumer when the queue it reads is deleted or
         # moves to another node; pika answers that by dropping its own
         # bookkeeping only, which would leave the iteration waiting forever
-        consumer_tag: str = frame.method.consumer_tag
+        if frame.method.consumer_tag is None:
+            return  # names no consumer, so none of ours
+
+        consumer_tag: str = _text(frame.method.consumer_tag)
         self._interrupted(
             [
                 consumer
