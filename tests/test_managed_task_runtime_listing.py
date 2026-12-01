@@ -5,8 +5,8 @@ from uuid import UUID
 
 from pytest import MonkeyPatch, mark, raises
 
-from haiway import Pagination, ctx
-from haiway.context import ContextStateMissing
+from haiway import Pagination
+from haiway.context import ManagedTasksMissing
 from haiway.context.managed import (
     InMemoryTaskStore,
     ManagedTask,
@@ -27,6 +27,7 @@ from tests.managed_helpers import (
     CountingStore,
     Gate,
     LeasedStore,
+    ListingStore,
     Output,
     Request,
     holding,
@@ -89,8 +90,8 @@ def identifiers(
 
 
 @mark.asyncio
-async def test_listing_outside_any_scope_raises_state_missing() -> None:
-    with raises(ContextStateMissing):
+async def test_listing_outside_any_scope_raises_managed_tasks_missing() -> None:
+    with raises(ManagedTasksMissing):
         await ManagedTasks.tasks(Pagination.of(limit=10))
 
 
@@ -115,8 +116,8 @@ async def test_listing_outside_any_scope_raises_state_missing() -> None:
 )
 @mark.asyncio
 async def test_invalid_pagination_is_refused_before_the_store(pagination: Pagination) -> None:
-    store = CountingStore()
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+    store = CountingStore(tasks=(work,))
+    async with TaskRuntime(store=store):
         with raises(ValueError):
             await ManagedTasks.tasks(pagination)
 
@@ -126,15 +127,13 @@ async def test_invalid_pagination_is_refused_before_the_store(pagination: Pagina
 @mark.parametrize("limit", [1, 1000])
 @mark.asyncio
 async def test_the_limits_of_a_page_are_accepted(limit: int) -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         assert len(await ManagedTasks.tasks(Pagination.of(limit=limit))) == 0
 
 
 @mark.asyncio
 async def test_retention_drops_a_finished_task_from_the_listing() -> None:
-    async with ctx.managed_tasks(
-        TaskRuntime(store=InMemoryTaskStore(retention=0.05), tasks=(work,))
-    ):
+    async with TaskRuntime(store=InMemoryTaskStore(retention=0.05, tasks=(work,))):
         task = await ManagedTasks.spawn(work(Request(n=1)))
         await task.outcome()
         assert [item.identifier for item in await ManagedTasks.tasks(Pagination.of(limit=10))] == [
@@ -146,11 +145,11 @@ async def test_retention_drops_a_finished_task_from_the_listing() -> None:
 
 @mark.asyncio
 async def test_a_task_of_an_unlisted_name_spawned_by_another_runtime_is_listed() -> None:
-    store = InMemoryTaskStore()
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(other,))):
+    inner = InMemoryTaskStore()
+    async with TaskRuntime(store=ListingStore(inner, tasks=(other,))):
         spawned = await ManagedTasks.spawn(other(Request()))
         await spawned.outcome()
-        async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+        async with TaskRuntime(store=ListingStore(inner, tasks=(work,))):
             listed = await ManagedTasks.tasks(Pagination.of(limit=10))
 
     assert [(item.identifier, item.name) for item in listed] == [(spawned.identifier, "other")]
@@ -158,7 +157,7 @@ async def test_a_task_of_an_unlisted_name_spawned_by_another_runtime_is_listed()
 
 @mark.asyncio
 async def test_a_partial_page_has_no_token() -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         spawned = await spawn_in_order(3)
         page = await ManagedTasks.tasks(Pagination.of(limit=10))
 
@@ -170,7 +169,7 @@ async def test_a_partial_page_has_no_token() -> None:
 
 @mark.asyncio
 async def test_a_page_of_summaries_holds_listing_data_only() -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         done = await ManagedTasks.spawn(work(Request(n=1)))
         await done.outcome()
         failed = await ManagedTasks.spawn(work(Request(n=-1)))
@@ -191,10 +190,10 @@ async def test_a_page_of_summaries_holds_listing_data_only() -> None:
 
 @mark.asyncio
 async def test_a_kept_instance_raises_once_the_block_is_exited() -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))) as tasks:
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))) as tasks:
         pass
 
-    with ctx.updating(tasks):
+    with tasks.binding():
         with raises(RuntimeError):
             await ManagedTasks.tasks(Pagination.of(limit=10))
 
@@ -202,7 +201,7 @@ async def test_a_kept_instance_raises_once_the_block_is_exited() -> None:
 @mark.asyncio
 async def test_listing_from_another_event_loop_raises() -> None:
     errors: list[BaseException] = []
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))) as tasks:
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))) as tasks:
 
         def other_loop() -> None:
             async def list_tasks() -> None:
@@ -224,9 +223,9 @@ async def test_listing_from_another_event_loop_raises() -> None:
 
 @mark.asyncio
 async def test_a_store_error_reaches_the_caller_unchanged() -> None:
-    store = LeasedStore()
+    store = LeasedStore(tasks=(work,))
     store.query_failures = 1
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+    async with TaskRuntime(store=store):
         with raises(OSError, match="query failed"):
             await ManagedTasks.tasks(Pagination.of(limit=10))
 
@@ -235,7 +234,7 @@ async def test_a_store_error_reaches_the_caller_unchanged() -> None:
 
 @mark.asyncio
 async def test_a_listing_is_served_while_closing_and_prolongs_the_close() -> None:
-    store = LeasedStore()
+    store = LeasedStore(tasks=(work,))
     gate = Gate(after=False)
     store.query_gate = gate
     loop = asyncio.get_running_loop()
@@ -251,7 +250,7 @@ async def test_a_listing_is_served_while_closing_and_prolongs_the_close() -> Non
         loop.call_later(0.01, gate.release)
 
     async def body() -> None:
-        async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+        async with TaskRuntime(store=store):
             started.append(asyncio.create_task(ManagedTasks.tasks(Pagination.of(limit=10))))
             await gate.arrived.wait()
             started.append(asyncio.create_task(second()))
@@ -267,7 +266,7 @@ async def test_a_listing_is_served_while_closing_and_prolongs_the_close() -> Non
 
 @mark.asyncio
 async def test_pages_follow_the_creation_order_with_a_token_for_each_full_page() -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         spawned = await spawn_in_order(5)
         pages = await traversal(2)
 
@@ -279,7 +278,7 @@ async def test_pages_follow_the_creation_order_with_a_token_for_each_full_page()
 
 @mark.asyncio
 async def test_a_full_last_page_leads_to_one_empty_page() -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         spawned = await spawn_in_order(4)
         pages = await traversal(2)
 
@@ -291,7 +290,7 @@ async def test_a_full_last_page_leads_to_one_empty_page() -> None:
 
 @mark.asyncio
 async def test_the_token_is_the_position_of_the_last_task_listed() -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         spawned = await spawn_in_order(3)
         page = await ManagedTasks.tasks(Pagination.of(limit=2))
 
@@ -304,7 +303,7 @@ async def test_the_token_is_the_position_of_the_last_task_listed() -> None:
 @mark.asyncio
 async def test_tasks_inserted_by_other_runtimes_are_listed_once_each_across_pages() -> None:
     # equal creation times are covered in test_managed_task_store_memory.py
-    store = InMemoryTaskStore()
+    store = InMemoryTaskStore(tasks=(other,))
     created = [
         NewTask(
             identifier=UUID(int=number),
@@ -321,7 +320,7 @@ async def test_tasks_inserted_by_other_runtimes_are_listed_once_each_across_page
             await holder.insert(task)
 
     # the tasks are of the unlisted name, no runtime of this block runs them
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(other,))):
+    async with TaskRuntime(store=store):
         listed = identifiers(await traversal(1))
 
     assert sorted(listed) == [UUID(int=1), UUID(int=2), UUID(int=3)]
@@ -334,7 +333,7 @@ async def test_tasks_created_at_one_instant_are_listed_by_identifier_across_page
 ) -> None:
     instant = datetime(2026, 1, 1, tzinfo=UTC)
     monkeypatch.setattr("haiway.context.managed.memory._wall_now", lambda: instant)
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         spawned = [await ManagedTasks.spawn(work(Request(n=n))) for n in range(6)]
         pages = await traversal(1)
 
@@ -344,7 +343,7 @@ async def test_tasks_created_at_one_instant_are_listed_by_identifier_across_page
 
 @mark.asyncio
 async def test_a_traversal_returns_every_task_present_throughout_once() -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         initial = await spawn_in_order(50)
         returned: list[UUID] = []
         pagination = Pagination.of(limit=7)
@@ -366,7 +365,7 @@ async def test_a_traversal_returns_every_task_present_throughout_once() -> None:
 
 @mark.asyncio
 async def test_a_token_continues_a_listing_with_another_filter() -> None:
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work, other))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work, other))):
         spawned = await spawn_in_order(4)
         await (await ManagedTasks.spawn(other(Request()))).outcome()
         first = await ManagedTasks.tasks(Pagination.of(limit=2))
@@ -392,7 +391,7 @@ async def test_filters_select_by_name_status_and_outcome() -> None:
         await release.wait()
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work, held))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work, held))):
         done = await ManagedTasks.spawn(work(Request(n=1)))
         failed = await ManagedTasks.spawn(work(Request(n=-1)))
         waiting = await ManagedTasks.spawn(held(Request()))

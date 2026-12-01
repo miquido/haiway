@@ -2,7 +2,7 @@ import asyncio
 
 from pytest import mark, raises
 
-from haiway.context.managed import TaskRuntime
+from haiway.context.managed import InMemoryTaskStore, TaskRuntime
 from haiway.context.managed.attempt import AttemptTermination
 
 
@@ -99,5 +99,5 @@ async def test_a_request_which_follows_a_decided_one_is_delivered_again() -> Non
 @mark.asyncio
 async def test_a_runtime_is_entered_by_its_block_only() -> None:
     with raises(TypeError):
-        async with TaskRuntime().opening(object(), None):
+        async with TaskRuntime(store=InMemoryTaskStore()).opening(object(), None):
             pass

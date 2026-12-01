@@ -32,7 +32,7 @@ class TaskRoot:
     block was entered. It does not change afterwards, so state merged or presets entered
     in the body of the block never reach a task.
 
-    Created only by a ``ctx.managed_tasks`` block when it is entered.
+    Created only by a ``TaskRuntime`` block when it is entered.
     """
 
     __slots__ = (
@@ -49,7 +49,7 @@ class TaskRoot:
         presets: ContextPresetsRegistry | None,
     ) -> None:
         if construction is not _CONSTRUCTION:
-            raise TypeError("TaskRoot is created by entering ctx.managed_tasks")
+            raise TypeError("TaskRoot is created by entering a TaskRuntime")
 
         self._state: Sequence[State]
         object.__setattr__(self, "_state", tuple(state))
@@ -72,20 +72,21 @@ class TaskRoot:
         Parameters
         ----------
         owner : ManagedTasks
-            The ``ManagedTasks`` of the runtime running the task, placed above the state of
-            the snapshot.
+            The ``ManagedTasks`` of the runtime running the task, bound as the
+            ``ManagedTasks`` of the context.
 
         Returns
         -------
         contextvars.Context
-            A new context holding exactly the state of the snapshot with the owner, and the
-            presets registry of the snapshot when it had one. No other context variable,
-            of haiway or of the application, is set.
+            A new context holding exactly the state of the snapshot, the owner bound as its
+            ``ManagedTasks``, and the presets registry of the snapshot when it had one. No other
+            context variable, of haiway or of the application, is set.
         """
         context: Context = Context()
         # a fresh instance for each context - the state of a scope is mutated when it
         # constructs a default on demand
-        ContextState.installing(context, (*self._state, owner))
+        ContextState.installing(context, self._state)
+        owner.installing(context)
         if self._presets is not None:
             self._presets.installing(context)
 

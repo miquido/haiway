@@ -4,7 +4,6 @@ from typing import Any, Literal
 
 from pytest import mark, raises
 
-from haiway import ctx
 from haiway.context.managed import ManagedTasks, TaskRuntime, managed_task
 from tests.managed_helpers import LeasedStore, Output, Request
 
@@ -32,7 +31,6 @@ def test_an_interpreter_exit_is_raised_unchanged_and_the_shutdown_of_asyncio_com
 ) -> None:
     # nothing is recorded, and the runtime and everything else is torn down as the
     # interpreter exit leaves the loop
-    store = LeasedStore()
     events: list[str] = []
     unhandled: list[dict[str, Any]] = []
     exiters: list[asyncio.Task[None]] = []
@@ -40,6 +38,8 @@ def test_an_interpreter_exit_is_raised_unchanged_and_the_shutdown_of_asyncio_com
     @managed_task(name="exits")
     async def exits(request: Request) -> Output:
         raise exception
+
+    store = LeasedStore(tasks=(exits,))
 
     async def main() -> None:
         background = asyncio.create_task(unrelated(events))
@@ -49,7 +49,7 @@ def test_an_interpreter_exit_is_raised_unchanged_and_the_shutdown_of_asyncio_com
                 store.claim_delay = 10.0
                 exiters.append(asyncio.create_task(exiter(exception)))
 
-            async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(exits,))):
+            async with TaskRuntime(store=store):
                 try:
                     if source == "attempt":
                         await ManagedTasks.spawn(exits(Request()))

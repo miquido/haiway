@@ -371,7 +371,7 @@ def test_applying_one_decorator_twice_draws_two_registrations() -> None:
 
 
 def test_tasks_of_one_name_are_rejected_together() -> None:
-    with raises(ValueError, match="tasks"):
+    with raises(ValueError, match="more than one task named"):
         registered_tasks_by_name((_register_process(), process))
 
 
@@ -380,7 +380,7 @@ def test_tasks_of_two_equal_given_names_are_rejected() -> None:
     async def other(argument: B) -> None:
         return None
 
-    with raises(ValueError, match="tasks"):
+    with raises(ValueError, match="more than one task named"):
         registered_tasks_by_name((named, other))
 
 

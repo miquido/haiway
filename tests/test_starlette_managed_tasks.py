@@ -12,8 +12,9 @@ from starlette.requests import Request as HTTPRequest
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
-from haiway import ContextPresets, Observability, State, ctx
+from haiway import ContextMissing, ContextPresets, Observability, State, ctx
 from haiway.context.managed import (
+    InMemoryTaskStore,
     ManagedTask,
     ManagedTasks,
     RegisteredTaskCall,
@@ -110,7 +111,7 @@ async def outcome_of[Result: State | None](
     call: RegisteredTaskCall[Result],
 ) -> TaskOutcome[Result]:
     # as a request of the server does
-    with ctx.presets(*context.presets):
+    with context.request_tasks, ctx.presets(*context.presets):
         async with ctx.scope("request", *context.request_state):
             return await (await ManagedTasks.spawn(call)).outcome()
 
@@ -129,7 +130,11 @@ async def test_a_request_spawns_a_task_which_runs_in_the_state_of_the_server() -
     handles.clear()
     log: MutableSequence[str] = []
     app: Starlette = application(
-        ServerContext(Config(), disposables=(Pool(log),), tasks=TaskRuntime(tasks=(work,))),
+        ServerContext(
+            Config(),
+            disposables=(Pool(log),),
+            tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,))),
+        ),
         routes=[Route("/example", spawning)],
     )
 
@@ -150,7 +155,11 @@ async def test_a_task_still_running_at_shutdown_is_cut_off_before_the_disposable
     handles.clear()
     log: MutableSequence[str] = []
     app: Starlette = application(
-        ServerContext(Config(), disposables=(Pool(log),), tasks=TaskRuntime(tasks=(work,))),
+        ServerContext(
+            Config(),
+            disposables=(Pool(log),),
+            tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,))),
+        ),
         routes=[Route("/example", spawning)],
     )
 
@@ -166,7 +175,7 @@ async def test_a_task_still_running_at_shutdown_is_cut_off_before_the_disposable
 async def test_a_route_of_a_mounted_sub_application_reaches_the_managed_tasks() -> None:
     sub = Starlette(routes=[Route("/available", availability)])
     app: Starlette = application(
-        ServerContext(tasks=TaskRuntime(tasks=(work,))),
+        ServerContext(tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,)))),
         routes=[Mount("/sub", app=sub)],
     )
 
@@ -174,6 +183,51 @@ async def test_a_route_of_a_mounted_sub_application_reaches_the_managed_tasks() 
         result: Result = await send_request(app, path="/sub/available")
 
     assert result.body == b"True"
+
+
+@mark.asyncio
+async def test_concurrent_requests_all_reach_the_managed_tasks() -> None:
+    arrived = asyncio.Event()
+    release = asyncio.Event()
+    count = 0
+
+    async def waiting(request: HTTPRequest) -> Response:
+        nonlocal count
+        count += 1
+        if count == 2:
+            arrived.set()
+
+        await release.wait()
+        return PlainTextResponse(str(await ManagedTasks.available()))
+
+    app: Starlette = application(
+        ServerContext(tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,)))),
+        routes=[Route("/waiting", waiting)],
+    )
+
+    async with running(app):
+        requests = [
+            asyncio.ensure_future(send_request(app, path="/waiting")),
+            asyncio.ensure_future(send_request(app, path="/waiting")),
+        ]
+        await wait_for(arrived.wait())
+        release.set()
+        results: list[Result] = list(await wait_for(asyncio.gather(*requests)))
+
+    assert [result.body for result in results] == [b"True", b"True"]
+
+
+@mark.asyncio
+async def test_the_request_state_does_not_carry_the_managed_tasks() -> None:
+    context = ServerContext(Config(), tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,))))
+
+    async with context.lifespan():
+        assert [type(element) for element in context.request_state] == [Config]
+
+
+def test_the_request_tasks_of_an_unprepared_context_raise_context_missing() -> None:
+    with pytest.raises(ContextMissing):
+        ServerContext().request_tasks  # noqa: B018
 
 
 @mark.asyncio
@@ -191,7 +245,7 @@ async def test_without_a_runtime_no_managed_tasks_are_available() -> None:
 
 @mark.asyncio
 async def test_a_preset_of_the_server_is_entered_by_the_attempt_scope_of_a_task() -> None:
-    runtime = TaskRuntime(tasks=(with_preset,))
+    runtime = TaskRuntime(store=InMemoryTaskStore(tasks=(with_preset,)))
     context = ServerContext(
         presets=(ContextPresets.of("preset", PresetState(value="from preset")),),
         tasks=runtime,
@@ -212,7 +266,9 @@ async def test_the_backend_a_preparing_returns_without_trace_headers_records_the
         recordings.append((recording, traceparent, tracestate))
         return recording.observability
 
-    context = ServerContext(observability=preparing, tasks=TaskRuntime(tasks=(logs,)))
+    context = ServerContext(
+        observability=preparing, tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(logs,)))
+    )
     async with context.lifespan():
         await outcome_of(context, logs(Request()))
 
@@ -227,7 +283,7 @@ async def test_the_backend_of_the_runtime_wins_over_the_one_of_the_server() -> N
     own, declared = Recording(), Recording()
     context = ServerContext(
         observability=declared.observability,
-        tasks=TaskRuntime(tasks=(logs,), observability=own.observability),
+        tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(logs,)), observability=own.observability),
     )
     async with context.lifespan():
         await outcome_of(context, logs(Request()))
@@ -248,7 +304,7 @@ async def test_the_default_observability_gives_the_tasks_one_backend_without_a_s
         return original(*args, debug_context=debug_context)
 
     monkeypatch.setattr(server_context_module, "LoggerObservability", spy)
-    context = ServerContext(tasks=TaskRuntime(tasks=(logs,)))
+    context = ServerContext(tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(logs,))))
     with LogCapture(server_context_module.DEFAULT_LOGGER) as captured:
         async with context.lifespan():
             await outcome_of(context, logs(Request()))

@@ -27,6 +27,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from haiway import (
     ContextMissing,
     ContextPresets,
+    InMemoryTaskStore,
     LoggerObservability,
     Observability,
     State,
@@ -327,7 +328,11 @@ async def test_lifespan_can_not_be_entered_twice() -> None:
 
 
 @mark.asyncio
-@mark.parametrize("tasks", [None, TaskRuntime(tasks=())], ids=["without_tasks", "with_tasks"])
+@mark.parametrize(
+    "tasks",
+    [None, TaskRuntime(store=InMemoryTaskStore())],
+    ids=["without_tasks", "with_tasks"],
+)
 async def test_startup_work_sees_the_state_and_the_presets_of_the_context(
     tasks: TaskRuntime | None,
 ) -> None:

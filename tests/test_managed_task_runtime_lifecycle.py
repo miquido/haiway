@@ -1,12 +1,13 @@
 import asyncio
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import asynccontextmanager
+from typing import Never
 from uuid import uuid4
 
 from pytest import LogCaptureFixture, MonkeyPatch, mark, raises
 
-from haiway import ObservabilityLevel, ctx
+from haiway import ObservabilityLevel, State
 from haiway.context.managed import (
     AttemptCompleted,
     AttemptRetried,
@@ -23,6 +24,7 @@ from haiway.context.managed import (
     managed_task,
 )
 from haiway.context.managed.coordinator import Coordinator
+from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
 from haiway.context.managed.store import TaskStoreSession
 from tests.managed_helpers import (
     CountingStore,
@@ -40,10 +42,6 @@ from tests.managed_helpers import (
 @mark.asyncio
 async def test_a_lost_record_reply_does_not_run_or_record_an_attempt_twice() -> None:
     calls: list[int] = []
-    store = LeasedStore(timings=LeaseTimings(lease=5.0, renewal=0.25, polling=0.1))
-    # below the call timeout of the lease, which is the renewal
-    store.record_delay = 0.2
-    store.record_error_after_commit = 1
 
     @managed_task(name="flaky", retry=TaskRetryPolicy(delays=(0.25, 0.25)))
     async def flaky(request: Request) -> Output:
@@ -54,7 +52,12 @@ async def test_a_lost_record_reply_does_not_run_or_record_an_attempt_twice() -> 
         await asyncio.sleep(0.05)
         return Output(n=len(calls))
 
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(flaky,))):
+    store = LeasedStore(timings=LeaseTimings(lease=5.0, renewal=0.25, polling=0.1), tasks=(flaky,))
+    # below the call timeout of the lease, which is the renewal
+    store.record_delay = 0.2
+    store.record_error_after_commit = 1
+
+    async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(flaky(Request()))
         assert await asyncio.wait_for(task.outcome(), 4.0) == TaskCompleted(Output(n=2))
         async with holding(store.inner) as holder:
@@ -80,14 +83,16 @@ async def test_a_cancelled_entry_leaves_no_task_behind(leased: bool) -> None:
         await asyncio.sleep(5)
         return Output()
 
-    leased_store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.1))
-    counting = CountingStore()
+    leased_store = LeasedStore(
+        timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.1), tasks=(work,)
+    )
+    counting = CountingStore(tasks=(work,))
     store = leased_store if leased else counting
     store.claim_delay = 0.2
     before = asyncio.all_tasks()
     with raises(TimeoutError):
         async with asyncio.timeout(0.05):
-            async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+            async with TaskRuntime(store=store):
                 pass
 
     await asyncio.sleep(0.4)
@@ -118,7 +123,7 @@ async def test_a_cancelled_entry_ends_the_attempts_it_started() -> None:
 
         return Output()
 
-    store = CountingStore()
+    store = CountingStore(tasks=(work,))
 
     def cancel_entry() -> None:
         outer[0].cancel()
@@ -137,7 +142,7 @@ async def test_a_cancelled_entry_ends_the_attempts_it_started() -> None:
         )
 
         async def block() -> None:
-            async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+            async with TaskRuntime(store=store):
                 await asyncio.sleep(5)
 
         before = asyncio.all_tasks()
@@ -170,8 +175,8 @@ async def test_close_cancels_again_an_attempt_which_swallowed_its_time_limit() -
         return Output()
 
     begun = 0.0
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(stubborn,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(stubborn,)), observability=recording.observability
     ):
         await ManagedTasks.spawn(stubborn(Request()), time_limit=0.05)
         await asyncio.sleep(0.2)
@@ -194,8 +199,8 @@ async def test_a_released_task_logs_its_outcome_fixed() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(waits,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(waits,)), observability=recording.observability
     ):
         task = await ManagedTasks.spawn(waits(Request()))
         await started.wait()
@@ -214,7 +219,7 @@ async def test_an_outcome_asked_while_a_run_ends_never_hangs() -> None:
     async def work(request: Request) -> Output:
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
         for _ in range(50):
             task: ManagedTask[Output] = await ManagedTasks.spawn(work(Request()))
             while await task.status() != "finished":
@@ -226,17 +231,16 @@ async def test_an_outcome_asked_while_a_run_ends_never_hangs() -> None:
 
 @mark.asyncio
 async def test_a_failing_wait_for_changes_is_retried() -> None:
-    store = CountingStore()
-    store.failing_waits = 1
     recording = Recording()
 
     @managed_task(name="work")
     async def work(request: Request) -> Output:
         return Output(n=1)
 
-    async with ctx.managed_tasks(
-        TaskRuntime(store=store, tasks=(work,), observability=recording.observability)
-    ):
+    store = CountingStore(tasks=(work,))
+    store.failing_waits = 1
+
+    async with TaskRuntime(store=store, observability=recording.observability):
         await asyncio.sleep(0.3)  # the wait failed once and was called again
         task = await ManagedTasks.spawn(work(Request()))
         assert await asyncio.wait_for(task.outcome(), 1.0) == TaskCompleted(Output(n=1))
@@ -252,6 +256,8 @@ async def test_a_failing_close_does_not_swallow_the_cancellation_of_the_exit(
     inner = InMemoryTaskStore()
 
     class Failing:
+        tasks: Mapping[str, RegisteredTask[Never, State | None]] = {}
+
         def open(self):
             @asynccontextmanager
             async def opened() -> AsyncGenerator[TaskStoreSession]:
@@ -265,7 +271,7 @@ async def test_a_failing_close_does_not_swallow_the_cancellation_of_the_exit(
     released = asyncio.Event()
 
     async def block() -> None:
-        async with ctx.managed_tasks(TaskRuntime(store=Failing())):
+        async with TaskRuntime(store=Failing()):
             released.set()
 
     outer = asyncio.create_task(block())
@@ -285,7 +291,6 @@ async def test_a_failing_close_does_not_swallow_the_cancellation_of_the_exit(
 async def test_a_failing_coordinator_cancels_everything_and_fails_what_waits(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.05, polling=0.05))
     cancelled = asyncio.Event()
     started = asyncio.Event()
 
@@ -301,13 +306,15 @@ async def test_a_failing_coordinator_cancels_everything_and_fails_what_waits(
 
         return Output()
 
+    store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.05, polling=0.05), tasks=(work,))
+
     def failing(self: Coordinator) -> None:
         raise RuntimeError("the coordinator failed")
 
     waiting: list[asyncio.Task[object]] = []
     before = asyncio.all_tasks()
     with raises(ExceptionGroup) as raised:
-        async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+        async with TaskRuntime(store=store):
             task = await ManagedTasks.spawn(work(Request()))
             await started.wait()
             waiting.append(asyncio.ensure_future(task.outcome()))
@@ -337,8 +344,15 @@ async def cancelled_inside() -> None:
 class CancellingStore:
     """``InMemoryTaskStore`` whose next call of the armed kinds is cancelled from inside."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        tasks: Iterable[RegisteredTask[Never, State | None]] = (),
+    ) -> None:
         self.inner = InMemoryTaskStore()
+        self.tasks: Mapping[str, RegisteredTask[Never, State | None]] = registered_tasks_by_name(
+            tasks
+        )
         self.armed: set[str] = set()
 
     def open(self):
@@ -378,13 +392,13 @@ class CancellingStore:
 
 @mark.asyncio
 async def test_a_read_cancelled_from_inside_fails_its_caller_and_the_close_ends() -> None:
-    store = CancellingStore()
-
     @managed_task(name="work")
     async def work(request: Request) -> Output:
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+    store = CancellingStore(tasks=(work,))
+
+    async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(work(Request()))
         await task.outcome()
         store.armed.add("read")
@@ -399,14 +413,14 @@ async def test_a_read_cancelled_from_inside_fails_its_caller_and_the_close_ends(
 
 @mark.asyncio
 async def test_a_claim_cancelled_from_inside_is_answered_and_the_next_claim_goes_on() -> None:
-    store = CancellingStore()
-    store.armed.add("claim")
-
     @managed_task(name="work")
     async def work(request: Request) -> Output:
         return Output(n=2)
 
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+    store = CancellingStore(tasks=(work,))
+    store.armed.add("claim")
+
+    async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(work(Request()))
 
         assert await wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=2))
@@ -414,14 +428,14 @@ async def test_a_claim_cancelled_from_inside_is_answered_and_the_next_claim_goes
 
 @mark.asyncio
 async def test_a_wait_for_changes_cancelled_from_inside_is_called_again() -> None:
-    store = CountingStore()
-    store.cancelled_waits = 1
-
     @managed_task(name="work")
     async def work(request: Request) -> Output:
         return Output(n=1)
 
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+    store = CountingStore(tasks=(work,))
+    store.cancelled_waits = 1
+
+    async with TaskRuntime(store=store):
         await asyncio.sleep(0.3)  # the retry of the wait
         task = await ManagedTasks.spawn(work(Request()))
 
@@ -458,7 +472,9 @@ async def test_a_task_scope_which_could_not_be_entered_is_a_failure_which_is_ret
         calls.append(1)
         return Output(n=len(calls))
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(work,), observability=recording.observability)):
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(work,)), observability=recording.observability
+    ):
         task = await ManagedTasks.spawn(work(Request()))
 
         assert await wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=1))

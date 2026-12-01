@@ -2,7 +2,6 @@ import asyncio
 
 from pytest import MonkeyPatch, mark
 
-from haiway import ctx
 from haiway.context.managed import (
     LeaseTimings,
     ManagedTasks,
@@ -47,8 +46,8 @@ async def test_a_call_of_a_lease_which_does_not_return_is_answered_as_failed_onc
     monkeypatch: MonkeyPatch,
 ) -> None:
     posted = posted_events(monkeypatch)
-    store = LeasedStore(timings=TIMINGS)
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(long,), grace_period=0)):
+    store = LeasedStore(timings=TIMINGS, tasks=(long,))
+    async with TaskRuntime(store=store, grace_period=0):
         await ManagedTasks.spawn(long(Request()))
         await eventually(lambda: store.calls["renew"] >= 1)
         store.renew_hanging = True
@@ -75,10 +74,10 @@ async def test_a_call_of_a_lease_which_does_not_return_is_answered_as_failed_onc
 
 @mark.asyncio
 async def test_a_close_completes_with_a_call_of_a_lease_which_does_not_return() -> None:
-    store = LeasedStore(timings=TIMINGS)
+    store = LeasedStore(timings=TIMINGS, tasks=(long,))
     loop = asyncio.get_running_loop()
     started: float
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(long,), grace_period=0)):
+    async with TaskRuntime(store=store, grace_period=0):
         await ManagedTasks.spawn(long(Request()))
         await eventually(lambda: store.calls["renew"] >= 1)
         store.renew_hanging = True
@@ -92,11 +91,11 @@ async def test_a_close_completes_with_a_call_of_a_lease_which_does_not_return() 
 
 @mark.asyncio
 async def test_a_close_completes_with_a_call_which_holds_on_to_its_first_cancellation() -> None:
-    store = LeasedStore(timings=TIMINGS)
+    store = LeasedStore(timings=TIMINGS, tasks=(long,))
     gate = Gate(after=False, stubborn=True)
     loop = asyncio.get_running_loop()
     started: float
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(long,), grace_period=0)):
+    async with TaskRuntime(store=store, grace_period=0):
         await ManagedTasks.spawn(long(Request()))
         await eventually(lambda: store.calls["renew"] >= 1)
         store.renew_gate = gate
@@ -111,11 +110,11 @@ async def test_a_close_completes_with_a_call_which_holds_on_to_its_first_cancell
 
 @mark.asyncio
 async def test_a_call_of_a_caller_is_not_timed_out_by_the_driver() -> None:
-    store = LeasedStore(timings=TIMINGS)
+    store = LeasedStore(timings=TIMINGS, tasks=(work,))
     gate = Gate(after=False)
     store.query_gate = gate
     loop = asyncio.get_running_loop()
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+    async with TaskRuntime(store=store):
         started: float = loop.time()
         loop.call_later(TIMINGS.call_timeout * 2, gate.release)
         listing = await ManagedTasks.tasks(Pagination.of(limit=10))
@@ -126,8 +125,8 @@ async def test_a_call_of_a_caller_is_not_timed_out_by_the_driver() -> None:
 
 @mark.asyncio
 async def test_a_call_of_a_local_store_is_not_timed_out() -> None:
-    store = CountingStore()
+    store = CountingStore(tasks=(work,))
     store.claim_delay = 1.0
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+    async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(work(Request()))
         assert await asyncio.wait_for(task.outcome(), 5.0) == TaskCompleted(Output(n=1))

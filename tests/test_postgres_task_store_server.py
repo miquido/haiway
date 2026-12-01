@@ -13,9 +13,9 @@ import json
 import os
 import re
 from asyncio import gather, sleep
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, Never
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
@@ -26,7 +26,7 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 
 import asyncpg
 
-from haiway import State, ctx
+from haiway import State
 from haiway.context.managed import (
     AttemptCancelled,
     AttemptCompleted,
@@ -63,6 +63,7 @@ from haiway.context.managed import (
     TaskUnsupported,
     managed_task,
 )
+from haiway.context.managed.registration import RegisteredTask
 from haiway.postgres import PostgresConnectionPool, PostgresException, PostgresTaskStore
 from haiway.postgres import tasks as tasks_module
 
@@ -94,6 +95,7 @@ class Database:
     def store(
         self,
         *,
+        tasks: Iterable[RegisteredTask[Never, State | None]] = (),
         connections: int = 3,
         lease: float = 30.0,
         renewal: float = 10.0,
@@ -106,6 +108,7 @@ class Database:
                 connection_limit=connections,
                 connection_reset=connection_reset,
             ),
+            tasks=tasks,
             lease=lease,
             lease_renewal=renewal,
             polling=polling,
@@ -483,9 +486,7 @@ async def test_a_result_the_database_would_refuse_fails_the_task(database: Datab
     async def surrogate(request: Text) -> Text:
         return Text(text="a\ud800")
 
-    async with ctx.managed_tasks(
-        TaskRuntime(store=database.store(), tasks=(surrogate,), retry=TaskRetryPolicy())
-    ):
+    async with TaskRuntime(store=database.store(tasks=(surrogate,)), retry=TaskRetryPolicy()):
         task = await ManagedTasks.spawn(surrogate(Text(text="x")))
         outcome = await asyncio.wait_for(task.outcome(), 10.0)
 

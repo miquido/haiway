@@ -9,20 +9,24 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - Managed tasks: work registered by name that runs detached from the scope which spawned it, with
   its state kept in a store. `managed_task` registers a function taking a `State` argument and
   returning a `State` or `None`, with an optional `name` and `retry` (`TaskRetryPolicy`).
-  `ctx.managed_tasks(TaskRuntime(...))` opens the runtime, which takes the `store`, and yields
-  `ManagedTasks`, whose `spawn` returns a `ManagedTask` handle to await the `outcome`
-  (`TaskCompleted`, `TaskFailed` or `TaskCancelled`) or to `cancel`; `ManagedTasks` also offers
-  `available`, `task` (look a task up) and `tasks` (list them). Each task runs as a separate task
-  tree with its own scope; an optional time limit per spawn, a concurrency limit and a grace period
-  on close apply.
+  `async with TaskRuntime(store=..., ...)` opens the runtime with the settings given as keyword
+  arguments, and yields `ManagedTasks`, whose `spawn` returns a `ManagedTask` handle to
+  await the `outcome` (`TaskCompleted`, `TaskFailed` or `TaskCancelled`) or to `cancel`;
+  `ManagedTasks` also offers `available`, `task` (look a task up) and `tasks` (list them); it is
+  not part of the context state, the runtime binds it separately, and these raise
+  `ManagedTasksMissing` where no runtime is open. Each
+  task runs as a separate task tree with its own scope; an optional time limit per spawn, a
+  concurrency limit and a grace period on close apply.
 - `InMemoryTaskStore` and `PostgresTaskStore` (in `haiway.postgres`) hold the tasks, with retry,
-  leases and cancel requests. A store is a `TaskStore` protocol, so a custom one can be written.
+  leases and cancel requests, and list the registered tasks their runtimes serve (`tasks=...`). A
+  store is a `TaskStore` protocol, with a `tasks` property and `open`, so a custom one can be
+  written.
 - Listing of stored tasks through `ManagedTasks.tasks`, filtered with `TaskFilter` and paged with
   `Pagination`, returning `Paginated[TaskSummary]`; page tokens are opaque.
 - `TaskRuntime(unsupported="fail")` fails the due stored tasks of a name the runtime has no
   registration for, with `TaskUnsupported`; the default, `"leave"`, leaves them waiting.
-- `ServerContext(tasks=...)` of `haiway.starlette` opens a `TaskRuntime` in the lifespan, after the
-  disposables.
+- `ServerContext(tasks=...)` of `haiway.starlette` enters a `TaskRuntime` in the lifespan, after
+  the disposables.
 - Managed task retries: a runtime without its own `retry` gives a task 3 attempts - `TaskRetryPolicy`
   of delays `(1.0, 5.0)`; `TaskRetryPolicy()` means no retry. Every failed attempt is counted and
   retried, including crashes, lost leases and deterministic errors, except a task failed as
@@ -90,7 +94,7 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 Detached work started with `ctx.spawn_background` becomes a registered task: declare it with
 `@managed_task` (the argument and the result are `State`s), open the runtime around the application
-with `ctx.managed_tasks(TaskRuntime(tasks=(...,)))` - or pass `tasks=TaskRuntime(...)` to
+with `async with TaskRuntime(store=InMemoryTaskStore(tasks=(...,)))` - or pass `tasks=TaskRuntime(...)` to
 `ServerContext` - and start the work with `ManagedTasks.spawn` inside it. Work that has no `State`
 argument, or that is started from another thread, can stay a plain `asyncio` task owned by the
 module that starts it, since a managed task can be spawned from the runtime's event loop only.

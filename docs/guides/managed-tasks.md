@@ -3,9 +3,9 @@
 `ctx.spawn(...)` ties a task to the scope it was spawned in: the scope waits for it, and cancelling
 the scope cancels it. Work which has to outlive the scope needs another owner. Managed tasks are
 that owner. A managed task is a registered coroutine function with one `State` argument, stored in a
-task store and run by a runtime you enter with `ctx.managed_tasks(...)`. It has its own identifier,
-status and outcome, retries, a time limit, and - with a database store - it survives a restart of
-the process and can be run by any process sharing the database.
+task store and run by a runtime you enter with `async with TaskRuntime(...)`. It has its own
+identifier, status and outcome, retries, a time limit, and - with a database store - it survives a
+restart of the process and can be run by any process sharing the database.
 
 ## When to Use Managed Tasks
 
@@ -23,7 +23,15 @@ the caller owns. See [Concurrent Processing](concurrent.md) for the scope-bound 
 ## Quick Start
 
 ```python
-from haiway import ManagedTasks, State, TaskCompleted, TaskRuntime, ctx, managed_task
+from haiway import (
+    InMemoryTaskStore,
+    ManagedTasks,
+    State,
+    TaskCompleted,
+    TaskRuntime,
+    ctx,
+    managed_task,
+)
 
 
 class ReportRequest(State):
@@ -42,18 +50,20 @@ async def build_report(request: ReportRequest) -> Report:
 
 async def main() -> None:
     async with ctx.scope("app"):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(build_report,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(build_report,))):
             task = await ManagedTasks.spawn(build_report(ReportRequest(month="2026-11")))
             outcome = await task.outcome()
             if isinstance(outcome, TaskCompleted):
                 ctx.log_info("Report ready: %s", outcome.value.url)
 ```
 
-`ctx.managed_tasks(runtime)` is an async context manager yielding the `ManagedTasks` of the runtime.
-Entering it opens the runtime; leaving it closes the runtime, see [Closing](#closing). Inside the
-block, `ManagedTasks.spawn(...)`, `ManagedTasks.task(...)` and `ManagedTasks.tasks(...)` work from
-any scope at any depth, and from inside a task. Outside a block they raise `ContextStateMissing`,
-and `await ManagedTasks.available()` returns `False`.
+`TaskRuntime(...)` is an async context manager yielding the `ManagedTasks` of the runtime. Entering
+it opens the runtime; leaving it closes the runtime, see [Closing](#closing). Inside the block,
+`ManagedTasks.spawn(...)`, `ManagedTasks.task(...)` and `ManagedTasks.tasks(...)` work from any
+scope at any depth, and from inside a task. `ManagedTasks` is not part of the state of a context:
+the runtime binds it through a context variable of its own, so `ctx.state(...)` and
+`ctx.updating(...)` neither carry nor hide it. Outside a block they raise `ManagedTasksMissing`, and
+`await ManagedTasks.available()` returns `False`.
 
 ## Registering Tasks
 
@@ -82,9 +92,11 @@ class raises `TypeError`, an argument which cannot be encoded raises `ValueError
 the task with it raises `ValueError` too; a valid surrogate pair is accepted. The same strings in a
 result fail the attempt as raised, with a `ValueError`, and the retry policy applies.
 
-A runtime spawns and runs only the tasks listed in `TaskRuntime(tasks=...)`. Spawning a call of a
-task which the runtime does not list raises `ValueError` and stores nothing. Two tasks of one
-registered name cannot be listed in one runtime.
+The store lists the tasks: `InMemoryTaskStore(tasks=...)`, `PostgresTaskStore(..., tasks=...)` or
+the `tasks` of any other `TaskStore`. A runtime spawns and runs only the tasks its store lists,
+which are the tasks the runtime lists in what follows. Spawning a call of a task which the runtime
+does not list raises `ValueError` and stores nothing. Constructing a store with two tasks of one
+registered name raises `ValueError`.
 
 ### Names and Identity
 
@@ -106,30 +118,30 @@ and selects a [context preset](../features/context-presets.md) of the same name 
 
 ## The Runtime
 
-`TaskRuntime` holds the settings of one `ctx.managed_tasks` block. Its arguments are keyword-only:
+`TaskRuntime(...)` takes the settings of the runtime as keyword-only arguments:
 
 | setting             | default                              | meaning                                                              |
 | ------------------- | ------------------------------------ | -------------------------------------------------------------------- |
-| `store`             | new `InMemoryTaskStore()`            | where tasks are kept, see [Stores](#stores)                          |
-| `tasks`             | `()`                                 | the registered tasks this runtime spawns and runs                    |
+| `store`             | required                             | where tasks are kept, listing the tasks, see [Stores](#stores)       |
 | `retry`             | `TaskRetryPolicy(delays=(1.0, 5.0))` | the retry policy of tasks which bring none, 3 attempts               |
 | `grace_period`      | `0.0`                                | seconds running attempts get to finish when the block closes         |
 | `concurrency_limit` | `None`                               | the most attempts run at once, unlimited when absent                 |
 | `unsupported`       | `"leave"`                            | what to do with due stored tasks of a name it does not list          |
 | `observability`     | `None`                               | the backend recording the tasks, see [Observability](#observability) |
 
-A runtime object is entered once: entering it again raises `RuntimeError`. Everything it serves runs
-on the event loop its block was entered on.
+Invalid settings raise `ValueError` when the `TaskRuntime` is constructed. Everything the runtime
+serves runs on the event loop its block was entered on.
 
 ```python
-from haiway import TaskRetryPolicy, TaskRuntime
+from haiway import InMemoryTaskStore, TaskRetryPolicy, TaskRuntime
 
-runtime = TaskRuntime(
-    tasks=(build_report, cleanup),
+async with TaskRuntime(
+    store=InMemoryTaskStore(tasks=(build_report, cleanup)),
     retry=TaskRetryPolicy(delays=(1.0, 10.0)),
     grace_period=5.0,
     concurrency_limit=8,
-)
+):
+    ...
 ```
 
 ### Concurrency Limit
@@ -154,7 +166,7 @@ name it does not list - also one that another runtime on the same store lists an
 
 - runtimes of different applications or worker kinds sharing one database fail each other's tasks
 - during a rolling deploy, older replicas fail tasks of names only newer ones list
-- a runtime given `tasks=()` fails every due task
+- a runtime whose store lists no tasks fails every due task
 - tasks of a renamed function are failed, see [Names and Identity](#names-and-identity)
 
 Enable it only when one kind of runtime owns the whole store.
@@ -163,7 +175,7 @@ Enable it only when one kind of runtime owns the whole store.
 
 ```python
 async with ctx.scope("app", ServiceConfig(), disposables=(HTTPXClient(),)):
-    async with ctx.managed_tasks(runtime) as tasks:
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(build_report,))) as tasks:
         ...
 ```
 
@@ -174,10 +186,10 @@ tasks of unlisted names are failed at once.
 
 **The root snapshot.** The block takes a snapshot of the `State` instances and the presets registry
 of the context it is entered in, once, at entry. Every attempt builds its context from that
-snapshot, plus the `ManagedTasks` of its runtime, plus the preset named like the task. State merged
-and presets entered in the body of the block never reach a task, and nothing of the spawning scope
-does but the argument. A task reads `ctx.state(ServiceConfig)` set up around the block, and raises
-`ContextStateMissing` for state which was only set in the scope that spawned it.
+snapshot, with the `ManagedTasks` of its runtime bound, plus the preset named like the task. State
+merged and presets entered in the body of the block never reach a task, and nothing of the spawning
+scope does but the argument. A task reads `ctx.state(ServiceConfig)` set up around the block, and
+raises `ContextStateMissing` for state which was only set in the scope that spawned it.
 
 **Lifetime of snapshotted resources.** The block closes its runtime, ending every attempt, before it
 returns, so that the state taken from the scopes and disposables around it stays usable for every
@@ -455,24 +467,25 @@ scope. It is stored with the task, so a task run by another process links back t
 - The OpenTelemetry backend starts the task as a new trace, with a span link to the spawning span
   when the spawning scope carried a W3C trace context.
 
-The backend recording the tasks is the first of: `TaskRuntime(observability=...)` - a backend, or a
-`Logger` which is wrapped; the `observability` given to `ctx.managed_tasks(...)`; a
-`LoggerObservability` created for the block. It is not the backend of the spawning scope, so a task
-keeps recording after that scope has ended.
+The backend recording the tasks is the `observability` given to `TaskRuntime(...)` - a backend, or a
+`Logger` which is wrapped - and otherwise a `LoggerObservability` created for the block. It is not
+the backend of the spawning scope, so a task keeps recording after that scope has ended.
 
 ## Starlette and FastAPI
 
-`ServerContext` takes a runtime, and its lifespan opens it:
+`ServerContext(tasks=...)` takes a `TaskRuntime` and enters it in its lifespan instead of an
+`async with` of your own. A `TaskRuntime` object is entered once, and without an `observability` of
+its own records through the one of the `ServerContext`:
 
 ```python
-from haiway import ManagedTasks, TaskRuntime
+from haiway import InMemoryTaskStore, ManagedTasks, TaskRuntime
 from haiway.postgres import PostgresConnectionPool
 from haiway.starlette import ServerContext
 
 context = ServerContext(
     ServiceConfig(),
     disposables=(PostgresConnectionPool(),),
-    tasks=TaskRuntime(tasks=(build_report,), concurrency_limit=8),
+    tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(build_report,)), concurrency_limit=8),
 )
 ```
 
@@ -482,18 +495,22 @@ Requests then spawn through `ManagedTasks.spawn(...)`. See
 
 ## Stores
 
-A store holds the tasks. Every runtime opening one store is a worker of one shared queue, claiming
-any due task whose registered name it lists. The runtime owns scheduling, concurrency, retries, time
-limits and the handle API; the store only keeps the tasks.
+A store holds the tasks and lists the registered tasks its runtimes serve. Every runtime opening one
+store is a worker of one shared queue, claiming any due task whose registered name the store lists.
+Every runtime opening one store object lists the same tasks; runtimes listing different tasks use
+separate store objects, which share a queue when they keep it in one database. The runtime owns
+scheduling, concurrency, retries, time limits and the handle API; the store only keeps the tasks.
 
 ### In-Memory Store
 
-`InMemoryTaskStore` is the default: a runtime given no `store` uses a new one.
+`InMemoryTaskStore` keeps the tasks in the memory of the process.
 
 ```python
 from haiway import InMemoryTaskStore, TaskRuntime
 
-runtime = TaskRuntime(store=InMemoryTaskStore(retention=600.0), tasks=(build_report,))
+store = InMemoryTaskStore(tasks=(build_report,), retention=600.0)
+async with TaskRuntime(store=store):
+    ...
 ```
 
 - Tasks and their state are lost with the process, and nothing resumes them.

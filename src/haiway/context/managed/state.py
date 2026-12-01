@@ -1,5 +1,7 @@
+from contextvars import Context, ContextVar, Token
 from math import isfinite
-from typing import Final, Protocol, final
+from types import TracebackType
+from typing import ClassVar, Final, Protocol, final
 from uuid import UUID
 
 from haiway.attributes import State
@@ -8,17 +10,11 @@ from haiway.context.managed.listing import TaskFilter, TaskSummary
 from haiway.context.managed.records import record_debug
 from haiway.context.managed.registration import RegisteredTaskCall
 from haiway.context.observability import ObservabilityLink
-from haiway.context.state import ContextState
-from haiway.context.types import ContextMissing, ContextStateMissing
+from haiway.context.types import ContextMissing, ManagedTasksMissing
+from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 from haiway.utils.pagination import Paginated, Pagination
 
-__all__ = (
-    "ManagedTasks",
-    "RegisteredTaskSpawning",
-    "TaskAvailability",
-    "TaskListing",
-    "TaskLookup",
-)
+__all__ = ("ManagedTasks",)
 
 
 class TaskAvailability(Protocol):
@@ -129,41 +125,93 @@ class TaskListing(Protocol):
 _ANY_TASK: Final[TaskFilter] = TaskFilter()
 
 
-def _current() -> ManagedTasks:
-    # checked instead of read, a read would construct a default which fails, and outside
-    # any scope it would raise another error
-    if not ContextState.contains(ManagedTasks):
-        raise ContextStateMissing("ManagedTasks is not defined in current scope")
+@final
+class _Binding:
+    # holds its own token, so one ManagedTasks is bound by many tasks at once
+    __slots__ = ("_tasks", "_token", "_var")
 
-    return ContextState.state(ManagedTasks)
+    def __init__(
+        self,
+        var: ContextVar[ManagedTasks],
+        tasks: ManagedTasks,
+        /,
+    ) -> None:
+        self._var: ContextVar[ManagedTasks] = var
+        self._tasks: ManagedTasks = tasks
+        self._token: Token[ManagedTasks] | None = None
+
+    def __enter__(self) -> None:
+        assert self._token is None, "Context reentrance is not allowed"  # nosec: B101
+        self._token = self._var.set(self._tasks)
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        assert self._token is not None, "Unbalanced context enter/exit"  # nosec: B101
+        self._var.reset(self._token)
+        self._token = None
 
 
 @final
-class ManagedTasks(State):
+class ManagedTasks:
     """
-    The state through which code spawns, looks up and checks managed tasks.
+    The handle of an open managed tasks runtime, through which code spawns, looks up and
+    checks managed tasks.
 
-    Its functions are bound to one open runtime, which puts the instance into the context
-    of its block and of every task it runs. No field has a default, so a context without
-    a block holds none: ``ctx.state(ManagedTasks)`` raises ``ContextStateMissing``.
-    The class methods use the instance of the current context.
-
-    Attributes
-    ----------
-    availability : TaskAvailability
-        Tells whether the runtime accepts spawns.
-    spawning : RegisteredTaskSpawning
-        Stores a task call and hands it to the runtime.
-    lookup : TaskLookup
-        Looks a task up by its identifier.
-    listing : TaskListing
-        Lists the stored tasks a page at a time.
+    Its functions are bound to one open runtime. The runtime propagates the instance into
+    its block, into every task it runs and, with the Starlette integration, into every
+    request scope, through a context variable of its own: it is not part of the state of
+    a context. Code uses it through the class methods, which act on the instance of the
+    current context and raise ``ManagedTasksMissing`` where there is none.
     """
 
-    availability: TaskAvailability
-    spawning: RegisteredTaskSpawning
-    lookup: TaskLookup
-    listing: TaskListing
+    _context: ClassVar[ContextVar[ManagedTasks]] = ContextVar("ManagedTasks")
+    __slots__ = (
+        "availability",
+        "listing",
+        "lookup",
+        "spawning",
+    )
+
+    def __init__(
+        self,
+        *,
+        availability: TaskAvailability,
+        spawning: RegisteredTaskSpawning,
+        lookup: TaskLookup,
+        listing: TaskListing,
+    ) -> None:
+        self.availability: TaskAvailability
+        object.__setattr__(self, "availability", availability)
+        self.spawning: RegisteredTaskSpawning
+        object.__setattr__(self, "spawning", spawning)
+        self.lookup: TaskLookup
+        object.__setattr__(self, "lookup", lookup)
+        self.listing: TaskListing
+        object.__setattr__(self, "listing", listing)
+
+    def installing(
+        self,
+        context: Context,
+        /,
+    ) -> None:
+        # sets this instance in a context built apart from the current one
+        context.run(ManagedTasks._context.set, self)
+
+    def binding(self) -> _Binding:
+        # binds this instance for a block of code, each binding with a token of its own
+        return _Binding(ManagedTasks._context, self)
+
+    @classmethod
+    def _current(cls) -> ManagedTasks:
+        tasks: ManagedTasks | None = cls._context.get(None)
+        if tasks is None:
+            raise ManagedTasksMissing("ManagedTasks is not defined in current context")
+
+        return tasks
 
     @classmethod
     async def available(cls) -> bool:
@@ -176,10 +224,11 @@ class ManagedTasks(State):
             ``True`` exactly when the current context holds a ``ManagedTasks`` whose
             runtime is open, ``False`` otherwise, also outside any scope.
         """
-        if not ContextState.contains(ManagedTasks):
+        tasks: ManagedTasks | None = cls._context.get(None)
+        if tasks is None:
             return False
 
-        return await ContextState.state(ManagedTasks).availability()
+        return await tasks.availability()
 
     @classmethod
     async def spawn[Result: State | None](
@@ -219,17 +268,17 @@ class ManagedTasks(State):
 
         Raises
         ------
-        ContextStateMissing
+        ManagedTasksMissing
             When the context holds no ``ManagedTasks``, also outside any scope.
         ValueError
             When ``time_limit`` is not a finite number above 0, when the name of the call is
-            not listed in the runtime, or when its registration differs from that of the
-            task listed under its name. Nothing is stored.
+            not listed by the store of the runtime, or when its registration differs from that
+            of the task listed under its name. Nothing is stored.
         RuntimeError
             When the runtime is closing or closed, or on another event loop than the one
             the block was entered on.
         """
-        tasks: ManagedTasks = _current()
+        tasks: ManagedTasks = cls._current()
         if time_limit is not None and (
             isinstance(time_limit, bool) or not isfinite(time_limit) or time_limit <= 0
         ):
@@ -277,13 +326,13 @@ class ManagedTasks(State):
 
         Raises
         ------
-        ContextStateMissing
+        ManagedTasksMissing
             When the context holds no ``ManagedTasks``, also outside any scope.
         RuntimeError
             When the runtime is closed, or on another event loop than the one the block
             was entered on.
         """
-        return await _current().lookup(identifier)
+        return await cls._current().lookup(identifier)
 
     @classmethod
     async def tasks(
@@ -326,7 +375,7 @@ class ManagedTasks(State):
 
         Raises
         ------
-        ContextStateMissing
+        ManagedTasksMissing
             When the context holds no ``ManagedTasks``, also outside any scope.
         ValueError
             When ``pagination.limit`` is not an integer from 1 to 1,000, ``pagination.token``
@@ -336,4 +385,9 @@ class ManagedTasks(State):
             When the runtime is closed, or on another event loop than the one the block was
             entered on.
         """
-        return await _current().listing(pagination, matching=matching)
+        return await cls._current().listing(pagination, matching=matching)
+
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
+    __copy__ = same_copy
+    __deepcopy__ = same_deepcopy

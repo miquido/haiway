@@ -2,6 +2,7 @@ __all__ = (
     "ContextException",
     "ContextMissing",
     "ContextStateMissing",
+    "ManagedTasksMissing",
 )
 
 
@@ -20,4 +21,10 @@ class ContextMissing(ContextException):
 class ContextStateMissing(ContextException):
     """
     Exception raised when attempting to access state that doesn't exist.
+    """
+
+
+class ManagedTasksMissing(ContextException):
+    """
+    Exception raised when attempting to use managed tasks outside of a runtime block.
     """

@@ -922,7 +922,9 @@ class RuntimeSession:
 
         registered: RegisteredTask[Never, State | None] | None = self._tasks.get(call.name)
         if registered is None:
-            raise ValueError(f"Managed task '{call.name}' is not listed in this runtime")
+            raise ValueError(
+                f"Managed task '{call.name}' is not listed by the task store of this runtime"
+            )
 
         if registered.registration != call.registration:
             raise ValueError(
@@ -1031,7 +1033,8 @@ class RuntimeSession:
 
         if name not in self._tasks:
             raise ValueError(
-                f"Managed task '{name}' is not listed in this runtime, its result is unknown"
+                f"Managed task '{name}' is not listed by the task store of this runtime,"
+                " its result is unknown"
             )
 
         # a task decided by this runtime is resolved when it records, any other is

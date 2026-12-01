@@ -123,8 +123,8 @@ class ManagedTask[Result: State | None]:
         LookupError
             When the store no longer holds the task, naming its identifier.
         ValueError
-            When the registered name of the task is not listed in the runtime, so that its
-            result class is unknown.
+            When the registered name of the task is not listed by the store of the runtime,
+            so that its result class is unknown.
         """
         return await self._outcome()
 

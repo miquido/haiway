@@ -1,12 +1,10 @@
-from collections.abc import AsyncGenerator, Iterable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from logging import Logger
 from math import isfinite
-from typing import Literal, Never, final
+from types import TracebackType
+from typing import Literal, final
 
-from haiway.attributes import State
-from haiway.context.managed.memory import InMemoryTaskStore
-from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
 from haiway.context.managed.root import TaskRoot, take_root_snapshot
 from haiway.context.managed.session import RuntimeSession
 from haiway.context.managed.state import ManagedTasks
@@ -24,68 +22,143 @@ class _Opening:
 
 
 # the token of the block which enters a runtime, left out of ``__all__`` and imported by
-# ``block.py`` only
+# the Starlette integration only, through ``managed_tasks_block``
 OPENING: _Opening = _Opening()
+
+
+@asynccontextmanager
+async def managed_tasks_block(
+    runtime: TaskRuntime,
+    /,
+    *,
+    observability: Observability | None,
+) -> AsyncGenerator[ManagedTasks]:
+    async with runtime.opening(OPENING, observability) as tasks:
+        # bound for the body, and restored first on exit
+        with tasks.binding():
+            yield tasks
 
 
 @final
 class TaskRuntime:
     """
-    The settings of managed tasks kept for a block entered later.
+    The block in which managed tasks are spawned and run.
 
-    ``ctx.managed_tasks`` takes these settings directly. ``TaskRuntime`` holds them for
-    an integration which enters the block itself, ``ServerContext(tasks=...)`` of the
-    Starlette integration, which opens it in its lifespan. The parameters are the ones of
-    ``ctx.managed_tasks`` and mean the same, except that a runtime given no
-    ``observability`` records through the backend of the integration.
+    The block owns scheduling, the queue, concurrency, retries, time limits, attempt
+    scopes, telemetry links, close and the handle API. The task store holds the tasks
+    and lists the registered tasks the block spawns and runs: an ``InMemoryTaskStore``,
+    a ``PostgresTaskStore`` or any other implementing ``TaskStore``. Every block opening
+    one store is a worker of one shared queue, claiming any due task whose registered
+    name the store lists.
 
+    Constructing a runtime only checks its settings. Entering it with ``async with``
+    takes the root snapshot, opens the task store, binds the ``ManagedTasks`` of the
+    block for the body and yields it. Leaving the block restores the
+    context and closes it: running attempts get the grace period, the rest are
+    cancelled and released to the store. An integration may enter it instead:
+    ``ServerContext(tasks=...)`` of the Starlette integration opens it in its lifespan.
     A runtime object is entered once.
+
+    Entering the block starts executing stored tasks: the due tasks of the store
+    whose registered names the store lists start running at once, concurrently with
+    the body and without any spawn. A task can therefore start before the first
+    statement of the body. The body does not wait for them.
+
+    The root snapshot holds the ``State`` instances and the presets registry current
+    when the block is entered, and never changes afterwards: state merged or presets
+    entered in the body do not reach tasks. Every task shares the instances of the
+    snapshot, so a snapshot holding a single connection, for example a
+    ``PostgresConnection``, hands that one connection to every task at once, which
+    most connections do not support. The block ends every attempt before it returns,
+    so the state taken from the scopes and disposables around it stays usable for
+    every attempt - this holds only when the block is exited before them, as nesting
+    ``async with`` blocks ensures.
+
+    A block entered inside another block, or inside a task, is a separate block with
+    its own tasks, which have its ``ManagedTasks`` as their owner. Everything is served
+    on the event loop the block was entered on.
+
+    Without ``concurrency_limit``, every attempt starts as soon as it is due: the first
+    block to claim from a shared store takes every due task, so a limit is recommended
+    for blocks sharing a store, and for any application which spawns without bound.
 
     Parameters
     ----------
-    store : TaskStore | None, default=None
-        Where the tasks are kept. A new ``InMemoryTaskStore`` when absent.
-    tasks : Iterable[RegisteredTask[Never, State | None]], default=()
-        The registered tasks the block spawns and runs.
+    store : TaskStore
+        Where the tasks are kept. The block spawns and runs the registered tasks the
+        store lists, and never claims a stored task of any other registered name.
     retry : TaskRetryPolicy, default=TaskRetryPolicy(delays=(1.0, 5.0))
-        The retry policy of a task whose registered task gives none.
+        The retry policy of a task whose registered task gives none. The default allows
+        3 attempts in all, retried after 1 and 5 seconds. ``TaskRetryPolicy()`` allows
+        no retry.
     grace_period : float, default=0.0
         Seconds for which a close lets running attempts finish before cancelling the
-        rest, finite and at least 0.
+        rest, finite and at least 0. The default cancels them at once. A ``record`` of
+        the store failing when a close begins is retried only until the grace period
+        has elapsed from the close, so with the default grace period it is abandoned at
+        once, and the task, still running in the store, is recovered as interrupted
+        once its lease expires.
     concurrency_limit : int | None, default=None
-        The largest number of attempts the block runs at the same time, at least 1.
+        The largest number of attempts this block runs at the same time, at least 1.
+        Due tasks beyond it wait in the store as queued, in the order they became due.
         Unlimited when absent.
     observability : Observability | Logger | None, default=None
         The backend recording every task and the block itself. A ``Logger`` is wrapped
-        in a ``LoggerObservability``. When absent, the backend of the integration.
+        in a ``LoggerObservability``. When absent, the backend of the integration which
+        enters the block, or a ``LoggerObservability`` created when it is entered with
+        ``async with``.
     unsupported : Literal["leave", "fail"], default="leave"
-        What the block does with a due stored task whose registered name it does not
-        list, as described for ``ctx.managed_tasks``.
+        What the block does with a due stored task whose registered name its store does
+        not list. With ``"leave"`` it never claims it and the task stays as it is. With
+        ``"fail"`` every claim round of the block, while it is open, also finishes
+        every due ``queued`` or ``retry_pending`` task of an unlisted name as failed
+        with ``TaskUnsupported``, never retried, and logs one ERROR record for each in
+        the block scope. A cancel requested before still wins, and no ``running`` task
+        is taken, expired lease or not.
 
     Raises
     ------
     ValueError
-        When ``grace_period`` is not finite or is below 0, ``concurrency_limit`` is below
-        1, ``tasks`` holds two tasks of one registered name, or ``unsupported`` is neither
-        ``"leave"`` nor ``"fail"``.
+        When ``grace_period`` is not finite or is below 0, ``concurrency_limit`` is
+        below 1, or ``unsupported`` is neither ``"leave"`` nor ``"fail"``.
+
+    Warnings
+    --------
+    With ``unsupported="fail"``, a block fails every due stored task of a name its store
+    does not list, also one which another block on the same database lists and would
+    run. Blocks of different applications or worker kinds sharing one database fail
+    each other's tasks; during a rolling deploy, older replicas fail tasks of names only
+    newer ones list; a store listing no tasks fails every due task; and tasks of a
+    renamed function are failed, as the registered name is the name of the function
+    unless given.
+
+    Examples
+    --------
+    >>> @managed_task(name="build_report")
+    ... async def build_report(request: Request) -> Report: ...
+    >>>
+    >>> async with ctx.scope("app"):
+    ...     store = InMemoryTaskStore(tasks=(build_report,))
+    ...     async with TaskRuntime(store=store, concurrency_limit=8):
+    ...         task = await ManagedTasks.spawn(build_report(Request()))
+    ...         outcome = await task.outcome()
     """
 
     __slots__ = (
+        "_block",
         "_concurrency_limit",
         "_entered",
         "_grace_period",
         "_observability",
         "_retry",
         "_store",
-        "_tasks",
         "_unsupported",
     )
 
     def __init__(
         self,
         *,
-        store: TaskStore | None = None,
-        tasks: Iterable[RegisteredTask[Never, State | None]] = (),
+        store: TaskStore,
         retry: TaskRetryPolicy = TaskRetryPolicy(delays=(1.0, 5.0)),  # noqa: B008
         grace_period: float = 0.0,
         concurrency_limit: int | None = None,
@@ -110,10 +183,8 @@ class TaskRuntime:
                 f"Managed tasks unsupported has to be 'leave' or 'fail': {unsupported!r}"
             )
 
-        self._tasks: Mapping[str, RegisteredTask[Never, State | None]]
-        object.__setattr__(self, "_tasks", registered_tasks_by_name(tasks))
         self._store: TaskStore
-        object.__setattr__(self, "_store", store if store is not None else InMemoryTaskStore())
+        object.__setattr__(self, "_store", store)
         self._retry: TaskRetryPolicy
         object.__setattr__(self, "_retry", retry)
         self._grace_period: float
@@ -126,6 +197,60 @@ class TaskRuntime:
         object.__setattr__(self, "_unsupported", unsupported)
         self._entered: bool
         object.__setattr__(self, "_entered", False)
+        self._block: AbstractAsyncContextManager[ManagedTasks] | None
+        object.__setattr__(self, "_block", None)
+
+    async def __aenter__(self) -> ManagedTasks:
+        """
+        Enter the block.
+
+        Returns
+        -------
+        ManagedTasks
+            The ``ManagedTasks`` of the block, also bound for the body.
+
+        Raises
+        ------
+        RuntimeError
+            When the runtime object was entered before.
+        Exception
+            Whatever opening the store raised, leaving nothing entered.
+        """
+        block: AbstractAsyncContextManager[ManagedTasks] = managed_tasks_block(
+            self,
+            observability=None,
+        )
+        tasks: ManagedTasks = await block.__aenter__()
+        object.__setattr__(self, "_block", block)
+        return tasks
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        """
+        Leave the block, closing it and restoring the context.
+
+        Parameters
+        ----------
+        exc_type : type[BaseException] | None
+            The type of the exception leaving the body, if any.
+        exc_val : BaseException | None
+            The exception leaving the body, if any.
+        exc_tb : TracebackType | None
+            The traceback of that exception, if any.
+
+        Returns
+        -------
+        bool | None
+            What the block returns, never suppressing the exception of the body.
+        """
+        block: AbstractAsyncContextManager[ManagedTasks] | None = self._block
+        assert block is not None, "TaskRuntime is exited without being entered"  # nosec: B101
+        object.__setattr__(self, "_block", None)
+        return await block.__aexit__(exc_type, exc_val, exc_tb)
 
     @asynccontextmanager
     async def opening(
@@ -186,7 +311,7 @@ class TaskRuntime:
 
         session: RuntimeSession = RuntimeSession(
             store=self._store,
-            tasks=self._tasks,
+            tasks=self._store.tasks,
             retry=self._retry,
             grace_period=self._grace_period,
             concurrency_limit=self._concurrency_limit,

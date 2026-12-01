@@ -181,7 +181,7 @@ class ContextMiddleware:
         # so a change of the system clock does not reach the measurement
         received_at: float = monotonic()
 
-        with ctx.presets(*self._context.presets):
+        with self._context.request_tasks, ctx.presets(*self._context.presets):
             async with ctx.scope(
                 name,
                 *self._context.request_state,

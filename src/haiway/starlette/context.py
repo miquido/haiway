@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
+    AbstractContextManager,
     asynccontextmanager,
 )
 from logging import Logger, getLogger
@@ -18,10 +19,12 @@ from haiway.context import (
     Observability,
     ctx,
 )
-from haiway.context.managed import TaskRuntime
+from haiway.context.managed import ManagedTasks, TaskRuntime
+from haiway.context.managed.runtime import managed_tasks_block
 from haiway.context.observability import LoggerObservability
 from haiway.starlette.trace import request_trace_context
 from haiway.starlette.types import ObservabilityPreparing
+from haiway.utils.context import NoopContext
 
 __all__ = ("ServerContext",)
 
@@ -137,9 +140,10 @@ class ServerContext:
     tasks : TaskRuntime | None
         Runtime of managed tasks, which the lifespan opens after the disposables
         are prepared and closes before they are released, and whose
-        ``ManagedTasks`` is added to the state of every request scope, after the
-        declared state. Tasks run in a context built from the state of the
-        disposables and the declared state, and from the presets, and record
+        ``ManagedTasks`` is bound around every request scope, so it is available to
+        the handler and to what it spawns, without being part of the state. Tasks run in a
+        context built from the
+        state of the disposables and the declared state, and from the presets, and record
         through the observability of the runtime, else through the one declared
         here, which for a ``Logger`` is a logging backend shared by every task.
         Entering the block starts executing the due tasks stored by the store of
@@ -166,6 +170,7 @@ class ServerContext:
 
     __slots__ = (
         "_disposables",
+        "_managed",
         "_observability",
         "_state",
         "_tasks",
@@ -183,6 +188,7 @@ class ServerContext:
     ) -> None:
         self._state: Sequence[State] = tuple(element for element in state if element is not None)
         self.state: Sequence[State]
+        self._managed: ManagedTasks | None
         self._disposables: Disposables = Disposables.of(*disposables)
         self.presets: Collection[ContextPresets] = tuple(presets)
         self._tasks: TaskRuntime | None = tasks
@@ -246,15 +252,17 @@ class ServerContext:
                     with ctx.updating(*declared), ctx.presets(*self.presets):
                         if self._tasks is None:
                             self.state = declared
+                            self._managed = None
                             DEFAULT_LOGGER.info("...server state initialized...")
                             yield  # suspend until shutdown
 
                         else:
-                            async with ctx.managed_tasks(
+                            async with managed_tasks_block(
                                 self._tasks,
                                 observability=self._tasks_observability(),
                             ) as managed:
-                                self.state = (*declared, managed)
+                                self.state = declared
+                                self._managed = managed
                                 DEFAULT_LOGGER.info("...server state initialized...")
                                 yield  # suspend until shutdown
 
@@ -285,8 +293,7 @@ class ServerContext:
         -------
         Sequence[State]
             The state prepared by the disposables of the context, followed by
-            the state it was declared with, which takes precedence over it, and
-            the ``ManagedTasks`` of its runtime when it was given one.
+            the state it was declared with, which takes precedence over it.
 
         Raises
         ------
@@ -312,6 +319,39 @@ class ServerContext:
                 " lifespan and its startup has to complete before requests"
                 " are served"
             ) from None
+
+    @property
+    def request_tasks(self) -> AbstractContextManager[None]:
+        """Resolve the binding of the managed tasks around a request scope.
+
+        Returns
+        -------
+        AbstractContextManager[None]
+            A context manager binding the ``ManagedTasks`` of the runtime of the
+            context for the code it wraps, which one request enters while others
+            do the same. Does nothing when the context was given no runtime.
+
+        Raises
+        ------
+        ContextMissing
+            When the lifespan of the context did not prepare the state, see
+            ``request_state``.
+        """
+        try:
+            tasks: ManagedTasks | None = self._managed
+
+        except AttributeError:
+            raise ContextMissing(
+                "Server context state requested but not prepared -"
+                " `ServerContext.lifespan` has to be installed as the application"
+                " lifespan and its startup has to complete before requests"
+                " are served"
+            ) from None
+
+        if tasks is None:
+            return NoopContext.instance
+
+        return tasks.binding()
 
     def request_observability(
         self,

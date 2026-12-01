@@ -1,15 +1,16 @@
 from asyncio import AbstractEventLoop, Event, get_running_loop, timeout
 from bisect import bisect_left, bisect_right, insort
 from collections import deque
-from collections.abc import AsyncGenerator, Mapping, Sequence, Set
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from heapq import heappop, heappush
 from math import isfinite
 from time import monotonic
-from typing import final
+from typing import Never, final
 from uuid import UUID
 
+from haiway.attributes import State
 from haiway.context.managed.listing import (
     TaskFilter,
     TaskKeyset,
@@ -24,6 +25,7 @@ from haiway.context.managed.listing import (
     TaskTimeFrom,
     TaskTimeRange,
 )
+from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
 from haiway.context.managed.store import LocalCoordination, TaskStoreSession
 from haiway.context.managed.stored import (
     AttemptCancelled,
@@ -238,9 +240,10 @@ def _summary(entry: _Entry) -> TaskSummary:
 @final
 class InMemoryTaskStore:
     """
-    Task store keeping tasks in process memory, the default store of a runtime.
+    Task store keeping tasks in process memory.
 
-    Every runtime which opens the same store object shares its tasks, as one work queue.
+    Every runtime which opens the same store object shares its tasks, as one work queue, and
+    serves the registered tasks the store lists.
     The store binds to the event loop of its first opening for good: every operation,
     and a later opening, on another loop raises ``RuntimeError``, so a store object cannot
     be reused across separate ``asyncio.run`` calls. Leases never expire: its coordination
@@ -256,13 +259,17 @@ class InMemoryTaskStore:
 
     Parameters
     ----------
+    tasks : Iterable[RegisteredTask[Never, State | None]], default=()
+        The registered tasks the store serves. A runtime opening it spawns and runs these
+        only. No two may share a registered name.
     retention : float, default=3600.0
         Seconds a finished task is kept, finite and at least 0.
 
     Raises
     ------
     ValueError
-        When ``retention`` is not finite or is below 0. From ``insert`` when the store
+        When ``tasks`` holds two tasks of one registered name, or ``retention`` is not
+        finite or is below 0. From ``insert`` when the store
         holds a task of the identifier, and from ``claim`` and ``query`` for a negative
         limit.
     RuntimeError
@@ -277,6 +284,7 @@ class InMemoryTaskStore:
         "_listing",
         "_loop",
         "_order",
+        "_registered",
         "_retention",
         "_tasks",
         "_unannounced",
@@ -286,6 +294,7 @@ class InMemoryTaskStore:
     def __init__(
         self,
         *,
+        tasks: Iterable[RegisteredTask[Never, State | None]] = (),
         retention: float = 3600.0,
     ) -> None:
         if not isfinite(retention) or retention < 0:
@@ -293,6 +302,9 @@ class InMemoryTaskStore:
                 f"InMemoryTaskStore retention has to be finite and at least 0: {retention}"
             )
 
+        self._registered: Mapping[str, RegisteredTask[Never, State | None]] = (
+            registered_tasks_by_name(tasks)
+        )
         self._retention: float = retention
         self._tasks: dict[UUID, _Entry] = {}
         # keys of all tasks in the listing order, bisected by queries
@@ -307,6 +319,11 @@ class InMemoryTaskStore:
         self._counter: int = 0
         self._event: Event = Event()
         self._loop: AbstractEventLoop | None = None
+
+    @property
+    def tasks(self) -> Mapping[str, RegisteredTask[Never, State | None]]:
+        """The registered tasks the store serves, by registered name."""
+        return self._registered
 
     def open(self) -> AbstractAsyncContextManager[TaskStoreSession]:
         """

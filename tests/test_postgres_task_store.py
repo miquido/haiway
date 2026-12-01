@@ -42,10 +42,12 @@ from haiway.context.managed import (
     TaskTimeFrom,
     TaskTimeLimitExceeded,
     TaskUnsupported,
+    managed_task,
 )
 from haiway.postgres import PostgresConnectionPool, PostgresException, PostgresTaskStore
 from haiway.postgres import client as client_module
 from haiway.postgres import tasks as tasks_module
+from tests.managed_helpers import Output, Request
 
 # every POSTGRES_* variable resolves when a pool is constructed
 POSTGRES_VARIABLES = (
@@ -238,6 +240,25 @@ def test_settings_are_validated_at_construction() -> None:
             PostgresConnectionPool(connection_limit=2),
             lease=1.0,
             lease_renewal=1.0,
+            polling=0.1,
+        )
+
+
+def test_two_tasks_of_one_name_raise() -> None:
+    @managed_task(name="r")
+    async def first(request: Request) -> Output:
+        return Output()
+
+    @managed_task(name="r")
+    async def second(request: Request) -> Output:
+        return Output()
+
+    with raises(ValueError, match="more than one task named 'r'"):
+        PostgresTaskStore(
+            PostgresConnectionPool(connection_limit=2),
+            tasks=(first, second),
+            lease=1.0,
+            lease_renewal=0.3,
             polling=0.1,
         )
 

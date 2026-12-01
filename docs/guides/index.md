@@ -74,7 +74,7 @@ Master concurrent and parallel processing patterns:
 
 Work which outlives the scope that started it:
 
-- Registering tasks with `@managed_task` and running them in a `TaskRuntime`
+- Registering tasks with `@managed_task` and running them in a `TaskRuntime` block
 - Outcomes, cancellation, retries and time limits
 - Listing stored tasks
 - In-memory and PostgreSQL task stores

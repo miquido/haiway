@@ -1,8 +1,16 @@
 import asyncio
 from collections import Counter
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence, Set
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+    Set,
+)
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any, final
+from typing import Any, Never, final
 from uuid import UUID
 
 from haiway import Observability, ObservabilityLevel, ObservabilityLink, State
@@ -23,10 +31,12 @@ from haiway.context.managed import (
     StoredTask,
     TaskFilter,
     TaskKeyset,
+    TaskStore,
     TaskStoreSession,
     TaskSummary,
 )
 from haiway.context.managed.memory import _Running
+from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
 from haiway.context.managed.types import TaskCancellation
 
 
@@ -232,6 +242,25 @@ class Gate:
 
 
 @final
+class ListingStore:
+    """A view of a store listing its own tasks, so blocks sharing one store list different ones."""
+
+    def __init__(
+        self,
+        inner: TaskStore,
+        *,
+        tasks: Iterable[RegisteredTask[Never, State | None]] = (),
+    ) -> None:
+        self.inner: TaskStore = inner
+        self.tasks: Mapping[str, RegisteredTask[Never, State | None]] = registered_tasks_by_name(
+            tasks
+        )
+
+    def open(self) -> AbstractAsyncContextManager[TaskStoreSession]:
+        return self.inner.open()
+
+
+@final
 class LeasedStore:
     """
     In-process test double of a store with lease timings, on top of ``InMemoryTaskStore``.
@@ -246,9 +275,13 @@ class LeasedStore:
         self,
         inner: InMemoryTaskStore | None = None,
         *,
+        tasks: Iterable[RegisteredTask[Never, State | None]] = (),
         timings: LeaseTimings = LeaseTimings(lease=1.0, renewal=0.3, polling=0.1),  # noqa: B008
     ) -> None:
         self.inner: InMemoryTaskStore = inner if inner is not None else InMemoryTaskStore()
+        self.tasks: Mapping[str, RegisteredTask[Never, State | None]] = registered_tasks_by_name(
+            tasks
+        )
         self.timings: LeaseTimings = timings
         self.calls: Counter[str] = Counter()
         self.reads: list[tuple[float, Set[UUID]]] = []
@@ -546,8 +579,13 @@ class CountingStore:
     def __init__(
         self,
         inner: InMemoryTaskStore | None = None,
+        *,
+        tasks: Iterable[RegisteredTask[Never, State | None]] = (),
     ) -> None:
         self.inner: InMemoryTaskStore = inner if inner is not None else InMemoryTaskStore()
+        self.tasks: Mapping[str, RegisteredTask[Never, State | None]] = registered_tasks_by_name(
+            tasks
+        )
         self.waits: int = 0
         self.claim_delay: float = 0.0
         self.failing_waits: int = 0

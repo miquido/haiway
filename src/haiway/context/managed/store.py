@@ -1,9 +1,11 @@
 from collections.abc import Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager
-from typing import Literal, Protocol, final
+from typing import Literal, Never, Protocol, final
 from uuid import UUID
 
+from haiway.attributes import State
 from haiway.context.managed.listing import TaskFilter, TaskKeyset, TaskSummary
+from haiway.context.managed.registration import RegisteredTask
 from haiway.context.managed.stored import (
     AttemptEnd,
     ClaimedTask,
@@ -530,12 +532,19 @@ class TaskStore(Protocol):
     """
     A place where tasks are kept, opened by a runtime for the length of its block.
 
-    Every runtime opening one store is a worker of one shared queue. The session a store
+    A store lists the registered tasks it serves: a runtime opening it spawns and runs those
+    tasks only, and claims no stored task of any other registered name. Every runtime opening
+    one store is a worker of one shared queue. The session a store
     yields carries exactly one coordination: only the in-memory store may yield
     ``LocalCoordination``, every other store must yield ``LeasedCoordination`` with the lease
     timings it was constructed with, since the recovery of a failed ``record`` needs leases
     that expire.
     """
+
+    @property
+    def tasks(self) -> Mapping[str, RegisteredTask[Never, State | None]]:
+        """The registered tasks the store serves, by registered name."""
+        ...
 
     def open(self) -> AbstractAsyncContextManager[TaskStoreSession]:
         """

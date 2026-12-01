@@ -24,6 +24,7 @@ from haiway.context.managed import (
 )
 from tests.managed_helpers import (
     CountingStore,
+    ListingStore,
     Output,
     Recording,
     Request,
@@ -52,7 +53,7 @@ async def test_close_cancels_running_tasks_at_once_with_the_default_grace_period
 
     tasks: list[ManagedTask[Output]] = []
     begun = time.monotonic()
-    async with ctx.managed_tasks(TaskRuntime(tasks=(sleeps,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(sleeps,))):
         for _ in range(3):
             tasks.append(await ManagedTasks.spawn(sleeps(Request())))
 
@@ -65,22 +66,22 @@ async def test_close_cancels_running_tasks_at_once_with_the_default_grace_period
 
 @mark.asyncio
 async def test_close_waits_for_the_grace_period() -> None:
-    store = InMemoryTaskStore()
+    started = asyncio.Event()
+    count = 0
+
+    @managed_task(name="sleeps")
+    async def sleeps(request: Request) -> Output:
+        nonlocal count
+        count += 1
+        if count == 2:
+            started.set()
+
+        await asyncio.sleep(request.n / 10)
+        return Output(n=request.n)
+
+    store = InMemoryTaskStore(tasks=(sleeps,))
     async with holding(store) as holder:
-        started = asyncio.Event()
-        count = 0
-
-        @managed_task(name="sleeps")
-        async def sleeps(request: Request) -> Output:
-            nonlocal count
-            count += 1
-            if count == 2:
-                started.set()
-
-            await asyncio.sleep(request.n / 10)
-            return Output(n=request.n)
-
-        async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(sleeps,), grace_period=0.5)):
+        async with TaskRuntime(store=store, grace_period=0.5):
             quick = await ManagedTasks.spawn(sleeps(Request(n=1)))
             slow = await ManagedTasks.spawn(sleeps(Request(n=10)))
             await started.wait()
@@ -98,18 +99,17 @@ async def test_close_waits_for_the_grace_period() -> None:
 
 @mark.asyncio
 async def test_a_task_failing_during_the_grace_period_keeps_its_retry() -> None:
-    store = InMemoryTaskStore()
+    started = asyncio.Event()
+
+    @managed_task(name="fails_late", retry=TaskRetryPolicy(delays=(0.0,)))
+    async def fails_late(request: Request) -> Output:
+        started.set()
+        await asyncio.sleep(0.1)
+        raise ValueError
+
+    store = InMemoryTaskStore(tasks=(fails_late,))
     async with holding(store) as holder:
-        started = asyncio.Event()
-
-        @managed_task(name="fails_late", retry=TaskRetryPolicy(delays=(0.0,)))
-        async def fails_late(request: Request) -> Output:
-            started.set()
-            await asyncio.sleep(0.1)
-            raise ValueError
-
-        runtime = TaskRuntime(store=store, tasks=(fails_late,), grace_period=0.5)
-        async with ctx.managed_tasks(runtime):
+        async with TaskRuntime(store=store, grace_period=0.5):
             task = await ManagedTasks.spawn(fails_late(Request()))
             await started.wait()
 
@@ -120,38 +120,36 @@ async def test_a_task_failing_during_the_grace_period_keeps_its_retry() -> None:
 
 @mark.asyncio
 async def test_a_task_sees_the_close_and_cannot_spawn_during_it() -> None:
-    store = InMemoryTaskStore()
+    seen: list[Any] = []
+
+    @managed_task(name="other")
+    async def other(request: Request) -> Output:
+        return Output()
+
+    @managed_task(name="watches")
+    async def watches(request: Request) -> Output:
+        while await ManagedTasks.available():
+            await asyncio.sleep(0.01)
+
+        seen.append(False)
+        try:
+            await ManagedTasks.spawn(other(Request()))
+
+        except RuntimeError as exc:
+            seen.append(exc)
+
+        return Output()
+
+    started = asyncio.Event()
+
+    @managed_task(name="starts")
+    async def starts(request: Request) -> Output:
+        started.set()
+        return await watches.bind(request.to_json())()  # runs the same function
+
+    store = InMemoryTaskStore(tasks=(starts, other))
     async with holding(store) as holder:
-        seen: list[Any] = []
-
-        @managed_task(name="other")
-        async def other(request: Request) -> Output:
-            return Output()
-
-        @managed_task(name="watches")
-        async def watches(request: Request) -> Output:
-            while await ManagedTasks.available():
-                await asyncio.sleep(0.01)
-
-            seen.append(False)
-            try:
-                await ManagedTasks.spawn(other(Request()))
-
-            except RuntimeError as exc:
-                seen.append(exc)
-
-            return Output()
-
-        started = asyncio.Event()
-
-        @managed_task(name="starts")
-        async def starts(request: Request) -> Output:
-            started.set()
-            return await watches.bind(request.to_json())()  # runs the same function
-
-        async with ctx.managed_tasks(
-            TaskRuntime(store=store, tasks=(starts, other), grace_period=1.0)
-        ):
+        async with TaskRuntime(store=store, grace_period=1.0):
             await ManagedTasks.spawn(starts(Request()))
             await started.wait()
 
@@ -163,27 +161,28 @@ async def test_a_task_sees_the_close_and_cannot_spawn_during_it() -> None:
 @mark.asyncio
 async def test_cancelling_the_exit_does_not_abandon_the_close() -> None:
     # the exit itself is cancelled
-    store = InMemoryTaskStore()
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+    handles: list[ManagedTask[Output]] = []
+
+    @managed_task(name="slow_cleanup")
+    async def slow_cleanup(request: Request) -> Output:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.2)
+            cleaned.set()
+            raise
+
+        return Output()
+
+    store = InMemoryTaskStore(tasks=(slow_cleanup,))
     async with holding(store) as holder:
-        started = asyncio.Event()
-        cleaned = asyncio.Event()
-        handles: list[ManagedTask[Output]] = []
-
-        @managed_task(name="slow_cleanup")
-        async def slow_cleanup(request: Request) -> Output:
-            started.set()
-            try:
-                await asyncio.sleep(10)
-
-            except asyncio.CancelledError:
-                await asyncio.sleep(0.2)
-                cleaned.set()
-                raise
-
-            return Output()
 
         async def block() -> None:
-            async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(slow_cleanup,))):
+            async with TaskRuntime(store=store):
                 handles.append(await ManagedTasks.spawn(slow_cleanup(Request())))
                 await started.wait()
 
@@ -233,7 +232,7 @@ async def test_tasks_are_cut_off_before_the_resources_around_the_block_exit() ->
         return Output()
 
     async with ctx.scope("app", disposables=(Pool(),)):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(holds_pool,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(holds_pool,))):
             await ManagedTasks.spawn(holds_pool(Request()))
             await started.wait()
 
@@ -254,8 +253,8 @@ async def test_close_logs_each_cut_off_task_without_its_argument() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(secret_sleeper,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(secret_sleeper,)), observability=recording.observability
     ):
         first = await ManagedTasks.spawn(secret_sleeper(Secret(value="s3")))
         second = await ManagedTasks.spawn(secret_sleeper(Secret(value="s3")))
@@ -288,8 +287,10 @@ async def test_a_task_finishing_within_the_grace_period_is_not_logged() -> None:
         await asyncio.sleep(0.1)
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(quick,), grace_period=1.0, observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(quick,)),
+        grace_period=1.0,
+        observability=recording.observability,
     ):
         await ManagedTasks.spawn(quick(Request()))
         await started.wait()
@@ -310,7 +311,7 @@ async def test_handles_after_the_close_keep_the_cancellation_it_fixed() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(waits,))) as tasks:
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(waits,))) as tasks:
         task = await ManagedTasks.spawn(waits(Request()))
         awaiting = asyncio.create_task(task.outcome())
         await started.wait()
@@ -329,7 +330,7 @@ async def test_status_after_the_close_raises_for_a_task_finished_before() -> Non
     async def quick(request: Request) -> Output:
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(quick,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(quick,))):
         task = await ManagedTasks.spawn(quick(Request()))
         await task.outcome()
 
@@ -345,22 +346,21 @@ async def test_status_after_the_close_raises_for_a_task_finished_before() -> Non
 
 @mark.asyncio
 async def test_a_runtime_object_is_entered_once() -> None:
-    runtime = TaskRuntime()
-    async with ctx.managed_tasks(runtime):
+    runtime = TaskRuntime(store=InMemoryTaskStore())
+    async with runtime:
         with raises(RuntimeError):
-            async with ctx.managed_tasks(runtime):
+            async with runtime:
                 raise AssertionError("not entered")
 
         assert await ManagedTasks.available() is True
 
     with raises(RuntimeError):
-        async with ctx.managed_tasks(runtime):
+        async with runtime:
             raise AssertionError("not entered")
 
 
 @mark.asyncio
 async def test_two_runtimes_on_one_store_both_run_tasks() -> None:
-    store = InMemoryTaskStore()
     release = asyncio.Event()
     runners: list[str] = []
 
@@ -370,8 +370,10 @@ async def test_two_runtimes_on_one_store_both_run_tasks() -> None:
         await release.wait()
         return Output(n=request.n)
 
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,), concurrency_limit=1)):
-        async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,), concurrency_limit=1)):
+    store = InMemoryTaskStore(tasks=(work,))
+
+    async with TaskRuntime(store=store, concurrency_limit=1):
+        async with TaskRuntime(store=store, concurrency_limit=1):
             # the innermost runtime is the one of the current context, and has one slot
             first = await ManagedTasks.spawn(work(Request(n=1)))
             second = await ManagedTasks.spawn(work(Request(n=2)))
@@ -388,7 +390,6 @@ async def eventually_both(runners: list[str]) -> None:
 
 @mark.asyncio
 async def test_an_awaiter_in_another_runtime_receives_the_outcome() -> None:
-    store = InMemoryTaskStore()
     release = asyncio.Event()
     blocked = asyncio.Event()
 
@@ -409,12 +410,13 @@ async def test_an_awaiter_in_another_runtime_receives_the_outcome() -> None:
         await asyncio.Event().wait()
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,))):
+    inner = InMemoryTaskStore()
+    async with TaskRuntime(store=ListingStore(inner, tasks=(work,))):
         task = await ManagedTasks.spawn(work(Request()))
         await asyncio.sleep(0.02)
         # the other runtime has no free slot, so it never runs the task itself
-        async with ctx.managed_tasks(
-            TaskRuntime(store=store, tasks=(twin, blocker), concurrency_limit=1)
+        async with TaskRuntime(
+            store=ListingStore(inner, tasks=(twin, blocker)), concurrency_limit=1
         ):
             await ManagedTasks.spawn(blocker(Request()))
             await blocked.wait()
@@ -432,7 +434,6 @@ async def test_an_awaiter_in_another_runtime_receives_the_outcome() -> None:
 
 @mark.asyncio
 async def test_closing_a_runtime_cancels_its_task_and_leaves_its_queue_to_the_other() -> None:
-    store = InMemoryTaskStore()
     first_started = asyncio.Event()
     second_started = asyncio.Event()
     blocker_release = asyncio.Event()
@@ -454,11 +455,11 @@ async def test_closing_a_runtime_cancels_its_task_and_leaves_its_queue_to_the_ot
         await blocker_release.wait()
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(store=store, tasks=(work, blocker), concurrency_limit=1)
-    ):
+    inner = InMemoryTaskStore()
+
+    async with TaskRuntime(store=ListingStore(inner, tasks=(work, blocker)), concurrency_limit=1):
         await ManagedTasks.spawn(blocker(Request()))
-        async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(work,), concurrency_limit=1)):
+        async with TaskRuntime(store=ListingStore(inner, tasks=(work,)), concurrency_limit=1):
             handles.append(await ManagedTasks.spawn(work(Request(n=1))))
             handles.append(await ManagedTasks.spawn(work(Request(n=2))))
             await first_started.wait()
@@ -474,7 +475,6 @@ async def test_closing_a_runtime_cancels_its_task_and_leaves_its_queue_to_the_ot
 
 @mark.asyncio
 async def test_a_retry_of_a_closed_runtime_starts_in_the_other_one_when_due() -> None:
-    store = InMemoryTaskStore()
     failed_at: list[float] = []
     started_at: list[float] = []
     second_run = asyncio.Event()
@@ -495,11 +495,13 @@ async def test_a_retry_of_a_closed_runtime_starts_in_the_other_one_when_due() ->
         await blocker_release.wait()
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(store=store, tasks=(retried, blocker), concurrency_limit=1)
+    inner = InMemoryTaskStore()
+
+    async with TaskRuntime(
+        store=ListingStore(inner, tasks=(retried, blocker)), concurrency_limit=1
     ):
         await ManagedTasks.spawn(blocker(Request()))
-        async with ctx.managed_tasks(TaskRuntime(store=store, tasks=(retried,))):
+        async with TaskRuntime(store=ListingStore(inner, tasks=(retried,))):
             await ManagedTasks.spawn(retried(Request()))
             await eventually(lambda: bool(failed_at))
             await asyncio.sleep(0.02)  # the failure is recorded
@@ -513,21 +515,18 @@ async def test_a_retry_of_a_closed_runtime_starts_in_the_other_one_when_due() ->
 
 @mark.asyncio
 async def test_a_runtime_with_no_free_slot_does_not_spin_on_an_overdue_task() -> None:
-    store = CountingStore()
+    @managed_task(name="blocker")
+    async def blocker(request: Request) -> Output:
+        await asyncio.Event().wait()
+        return Output()
+
+    @managed_task(name="overdue")
+    async def overdue(request: Request) -> Output:
+        return Output()
+
+    store = CountingStore(tasks=(blocker, overdue))
     async with holding(store.inner) as holder:
-
-        @managed_task(name="blocker")
-        async def blocker(request: Request) -> Output:
-            await asyncio.Event().wait()
-            return Output()
-
-        @managed_task(name="overdue")
-        async def overdue(request: Request) -> Output:
-            return Output()
-
-        async with ctx.managed_tasks(
-            TaskRuntime(store=store, tasks=(blocker, overdue), concurrency_limit=1)
-        ):
+        async with TaskRuntime(store=store, concurrency_limit=1):
             await ManagedTasks.spawn(blocker(Request()))
             await asyncio.sleep(0.05)
             waits = store.waits

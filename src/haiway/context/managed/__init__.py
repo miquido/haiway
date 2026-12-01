@@ -23,10 +23,6 @@ from haiway.context.managed.root import TaskRoot
 from haiway.context.managed.runtime import TaskRuntime
 from haiway.context.managed.state import (
     ManagedTasks,
-    RegisteredTaskSpawning,
-    TaskAvailability,
-    TaskListing,
-    TaskLookup,
 )
 from haiway.context.managed.store import (
     AttemptRecording,
@@ -110,7 +106,6 @@ __all__ = (
     "NewTask",
     "RegisteredTask",
     "RegisteredTaskCall",
-    "RegisteredTaskSpawning",
     "StoreCoordination",
     "StoredAttempt",
     "StoredCancelled",
@@ -122,7 +117,6 @@ __all__ = (
     "StoredRunning",
     "StoredStatus",
     "StoredTask",
-    "TaskAvailability",
     "TaskCancellation",
     "TaskCancelled",
     "TaskClaiming",
@@ -134,8 +128,6 @@ __all__ = (
     "TaskInserting",
     "TaskInterrupted",
     "TaskKeyset",
-    "TaskListing",
-    "TaskLookup",
     "TaskOutcome",
     "TaskQuerying",
     "TaskReading",

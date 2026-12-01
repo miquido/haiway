@@ -1,11 +1,12 @@
 from asyncio import Semaphore
-from collections.abc import AsyncGenerator, Generator, Mapping, Sequence, Set
+from collections.abc import AsyncGenerator, Generator, Iterable, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from functools import partial
 from re import sub
-from typing import Final, Literal, final
+from typing import Final, Literal, Never, final
 from uuid import UUID
 
+from haiway.attributes import State
 from haiway.context import ctx
 from haiway.context.managed.listing import (
     TaskFilter,
@@ -22,6 +23,7 @@ from haiway.context.managed.listing import (
     TaskTimeRange,
 )
 from haiway.context.managed.outcomes import exception_type_name
+from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
 from haiway.context.managed.store import TaskStoreSession
 from haiway.context.managed.stored import (
     AttemptCancelled,
@@ -871,10 +873,11 @@ class PostgresTaskStore:
     Task store keeping tasks in PostgreSQL, shared by every runtime opening the same database.
 
     Every runtime using one database is a worker of one shared work queue: any open runtime
-    claims any due task whose registered name it lists, so registered names have to be unique
-    per database. Tasks survive a restart of the process. Leases are columns of the task row,
-    compared with the clock of the database server, which is also the clock of every stored
-    time and of the creation and finish times a listing returns. The coordination is
+    claims any due task whose registered name its store lists, so registered names have to be
+    unique per database. Store objects on one database may list different tasks. Tasks survive
+    a restart of the process. Leases are columns of the task row, compared with the clock of the
+    database server, which is also the clock of every stored time and of the creation and finish
+    times a listing returns. The coordination is
     ``LeasedCoordination``. Rows are never deleted by the store.
 
     The store owns ``pool``: ``open`` enters it and the session's exit exits it. The pool
@@ -896,6 +899,9 @@ class PostgresTaskStore:
     ----------
     pool : PostgresConnectionPool
         The pool of the store, with at least 2 connections.
+    tasks : Iterable[RegisteredTask[Never, State | None]], default=()
+        The registered tasks the store serves. A runtime opening it spawns and runs these
+        only. No two may share a registered name.
     lease : float
         Seconds a claim or renewal holds a lease, finite and above 0.
     lease_renewal : float
@@ -906,7 +912,8 @@ class PostgresTaskStore:
     Raises
     ------
     ValueError
-        When a timing is out of its range, and from ``claim`` and ``query`` for a negative
+        When a timing is out of its range or ``tasks`` holds two tasks of one registered
+        name, and from ``claim`` and ``query`` for a negative
         limit.
     PostgresException
         From ``open`` when the pool has less than 2 connections, cannot be created, is entered
@@ -917,6 +924,7 @@ class PostgresTaskStore:
 
     __slots__ = (
         "_pool",
+        "_registered",
         "_timings",
     )
 
@@ -925,16 +933,25 @@ class PostgresTaskStore:
         pool: PostgresConnectionPool,
         /,
         *,
+        tasks: Iterable[RegisteredTask[Never, State | None]] = (),
         lease: float,
         lease_renewal: float,
         polling: float,
     ) -> None:
         self._pool: PostgresConnectionPool = pool
+        self._registered: Mapping[str, RegisteredTask[Never, State | None]] = (
+            registered_tasks_by_name(tasks)
+        )
         self._timings: LeaseTimings = LeaseTimings(
             lease=lease,
             renewal=lease_renewal,
             polling=polling,
         )
+
+    @property
+    def tasks(self) -> Mapping[str, RegisteredTask[Never, State | None]]:
+        """The registered tasks the store serves, by registered name."""
+        return self._registered
 
     def open(self) -> AbstractAsyncContextManager[TaskStoreSession]:
         """

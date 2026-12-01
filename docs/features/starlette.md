@@ -577,7 +577,7 @@ created on import, which `setup_logging` disables along with every other logger 
 work which has to outlive the request which started it:
 
 ```python
-from haiway import ManagedTasks, State, TaskRuntime, managed_task
+from haiway import InMemoryTaskStore, ManagedTasks, State, TaskRuntime, managed_task
 from haiway.postgres import PostgresConnectionPool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -594,7 +594,7 @@ async def build_report(request: ReportRequest) -> None: ...
 context = ServerContext(
     ServiceConfig(),
     disposables=(PostgresConnectionPool(),),
-    tasks=TaskRuntime(tasks=(build_report,), concurrency_limit=8),
+    tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(build_report,)), concurrency_limit=8),
 )
 
 
@@ -605,9 +605,9 @@ async def start_report(request: Request) -> Response:
 
 The lifespan opens the runtime after the disposables are prepared and closes it before they are
 released. The runtime takes its root snapshot of the state of the disposables and the declared
-state, and of the presets. The `ManagedTasks` of the runtime is added to the state of every request
-scope, after the declared state, so routes spawn with `ManagedTasks.spawn(...)`. Without `tasks`, no
-managed tasks are available in requests.
+state, and of the presets. The `ManagedTasks` of the runtime is bound around every request scope,
+not added to its state, so routes spawn with `ManagedTasks.spawn(...)`. Without `tasks`, no managed
+tasks are available in requests, and `ManagedTasks.spawn(...)` raises `ManagedTasksMissing`.
 
 - **Entering starts executing stored tasks.** With a store which keeps tasks - `PostgresTaskStore`
   with a database holding due tasks - tasks start as the lifespan is entered, before the first

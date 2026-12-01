@@ -27,7 +27,6 @@ from haiway.context.managed import (
     NewTask,
     RegisteredTask,
     RegisteredTaskCall,
-    RegisteredTaskSpawning,
     StoreCoordination,
     StoredAttempt,
     StoredCancelled,
@@ -39,7 +38,6 @@ from haiway.context.managed import (
     StoredRunning,
     StoredStatus,
     StoredTask,
-    TaskAvailability,
     TaskCancellation,
     TaskCancelled,
     TaskClaiming,
@@ -51,8 +49,6 @@ from haiway.context.managed import (
     TaskInserting,
     TaskInterrupted,
     TaskKeyset,
-    TaskListing,
-    TaskLookup,
     TaskOutcome,
     TaskQuerying,
     TaskReading,
@@ -99,7 +95,12 @@ from haiway.context.observability import (
 )
 from haiway.context.presets import ContextPresets
 from haiway.context.state import ContextState
-from haiway.context.types import ContextException, ContextMissing, ContextStateMissing
+from haiway.context.types import (
+    ContextException,
+    ContextMissing,
+    ContextStateMissing,
+    ManagedTasksMissing,
+)
 
 __all__ = (
     "AttemptCancelled",
@@ -137,6 +138,7 @@ __all__ = (
     "LoggerObservability",
     "ManagedTask",
     "ManagedTasks",
+    "ManagedTasksMissing",
     "NewTask",
     "Observability",
     "ObservabilityAttribute",
@@ -155,7 +157,6 @@ __all__ = (
     "ObservabilityTraceIdentifying",
     "RegisteredTask",
     "RegisteredTaskCall",
-    "RegisteredTaskSpawning",
     "ScopeKind",
     "StoreCoordination",
     "StoredAttempt",
@@ -168,7 +169,6 @@ __all__ = (
     "StoredRunning",
     "StoredStatus",
     "StoredTask",
-    "TaskAvailability",
     "TaskCancellation",
     "TaskCancelled",
     "TaskClaiming",
@@ -180,8 +180,6 @@ __all__ = (
     "TaskInserting",
     "TaskInterrupted",
     "TaskKeyset",
-    "TaskListing",
-    "TaskLookup",
     "TaskOutcome",
     "TaskQuerying",
     "TaskReading",

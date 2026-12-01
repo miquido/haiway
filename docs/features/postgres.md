@@ -401,6 +401,7 @@ store = PostgresTaskStore(
         acquire_timeout=5.0,
         command_timeout=5.0,
     ),
+    tasks=(build_report,),
     lease=30.0,
     lease_renewal=5.0,
     polling=1.0,
@@ -410,8 +411,7 @@ store = PostgresTaskStore(
 await store.migrate()
 
 async with ctx.scope("app"):
-    runtime = TaskRuntime(store=store, tasks=(build_report,), concurrency_limit=8)
-    async with ctx.managed_tasks(runtime):
+    async with TaskRuntime(store=store, concurrency_limit=8):
         task = await ManagedTasks.spawn(build_report(ReportRequest(month="2026-11")))
         outcome = await task.outcome()
 ```
@@ -506,9 +506,9 @@ task holds. Use one store object for each runtime.
 ### Shared Queue and Registered Names
 
 Every runtime on one database is a worker of one shared queue: any open runtime claims any due task
-whose registered name it lists. Registered names are unique per database. Runtimes of different
-applications sharing a database run each other's tasks of one name, each under its own root snapshot
-of state.
+whose registered name its store lists (`PostgresTaskStore(..., tasks=...)`). Registered names are
+unique per database. Runtimes of different applications sharing a database run each other's tasks of
+one name, each under its own root snapshot of state.
 
 A row whose name no runtime lists stays as it is while no runtime with `unsupported="fail"` is open.
 A runtime with `unsupported="fail"` fails such rows once they are due, and also the rows another

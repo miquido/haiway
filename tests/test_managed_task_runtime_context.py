@@ -13,7 +13,7 @@ from haiway import (
     State,
     ctx,
 )
-from haiway.context import ContextIdentifier
+from haiway.context import ContextException, ContextIdentifier, ManagedTasksMissing
 from haiway.context.managed import (
     InMemoryTaskStore,
     ManagedTasks,
@@ -22,11 +22,11 @@ from haiway.context.managed import (
     TaskFailureRecord,
     TaskOutcome,
     TaskRetryPolicy,
-    TaskRuntime,
     TaskTimeLimitExceeded,
     managed_task,
 )
 from haiway.context.managed import runtime as runtime_module
+from haiway.context.managed.runtime import TaskRuntime, managed_tasks_block
 from tests.managed_helpers import (
     Counts,
     Output,
@@ -70,11 +70,11 @@ async def test_a_task_reads_the_snapshot_and_the_preset_of_its_name() -> None:
     preset = ContextPresets.of("reads", Number(n=1), Other(n=7))
     async with ctx.scope("app", Number(n=0)):
         with ctx.presets(preset):
-            async with ctx.managed_tasks(TaskRuntime(tasks=(reads,))):
+            async with TaskRuntime(store=InMemoryTaskStore(tasks=(reads,))):
                 task = await ManagedTasks.spawn(reads(Request()))
                 assert await task.outcome() == TaskCompleted(Output(n=1))
 
-        async with ctx.managed_tasks(TaskRuntime(tasks=(reads,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(reads,))):
             task = await ManagedTasks.spawn(reads(Request()))
             assert await task.outcome() == TaskCompleted(Output(n=0))
 
@@ -91,7 +91,7 @@ async def test_state_of_the_spawning_scope_does_not_reach_the_task() -> None:
 
         return Output(n=0)
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(needs,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(needs,))):
         async with ctx.scope("spawning", Needed(value="here")):
             task = await ManagedTasks.spawn(needs(Request()))
 
@@ -107,7 +107,7 @@ async def test_preset_resources_are_entered_for_each_attempt() -> None:
         raise ValueError
 
     with ctx.presets(ContextPresets.of("counted", disposables=(counting_disposable(counts),))):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(counted,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(counted,))):
             task = await ManagedTasks.spawn(counted(Request()))
             await task.outcome()
 
@@ -127,7 +127,7 @@ async def test_state_merged_in_the_body_does_not_reach_tasks() -> None:
         return Output(n=-1)
 
     async with ctx.scope("app", Number(n=5)):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(inner_state,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(inner_state,))):
             async with ctx.scope("inner", Needed(value="v")):
                 task = await ManagedTasks.spawn(inner_state(Request()))
                 assert await task.outcome() == TaskCompleted(Output(n=5))
@@ -136,7 +136,7 @@ async def test_state_merged_in_the_body_does_not_reach_tasks() -> None:
 @mark.asyncio
 async def test_presets_entered_in_the_body_are_not_resolved_by_tasks() -> None:
     async with ctx.scope("app", Number(n=0)):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(reads,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(reads,))):
             with ctx.presets(ContextPresets.of("reads", Number(n=9))):
                 task = await ManagedTasks.spawn(reads(Request()))
                 assert await task.outcome() == TaskCompleted(Output(n=0))
@@ -155,7 +155,7 @@ async def test_application_context_variables_are_not_passed() -> None:
 
     token = _APPLICATION_VARIABLE.set(7)
     try:
-        async with ctx.managed_tasks(TaskRuntime(tasks=(variable,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(variable,))):
             task = await ManagedTasks.spawn(variable(Request()))
             assert await task.outcome() == TaskCompleted(Output(n=-1))
 
@@ -173,8 +173,8 @@ async def test_the_task_scope_is_the_root_of_its_tree() -> None:
         seen.append(ContextIdentifier.current())
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(rooted,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(rooted,)), observability=recording.observability
     ):
         task = await ManagedTasks.spawn(rooted(Request()))
         await task.outcome()
@@ -194,7 +194,7 @@ async def test_concurrent_tasks_resolve_a_preset_each() -> None:
         return Output(n=ctx.state(Number).n)
 
     with ctx.presets(ContextPresets.of("shared_preset", Number(n=3))):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(shared_preset,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(shared_preset,))):
             first = await ManagedTasks.spawn(shared_preset(Request()))
             second = await ManagedTasks.spawn(shared_preset(Request()))
             assert await first.outcome() == TaskCompleted(Output(n=3))
@@ -217,8 +217,8 @@ async def test_a_task_records_through_the_backend_of_the_runtime_only() -> None:
         ctx.log_info("x")
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(logs,), observability=runtime_backend.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(logs,)), observability=runtime_backend.observability
     ):
         async with ctx.scope("spawning", observability=spawning.observability):
             task = await ManagedTasks.spawn(logs(Request()))
@@ -242,8 +242,8 @@ async def test_a_task_is_linked_to_the_spawning_scope_in_a_new_trace() -> None:
         traces.append(ctx.trace_id())
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(linked,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(linked,)), observability=recording.observability
     ):
         async with ctx.scope("spawning", observability=spawning.observability):
             origins.append(ContextIdentifier.current())
@@ -263,8 +263,8 @@ async def test_a_task_is_linked_to_the_spawning_scope_in_a_new_trace() -> None:
 @mark.asyncio
 async def test_a_task_spawned_outside_any_scope_has_no_link() -> None:
     recording = Recording()
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(reads,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(reads,)), observability=recording.observability
     ):
         task = await ManagedTasks.spawn(reads(Request()))
         await task.outcome()
@@ -281,8 +281,8 @@ async def test_task_scopes_are_named_by_the_registered_name() -> None:
         ctx.log_info("working")
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(build,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(build,)), observability=recording.observability
     ):
         task = await ManagedTasks.spawn(build(Request()))
         assert task.name == "reports.build"
@@ -306,8 +306,8 @@ async def test_a_retried_task_keeps_one_task_scope_and_one_scope_per_attempt() -
         raise ValueError
 
     with ctx.presets(ContextPresets.of("twice", disposables=(counting_disposable(counts),))):
-        async with ctx.managed_tasks(
-            TaskRuntime(tasks=(twice,), observability=recording.observability)
+        async with TaskRuntime(
+            store=InMemoryTaskStore(tasks=(twice,)), observability=recording.observability
         ):
             task = await ManagedTasks.spawn(twice(Request()))
             outcome = await task.outcome()
@@ -343,7 +343,7 @@ async def test_scoped_work_inside_a_task() -> None:
         assert isinstance(outcome, TaskCompleted)
         return Output(n=outcome.value.n)
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(working, inner))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(working, inner))):
         task = await ManagedTasks.spawn(working(Request()))
         assert await task.outcome() == TaskCompleted(Output(n=3))
 
@@ -376,8 +376,8 @@ async def test_spawning_is_allowed_while_a_disposable_is_prepared() -> None:
             pass
 
     spawning = Spawning()
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(from_disposable,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(from_disposable,)), observability=recording.observability
     ):
         async with ctx.scope("preparing", disposables=(spawning,)):
             pass
@@ -405,7 +405,7 @@ async def test_a_time_limit_cancels_the_subtree_of_the_attempt() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(subtree,), retry=TaskRetryPolicy())):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(subtree,)), retry=TaskRetryPolicy()):
         task = await ManagedTasks.spawn(subtree(Request()), time_limit=0.05)
         outcome = await task.outcome()
 
@@ -430,7 +430,7 @@ async def test_cancelling_the_spawning_scope_leaves_the_task_running() -> None:
             spawned.set()
             await asyncio.sleep(10)
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(detached,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(detached,))):
         spawner = asyncio.create_task(spawning())
         await spawned.wait()
         spawner.cancel()
@@ -458,7 +458,7 @@ async def test_a_task_spawned_by_a_task_outlives_it() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(parent, child), retry=TaskRetryPolicy())):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(parent, child)), retry=TaskRetryPolicy()):
         task = await ManagedTasks.spawn(parent(Request()), time_limit=0.05)
         await task.outcome()
         release.set()
@@ -476,8 +476,8 @@ async def test_a_task_spawned_by_a_task_outlives_it() -> None:
         children.append(await ManagedTasks.spawn(blocked_child(Request())))
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(blocked_parent, blocked_child), retry=TaskRetryPolicy())
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(blocked_parent, blocked_child)), retry=TaskRetryPolicy()
     ):
         task = await ManagedTasks.spawn(blocked_parent(Request()))
         await task.outcome()
@@ -497,13 +497,13 @@ async def test_a_nested_block_is_a_separate_block() -> None:
 
     @managed_task(name="owned")
     async def owned(request: Request) -> Output:
-        owners.append(ctx.state(ManagedTasks))
+        owners.append(ManagedTasks._context.get())
         await release.wait()
         return Output(n=request.n)
 
-    async with ctx.managed_tasks(TaskRuntime(tasks=(owned,))) as outer:
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(owned,))) as outer:
         outer_task = await ManagedTasks.spawn(owned(Request(n=1)))
-        async with ctx.managed_tasks(TaskRuntime(tasks=(owned,))) as inner:
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(owned,))) as inner:
             inner_task = await ManagedTasks.spawn(owned(Request(n=2)))
             await eventually(lambda: len(owners) == 2)
 
@@ -531,7 +531,9 @@ async def test_an_error_of_the_attempt_scope_exit_fails_the_attempt() -> None:
     with ctx.presets(
         ContextPresets.of("exits_badly", disposables=(counting_disposable(counts, fail_exit=True),))
     ):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(exits_badly,), retry=TaskRetryPolicy())):
+        async with TaskRuntime(
+            store=InMemoryTaskStore(tasks=(exits_badly,)), retry=TaskRetryPolicy()
+        ):
             task = await ManagedTasks.spawn(exits_badly(Request()))
             outcome = await task.outcome()
 
@@ -560,7 +562,7 @@ async def test_a_failed_preparation_runs_nothing_and_releases_what_was_entered()
         ),
     )
     with ctx.presets(preset):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(prepared,), retry=TaskRetryPolicy())):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(prepared,)), retry=TaskRetryPolicy()):
             task = await ManagedTasks.spawn(prepared(Request()))
             outcome = await task.outcome()
 
@@ -585,7 +587,7 @@ async def test_a_preparation_failure_is_retried() -> None:
         disposables=(counting_disposable(counts, fail_enter=1),),
     )
     with ctx.presets(preset):
-        async with ctx.managed_tasks(TaskRuntime(tasks=(prepared_once,))):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(prepared_once,))):
             task = await ManagedTasks.spawn(prepared_once(Request()))
             assert await task.outcome() == TaskCompleted(Output(n=1))
 
@@ -612,8 +614,8 @@ async def test_presets_are_released_before_the_outcome_for_every_ending() -> Non
         ContextPresets.of(name, disposables=(counting_disposable(counts[name]),)) for name in counts
     ]
     with ctx.presets(*presets):
-        async with ctx.managed_tasks(
-            TaskRuntime(tasks=(returning, raising, limited), retry=TaskRetryPolicy())
+        async with TaskRuntime(
+            store=InMemoryTaskStore(tasks=(returning, raising, limited)), retry=TaskRetryPolicy()
         ):
             outcomes: list[TaskOutcome[Output]] = []
             for call, time_limit in (
@@ -642,10 +644,10 @@ async def test_a_function_swallowing_the_time_limit_still_fails_by_it() -> None:
 
         return Output(n=1)
 
-    async with ctx.managed_tasks(
-        TaskRuntime(
-            tasks=(swallows,), retry=TaskRetryPolicy(), observability=recording.observability
-        )
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(swallows,)),
+        retry=TaskRetryPolicy(),
+        observability=recording.observability,
     ):
         task = await ManagedTasks.spawn(swallows(Request()), time_limit=0.05)
         outcome = await task.outcome()
@@ -665,8 +667,8 @@ async def test_failures_are_recorded_without_their_content() -> None:
     async def leaks(request: Request) -> Output:
         raise ValueError("secret")
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(leaks,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(leaks,)), observability=recording.observability
     ):
         task = await ManagedTasks.spawn(leaks(Request()))
         await task.outcome()
@@ -688,8 +690,8 @@ async def test_records_hold_no_argument_and_no_value() -> None:
     async def secretive(request: Secret) -> Secret:
         return Secret(value="s4")
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(secretive,), observability=recording.observability)
+    async with TaskRuntime(
+        store=InMemoryTaskStore(tasks=(secretive,)), observability=recording.observability
     ):
         async with ctx.scope("spawning", observability=spawning.observability):
             task = await ManagedTasks.spawn(secretive(Secret(value="s3")))
@@ -717,7 +719,7 @@ async def test_default_backend_is_one_logger_backend_without_context(
         return original(*args, debug_context=debug_context)
 
     monkeypatch.setattr(runtime_module, "LoggerObservability", spy)
-    async with ctx.managed_tasks(TaskRuntime(tasks=(reads,))):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(reads,))):
         first = await ManagedTasks.spawn(reads(Request()))
         second = await ManagedTasks.spawn(reads(Request()))
         await first.outcome()
@@ -736,8 +738,8 @@ async def test_the_backend_of_the_runtime_wins_over_the_one_of_the_block() -> No
         ctx.log_info("from-the-body")
         return Output()
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(logs,), observability=own.observability),
+    async with managed_tasks_block(
+        TaskRuntime(store=InMemoryTaskStore(tasks=(logs,)), observability=own.observability),
         observability=block.observability,
     ):
         await (await ManagedTasks.spawn(logs(Request()))).outcome()
@@ -745,8 +747,8 @@ async def test_the_backend_of_the_runtime_wins_over_the_one_of_the_block() -> No
     assert own.messages(containing="from-the-body") == ["from-the-body"]
     assert block.records == []
 
-    async with ctx.managed_tasks(
-        TaskRuntime(tasks=(logs,)),
+    async with managed_tasks_block(
+        TaskRuntime(store=InMemoryTaskStore(tasks=(logs,))),
         observability=block.observability,
     ):
         await (await ManagedTasks.spawn(logs(Request()))).outcome()
@@ -793,6 +795,8 @@ async def test_ctx_spawn_while_disposables_are_prepared_names_managed_spawn() ->
 
 
 def test_context_missing_is_not_a_missing_managed_tasks() -> None:
-    # both are context errors, the spawn raises the latter
-    assert not issubclass(ContextMissing, ContextStateMissing)
+    # all are context errors, the spawn raises the latter
+    assert not issubclass(ContextMissing, ManagedTasksMissing)
+    assert not issubclass(ContextStateMissing, ManagedTasksMissing)
+    assert issubclass(ManagedTasksMissing, ContextException)
     _ = InMemoryTaskStore
