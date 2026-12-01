@@ -1,29 +1,36 @@
-from collections.abc import Sequence
-
 from haiway.attributes import State
 from haiway.context.managed.stored import (
-    StoredAttempt,
     StoredCancelled,
     StoredCompleted,
     StoredFailed,
+    StoredFailure,
     StoredFinished,
+    StoredInterrupted,
+    StoredPreparationFailed,
     StoredQueued,
+    StoredRaised,
     StoredRetryPending,
     StoredRunning,
     StoredTask,
+    StoredTimeLimit,
+    StoredUnsupported,
 )
 from haiway.context.managed.types import (
     TaskCancelled,
-    TaskCompleted,
-    TaskFailed,
-    TaskFailure,
-    TaskOutcome,
+    TaskError,
+    TaskInterrupted,
+    TaskPreparationFailed,
+    TaskRaised,
+    TaskResult,
+    TaskTimeLimitExceeded,
+    TaskUnsupported,
 )
 
 __all__ = (
     "exception_type_name",
-    "stored_outcome",
-    "task_outcome",
+    "stored_result",
+    "task_error",
+    "task_result",
 )
 
 
@@ -34,76 +41,70 @@ def exception_type_name(
     return f"{type(exception).__module__}.{type(exception).__qualname__}"
 
 
-def _decode_result(
-    text: str,
-    result: type[State] | type[None],
+def task_error(
+    failure: StoredFailure,
     /,
-) -> State | None:
-    if result is type(None):
-        if text != "null":
-            raise ValueError("The stored result of a task returning None has to be null")
+) -> TaskError:
+    # the one place where a stored failure becomes the error of a result
+    match failure:
+        case StoredRaised(exception_type=exception_type):
+            return TaskRaised(exception_type)
 
-        return None
+        case StoredPreparationFailed(exception_type=exception_type):
+            return TaskPreparationFailed(exception_type)
 
-    return result.from_json(text)
+        case StoredTimeLimit(time_limit=time_limit):
+            return TaskTimeLimitExceeded(time_limit)
+
+        case StoredInterrupted():
+            return TaskInterrupted()
+
+        case StoredUnsupported():
+            return TaskUnsupported()
 
 
-def task_outcome(
-    outcome: StoredCompleted | StoredFailed | StoredCancelled,
+def task_result(
+    finished: StoredFinished,
     /,
     *,
-    failure: TaskFailure | None,
-    attempts: int,
     result: type[State] | type[None],
-) -> TaskOutcome[State | None]:
-    # derives the outcome of a finished task from what its store fixed, the one place outcomes
+) -> TaskResult[State | None]:
+    # derives the result of a finished task from what its store fixed, the one place results
     # are built, so that every handle sees equal ones
-    match outcome:
+    content: State | TaskError | None
+    match finished.outcome:
         case StoredCompleted(result=text):
-            return TaskCompleted(_decode_result(text, result))
+            if result is type(None):
+                if text != "null":
+                    raise ValueError("The stored result of a task returning None has to be null")
 
-        case StoredFailed():
-            if failure is None:
-                raise ValueError("A failed task has no failure of its last attempt")
+                content = None
 
-            return TaskFailed(
-                failure=failure,
-                attempts=attempts,
-            )
+            else:
+                content = result.from_json(text)
+
+        case StoredFailed(failure=failure):
+            content = task_error(failure)
 
         case StoredCancelled():
-            return TaskCancelled()
+            content = TaskCancelled()
+
+    return TaskResult(
+        finished=finished.finished,
+        content=content,
+    )
 
 
-def _last_failure(
-    attempts: Sequence[StoredAttempt],
-    /,
-) -> TaskFailure | None:
-    if not attempts:
-        return None
-
-    last: object = attempts[-1].result
-    if isinstance(last, str):
-        return None  # completed or cancelled
-
-    return last
-
-
-def stored_outcome(
+def stored_result(
     stored: StoredTask,
     /,
     *,
     result: type[State] | type[None],
-) -> TaskOutcome[State | None] | None:
+) -> TaskResult[State | None] | None:
     # none while the task is not finished
     match stored.status:
-        case StoredFinished(outcome=outcome):
-            return task_outcome(
-                outcome,
-                failure=_last_failure(stored.attempts),
-                attempts=len(stored.attempts),
-                result=result,
-            )
+        case StoredFinished() as finished:
+            return task_result(finished, result=result)
 
         case StoredQueued() | StoredRunning() | StoredRetryPending():
             return None

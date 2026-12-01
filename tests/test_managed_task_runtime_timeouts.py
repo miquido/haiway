@@ -5,8 +5,6 @@ from pytest import MonkeyPatch, mark
 from haiway.context.managed import (
     LeaseTimings,
     ManagedTasks,
-    TaskCompleted,
-    TaskRetryPolicy,
     TaskRuntime,
     managed_task,
 )
@@ -23,7 +21,7 @@ async def work(request: Request) -> Output:
     return Output(n=1)
 
 
-@managed_task(name="long", retry=TaskRetryPolicy(delays=(0.0,)))
+@managed_task(name="long", retry_limit=1, retry_delay=0.0)
 async def long(request: Request) -> Output:
     await asyncio.sleep(10)
     return Output(n=1)
@@ -129,4 +127,4 @@ async def test_a_call_of_a_local_store_is_not_timed_out() -> None:
     store.claim_delay = 1.0
     async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(work(Request()))
-        assert await asyncio.wait_for(task.outcome(), 5.0) == TaskCompleted(Output(n=1))
+        assert (await asyncio.wait_for(task.outcome(), 5.0)).content == Output(n=1)

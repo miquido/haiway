@@ -1,10 +1,10 @@
 from collections.abc import Set
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, Self, final
+from typing import TYPE_CHECKING, Literal, final
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.utils.pagination import PaginationToken
+from haiway.context.managed.types import checks, require_aware
 
 __all__ = (
     "TaskFilter",
@@ -19,49 +19,14 @@ __all__ = (
     "TaskTimeRange",
     "TasksFinished",
     "TasksUnfinished",
-    "decode_task_page_token",
-    "encode_task_page_token",
 )
 
 
-def _require_aware(
-    value: datetime,
-    *,
-    name: str,
-    owner: str,
+def _check_task_time_from(
+    checked: TaskTimeFrom,
+    /,
 ) -> None:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(f"{owner} {name} has to be timezone-aware")
-
-
-def _check_between(
-    start: datetime,
-    end: datetime,
-) -> None:
-    _require_aware(start, name="start", owner="TaskTimeBetween")
-    _require_aware(end, name="end", owner="TaskTimeBetween")
-    if start >= end:
-        raise ValueError("TaskTimeBetween start has to be earlier than end")
-
-
-def _check_summary(
-    status: TaskSummaryUnfinished | TaskSummaryFinished,
-    attempts: int,
-    created: datetime,
-) -> None:
-    _require_aware(created, name="created", owner="TaskSummary")
-    if attempts < 0:
-        raise ValueError(f"TaskSummary attempts has to be at least 0: {attempts}")
-
-    if attempts == 0:
-        match status:
-            case TaskSummaryUnfinished():
-                if status.status == "retry_pending":
-                    raise ValueError("A retry pending TaskSummary has at least 1 attempt")
-
-            case TaskSummaryFinished():
-                if status.outcome != "cancelled":
-                    raise ValueError("A completed or failed TaskSummary has at least 1 attempt")
+    require_aware(checked.start, name="start", owner="TaskTimeFrom")
 
 
 @final
@@ -85,18 +50,14 @@ class TaskTimeFrom(State):
     start: datetime
 
     if not TYPE_CHECKING:
+        __init__, updating, __replace__ = checks(_check_task_time_from)
 
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _require_aware(self.start, name="start", owner="TaskTimeFrom")
 
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _require_aware(updated.start, name="start", owner="TaskTimeFrom")
-            return updated
-
-        __replace__ = updating
+def _check_task_time_before(
+    checked: TaskTimeBefore,
+    /,
+) -> None:
+    require_aware(checked.end, name="end", owner="TaskTimeBefore")
 
 
 @final
@@ -120,18 +81,17 @@ class TaskTimeBefore(State):
     end: datetime
 
     if not TYPE_CHECKING:
+        __init__, updating, __replace__ = checks(_check_task_time_before)
 
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _require_aware(self.end, name="end", owner="TaskTimeBefore")
 
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _require_aware(updated.end, name="end", owner="TaskTimeBefore")
-            return updated
-
-        __replace__ = updating
+def _check_task_time_between(
+    checked: TaskTimeBetween,
+    /,
+) -> None:
+    require_aware(checked.start, name="start", owner="TaskTimeBetween")
+    require_aware(checked.end, name="end", owner="TaskTimeBetween")
+    if checked.start >= checked.end:
+        raise ValueError("TaskTimeBetween start has to be earlier than end")
 
 
 @final
@@ -158,18 +118,7 @@ class TaskTimeBetween(State):
     end: datetime
 
     if not TYPE_CHECKING:
-
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _check_between(self.start, self.end)
-
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _check_between(updated.start, updated.end)
-            return updated
-
-        __replace__ = updating
+        __init__, updating, __replace__ = checks(_check_task_time_between)
 
 
 type TaskTimeRange = TaskTimeFrom | TaskTimeBefore | TaskTimeBetween
@@ -252,6 +201,13 @@ class TaskSummaryUnfinished(State):
     status: Literal["queued", "running", "retry_pending"]
 
 
+def _check_task_summary_finished(
+    checked: TaskSummaryFinished,
+    /,
+) -> None:
+    require_aware(checked.finished, name="finished", owner="TaskSummaryFinished")
+
+
 @final
 class TaskSummaryFinished(State):
     """
@@ -276,18 +232,26 @@ class TaskSummaryFinished(State):
     finished: datetime
 
     if not TYPE_CHECKING:
+        __init__, updating, __replace__ = checks(_check_task_summary_finished)
 
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _require_aware(self.finished, name="finished", owner="TaskSummaryFinished")
 
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _require_aware(updated.finished, name="finished", owner="TaskSummaryFinished")
-            return updated
+def _check_task_summary(
+    checked: TaskSummary,
+    /,
+) -> None:
+    require_aware(checked.created, name="created", owner="TaskSummary")
+    if checked.attempts < 0:
+        raise ValueError(f"TaskSummary attempts has to be at least 0: {checked.attempts}")
 
-        __replace__ = updating
+    if checked.attempts == 0:
+        match checked.status:
+            case TaskSummaryUnfinished() as status:
+                if status.status == "retry_pending":
+                    raise ValueError("A retry pending TaskSummary has at least 1 attempt")
+
+            case TaskSummaryFinished() as status:
+                if status.outcome != "cancelled":
+                    raise ValueError("A completed or failed TaskSummary has at least 1 attempt")
 
 
 @final
@@ -323,18 +287,14 @@ class TaskSummary(State):
     created: datetime
 
     if not TYPE_CHECKING:
+        __init__, updating, __replace__ = checks(_check_task_summary)
 
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _check_summary(self.status, self.attempts, self.created)
 
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _check_summary(updated.status, updated.attempts, updated.created)
-            return updated
-
-        __replace__ = updating
+def _check_task_keyset(
+    checked: TaskKeyset,
+    /,
+) -> None:
+    require_aware(checked.created, name="created", owner="TaskKeyset")
 
 
 @final
@@ -360,35 +320,4 @@ class TaskKeyset(State):
     identifier: UUID
 
     if not TYPE_CHECKING:
-
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _require_aware(self.created, name="created", owner="TaskKeyset")
-
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _require_aware(updated.created, name="created", owner="TaskKeyset")
-            return updated
-
-        __replace__ = updating
-
-
-def encode_task_page_token(
-    keyset: TaskKeyset,
-    /,
-) -> str:
-    return keyset.to_json()
-
-
-def decode_task_page_token(
-    token: PaginationToken | None,
-    /,
-) -> TaskKeyset | None:
-    if token is None:
-        return None
-
-    if not isinstance(token, str):
-        raise ValueError("Task page token has to be a string")
-
-    return TaskKeyset.from_json(token)
+        __init__, updating, __replace__ = checks(_check_task_keyset)

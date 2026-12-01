@@ -12,14 +12,21 @@ from starlette.requests import Request as HTTPRequest
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
-from haiway import ContextMissing, ContextPresets, Observability, State, ctx
+from haiway import (
+    ContextMissing,
+    ContextPresets,
+    ManagedTasksMissing,
+    Observability,
+    Pagination,
+    State,
+    ctx,
+)
 from haiway.context.managed import (
     InMemoryTaskStore,
     ManagedTask,
     ManagedTasks,
     RegisteredTaskCall,
-    TaskCompleted,
-    TaskOutcome,
+    TaskResult,
     TaskRuntime,
     managed_task,
 )
@@ -109,7 +116,7 @@ handles: list[ManagedTask[Any]] = []
 async def outcome_of[Result: State | None](
     context: ServerContext,
     call: RegisteredTaskCall[Result],
-) -> TaskOutcome[Result]:
+) -> TaskResult[Result]:
     # as a request of the server does
     with context.request_tasks, ctx.presets(*context.presets):
         async with ctx.scope("request", *context.request_state):
@@ -121,8 +128,19 @@ async def spawning(request: HTTPRequest) -> Response:
     return PlainTextResponse("spawned")
 
 
-async def availability(request: HTTPRequest) -> Response:
-    return PlainTextResponse(str(await ManagedTasks.available()))
+async def reachable() -> bool:
+    # whether the context of the request holds the managed tasks of a runtime
+    try:
+        await ManagedTasks.tasks(Pagination.of(limit=1))
+
+    except ManagedTasksMissing:
+        return False
+
+    return True
+
+
+async def reachability(request: HTTPRequest) -> Response:
+    return PlainTextResponse(str(await reachable()))
 
 
 @mark.asyncio
@@ -145,7 +163,7 @@ async def test_a_request_spawns_a_task_which_runs_in_the_state_of_the_server() -
         await wait_for(seen.started.wait())
         assert not seen.release.is_set()
         seen.release.set()
-        assert await wait_for(handles[0].outcome()) == TaskCompleted(Output(n=1))
+        assert (await wait_for(handles[0].outcome())).content == Output(n=1)
 
     assert seen.values == ["config/pool"]
 
@@ -173,14 +191,14 @@ async def test_a_task_still_running_at_shutdown_is_cut_off_before_the_disposable
 
 @mark.asyncio
 async def test_a_route_of_a_mounted_sub_application_reaches_the_managed_tasks() -> None:
-    sub = Starlette(routes=[Route("/available", availability)])
+    sub = Starlette(routes=[Route("/reachable", reachability)])
     app: Starlette = application(
         ServerContext(tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,)))),
         routes=[Mount("/sub", app=sub)],
     )
 
     async with running(app):
-        result: Result = await send_request(app, path="/sub/available")
+        result: Result = await send_request(app, path="/sub/reachable")
 
     assert result.body == b"True"
 
@@ -198,7 +216,7 @@ async def test_concurrent_requests_all_reach_the_managed_tasks() -> None:
             arrived.set()
 
         await release.wait()
-        return PlainTextResponse(str(await ManagedTasks.available()))
+        return PlainTextResponse(str(await reachable()))
 
     app: Starlette = application(
         ServerContext(tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,)))),
@@ -231,14 +249,14 @@ def test_the_request_tasks_of_an_unprepared_context_raise_context_missing() -> N
 
 
 @mark.asyncio
-async def test_without_a_runtime_no_managed_tasks_are_available() -> None:
+async def test_without_a_runtime_no_managed_tasks_are_reachable() -> None:
     app: Starlette = application(
         ServerContext(),
-        routes=[Route("/available", availability)],
+        routes=[Route("/reachable", reachability)],
     )
 
     async with running(app):
-        result: Result = await send_request(app, path="/available")
+        result: Result = await send_request(app, path="/reachable")
 
     assert result.body == b"False"
 

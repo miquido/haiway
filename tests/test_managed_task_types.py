@@ -1,19 +1,19 @@
 import copy
 import math
+import pickle
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from pytest import mark, raises
 
 from haiway import State
 from haiway.context.managed import (
-    AttemptFailure,
     TaskCancelled,
-    TaskCompleted,
-    TaskFailed,
-    TaskFailure,
-    TaskFailureRecord,
+    TaskError,
     TaskInterrupted,
-    TaskRetryPolicy,
+    TaskPreparationFailed,
+    TaskRaised,
+    TaskResult,
     TaskTimeLimitExceeded,
     TaskUnsupported,
 )
@@ -23,192 +23,223 @@ class Result(State):
     n: int
 
 
-class AttemptFailureHolder(State):
-    failure: AttemptFailure
+FINISHED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
-class TaskFailureHolder(State):
-    failure: TaskFailure
-
-
-_ATTEMPT_FAILURES: tuple[AttemptFailure, ...] = (
-    TaskFailureRecord(kind="raised", exception_type="builtins.ValueError"),
-    TaskFailureRecord(kind="preparation", exception_type="builtins.ValueError"),
-    TaskTimeLimitExceeded(time_limit=1.5),
-    TaskInterrupted(),
-)
-
-
-@mark.parametrize("failure", _ATTEMPT_FAILURES)
-def test_attempt_failure_union_round_trip(failure: AttemptFailure) -> None:
-    decoded = AttemptFailureHolder.from_json(AttemptFailureHolder(failure=failure).to_json())
-
-    assert decoded.failure == failure
-    assert type(decoded.failure) is type(failure)
-
-
-@mark.parametrize("failure", (*_ATTEMPT_FAILURES, TaskUnsupported()))
-def test_task_failure_union_round_trip(failure: TaskFailure) -> None:
-    decoded = TaskFailureHolder.from_json(TaskFailureHolder(failure=failure).to_json())
-
-    assert decoded.failure == failure
-    assert type(decoded.failure) is type(failure)
-
-
-def test_attempt_failure_does_not_accept_unsupported() -> None:
-    with raises(ValueError):
-        AttemptFailureHolder.from_json('{"failure":{"kind":"unsupported"}}')
-
-
-def test_failure_record_kind_is_closed() -> None:
-    with raises(ValueError):
-        TaskFailureHolder.from_json(
-            '{"failure":{"kind":"other","exception_type":"builtins.ValueError"}}'
-        )
+def result_of(content: Result | TaskError | None) -> TaskResult[Result | None]:
+    return TaskResult(finished=FINISHED, content=content)
 
 
 @mark.parametrize(
-    "outcome",
+    "result",
     (
-        TaskCompleted(Result(n=5)),
-        TaskFailed(failure=TaskInterrupted(), attempts=2),
-        TaskCancelled(),
+        result_of(Result(n=5)),
+        result_of(TaskInterrupted()),
+        result_of(TaskCancelled()),
     ),
 )
-def test_outcomes_reject_attribute_assignment_and_deletion(
-    outcome: TaskCompleted[Result] | TaskFailed | TaskCancelled,
+def test_results_reject_attribute_assignment_and_deletion(
+    result: TaskResult[Result | None],
 ) -> None:
+    target: Any = result
     with raises(AttributeError):
-        outcome.anything = 1
+        target.content = Result(n=6)
     with raises(AttributeError):
-        del outcome.anything
-    assert copy.copy(outcome) is outcome
-    assert copy.deepcopy(outcome) is outcome
+        target.finished = FINISHED
+    with raises(AttributeError):
+        del target.content
+    assert copy.copy(result) == result
+    assert copy.deepcopy(result) == result
+    assert hash(copy.deepcopy(result)) == hash(result)
 
 
-def test_completed_value_is_read_only() -> None:
-    completed = TaskCompleted(Result(n=5))
+def test_result_keeps_its_data() -> None:
+    failure = TaskRaised("builtins.ValueError")
+    result = result_of(failure)
 
-    assert completed.value == Result(n=5)
-    target: Any = completed
-    with raises(AttributeError):
-        target.value = Result(n=6)
-    with raises(AttributeError):
-        target._value = Result(n=6)
+    assert result.finished == FINISHED
+    assert result.content == failure
+    assert result_of(Result(n=5)).content == Result(n=5)
+    assert result_of(None).content is None
+
+
+def test_result_content_narrows_against_the_error_types() -> None:
+    def describe(result: TaskResult[Result]) -> str:
+        match result.content:
+            case TaskCancelled():
+                return "cancelled"
+
+            case TaskInterrupted():
+                return "interrupted"
+
+            case Result(n=n):
+                return f"completed {n}"
+
+            case _:
+                return "failed"
+
+    assert describe(TaskResult(finished=FINISHED, content=Result(n=2))) == "completed 2"
+    assert describe(TaskResult(finished=FINISHED, content=TaskCancelled())) == "cancelled"
+    assert describe(TaskResult(finished=FINISHED, content=TaskInterrupted())) == "interrupted"
+    assert describe(TaskResult(finished=FINISHED, content=TaskUnsupported())) == "failed"
+
+
+@mark.parametrize(
+    "finished",
+    (
+        datetime(2026, 1, 1, 12, 0),
+        datetime(2026, 1, 1, 12, 0, tzinfo=None),
+    ),
+)
+def test_result_rejects_a_naive_finish_time(finished: datetime) -> None:
+    with raises(ValueError, match="timezone-aware"):
+        TaskResult(finished=finished, content=TaskCancelled())
+
+
+def test_result_accepts_any_aware_finish_time() -> None:
+    zone = timezone(timedelta(hours=2))
+
+    assert TaskResult(finished=FINISHED.astimezone(zone), content=None).finished == FINISHED
 
 
 @mark.parametrize(
     ("left", "right", "equal"),
     (
-        (TaskCompleted(Result(n=5)), TaskCompleted(Result(n=5)), True),
-        (TaskCompleted(Result(n=5)), TaskCompleted(Result(n=6)), False),
-        (TaskCompleted(None), TaskCompleted(None), True),
-        (TaskCompleted(None), TaskCancelled(), False),
+        (result_of(Result(n=5)), result_of(Result(n=5)), True),
+        (result_of(Result(n=5)), result_of(Result(n=6)), False),
+        (result_of(None), result_of(None), True),
+        (result_of(None), result_of(TaskCancelled()), False),
         (
-            TaskFailed(failure=TaskTimeLimitExceeded(time_limit=1.0), attempts=3),
-            TaskFailed(failure=TaskTimeLimitExceeded(time_limit=1.0), attempts=3),
+            result_of(TaskTimeLimitExceeded(1.0)),
+            result_of(TaskTimeLimitExceeded(1.0)),
             True,
         ),
+        (result_of(TaskInterrupted()), result_of(TaskUnsupported()), False),
+        (result_of(TaskCancelled()), result_of(TaskCancelled()), True),
         (
-            TaskFailed(failure=TaskInterrupted(), attempts=3),
-            TaskFailed(failure=TaskInterrupted(), attempts=2),
+            result_of(TaskCancelled()),
+            TaskResult(finished=FINISHED + timedelta(seconds=1), content=TaskCancelled()),
             False,
         ),
-        (
-            TaskFailed(failure=TaskInterrupted(), attempts=1),
-            TaskFailed(failure=TaskUnsupported(), attempts=1),
-            False,
-        ),
-        (TaskCancelled(), TaskCancelled(), True),
     ),
 )
-def test_outcomes_compare_by_content(left: object, right: object, equal: bool) -> None:
+def test_results_compare_by_content_and_finish_time(
+    left: object,
+    right: object,
+    equal: bool,
+) -> None:
     assert (left == right) is equal
     if equal:
         assert hash(left) == hash(right)
 
 
-def test_task_failed_requires_an_attempt() -> None:
-    with raises(ValueError):
-        TaskFailed(failure=TaskInterrupted(), attempts=0)
+def test_result_is_not_equal_to_other_types() -> None:
+    other: object = TaskCancelled()
 
-
-def test_task_failed_keeps_its_data() -> None:
-    failed = TaskFailed(
-        failure=TaskFailureRecord(kind="raised", exception_type="builtins.ValueError"),
-        attempts=1,
-    )
-
-    assert failed.attempts == 1
-    assert failed.failure == TaskFailureRecord(kind="raised", exception_type="builtins.ValueError")
-
-
-def test_retry_policy_defaults_to_no_retry() -> None:
-    assert TaskRetryPolicy().delays == ()
-
-
-def test_retry_policy_round_trip() -> None:
-    policy = TaskRetryPolicy(delays=(0.0, 0.05, 1))
-
-    assert TaskRetryPolicy.from_json(policy.to_json()) == policy
+    assert result_of(None) != other
 
 
 @mark.parametrize(
-    "delays",
+    "result",
     (
-        (math.nan,),
-        (0.1, math.inf),
-        (-0.1,),
+        result_of(Result(n=1)),
+        result_of(TaskUnsupported()),
+        result_of(TaskCancelled()),
     ),
 )
-def test_retry_policy_rejects_delays_out_of_range(delays: tuple[float, ...]) -> None:
-    with raises(ValueError, match="delays"):
-        TaskRetryPolicy(delays=delays)
+def test_results_have_a_readable_form(result: object) -> None:
+    assert type(result).__name__ in repr(result)
+    assert FINISHED.isoformat(sep=" ") in str(result)
 
 
-def test_retry_policy_rejects_delays_out_of_range_when_decoded() -> None:
-    with raises(ValueError, match="delays"):
-        TaskRetryPolicy.from_json('{"delays":[-1]}')
-
-
-@mark.parametrize(
-    "outcome",
-    (
-        TaskCompleted(Result(n=1)),
-        TaskFailed(failure=TaskUnsupported(), attempts=1),
-        TaskCancelled(),
-    ),
-)
-def test_outcomes_have_a_readable_form(outcome: object) -> None:
-    assert type(outcome).__name__ in repr(outcome)
-
-
-@mark.parametrize("delays", ((math.nan,), (-1.0,), (0.1, math.inf)))
-def test_retry_policy_updating_and_replace_are_checked(delays: tuple[float, ...]) -> None:
-    policy = TaskRetryPolicy(delays=(0.1,))
-
-    with raises(ValueError, match="delays"):
-        policy.updating(delays=delays)
-    with raises(ValueError, match="delays"):
-        copy.replace(policy, delays=delays)
-
-
-def test_retry_policy_updating_and_replace_accept_valid_values() -> None:
-    policy = TaskRetryPolicy(delays=(0.1,))
-
-    assert policy.updating(delays=(0.2, 0.3)).delays == (0.2, 0.3)
-    assert copy.replace(policy, delays=()).delays == ()
-
-
-def test_failed_outcomes_which_are_equal_hash_alike() -> None:
-    left = TaskFailed(failure=TaskTimeLimitExceeded(time_limit=0.0), attempts=1)
-    right = TaskFailed(failure=TaskTimeLimitExceeded(time_limit=-0.0), attempts=1)
+def test_failed_results_which_are_equal_hash_alike() -> None:
+    left = result_of(TaskTimeLimitExceeded(0.0))
+    right = result_of(TaskTimeLimitExceeded(-0.0))
 
     assert left == right
     assert hash(left) == hash(right)
 
 
-def test_failed_outcome_with_nan_limit_is_hashable() -> None:
-    assert isinstance(
-        hash(TaskFailed(failure=TaskTimeLimitExceeded(time_limit=math.nan), attempts=1)), int
-    )
+def test_failed_result_with_nan_limit_is_hashable() -> None:
+    assert isinstance(hash(result_of(TaskTimeLimitExceeded(math.nan))), int)
+
+
+_ERRORS: tuple[TaskError, ...] = (
+    TaskRaised("builtins.ValueError"),
+    TaskPreparationFailed("builtins.OSError"),
+    TaskTimeLimitExceeded(1.5),
+    TaskInterrupted(),
+    TaskUnsupported(),
+    TaskCancelled(),
+)
+
+
+def test_errors_are_exceptions_of_one_base() -> None:
+    assert all(isinstance(error, TaskError) and isinstance(error, Exception) for error in _ERRORS)
+    assert isinstance(TaskTimeLimitExceeded(1.0), TimeoutError)
+    assert not isinstance(TaskRaised("x.Y"), TimeoutError)
+
+
+def test_errors_keep_their_fields() -> None:
+    assert TaskRaised("a.B").exception_type == "a.B"
+    assert TaskPreparationFailed("a.C").exception_type == "a.C"
+    assert TaskTimeLimitExceeded(0.25).time_limit == 0.25
+
+
+@mark.parametrize("error", _ERRORS)
+def test_errors_are_immutable(error: TaskError) -> None:
+    target: Any = error
+    with raises(AttributeError):
+        target.args = ("x",)
+    for field in ("exception_type", "time_limit"):
+        if hasattr(error, field):
+            with raises(AttributeError):
+                setattr(target, field, "x")
+            with raises(AttributeError):
+                delattr(target, field)
+
+
+@mark.parametrize("error", _ERRORS)
+def test_errors_survive_being_raised_noted_copied_and_pickled(error: TaskError) -> None:
+    try:
+        raise error
+
+    except TaskError as raised:
+        raised.add_note("noted")
+        assert raised is error
+        assert raised.__notes__ == ["noted"]
+
+    assert copy.copy(error) == error
+    assert copy.deepcopy(error) == error
+    assert pickle.loads(pickle.dumps(error)) == error
+
+
+@mark.parametrize(
+    ("left", "right", "equal"),
+    (
+        (TaskRaised("a.B"), TaskRaised("a.B"), True),
+        (TaskRaised("a.B"), TaskRaised("a.C"), False),
+        (TaskRaised("a.B"), TaskPreparationFailed("a.B"), False),
+        (TaskTimeLimitExceeded(1.0), TaskTimeLimitExceeded(1.0), True),
+        (TaskTimeLimitExceeded(1.0), TaskTimeLimitExceeded(2.0), False),
+        (TaskInterrupted(), TaskInterrupted(), True),
+        (TaskInterrupted(), TaskUnsupported(), False),
+        (TaskCancelled(), TaskCancelled(), True),
+    ),
+)
+def test_errors_compare_by_type_and_fields(left: TaskError, right: TaskError, equal: bool) -> None:
+    assert (left == right) is equal
+    if equal:
+        assert hash(left) == hash(right)
+
+
+@mark.parametrize("error", _ERRORS)
+def test_errors_have_a_message_from_their_type_and_fields_only(error: TaskError) -> None:
+    assert str(error)
+    assert "secret" not in str(error) and "secret" not in repr(error)
+
+
+def test_error_instances_narrow_the_content_of_a_result() -> None:
+    for content in (*_ERRORS, Result(n=1), None):
+        narrowed = result_of(content).content
+        assert isinstance(narrowed, TaskError) is isinstance(content, TaskError)

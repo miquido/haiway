@@ -17,15 +17,17 @@ from haiway.context.managed import (
     ManagedTasks,
     NewTask,
     TaskCancelled,
-    TaskCompleted,
-    TaskFailureRecord,
-    TaskRetryPolicy,
     TaskRuntime,
     managed_task,
 )
 from haiway.context.managed.coordinator import Coordinator
 from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
 from haiway.context.managed.store import TaskStoreSession
+from haiway.context.managed.stored import (
+    StoredCompleted,
+    StoredFinished,
+    StoredRaised,
+)
 from tests.managed_helpers import (
     CountingStore,
     LeasedStore,
@@ -43,7 +45,7 @@ from tests.managed_helpers import (
 async def test_a_lost_record_reply_does_not_run_or_record_an_attempt_twice() -> None:
     calls: list[int] = []
 
-    @managed_task(name="flaky", retry=TaskRetryPolicy(delays=(0.25, 0.25)))
+    @managed_task(name="flaky", retry_limit=2, retry_delay=0.25)
     async def flaky(request: Request) -> Output:
         calls.append(1)
         if len(calls) == 1:
@@ -59,15 +61,14 @@ async def test_a_lost_record_reply_does_not_run_or_record_an_attempt_twice() -> 
 
     async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(flaky(Request()))
-        assert await asyncio.wait_for(task.outcome(), 4.0) == TaskCompleted(Output(n=2))
+        assert (await asyncio.wait_for(task.outcome(), 4.0)).content == Output(n=2)
         async with holding(store.inner) as holder:
             stored = (await holder.read({task.identifier}))[task.identifier]
 
     assert len(calls) == 2
-    assert [attempt.result for attempt in stored.attempts] == [
-        TaskFailureRecord(kind="raised", exception_type="builtins.ValueError"),
-        "completed",
-    ]
+    assert stored.failures == (StoredRaised(exception_type="builtins.ValueError"),)
+    assert isinstance(stored.status, StoredFinished)
+    assert isinstance(stored.status.outcome, StoredCompleted)
     assert [type(end) for end in store.recorded] == [AttemptRetried, AttemptCompleted]
 
 
@@ -135,7 +136,6 @@ async def test_a_cancelled_entry_ends_the_attempts_it_started() -> None:
                 identifier=uuid4(),
                 name="work",
                 argument="{}",
-                retry=TaskRetryPolicy(),
                 time_limit=None,
                 origin=None,
             )
@@ -206,7 +206,7 @@ async def test_a_released_task_logs_its_outcome_fixed() -> None:
         await started.wait()
 
     assert recording.messages(level=ObservabilityLevel.DEBUG, containing="outcome fixed")
-    assert await task.outcome() == TaskCancelled()
+    assert (await task.outcome()).content == TaskCancelled()
 
 
 # --- polling and parked runs ------------------------------------------------------------------
@@ -226,7 +226,7 @@ async def test_an_outcome_asked_while_a_run_ends_never_hangs() -> None:
                 await asyncio.sleep(0)
 
             async with asyncio.timeout(0.5):
-                assert await task.outcome() == TaskCompleted(Output())
+                assert (await task.outcome()).content == Output()
 
 
 @mark.asyncio
@@ -243,7 +243,7 @@ async def test_a_failing_wait_for_changes_is_retried() -> None:
     async with TaskRuntime(store=store, observability=recording.observability):
         await asyncio.sleep(0.3)  # the wait failed once and was called again
         task = await ManagedTasks.spawn(work(Request()))
-        assert await asyncio.wait_for(task.outcome(), 1.0) == TaskCompleted(Output(n=1))
+        assert (await asyncio.wait_for(task.outcome(), 1.0)).content == Output(n=1)
 
     assert len(recording.messages(level=ObservabilityLevel.ERROR, containing="changes")) == 1
     assert store.waits >= 2
@@ -423,7 +423,7 @@ async def test_a_claim_cancelled_from_inside_is_answered_and_the_next_claim_goes
     async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(work(Request()))
 
-        assert await wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=2))
+        assert (await wait_for(task.outcome(), 2.0)).content == Output(n=2)
 
 
 @mark.asyncio
@@ -439,7 +439,7 @@ async def test_a_wait_for_changes_cancelled_from_inside_is_called_again() -> Non
         await asyncio.sleep(0.3)  # the retry of the wait
         task = await ManagedTasks.spawn(work(Request()))
 
-        assert await wait_for(task.outcome(), 1.0) == TaskCompleted(Output(n=1))
+        assert (await wait_for(task.outcome(), 1.0)).content == Output(n=1)
 
     assert store.waits >= 2
 
@@ -467,7 +467,7 @@ async def test_a_task_scope_which_could_not_be_entered_is_a_failure_which_is_ret
     recording = FailingEntry()
     calls: list[int] = []
 
-    @managed_task(name="work", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="work", retry_limit=1, retry_delay=0.0)
     async def work(request: Request) -> Output:
         calls.append(1)
         return Output(n=len(calls))
@@ -477,7 +477,7 @@ async def test_a_task_scope_which_could_not_be_entered_is_a_failure_which_is_ret
     ):
         task = await ManagedTasks.spawn(work(Request()))
 
-        assert await wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=1))
+        assert (await wait_for(task.outcome(), 2.0)).content == Output(n=1)
 
     errors = recording.messages(level=ObservabilityLevel.ERROR, containing="could not be entered")
     assert len(errors) == 1 and "builtins.OSError" in errors[0]

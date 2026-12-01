@@ -17,11 +17,10 @@ from haiway.context import ContextException, ContextIdentifier, ManagedTasksMiss
 from haiway.context.managed import (
     InMemoryTaskStore,
     ManagedTasks,
-    TaskCompleted,
-    TaskFailed,
-    TaskFailureRecord,
-    TaskOutcome,
-    TaskRetryPolicy,
+    TaskCancelled,
+    TaskPreparationFailed,
+    TaskRaised,
+    TaskResult,
     TaskTimeLimitExceeded,
     managed_task,
 )
@@ -72,11 +71,11 @@ async def test_a_task_reads_the_snapshot_and_the_preset_of_its_name() -> None:
         with ctx.presets(preset):
             async with TaskRuntime(store=InMemoryTaskStore(tasks=(reads,))):
                 task = await ManagedTasks.spawn(reads(Request()))
-                assert await task.outcome() == TaskCompleted(Output(n=1))
+                assert (await task.outcome()).content == Output(n=1)
 
         async with TaskRuntime(store=InMemoryTaskStore(tasks=(reads,))):
             task = await ManagedTasks.spawn(reads(Request()))
-            assert await task.outcome() == TaskCompleted(Output(n=0))
+            assert (await task.outcome()).content == Output(n=0)
 
 
 @mark.asyncio
@@ -95,14 +94,14 @@ async def test_state_of_the_spawning_scope_does_not_reach_the_task() -> None:
         async with ctx.scope("spawning", Needed(value="here")):
             task = await ManagedTasks.spawn(needs(Request()))
 
-        assert await task.outcome() == TaskCompleted(Output(n=1))
+        assert (await task.outcome()).content == Output(n=1)
 
 
 @mark.asyncio
 async def test_preset_resources_are_entered_for_each_attempt() -> None:
     counts = Counts()
 
-    @managed_task(name="counted", retry=TaskRetryPolicy(delays=(0.0, 0.0)))
+    @managed_task(name="counted", retry_limit=2, retry_delay=0.0)
     async def counted(request: Request) -> Output:
         raise ValueError
 
@@ -130,7 +129,7 @@ async def test_state_merged_in_the_body_does_not_reach_tasks() -> None:
         async with TaskRuntime(store=InMemoryTaskStore(tasks=(inner_state,))):
             async with ctx.scope("inner", Needed(value="v")):
                 task = await ManagedTasks.spawn(inner_state(Request()))
-                assert await task.outcome() == TaskCompleted(Output(n=5))
+                assert (await task.outcome()).content == Output(n=5)
 
 
 @mark.asyncio
@@ -139,7 +138,7 @@ async def test_presets_entered_in_the_body_are_not_resolved_by_tasks() -> None:
         async with TaskRuntime(store=InMemoryTaskStore(tasks=(reads,))):
             with ctx.presets(ContextPresets.of("reads", Number(n=9))):
                 task = await ManagedTasks.spawn(reads(Request()))
-                assert await task.outcome() == TaskCompleted(Output(n=0))
+                assert (await task.outcome()).content == Output(n=0)
 
 
 # --- the task context --------------------------------------------------------------------
@@ -157,7 +156,7 @@ async def test_application_context_variables_are_not_passed() -> None:
     try:
         async with TaskRuntime(store=InMemoryTaskStore(tasks=(variable,))):
             task = await ManagedTasks.spawn(variable(Request()))
-            assert await task.outcome() == TaskCompleted(Output(n=-1))
+            assert (await task.outcome()).content == Output(n=-1)
 
     finally:
         _APPLICATION_VARIABLE.reset(token)
@@ -197,8 +196,8 @@ async def test_concurrent_tasks_resolve_a_preset_each() -> None:
         async with TaskRuntime(store=InMemoryTaskStore(tasks=(shared_preset,))):
             first = await ManagedTasks.spawn(shared_preset(Request()))
             second = await ManagedTasks.spawn(shared_preset(Request()))
-            assert await first.outcome() == TaskCompleted(Output(n=3))
-            assert await second.outcome() == TaskCompleted(Output(n=3))
+            assert (await first.outcome()).content == Output(n=3)
+            assert (await second.outcome()).content == Output(n=3)
 
 
 # --- backend, origin, names --------------------------------------------------------------
@@ -301,7 +300,7 @@ async def test_a_retried_task_keeps_one_task_scope_and_one_scope_per_attempt() -
     recording = Recording()
     counts = Counts()
 
-    @managed_task(name="twice", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="twice", retry_limit=1, retry_delay=0.0)
     async def twice(request: Request) -> Output:
         raise ValueError
 
@@ -312,7 +311,7 @@ async def test_a_retried_task_keeps_one_task_scope_and_one_scope_per_attempt() -
             task = await ManagedTasks.spawn(twice(Request()))
             outcome = await task.outcome()
 
-    assert isinstance(outcome, TaskFailed)
+    assert isinstance(outcome.content, TaskRaised)
     scopes = recording.scopes("twice")
     assert [entered.scope.is_root for entered in scopes] == [True, False, False]
     assert all(entered.links == () for entered in scopes[1:])
@@ -340,12 +339,12 @@ async def test_scoped_work_inside_a_task() -> None:
         event = await anext(subscription)
         child = await ManagedTasks.spawn(inner(Request(n=event.n)))
         outcome = await child.outcome()
-        assert isinstance(outcome, TaskCompleted)
-        return Output(n=outcome.value.n)
+        assert isinstance(outcome.content, Output)
+        return Output(n=outcome.content.n)
 
     async with TaskRuntime(store=InMemoryTaskStore(tasks=(working, inner))):
         task = await ManagedTasks.spawn(working(Request()))
-        assert await task.outcome() == TaskCompleted(Output(n=3))
+        assert (await task.outcome()).content == Output(n=3)
 
 
 @mark.asyncio
@@ -405,11 +404,11 @@ async def test_a_time_limit_cancels_the_subtree_of_the_attempt() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(subtree,)), retry=TaskRetryPolicy()):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(subtree,))):
         task = await ManagedTasks.spawn(subtree(Request()), time_limit=0.05)
         outcome = await task.outcome()
 
-    assert outcome == TaskFailed(failure=TaskTimeLimitExceeded(time_limit=0.05), attempts=1)
+    assert outcome.content == TaskTimeLimitExceeded(0.05)
     assert cancelled.is_set()
 
 
@@ -439,7 +438,7 @@ async def test_cancelling_the_spawning_scope_leaves_the_task_running() -> None:
 
         assert await handles[0].status() in ("queued", "running")
         release.set()
-        assert await handles[0].outcome() == TaskCompleted(Output(n=1))
+        assert (await handles[0].outcome()).content == Output(n=1)
 
 
 @mark.asyncio
@@ -458,11 +457,11 @@ async def test_a_task_spawned_by_a_task_outlives_it() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(parent, child)), retry=TaskRetryPolicy()):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(parent, child))):
         task = await ManagedTasks.spawn(parent(Request()), time_limit=0.05)
         await task.outcome()
         release.set()
-        assert await children[0].outcome() == TaskCompleted(Output(n=1))
+        assert (await children[0].outcome()).content == Output(n=1)
 
     blocked = asyncio.Event()
 
@@ -476,15 +475,13 @@ async def test_a_task_spawned_by_a_task_outlives_it() -> None:
         children.append(await ManagedTasks.spawn(blocked_child(Request())))
         return Output()
 
-    async with TaskRuntime(
-        store=InMemoryTaskStore(tasks=(blocked_parent, blocked_child)), retry=TaskRetryPolicy()
-    ):
+    async with TaskRuntime(store=InMemoryTaskStore(tasks=(blocked_parent, blocked_child))):
         task = await ManagedTasks.spawn(blocked_parent(Request()))
         await task.outcome()
         await eventually(lambda: len(children) == 2)
 
     # the close cuts the child off
-    assert (await children[1].outcome()).__class__.__name__ == "TaskCancelled"
+    assert (await children[1].outcome()).content == TaskCancelled()
 
 
 # --- nested blocks -----------------------------------------------------------------------
@@ -512,7 +509,7 @@ async def test_a_nested_block_is_a_separate_block() -> None:
         assert owners[1] is inner
         assert await outer_task.status() == "running"
         release.set()
-        assert await outer_task.outcome() == TaskCompleted(Output(n=1))
+        assert (await outer_task.outcome()).content == Output(n=1)
 
     assert inner_task.identifier != outer_task.identifier
 
@@ -531,16 +528,11 @@ async def test_an_error_of_the_attempt_scope_exit_fails_the_attempt() -> None:
     with ctx.presets(
         ContextPresets.of("exits_badly", disposables=(counting_disposable(counts, fail_exit=True),))
     ):
-        async with TaskRuntime(
-            store=InMemoryTaskStore(tasks=(exits_badly,)), retry=TaskRetryPolicy()
-        ):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(exits_badly,))):
             task = await ManagedTasks.spawn(exits_badly(Request()))
             outcome = await task.outcome()
 
-    assert outcome == TaskFailed(
-        failure=TaskFailureRecord(kind="raised", exception_type="builtins.OSError"),
-        attempts=1,
-    )
+    assert outcome.content == TaskRaised("builtins.OSError")
 
 
 @mark.asyncio
@@ -562,14 +554,11 @@ async def test_a_failed_preparation_runs_nothing_and_releases_what_was_entered()
         ),
     )
     with ctx.presets(preset):
-        async with TaskRuntime(store=InMemoryTaskStore(tasks=(prepared,)), retry=TaskRetryPolicy()):
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(prepared,))):
             task = await ManagedTasks.spawn(prepared(Request()))
             outcome = await task.outcome()
 
-    assert outcome == TaskFailed(
-        failure=TaskFailureRecord(kind="preparation", exception_type="builtins.OSError"),
-        attempts=1,
-    )
+    assert outcome.content == TaskPreparationFailed("builtins.OSError")
     assert called == []
     assert (entered.entered, entered.exited) == (1, 1)
 
@@ -578,7 +567,7 @@ async def test_a_failed_preparation_runs_nothing_and_releases_what_was_entered()
 async def test_a_preparation_failure_is_retried() -> None:
     counts = Counts()
 
-    @managed_task(name="prepared_once", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="prepared_once", retry_limit=1, retry_delay=0.0)
     async def prepared_once(request: Request) -> Output:
         return Output(n=1)
 
@@ -589,7 +578,7 @@ async def test_a_preparation_failure_is_retried() -> None:
     with ctx.presets(preset):
         async with TaskRuntime(store=InMemoryTaskStore(tasks=(prepared_once,))):
             task = await ManagedTasks.spawn(prepared_once(Request()))
-            assert await task.outcome() == TaskCompleted(Output(n=1))
+            assert (await task.outcome()).content == Output(n=1)
 
 
 @mark.asyncio
@@ -614,10 +603,8 @@ async def test_presets_are_released_before_the_outcome_for_every_ending() -> Non
         ContextPresets.of(name, disposables=(counting_disposable(counts[name]),)) for name in counts
     ]
     with ctx.presets(*presets):
-        async with TaskRuntime(
-            store=InMemoryTaskStore(tasks=(returning, raising, limited)), retry=TaskRetryPolicy()
-        ):
-            outcomes: list[TaskOutcome[Output]] = []
+        async with TaskRuntime(store=InMemoryTaskStore(tasks=(returning, raising, limited))):
+            outcomes: list[TaskResult[Output]] = []
             for call, time_limit in (
                 (returning(Request()), None),
                 (raising(Request()), None),
@@ -627,7 +614,7 @@ async def test_presets_are_released_before_the_outcome_for_every_ending() -> Non
                 outcomes.append(await task.outcome())
                 assert (counts[task.name].entered, counts[task.name].exited) == (1, 1)
 
-    assert isinstance(outcomes[0], TaskCompleted)
+    assert isinstance(outcomes[0].content, Output)
 
 
 @mark.asyncio
@@ -646,13 +633,12 @@ async def test_a_function_swallowing_the_time_limit_still_fails_by_it() -> None:
 
     async with TaskRuntime(
         store=InMemoryTaskStore(tasks=(swallows,)),
-        retry=TaskRetryPolicy(),
         observability=recording.observability,
     ):
         task = await ManagedTasks.spawn(swallows(Request()), time_limit=0.05)
         outcome = await task.outcome()
 
-    assert outcome == TaskFailed(failure=TaskTimeLimitExceeded(time_limit=0.05), attempts=1)
+    assert outcome.content == TaskTimeLimitExceeded(0.05)
     assert len(recording.messages(level=ObservabilityLevel.WARNING)) == 1
 
 
@@ -663,7 +649,7 @@ async def test_a_function_swallowing_the_time_limit_still_fails_by_it() -> None:
 async def test_failures_are_recorded_without_their_content() -> None:
     recording = Recording()
 
-    @managed_task(name="leaks", retry=TaskRetryPolicy(delays=(0.01,)))
+    @managed_task(name="leaks", retry_limit=1, retry_delay=0.01)
     async def leaks(request: Request) -> Output:
         raise ValueError("secret")
 

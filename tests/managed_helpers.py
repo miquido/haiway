@@ -10,8 +10,11 @@ from collections.abc import (
     Set,
 )
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any, Never, final
+from datetime import datetime
+from typing import Any, Literal, Never, final
 from uuid import UUID
+
+from pytest import MonkeyPatch
 
 from haiway import Observability, ObservabilityLevel, ObservabilityLink, State
 from haiway.context import ContextIdentifier
@@ -35,9 +38,9 @@ from haiway.context.managed import (
     TaskStoreSession,
     TaskSummary,
 )
+from haiway.context.managed.coordinator import CloseRequested, Coordinator, Effect, Event
 from haiway.context.managed.memory import _Running
 from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
-from haiway.context.managed.types import TaskCancellation
 
 
 class Request(State):
@@ -399,7 +402,7 @@ class _LeasedSession:
 
             self._store.expired.discard(identifier)
             entry.state.owner = runner
-            attempt: int = len(entry.attempts) + 1
+            attempt: int = entry.attempts + 1
             self._store.interruptions.append((identifier, attempt))
             claimed.append(
                 ClaimedInterrupted(
@@ -547,7 +550,11 @@ class _LeasedSession:
 
         return await self._real.release(runner, identifier, attempt)
 
-    async def cancel(self, identifier: UUID, /) -> TaskCancellation | None:
+    async def cancel(
+        self,
+        identifier: UUID,
+        /,
+    ) -> datetime | Literal["pending", "finished"] | None:
         self._store.calls["cancel"] += 1
         return await self._real.cancel(identifier)
 
@@ -708,3 +715,20 @@ def counting_disposable(
         return disposable()
 
     return factory
+
+
+def closing_signal(monkeypatch: MonkeyPatch) -> asyncio.Event:
+    # set once a coordinator has handled the request to close, so the runtime is closing when
+    # a waiter wakes, whatever the order in which the loop runs the tasks which woke
+    signal = asyncio.Event()
+    handle = Coordinator.handle
+
+    def handling(self: Coordinator, event: Event, /) -> Sequence[Effect]:
+        effects: Sequence[Effect] = handle(self, event)
+        if isinstance(event, CloseRequested):
+            signal.set()
+
+        return effects
+
+    monkeypatch.setattr(Coordinator, "handle", handling)
+    return signal

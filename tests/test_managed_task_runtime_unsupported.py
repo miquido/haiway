@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -12,22 +13,22 @@ from haiway.context.managed import (
     ManagedTask,
     ManagedTasks,
     NewTask,
-    StoredAttempt,
     StoredCancelled,
+    StoredCompleted,
     StoredFailed,
     StoredFinished,
     StoredQueued,
     StoredRetryPending,
     StoredRunning,
     StoredTask,
-    TaskCompleted,
-    TaskFailed,
-    TaskFailureRecord,
-    TaskRetryPolicy,
     TaskRuntime,
     TaskStoreSession,
     TaskUnsupported,
     managed_task,
+)
+from haiway.context.managed.stored import (
+    StoredRaised,
+    StoredUnsupported,
 )
 from tests.managed_helpers import (
     CountingStore,
@@ -42,7 +43,7 @@ from tests.managed_helpers import (
 )
 
 FAST = LeaseTimings(lease=1.0, renewal=0.3, polling=0.05)
-FAILURE = TaskFailureRecord(kind="raised", exception_type="builtins.ValueError")
+FAILURE = StoredRaised(exception_type="builtins.ValueError")
 
 
 @managed_task(name="r")
@@ -57,14 +58,11 @@ async def unlisted(request: Secret) -> Output:
 
 def waiting_task(
     name: str,
-    *,
-    delays: tuple[float, ...] = (),
 ) -> NewTask:
     return NewTask(
         identifier=uuid4(),
         name=name,
         argument="{}",
-        retry=TaskRetryPolicy(delays=delays),
         time_limit=None,
         origin=None,
     )
@@ -76,7 +74,7 @@ async def retry_pending(
     delay: float,
 ) -> NewTask:
     # one attempt failed and a retry is left, due after the delay
-    task: NewTask = waiting_task(name, delays=(delay,))
+    task: NewTask = waiting_task(name)
     runner: UUID = uuid4()
     await session.insert(task)
     claimed = await session.claim(runner, {name}, limit=1)
@@ -172,13 +170,13 @@ async def test_a_runtime_failing_unsupported_tasks_fails_what_another_leaves_unr
             observability=recording.observability,
         ):
             await finished(queued)
-            assert await queued.outcome() == TaskFailed(failure=TaskUnsupported(), attempts=1)
+            assert (await queued.outcome()).content == TaskUnsupported()
             # a cancel after the failing finds the task finished
             assert await queued.cancel() == "finished"
-            assert await queued.outcome() == TaskFailed(failure=TaskUnsupported(), attempts=1)
+            assert (await queued.outcome()).content == TaskUnsupported()
             # the task the failing runtime lists is its own
             own = await ManagedTasks.spawn(listed(Request(n=7)))
-            assert await wait_for(own.outcome()) == TaskCompleted(Output(n=7))
+            assert (await wait_for(own.outcome())).content == Output(n=7)
 
         release.set()
 
@@ -220,11 +218,9 @@ async def test_a_retry_pending_task_which_becomes_due_is_failed_after_its_attemp
             await wait_for(_until_finished(holder, task))
 
         stored = await stored_of(holder, task.identifier)
-        assert stored.status == StoredFinished(outcome=StoredFailed())
-        assert stored.attempts == (
-            StoredAttempt(result=FAILURE),
-            StoredAttempt(result=TaskUnsupported()),
-        )
+        assert isinstance(stored.status, StoredFinished)
+        assert stored.status.outcome == StoredFailed(failure=StoredUnsupported())
+        assert stored.failures == (FAILURE,)
 
 
 async def _until_finished(
@@ -256,7 +252,9 @@ async def test_a_due_task_of_a_listed_name_is_run_not_failed() -> None:
             await wait_for(_until_finished(holder, task))
 
         stored = await stored_of(holder, task.identifier)
-        assert stored.attempts == (StoredAttempt(result="completed"),)
+        assert stored.failures == ()
+        assert isinstance(stored.status, StoredFinished)
+        assert isinstance(stored.status.outcome, StoredCompleted)
 
 
 @mark.asyncio
@@ -299,13 +297,14 @@ async def test_a_task_cancelled_before_the_runtime_opens_stays_cancelled() -> No
     async with holding(store.inner) as holder:
         task = waiting_task("x")
         await holder.insert(task)
-        assert await holder.cancel(task.identifier) == "cancelled"
+        assert isinstance(await holder.cancel(task.identifier), datetime)
         async with TaskRuntime(store=store, unsupported="fail"):
             await eventually(lambda: store.calls["fail_unsupported"] >= 2)
 
         stored = await stored_of(holder, task.identifier)
-        assert stored.status == StoredFinished(outcome=StoredCancelled())
-        assert stored.attempts == ()
+        assert isinstance(stored.status, StoredFinished)
+        assert stored.status.outcome == StoredCancelled()
+        assert stored.failures == ()
 
 
 @mark.asyncio

@@ -16,7 +16,6 @@ from haiway.context.managed import (
     ClaimedAttempt,
     LeasedCoordination,
     NewTask,
-    StoredAttempt,
     StoredCancelled,
     StoredCompleted,
     StoredFailed,
@@ -24,11 +23,10 @@ from haiway.context.managed import (
     StoredQueued,
     StoredRetryPending,
     StoredRunning,
+    StoredStatus,
     StoredTask,
-    TaskFailureRecord,
     TaskFilter,
     TaskKeyset,
-    TaskRetryPolicy,
     TasksFinished,
     TaskSummaryFinished,
     TaskSummaryUnfinished,
@@ -36,12 +34,15 @@ from haiway.context.managed import (
     TaskTimeBefore,
     TaskTimeBetween,
     TaskTimeFrom,
-    TaskUnsupported,
 )
 from haiway.context.managed.memory import InMemoryTaskStore
 from haiway.context.managed.store import LocalCoordination, TaskStoreSession
+from haiway.context.managed.stored import (
+    StoredRaised,
+    StoredUnsupported,
+)
 
-_FAILURE = TaskFailureRecord(kind="raised", exception_type="builtins.ValueError")
+_FAILURE = StoredRaised(exception_type="builtins.ValueError")
 _WALL_START = datetime(2026, 1, 1, tzinfo=UTC)
 _EVERYTHING = TaskFilter()
 
@@ -92,7 +93,6 @@ def _task(
         identifier=identifier if identifier is not None else uuid4(),
         name=name,
         argument="{}",
-        retry=TaskRetryPolicy(delays=(0.0,)),
         time_limit=None,
         origin=None,
     )
@@ -161,7 +161,7 @@ async def test_insert_records_queued_task_without_attempts(session: TaskStoreSes
     stored: StoredTask = await _read(session, task)
     assert stored.task == task
     assert stored.status == StoredQueued()
-    assert stored.attempts == ()
+    assert stored.failures == ()
 
 
 @mark.asyncio
@@ -284,6 +284,11 @@ async def test_concurrent_claims_return_task_once(session: TaskStoreSession) -> 
     assert sorted(len(result) for result in results) == [0, 1]
 
 
+def _content(status: StoredStatus | None) -> object:
+    # what the store fixed without the finish time, which the tests of the finish time check
+    return status.outcome if isinstance(status, StoredFinished) else status
+
+
 @mark.asyncio
 async def test_lease_never_expires(session: TaskStoreSession, clock: Clock) -> None:
     runner: UUID = uuid4()
@@ -293,9 +298,9 @@ async def test_lease_never_expires(session: TaskStoreSession, clock: Clock) -> N
 
     assert await session.claim(uuid4(), {"r"}, limit=None) == []
     assert (await session.renew(runner, {task.identifier})).leases == {task.identifier: "held"}
-    assert await session.record(runner, task.identifier, 1, AttemptCompleted(result="null")) == (
-        StoredFinished(outcome=StoredCompleted(result="null"))
-    )
+    assert _content(
+        await session.record(runner, task.identifier, 1, AttemptCompleted(result="null"))
+    ) == StoredCompleted(result="null")
 
 
 # --- renew ---------------------------------------------------------------------------------
@@ -336,11 +341,11 @@ async def test_renew_ignores_leases_of_other_runners(session: TaskStoreSession) 
     [
         (
             AttemptCompleted(result='{"a":1}'),
-            StoredFinished(outcome=StoredCompleted(result='{"a":1}')),
+            StoredCompleted(result='{"a":1}'),
         ),
         (AttemptRetried(failure=_FAILURE, delay=1.0), StoredRetryPending()),
-        (AttemptFailed(failure=_FAILURE), StoredFinished(outcome=StoredFailed())),
-        (AttemptCancelled(), StoredFinished(outcome=StoredCancelled())),
+        (AttemptFailed(failure=_FAILURE), StoredFailed(failure=_FAILURE)),
+        (AttemptCancelled(), StoredCancelled()),
     ],
 )
 @mark.asyncio
@@ -352,11 +357,11 @@ async def test_record_fixes_status_of_variant(
     runner: UUID = uuid4()
     task: NewTask = await _running(session, runner)
 
-    assert await session.record(runner, task.identifier, 1, end) == expected
+    assert _content(await session.record(runner, task.identifier, 1, end)) == expected
 
     stored: StoredTask = await _read(session, task)
-    assert stored.status == expected
-    assert len(stored.attempts) == 1
+    assert _content(stored.status) == expected
+    assert len(stored.failures) == (1 if isinstance(expected, StoredRetryPending) else 0)
 
 
 @mark.asyncio
@@ -369,8 +374,8 @@ async def test_record_keeps_failure_without_message(session: TaskStoreSession) -
 
     stored: StoredTask = await _read(session, task)
 
-    assert stored.attempts == (StoredAttempt(result=_FAILURE), StoredAttempt(result=_FAILURE))
-    assert stored.status == StoredFinished(outcome=StoredFailed())
+    assert stored.failures == (_FAILURE,)
+    assert _content(stored.status) == StoredFailed(failure=_FAILURE)
 
 
 @mark.asyncio
@@ -400,8 +405,8 @@ async def test_record_without_lease_returns_none(session: TaskStoreSession) -> N
     assert await session.record(runner, uuid4(), 1, end) is None  # unknown
     assert await session.record(runner, running.identifier, 1, end) is not None
     assert await session.record(runner, running.identifier, 1, end) is None  # already recorded
-    assert len((await _read(session, running)).attempts) == 1
-    assert (await _read(session, queued)).attempts == ()
+    assert _content((await _read(session, running)).status) == StoredCompleted(result="null")
+    assert (await _read(session, queued)).status == StoredQueued()
 
 
 @mark.parametrize(
@@ -422,13 +427,14 @@ async def test_record_after_accepted_cancel_finishes_cancelled(
     task: NewTask = await _running(session, runner)
     assert await session.cancel(task.identifier) == "pending"
 
-    assert await session.record(runner, task.identifier, 1, end) == StoredFinished(
-        outcome=StoredCancelled()
-    )
+    assert _content(await session.record(runner, task.identifier, 1, end)) == StoredCancelled()
 
     stored: StoredTask = await _read(session, task)
-    assert stored.attempts == (StoredAttempt(result="cancelled"),)
-    assert stored.status == StoredFinished(outcome=StoredCancelled())
+    assert stored.failures == ()
+    assert _content(stored.status) == StoredCancelled()
+    # the cancelled attempt is counted, though it is no failure
+    (summary,) = await session.query(_EVERYTHING, after=None, limit=10)
+    assert summary.attempts == 1
 
 
 # --- release -------------------------------------------------------------------------------
@@ -439,13 +445,13 @@ async def test_release_finishes_cancelled_without_attempt(session: TaskStoreSess
     runner: UUID = uuid4()
     task: NewTask = await _running(session, runner)
 
-    assert await session.release(runner, task.identifier, 1) == StoredFinished(
-        outcome=StoredCancelled()
-    )
+    assert _content(await session.release(runner, task.identifier, 1)) == StoredCancelled()
 
     stored: StoredTask = await _read(session, task)
-    assert stored.attempts == ()
-    assert stored.status == StoredFinished(outcome=StoredCancelled())
+    assert stored.failures == ()
+    assert _content(stored.status) == StoredCancelled()
+    (summary,) = await session.query(_EVERYTHING, after=None, limit=10)
+    assert summary.attempts == 0
 
 
 @mark.asyncio
@@ -454,9 +460,7 @@ async def test_release_after_cancel_request_finishes_cancelled(session: TaskStor
     task: NewTask = await _running(session, runner)
     await session.cancel(task.identifier)
 
-    assert await session.release(runner, task.identifier, 1) == StoredFinished(
-        outcome=StoredCancelled()
-    )
+    assert _content(await session.release(runner, task.identifier, 1)) == StoredCancelled()
     assert await session.cancel(task.identifier) == "finished"
 
 
@@ -478,6 +482,31 @@ async def test_release_without_lease_returns_none(session: TaskStoreSession) -> 
 
 
 @mark.asyncio
+async def test_finish_time_is_the_listed_one(session: TaskStoreSession) -> None:
+    runner: UUID = uuid4()
+    running: NewTask = await _running(session, runner)
+    queued: NewTask = _task()
+    await session.insert(queued)
+
+    recorded = await session.record(runner, running.identifier, 1, AttemptCompleted(result="null"))
+    cancelled = await session.cancel(queued.identifier)
+
+    assert isinstance(recorded, StoredFinished)
+    assert isinstance(cancelled, datetime)
+    assert (await _read(session, running)).status == recorded
+    listed = {
+        summary.identifier: summary
+        for summary in await session.query(_EVERYTHING, after=None, limit=10)
+    }
+    assert listed[running.identifier].status == TaskSummaryFinished(
+        outcome="completed", finished=recorded.finished
+    )
+    assert listed[queued.identifier].status == TaskSummaryFinished(
+        outcome="cancelled", finished=cancelled
+    )
+
+
+@mark.asyncio
 async def test_cancel_result_per_status(session: TaskStoreSession, clock: Clock) -> None:
     runner: UUID = uuid4()
     running: NewTask = await _running(session, runner)
@@ -487,12 +516,12 @@ async def test_cancel_result_per_status(session: TaskStoreSession, clock: Clock)
     retried = AttemptRetried(failure=_FAILURE, delay=9.0)
     await session.record(runner, retrying.identifier, 1, retried)
 
-    assert await session.cancel(queued.identifier) == "cancelled"
-    assert (await _read(session, queued)).status == StoredFinished(outcome=StoredCancelled())
-    assert await session.cancel(retrying.identifier) == "cancelled"
+    assert isinstance(await session.cancel(queued.identifier), datetime)
+    assert _content((await _read(session, queued)).status) == StoredCancelled()
+    assert isinstance(await session.cancel(retrying.identifier), datetime)
     retrying_stored: StoredTask = await _read(session, retrying)
-    assert retrying_stored.status == StoredFinished(outcome=StoredCancelled())
-    assert len(retrying_stored.attempts) == 1
+    assert _content(retrying_stored.status) == StoredCancelled()
+    assert len(retrying_stored.failures) == 1
     assert await session.cancel(running.identifier) == "pending"
     assert await session.cancel(running.identifier) == "pending"
     assert (await _read(session, running)).status == StoredRunning(cancel_requested=True)
@@ -524,8 +553,8 @@ async def test_fail_unsupported_finishes_due_queued_task(session: TaskStoreSessi
 
     assert failed == {unlisted.identifier: "x"}
     stored: StoredTask = await _read(session, unlisted)
-    assert stored.status == StoredFinished(outcome=StoredFailed())
-    assert stored.attempts == (StoredAttempt(result=TaskUnsupported()),)
+    assert _content(stored.status) == StoredFailed(failure=StoredUnsupported())
+    assert stored.failures == ()
     assert (await _read(session, listed)).status == StoredQueued()
     assert await session.claim(uuid4(), {"x"}, limit=None) == []
 
@@ -547,11 +576,8 @@ async def test_fail_unsupported_finishes_due_retry_pending_task(
 
     assert await session.fail_unsupported({"r"}) == {task.identifier: "x"}
     stored: StoredTask = await _read(session, task)
-    assert stored.status == StoredFinished(outcome=StoredFailed())
-    assert stored.attempts == (
-        StoredAttempt(result=_FAILURE),
-        StoredAttempt(result=TaskUnsupported()),
-    )
+    assert _content(stored.status) == StoredFailed(failure=StoredUnsupported())
+    assert stored.failures == (_FAILURE,)
     assert await session.claim(runner, {"x"}, limit=None) == []
 
 
@@ -573,10 +599,8 @@ async def test_fail_unsupported_leaves_listed_running_and_finished_tasks(
     assert await session.fail_unsupported({"r"}) == {listed.identifier: "x"}
 
     assert (await _read(session, running)).status == StoredRunning(cancel_requested=False)
-    assert (await _read(session, finished)).status == StoredFinished(
-        outcome=StoredCompleted(result="null")
-    )
-    assert (await _read(session, cancelled)).status == StoredFinished(outcome=StoredCancelled())
+    assert _content((await _read(session, finished)).status) == StoredCompleted(result="null")
+    assert _content((await _read(session, cancelled)).status) == StoredCancelled()
 
 
 @mark.asyncio
@@ -586,7 +610,9 @@ async def test_cancel_after_fail_unsupported_returns_finished(session: TaskStore
     await session.fail_unsupported(set())
 
     assert await session.cancel(task.identifier) == "finished"
-    assert (await _read(session, task)).status == StoredFinished(outcome=StoredFailed())
+    assert _content((await _read(session, task)).status) == StoredFailed(
+        failure=StoredUnsupported()
+    )
 
 
 @mark.asyncio
@@ -596,7 +622,7 @@ async def test_fail_unsupported_after_cancel_keeps_cancelled(session: TaskStoreS
     await session.cancel(task.identifier)
 
     assert await session.fail_unsupported(set()) == {}
-    assert (await _read(session, task)).status == StoredFinished(outcome=StoredCancelled())
+    assert _content((await _read(session, task)).status) == StoredCancelled()
 
 
 # --- query -------------------------------------------------------------------------------------
@@ -651,7 +677,6 @@ async def test_query_summarizes_tasks_without_task_data(
         identifier=uuid4(),
         name="r",
         argument='{"secret":"s3"}',
-        retry=TaskRetryPolicy(delays=(0.0,)),
         time_limit=None,
         origin=None,
     )
@@ -1104,12 +1129,11 @@ async def test_release_cancels_also_on_shared_store() -> None:
         queued: NewTask = _task()
         await first.insert(queued)
 
-        assert await first.release(runner, running.identifier, 1) == StoredFinished(
-            outcome=StoredCancelled()
-        )
+        assert _content(await first.release(runner, running.identifier, 1)) == StoredCancelled()
 
-        assert (await second.read({running.identifier}))[running.identifier].status == (
-            StoredFinished(outcome=StoredCancelled())
+        assert (
+            _content((await second.read({running.identifier}))[running.identifier].status)
+            == StoredCancelled()
         )
         # the queued task stays for the other runtimes
         assert [claim.task for claim in await second.claim(uuid4(), {"r"}, limit=None)] == [queued]
@@ -1356,7 +1380,7 @@ async def test_record_and_release_of_another_attempt_change_nothing(
     assert await session.record(runner, task.identifier, 3, AttemptCompleted(result="null")) is None
     stored: StoredTask = await _read(session, task)
     assert stored.status == StoredRunning(cancel_requested=False)
-    assert len(stored.attempts) == 1
+    assert len(stored.failures) == 1
     completed = AttemptCompleted(result="null")
     assert await session.record(runner, task.identifier, 2, completed) is not None
 
@@ -1383,7 +1407,6 @@ def test_new_task_rejects_a_bad_time_limit(time_limit: float) -> None:
             identifier=uuid4(),
             name="r",
             argument="{}",
-            retry=TaskRetryPolicy(),
             time_limit=time_limit,
             origin=None,
         )

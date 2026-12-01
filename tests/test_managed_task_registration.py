@@ -9,10 +9,8 @@ from haiway import State
 from haiway.context.managed import (
     RegisteredTask,
     RegisteredTaskCall,
-    TaskRetryPolicy,
     managed_task,
 )
-from haiway.context.managed.encoding import encode_task_result
 from haiway.context.managed.registration import registered_tasks_by_name
 
 
@@ -231,15 +229,56 @@ def test_quoted_annotations_are_resolved() -> None:
     assert task(A(n=1)).argument == '{"n":1}'
 
 
-def test_retry_override_is_kept() -> None:
-    policy = TaskRetryPolicy(delays=(0.1,))
+def test_retry_defaults_to_none() -> None:
+    @managed_task()
+    async def plain(argument: A) -> None:
+        return None
 
-    @managed_task(retry=policy)
+    assert plain.retry_limit == 0
+    assert plain.retry_delay is None
+    assert plain.retry_catching(ValueError()) is True
+
+
+def test_retry_settings_are_kept() -> None:
+    @managed_task(retry_limit=2, retry_delay=0.5, retry_catching=ConnectionError)
     async def retried(argument: A) -> None:
         return None
 
-    assert retried.retry == policy
-    assert process.retry is None
+    assert retried.retry_limit == 2
+    assert retried.retry_delay is not None
+    assert retried.retry_delay(1, ValueError()) == 0.5
+    assert retried.retry_catching(ConnectionError()) is True
+    assert retried.retry_catching(ValueError()) is False
+
+
+def test_retry_delay_and_catching_accept_callables() -> None:
+    @managed_task(
+        retry_limit=3,
+        retry_delay=lambda retry, error: retry * 2.0,
+        retry_catching=lambda error: "again" in str(error),
+    )
+    async def retried(argument: A) -> None:
+        return None
+
+    assert retried.retry_delay is not None
+    assert retried.retry_delay(3, ValueError()) == 6.0
+    assert retried.retry_catching(ValueError("again")) is True
+    assert retried.retry_catching(ValueError("no")) is False
+
+
+@mark.parametrize(
+    "settings",
+    [
+        {"retry_limit": -1},
+        {"retry_delay": -0.1},
+        {"retry_delay": float("nan")},
+        {"retry_delay": float("inf")},
+        {"retry_delay": -1},
+    ],
+)
+def test_retry_settings_out_of_range_are_refused(settings: dict[str, Any]) -> None:
+    with raises(ValueError, match="retry_"):
+        managed_task(**settings)
 
 
 def test_call_holds_name_argument_result_and_registration() -> None:
@@ -276,23 +315,6 @@ def test_call_with_nan_raises_value_error() -> None:
 
     with raises(ValueError):
         floating(Floating(x=math.nan))
-
-
-@mark.parametrize(
-    "argument",
-    (
-        Names(values={"k": "a\x00b"}),
-        Names(values={"a\x00b": "v"}),
-        Names(values={}, items=("fine", "a\x00")),
-        Names(values={"\x00": ""}),
-        Names(values={"k": "a\ud800b"}),
-        Names(values={"a\udfff": "v"}),
-        Names(values={}, items=("fine", "\ud83d")),
-    ),
-)
-def test_call_with_nul_or_unpaired_surrogate_raises_value_error(argument: Names) -> None:
-    with raises(ValueError):
-        names(argument)
 
 
 def test_call_with_a_paired_surrogate_is_accepted() -> None:
@@ -422,35 +444,3 @@ def test_registered_task_and_call_are_immutable() -> None:
         call.argument = "{}"
     with raises(AttributeError):
         call.extra = 1
-
-
-@mark.parametrize(
-    ("value", "encoded"),
-    (
-        (None, "null"),
-        (R(x=1.5), '{"x":1.5}'),
-        (Names(values={"k": "\\u0000"}), '{"values":{"k":"\\\\u0000"},"items":[]}'),
-    ),
-)
-def test_result_encoding(value: State | None, encoded: str) -> None:
-    assert encode_task_result(value) == encoded
-
-
-@mark.parametrize(
-    "value",
-    (
-        R(x=math.nan),
-        R(x=math.inf),
-        Names(values={"k": "a\x00"}),
-        Names(values={"a\x00": "v"}),
-        Names(values={"k": "a\ud800"}),
-        Names(values={"\udc00": "v"}),
-    ),
-)
-def test_result_encoding_raises_value_error(value: State) -> None:
-    with raises(ValueError):
-        encode_task_result(value)
-
-
-def test_result_encoding_round_trips() -> None:
-    assert R.from_json(encode_task_result(R(x=2.5))) == R(x=2.5)

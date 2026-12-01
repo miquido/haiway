@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from typing import Never
 
 from haiway import State
@@ -7,8 +8,7 @@ from haiway.context.managed import (
     ManagedTasks,
     RegisteredTask,
     RegisteredTaskCall,
-    TaskCompleted,
-    TaskOutcome,
+    TaskResult,
     managed_task,
 )
 
@@ -35,22 +35,22 @@ def accept_tasks(tasks: Iterable[RegisteredTask[Never, State | None]]) -> int:
     return sum(1 for _ in tasks)
 
 
-def accept_outcome(outcome: TaskOutcome[State | None]) -> TaskOutcome[State | None]:
-    return outcome
+def accept_result(result: TaskResult[State | None]) -> TaskResult[State | None]:
+    return result
 
 
-def accept_completed(completed: TaskCompleted[State | None]) -> State | None:
-    return completed.value
+def accept_content(result: TaskResult[State | None]) -> object:
+    return result.content
 
 
 def accept_call(call: RegisteredTaskCall[State | None]) -> RegisteredTaskCall[State | None]:
     return call
 
 
-def narrow_outcome(outcome: TaskOutcome[State | None]) -> TaskOutcome[Result]:
+def narrow_result(result: TaskResult[State | None]) -> TaskResult[Result]:
     # negative control: pyright has to report this narrowing, and the ignore comment
     # itself is an error (reportUnnecessaryTypeIgnoreComment) once it no longer does
-    return outcome  # pyright: ignore[reportReturnType]
+    return result  # pyright: ignore[reportReturnType]
 
 
 def narrow_task(
@@ -70,12 +70,15 @@ def test_task_call_widens() -> None:
     assert accept_call(returning_none(Argument(n=1))).name == "returning_none"
 
 
-def test_outcome_widens() -> None:
-    completed: TaskCompleted[Result] = TaskCompleted(Result(x=1))
-    outcome: TaskOutcome[Result] = completed
-    assert accept_outcome(outcome) == completed
-    assert accept_completed(completed) == Result(x=1)
-    assert accept_completed(TaskCompleted(None)) is None
+def test_result_widens() -> None:
+    finished: datetime = datetime(2026, 1, 1, tzinfo=UTC)
+    completed: TaskResult[Result] = TaskResult(finished=finished, content=Result(x=1))
+    optional: TaskResult[Result | None] = completed
+    widened: TaskResult[State | None] = completed
+    assert optional == completed
+    assert accept_result(widened) == completed
+    assert accept_content(completed) == Result(x=1)
+    assert accept_content(TaskResult(finished=finished, content=None)) is None
 
 
 def accept_handle(handle: ManagedTask[State | None]) -> ManagedTask[State | None]:

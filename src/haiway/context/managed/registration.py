@@ -1,12 +1,12 @@
 import inspect
 from collections.abc import Callable, Coroutine, Iterable, Mapping
+from math import isfinite
 from typing import Any, Never, cast, final
 from uuid import UUID, uuid4
 
 from haiway.attributes import State
-from haiway.context.managed.encoding import encode_task_argument
-from haiway.context.managed.types import TaskRetryPolicy
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
 
 __all__ = (
     "RegisteredTask",
@@ -102,7 +102,9 @@ class RegisteredTask[Argument: State, Result: State | None]:
         "_name",
         "_registration",
         "_result",
-        "_retry",
+        "_retry_catching",
+        "_retry_delay",
+        "_retry_limit",
     )
 
     def __init__(
@@ -111,7 +113,9 @@ class RegisteredTask[Argument: State, Result: State | None]:
         /,
         *,
         name: str,
-        retry: TaskRetryPolicy | None,
+        retry_limit: int,
+        retry_delay: Callable[[int, Exception], float] | None,
+        retry_catching: Callable[[Exception], bool],
         result: type[Result],
         registration: UUID,
         encode: Callable[[State], str],
@@ -123,8 +127,12 @@ class RegisteredTask[Argument: State, Result: State | None]:
         # none of these mentions `Argument`, which keeps it contravariant
         self._name: str
         object.__setattr__(self, "_name", name)
-        self._retry: TaskRetryPolicy | None
-        object.__setattr__(self, "_retry", retry)
+        self._retry_limit: int
+        object.__setattr__(self, "_retry_limit", retry_limit)
+        self._retry_delay: Callable[[int, Exception], float] | None
+        object.__setattr__(self, "_retry_delay", retry_delay)
+        self._retry_catching: Callable[[Exception], bool]
+        object.__setattr__(self, "_retry_catching", retry_catching)
         self._result: type[Result]
         object.__setattr__(self, "_result", result)
         self._registration: UUID
@@ -140,9 +148,19 @@ class RegisteredTask[Argument: State, Result: State | None]:
         return self._name
 
     @property
-    def retry(self) -> TaskRetryPolicy | None:
-        """The retry policy override, ``None`` for the default of the runtime."""
-        return self._retry
+    def retry_limit(self) -> int:
+        """The number of retries after the first attempt."""
+        return self._retry_limit
+
+    @property
+    def retry_delay(self) -> Callable[[int, Exception], float] | None:
+        """Seconds before a retry from its number and the failure, ``None`` for no delay."""
+        return self._retry_delay
+
+    @property
+    def retry_catching(self) -> Callable[[Exception], bool]:
+        """Whether a failure is retried."""
+        return self._retry_catching
 
     @property
     def result(self) -> type[Result]:
@@ -178,7 +196,7 @@ class RegisteredTask[Argument: State, Result: State | None]:
         TypeError
             When ``argument`` is not an instance of the parameter's class.
         ValueError
-            When ``argument`` fails to encode or to decode back, or holds U+0000 in a string.
+            When ``argument`` fails to encode or to decode back.
         """
         return RegisteredTaskCall(
             _CONSTRUCTION,
@@ -234,10 +252,23 @@ def registered_tasks_by_name(
     return by_name
 
 
+def _check_retry(
+    limit: int,
+    delay: Callable[[int, Exception], float] | float | int | None,
+) -> None:
+    if limit < 0:
+        raise ValueError(f"managed_task retry_limit must be at least 0: {limit}")
+
+    if isinstance(delay, float | int) and (not isfinite(delay) or delay < 0):
+        raise ValueError(f"managed_task retry_delay must be finite and at least 0: {delay}")
+
+
 def managed_task[Argument: State, Result: State | None](
     *,
     name: str | None = None,
-    retry: TaskRetryPolicy | None = None,
+    retry_limit: int = 0,
+    retry_delay: Callable[[int, Exception], float] | float | int | None = None,
+    retry_catching: Callable[[Exception], bool] | type[Exception] = Exception,
 ) -> Callable[
     [Callable[[Argument], Coroutine[None, None, Result]]],
     RegisteredTask[Argument, Result],
@@ -262,8 +293,20 @@ def managed_task[Argument: State, Result: State | None](
     ----------
     name : str | None, default=None
         The registered name. When absent, the ``__name__`` of the function.
-    retry : TaskRetryPolicy | None, default=None
-        The retry policy of the task. When absent, the default of the runtime.
+    retry_limit : int, default=0
+        Number of retries after the first attempt, the task runs at most
+        ``retry_limit + 1`` times. By default a task is not retried.
+    retry_delay : Callable[[int, Exception], float] | float | int | None, default=None
+        Seconds before a retry, as the ``delay`` of ``retry``. A number is fixed for every
+        retry, a callable receives the retry number, starting at 1, and the failure of the
+        attempt, ``None`` retries at once. A time limit which elapsed is given as
+        ``TaskTimeLimitExceeded`` and an interruption as ``TaskInterrupted``. When it raises or
+        returns a delay which is not finite or is negative, the task is not retried.
+    retry_catching : Callable[[Exception], bool] | type[Exception], default=Exception
+        Predicate or exception type deciding whether a failure is retried, as the
+        ``catching`` of ``retry``. It is given the exception the function raised, a
+        ``TaskTimeLimitExceeded`` for a time limit and a ``TaskInterrupted`` for an
+        interruption. When it raises, the task is not retried. A cancel is never retried.
 
     Returns
     -------
@@ -274,8 +317,9 @@ def managed_task[Argument: State, Result: State | None](
     Raises
     ------
     ValueError
-        When ``name`` is given and empty, or when it is absent and the ``__name__`` of the
-        function is empty.
+        When ``name`` is given and empty, when it is absent and the ``__name__`` of the
+        function is empty, when ``retry_limit`` is below 0, or when ``retry_delay`` is a number
+        which is not finite or is below 0.
     TypeError
         When applied to a function which does not take exactly one positional ``State``
         parameter without a default, does not return a ``State`` class or ``None``, or when
@@ -283,6 +327,10 @@ def managed_task[Argument: State, Result: State | None](
     """
     if name is not None and not name:
         raise ValueError("managed_task name must not be empty")
+
+    _check_retry(retry_limit, retry_delay)
+    delay_function: Callable[[int, Exception], float] | None = retry_delay_function(retry_delay)
+    catching_predicate: Callable[[Exception], bool] = retry_catching_predicate(retry_catching)
 
     def register(
         function: Callable[[Argument], Coroutine[None, None, Result]],
@@ -315,7 +363,10 @@ def managed_task[Argument: State, Result: State | None](
                     f" not {type(argument).__qualname__}"
                 )
 
-            return encode_task_argument(argument, decoding=argument_class)
+            text: str = argument.to_json()
+            # the argument has to survive the round trip the task depends on
+            argument_class.from_json(text)
+            return text
 
         def bind(argument: str, /) -> Callable[[], Coroutine[None, None, Result]]:
             decoded: Argument = argument_class.from_json(argument, ignore_extra=True)
@@ -328,7 +379,9 @@ def managed_task[Argument: State, Result: State | None](
         return RegisteredTask(
             _CONSTRUCTION,
             name=registered_name,
-            retry=retry,
+            retry_limit=retry_limit,
+            retry_delay=delay_function,
+            retry_catching=catching_predicate,
             result=result_class,
             registration=uuid4(),
             encode=encode,

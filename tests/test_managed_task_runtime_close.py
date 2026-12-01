@@ -4,7 +4,7 @@ from types import TracebackType
 from typing import Any, final
 from uuid import uuid4
 
-from pytest import mark, raises
+from pytest import MonkeyPatch, mark, raises
 
 from haiway import ObservabilityLevel, State, ctx
 from haiway.context.managed import (
@@ -16,9 +16,7 @@ from haiway.context.managed import (
     StoredFinished,
     StoredRetryPending,
     TaskCancelled,
-    TaskCompleted,
     TaskFilter,
-    TaskRetryPolicy,
     TaskRuntime,
     managed_task,
 )
@@ -29,6 +27,7 @@ from tests.managed_helpers import (
     Recording,
     Request,
     Secret,
+    closing_signal,
     eventually,
     holding,
 )
@@ -61,7 +60,7 @@ async def test_close_cancels_running_tasks_at_once_with_the_default_grace_period
         begun = time.monotonic()
 
     assert time.monotonic() - begun < 0.2
-    assert [await task.outcome() for task in tasks] == [TaskCancelled()] * 3
+    assert [(await task.outcome()).content for task in tasks] == [TaskCancelled()] * 3
 
 
 @mark.asyncio
@@ -101,7 +100,7 @@ async def test_close_waits_for_the_grace_period() -> None:
 async def test_a_task_failing_during_the_grace_period_keeps_its_retry() -> None:
     started = asyncio.Event()
 
-    @managed_task(name="fails_late", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="fails_late", retry_limit=1, retry_delay=0.0)
     async def fails_late(request: Request) -> Output:
         started.set()
         await asyncio.sleep(0.1)
@@ -115,22 +114,22 @@ async def test_a_task_failing_during_the_grace_period_keeps_its_retry() -> None:
 
         stored = (await holder.read({task.identifier}))[task.identifier]
         assert isinstance(stored.status, StoredRetryPending)
-        assert len(stored.attempts) == 1
+        assert len(stored.failures) == 1
 
 
 @mark.asyncio
-async def test_a_task_sees_the_close_and_cannot_spawn_during_it() -> None:
+async def test_a_task_sees_the_close_and_cannot_spawn_during_it(monkeypatch: MonkeyPatch) -> None:
     seen: list[Any] = []
 
     @managed_task(name="other")
     async def other(request: Request) -> Output:
         return Output()
 
+    closing = closing_signal(monkeypatch)
+
     @managed_task(name="watches")
     async def watches(request: Request) -> Output:
-        while await ManagedTasks.available():
-            await asyncio.sleep(0.01)
-
+        await closing.wait()
         seen.append(False)
         try:
             await ManagedTasks.spawn(other(Request()))
@@ -317,11 +316,11 @@ async def test_handles_after_the_close_keep_the_cancellation_it_fixed() -> None:
         await started.wait()
         await asyncio.sleep(0.02)
 
-    assert await awaiting == TaskCancelled()
-    assert await task.outcome() == TaskCancelled()
+    assert (await awaiting).content == TaskCancelled()
+    assert (await task.outcome()).content == TaskCancelled()
     assert await task.status() == "finished"
     with raises(RuntimeError):
-        await tasks.lookup(task.identifier)
+        await tasks.session.lookup(task.identifier)
 
 
 @mark.asyncio
@@ -346,13 +345,18 @@ async def test_status_after_the_close_raises_for_a_task_finished_before() -> Non
 
 @mark.asyncio
 async def test_a_runtime_object_is_entered_once() -> None:
-    runtime = TaskRuntime(store=InMemoryTaskStore())
+    @managed_task(name="quick")
+    async def quick(request: Request) -> Output:
+        return Output()
+
+    runtime = TaskRuntime(store=InMemoryTaskStore(tasks=(quick,)))
     async with runtime:
         with raises(RuntimeError):
             async with runtime:
                 raise AssertionError("not entered")
 
-        assert await ManagedTasks.available() is True
+        task = await ManagedTasks.spawn(quick(Request()))
+        assert await ManagedTasks.task(task.identifier) is not None
 
     with raises(RuntimeError):
         async with runtime:
@@ -379,8 +383,8 @@ async def test_two_runtimes_on_one_store_both_run_tasks() -> None:
             second = await ManagedTasks.spawn(work(Request(n=2)))
             await asyncio.wait_for(eventually_both(runners), 0.1)
             release.set()
-            assert await first.outcome() == TaskCompleted(Output(n=1))
-            assert await second.outcome() == TaskCompleted(Output(n=2))
+            assert (await first.outcome()).content == Output(n=1)
+            assert (await second.outcome()).content == Output(n=2)
 
 
 async def eventually_both(runners: list[str]) -> None:
@@ -428,7 +432,7 @@ async def test_an_awaiter_in_another_runtime_receives_the_outcome() -> None:
             begun = time.monotonic()
             # equal to the outcome in the runtime which ran the task
             assert await asyncio.wait_for(awaiting, 1.0) == await task.outcome()
-            assert await task.outcome() == TaskCompleted(Output(n=1))
+            assert (await task.outcome()).content == Output(n=1)
             assert time.monotonic() - begun < 0.1
 
 
@@ -465,12 +469,12 @@ async def test_closing_a_runtime_cancels_its_task_and_leaves_its_queue_to_the_ot
             await first_started.wait()
 
         # the closed runtime cancelled its task, and left the queued one for the other
-        assert await handles[0].outcome() == TaskCancelled()
+        assert (await handles[0].outcome()).content == TaskCancelled()
         blocker_release.set()
         await asyncio.wait_for(second_started.wait(), 0.5)
         found = await ManagedTasks.task(handles[1].identifier)
         assert found is not None
-        assert await found.outcome() == TaskCompleted(Output(n=2))
+        assert (await found.outcome()).content == Output(n=2)
 
 
 @mark.asyncio
@@ -480,7 +484,7 @@ async def test_a_retry_of_a_closed_runtime_starts_in_the_other_one_when_due() ->
     second_run = asyncio.Event()
     blocker_release = asyncio.Event()
 
-    @managed_task(name="retried", retry=TaskRetryPolicy(delays=(0.2,)))
+    @managed_task(name="retried", retry_limit=1, retry_delay=0.2)
     async def retried(request: Request) -> Output:
         if not failed_at:
             failed_at.append(time.monotonic())
@@ -535,7 +539,6 @@ async def test_a_runtime_with_no_free_slot_does_not_spin_on_an_overdue_task() ->
                     identifier=uuid4(),
                     name="overdue",
                     argument="{}",
-                    retry=TaskRetryPolicy(),
                     time_limit=None,
                     origin=None,
                 )

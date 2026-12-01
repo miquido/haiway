@@ -11,10 +11,7 @@ from haiway.context.managed import (
     ManagedTask,
     ManagedTasks,
     TaskCancelled,
-    TaskCompleted,
-    TaskFailed,
     TaskInterrupted,
-    TaskRetryPolicy,
     TaskRuntime,
     managed_task,
 )
@@ -36,7 +33,7 @@ async def test_cancelling_a_running_task_returns_pending_and_the_outcome_follows
     # no retry follows a cancel the caller asked for
     started = asyncio.Event()
 
-    @managed_task(name="sleeps", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="sleeps", retry_limit=1, retry_delay=0.0)
     async def sleeps(request: Request) -> Output:
         started.set()
         await asyncio.sleep(10)
@@ -50,7 +47,7 @@ async def test_cancelling_a_running_task_returns_pending_and_the_outcome_follows
         cancelled = loop.time()
 
         assert await task.cancel() == "pending"
-        assert await wait_for(task.outcome(), 1.0) == TaskCancelled()
+        assert (await wait_for(task.outcome(), 1.0)).content == TaskCancelled()
         assert loop.time() - cancelled < 0.1
 
 
@@ -65,7 +62,8 @@ async def test_cancelling_a_finished_task_changes_nothing() -> None:
         outcome = await task.outcome()
 
         assert await task.cancel() == "finished"
-        assert await task.outcome() == outcome == TaskCompleted(Output(n=3))
+        assert await task.outcome() == outcome
+        assert outcome.content == Output(n=3)
 
 
 @mark.asyncio
@@ -83,7 +81,7 @@ async def test_two_cancels_of_a_running_task_are_both_pending() -> None:
         await started.wait()
 
         assert [await task.cancel(), await task.cancel()] == ["pending", "pending"]
-        assert await wait_for(task.outcome(), 1.0) == TaskCancelled()
+        assert (await wait_for(task.outcome(), 1.0)).content == TaskCancelled()
 
 
 @mark.asyncio
@@ -110,7 +108,7 @@ async def test_cancelling_a_queued_task_finishes_it_at_once_and_logs_it_for_the_
             await started.wait()
 
             assert await second.cancel() == "cancelled"
-            assert await wait_for(second.outcome(), 1.0) == TaskCancelled()
+            assert (await wait_for(second.outcome(), 1.0)).content == TaskCancelled()
             assert await first.cancel() == "pending"
 
     assert calls == [1]
@@ -140,7 +138,7 @@ async def test_a_cancel_during_the_cleanup_of_a_time_limit_is_the_outcome() -> N
         await asyncio.sleep(0.1)
 
         assert await task.cancel() == "pending"
-        assert await wait_for(task.outcome(), 2.0) == TaskCancelled()
+        assert (await wait_for(task.outcome(), 2.0)).content == TaskCancelled()
 
 
 @mark.asyncio
@@ -165,7 +163,7 @@ async def test_a_time_limit_elapsing_during_the_cleanup_of_a_cancel_is_the_cance
 
         assert await task.cancel() == "pending"
         await wait_for(cancelled.wait(), 1.0)
-        assert await wait_for(task.outcome(), 2.0) == TaskCancelled()
+        assert (await wait_for(task.outcome(), 2.0)).content == TaskCancelled()
 
 
 @mark.asyncio
@@ -197,7 +195,7 @@ async def test_a_cancel_while_the_attempt_scope_is_released_after_the_function_r
 
             assert await task.cancel() == "pending"
             finish.set()
-            assert await wait_for(task.outcome(), 2.0) == TaskCancelled()
+            assert (await wait_for(task.outcome(), 2.0)).content == TaskCancelled()
 
     warnings = recording.messages(level=ObservabilityLevel.WARNING)
     assert len(warnings) == 1 and str(task.identifier) in warnings[0]
@@ -277,7 +275,7 @@ async def test_a_cancel_from_another_runtime_of_one_in_memory_store_reaches_the_
 
             assert await remote.cancel() == "pending"
 
-        assert await wait_for(task.outcome(), 1.0) == TaskCancelled()
+        assert (await wait_for(task.outcome(), 1.0)).content == TaskCancelled()
         assert loop.time() - cancelled < 0.1
 
 
@@ -310,7 +308,7 @@ async def test_a_cancel_from_another_runtime_of_a_leased_store_arrives_at_a_rene
 
             assert await remote.cancel() == "pending"
 
-        assert await wait_for(task.outcome(), 2.0) == TaskCancelled()
+        assert (await wait_for(task.outcome(), 2.0)).content == TaskCancelled()
         assert loop.time() - cancelled < 0.8
 
 
@@ -338,7 +336,7 @@ async def test_a_cancel_carried_by_a_claim_of_the_own_lease_reaches_the_attempt(
         asked = loop.time()
         store.expire(task.identifier)
 
-        assert await wait_for(task.outcome(), 2.0) == TaskCancelled()
+        assert (await wait_for(task.outcome(), 2.0)).content == TaskCancelled()
         assert loop.time() - asked < 0.4
 
 
@@ -350,7 +348,7 @@ async def test_a_cancel_carried_by_a_claim_of_the_own_lease_reaches_the_attempt(
 async def test_a_body_cancelled_without_a_request_is_retried_like_a_failure(leased: bool) -> None:
     calls: list[int] = []
 
-    @managed_task(name="strays", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="strays", retry_limit=1, retry_delay=0.0)
     async def strays(request: Request) -> Output:
         calls.append(1)
         if len(calls) == 1:
@@ -361,7 +359,7 @@ async def test_a_body_cancelled_without_a_request_is_retried_like_a_failure(leas
     store = LeasedStore(tasks=(strays,)) if leased else InMemoryTaskStore(tasks=(strays,))
     async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(strays(Request()))
-        assert await wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=2))
+        assert (await wait_for(task.outcome(), 2.0)).content == Output(n=2)
 
     assert len(calls) == 2
 
@@ -371,13 +369,11 @@ async def test_a_body_cancelled_without_a_request_is_retried_like_a_failure(leas
 async def test_a_body_cancelled_without_a_request_fails_when_no_retry_is_left(
     leased: bool,
 ) -> None:
-    @managed_task(name="strays", retry=TaskRetryPolicy())
+    @managed_task(name="strays")
     async def strays(request: Request) -> Output:
         raise asyncio.CancelledError
 
     store = LeasedStore(tasks=(strays,)) if leased else InMemoryTaskStore(tasks=(strays,))
     async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(strays(Request()))
-        assert await wait_for(task.outcome(), 2.0) == TaskFailed(
-            failure=TaskInterrupted(), attempts=1
-        )
+        assert (await wait_for(task.outcome(), 2.0)).content == TaskInterrupted()

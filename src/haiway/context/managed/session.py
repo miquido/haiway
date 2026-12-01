@@ -32,7 +32,6 @@ from haiway.context.managed.coordinator import (
     ChangesCancelled,
     Claim,
     ClaimReplied,
-    Closed,
     CloseRequested,
     Coordinator,
     Effect,
@@ -43,8 +42,6 @@ from haiway.context.managed.coordinator import (
     Insert,
     InsertReplied,
     InterruptionRecorded,
-    Log,
-    Open,
     Opened,
     OutcomeAbandoned,
     OutcomeAsked,
@@ -66,6 +63,7 @@ from haiway.context.managed.coordinator import (
     StartChanges,
     StartHost,
     StartTimer,
+    StopAllTimers,
     StopChanges,
     StopTimer,
     StopTimers,
@@ -82,11 +80,8 @@ from haiway.context.managed.listing import (
     TaskFilter,
     TaskKeyset,
     TaskSummary,
-    decode_task_page_token,
-    encode_task_page_token,
 )
 from haiway.context.managed.outcomes import exception_type_name
-from haiway.context.managed.records import record_debug, record_error, record_warning
 from haiway.context.managed.registration import RegisteredTask, RegisteredTaskCall
 from haiway.context.managed.root import TaskRoot
 from haiway.context.managed.state import ManagedTasks
@@ -99,11 +94,15 @@ from haiway.context.managed.store import (
 from haiway.context.managed.stored import NewTask, StoredTask
 from haiway.context.managed.types import (
     TaskCancellation,
-    TaskOutcome,
-    TaskRetryPolicy,
+    TaskResult,
     TaskStatus,
 )
-from haiway.context.observability import Observability, ObservabilityLink
+from haiway.context.observability import (
+    ContextObservability,
+    Observability,
+    ObservabilityLevel,
+    ObservabilityLink,
+)
 from haiway.context.scope import ContextScope
 from haiway.utils.pagination import Paginated, Pagination
 
@@ -166,57 +165,40 @@ class RuntimeSession:
         "_changes",
         "_commands",
         "_coordinator",
-        "_failure",
-        "_grace_period",
         "_group",
-        "_limit",
         "_loop",
         "_owner",
         "_queue",
-        "_ready",
         "_replies",
-        "_retry",
         "_root",
         "_runner",
         "_session",
-        "_store",
         "_tasks",
         "_timers",
-        "_unsupported",
     )
 
     def __init__(
         self,
         *,
-        store: TaskStore,
+        session: TaskStoreSession,
+        coordinator: Coordinator,
+        group: TaskGroup,
         tasks: Mapping[str, RegisteredTask[Never, State | None]],
-        retry: TaskRetryPolicy,
-        grace_period: float,
-        concurrency_limit: int | None,
         backend: Observability,
         root: TaskRoot,
-        unsupported: Literal["leave", "fail"],
     ) -> None:
-        self._store: TaskStore = store
+        self._session: TaskStoreSession = session
+        self._coordinator: Coordinator = coordinator
+        # a coordinator which fails ends the group: everything it runs is cancelled and awaited
+        self._group: TaskGroup = group
         self._tasks: Mapping[str, RegisteredTask[Never, State | None]] = tasks
-        self._retry: TaskRetryPolicy = retry
-        self._grace_period: float = grace_period
-        self._limit: int | None = concurrency_limit
         self._backend: Observability = backend
         self._root: TaskRoot = root
-        self._unsupported: Literal["leave", "fail"] = unsupported
+        self._owner: ManagedTasks = ManagedTasks(session=self)
         # draws the identity of this runtime among the holders of leases
         self._runner: UUID = uuid4()
         self._loop = get_running_loop()
         self._queue: Queue[Event] = Queue()
-        # known once the store session is opened
-        self._session: TaskStoreSession | None = None
-        self._coordinator: Coordinator | None = None
-        self._owner: ManagedTasks | None = None
-        self._group: TaskGroup | None = None
-        # only ever completed with a result, the block waits for it together with the main task
-        self._ready: Future[None] = self._loop.create_future()
-        self._failure: Exception | None = None
         # the commands of the hosts of task scopes, by the serial of their run
         self._commands: dict[int, Queue[RunAttempt | ExitHost]] = {}
         self._changes: Task[int | StoreFailure] | None = None
@@ -228,119 +210,105 @@ class RuntimeSession:
 
     # --- opening and closing ---------------------------------------------------------
 
+    @classmethod
     @asynccontextmanager
-    async def running(self) -> AsyncGenerator[ManagedTasks]:
-        main: Task[None] = self._loop.create_task(
-            self._main(),
-            context=Context(),
-        )
+    async def running(
+        cls,
+        *,
+        store: TaskStore,
+        tasks: Mapping[str, RegisteredTask[Never, State | None]],
+        grace_period: float,
+        concurrency_limit: int | None,
+        backend: Observability,
+        root: TaskRoot,
+        unsupported: Literal["leave", "fail"],
+    ) -> AsyncGenerator[ManagedTasks]:
+        loop = get_running_loop()
+        # only ever completed with a result, the block waits for it together with the main task
+        ready: Future[RuntimeSession] = loop.create_future()
+
+        async def main_task() -> None:
+            async with ContextScope(
+                name="managed_tasks",
+                presets=None,
+                state=(),
+                disposables=Disposables.of(),
+                observability=backend,
+                kind="internal",
+                isolated=False,
+            ):
+                async with store.open() as session:
+                    opened: RuntimeSession = cls(
+                        session=session,
+                        coordinator=Coordinator(
+                            tasks=tasks,
+                            limit=concurrency_limit,
+                            grace_period=grace_period,
+                            coordination=session.coordination,
+                            unsupported=unsupported,
+                        ),
+                        group=TaskGroup(),
+                        tasks=tasks,
+                        backend=backend,
+                        root=root,
+                    )
+                    try:
+                        await opened._serve(ready)
+
+                    finally:
+                        opened._abort()
+
+        main: Task[None] = loop.create_task(main_task(), context=Context())
         try:
             # the shared future is never awaited directly, cancelling this wait must not
             # cancel it for the main task
-            await wait({self._ready, main}, return_when=FIRST_COMPLETED)
+            await wait({ready, main}, return_when=FIRST_COMPLETED)
 
         except CancelledError:
             # the entry was cancelled, what the main task started is stopped before it goes on
             main.cancel()
-            await self._finished(main)
+            await _finished(main)
             raise
 
-        if not self._ready.done():
-            await self._finished(main)
-            if self._failure is not None:
-                raise self._failure
-
+        if not ready.done():
+            # a failed opening is raised by the block, nothing was entered
+            await _finished(main)
             main.result()
             raise RuntimeError("ManagedTasks runtime failed to open")
 
-        assert self._owner is not None  # nosec: B101
+        opened: RuntimeSession = ready.result()
         try:
-            yield self._owner
+            yield opened._owner
 
         finally:
-            self._queue.put_nowait(CloseRequested())
-            cancelled: CancelledError | None = await self._finished(main)
+            opened._post(CloseRequested())
+            cancelled: CancelledError | None = await _finished(main)
             failure: BaseException | None = None if main.cancelled() else main.exception()
             if cancelled is not None:
                 if failure is not None:
                     # the cancellation of the exit is the one raised, what failed is not lost
-                    record_error("Managed tasks close failed: %s", exception_type_name(failure))
+                    ContextObservability.record_log(
+                        ObservabilityLevel.ERROR,
+                        "Managed tasks close failed: %s",
+                        (exception_type_name(failure),),
+                        exception=None,
+                    )
 
                 raise cancelled
 
             if failure is not None:
                 raise failure
 
-    async def _finished(
-        self,
-        main: Task[None],
-        /,
-    ) -> CancelledError | None:
-        # the steps of a close are not abandoned, a cancellation follows them
-        cancelled: CancelledError | None = None
-        while not main.done():
-            try:
-                await wait({main})
-
-            except CancelledError as exc:
-                cancelled = exc
-
-        return cancelled
-
-    async def _main(self) -> None:
-        try:
-            async with ContextScope(
-                name="managed_tasks",
-                presets=None,
-                state=(),
-                disposables=Disposables.of(),
-                observability=self._backend,
-                kind="internal",
-                isolated=False,
-            ):
-                async with self._store.open() as session:
-                    self._session = session
-                    coordination = session.coordination
-                    self._coordinator = Coordinator(
-                        results={name: task.result for name, task in self._tasks.items()},
-                        limit=self._limit,
-                        grace_period=self._grace_period,
-                        coordination=coordination,
-                        unsupported=self._unsupported,
-                    )
-                    self._owner = ManagedTasks(
-                        availability=self._available,
-                        spawning=self._spawn,
-                        lookup=self._lookup,
-                        listing=self._list,
-                    )
-                    try:
-                        await self._serve(self._coordinator)
-
-                    finally:
-                        self._abort(self._coordinator)
-
-        except Exception as exc:
-            if self._ready.done():
-                raise
-
-            # a failed opening is raised by the block, nothing was entered
-            self._failure = exc
-
     async def _serve(
         self,
-        coordinator: Coordinator,
+        ready: Future[RuntimeSession],
         /,
     ) -> None:
         cancelled: CancelledError | None = None
-        # a coordinator which fails ends the group: everything it runs is cancelled and awaited
-        async with TaskGroup() as group:
-            self._group = group
-            self._execute(coordinator.handle(Opened()))
-            if not self._ready.done():
-                self._ready.set_result(None)
-
-            cancelled = await self._events(coordinator)
+        async with self._group:
+            self._execute(self._coordinator.handle(Opened()))
+            ready.set_result(self)
+            cancelled = await self._events()
             # a call which held on to its first cancellation is cancelled again, the group
             # waits for it otherwise
             for abandoned in tuple(self._abandoned):
@@ -349,14 +317,10 @@ class RuntimeSession:
         if cancelled is not None:
             raise cancelled
 
-    async def _events(
-        self,
-        coordinator: Coordinator,
-        /,
-    ) -> CancelledError | None:
+    async def _events(self) -> CancelledError | None:
         # the cancellation of the main task is a close, and is raised once it is done
         cancelled: CancelledError | None = None
-        while not isinstance(coordinator.lifecycle, Closed):
+        while self._coordinator.lifecycle != "closed":
             event: Event
             try:
                 event = await self._queue.get()
@@ -369,11 +333,11 @@ class RuntimeSession:
 
                 event = CloseRequested()
 
-            self._execute(coordinator.handle(event))
+            self._execute(self._coordinator.handle(event))
 
         # what was posted before the close ended is refused
         while not self._queue.empty():
-            self._execute(coordinator.handle(self._queue.get_nowait()))
+            self._execute(self._coordinator.handle(self._queue.get_nowait()))
 
         try:
             # a future which the last step resolved wakes its caller one iteration of the loop
@@ -386,18 +350,14 @@ class RuntimeSession:
 
         return cancelled
 
-    def _abort(
-        self,
-        coordinator: Coordinator,
-        /,
-    ) -> None:
+    def _abort(self) -> None:
         for timer in self._timers.values():
             timer.cancel()
 
         self._timers.clear()
-        if not isinstance(coordinator.lifecycle, Closed):
+        if self._coordinator.lifecycle != "closed":
             # the coordinator did not end the runtime: what waits for it is failed
-            self._execute(coordinator.abort())
+            self._execute(self._coordinator.abort())
             failure: Exception = RuntimeError("ManagedTasks runtime failed")
             for reply in tuple(self._replies):
                 reply.fail(failure)
@@ -438,7 +398,7 @@ class RuntimeSession:
                 case StartHost() | RunAttempt() | ExitHost():
                     self._host_effect(effect)
 
-                case StartTimer() | StopTimer() | StopTimers():
+                case StartTimer() | StopTimer() | StopTimers() | StopAllTimers():
                     self._timer_effect(effect)
 
                 case Resolve(reply=reply, value=value):
@@ -446,43 +406,6 @@ class RuntimeSession:
 
                 case Fail(reply=reply, exception=exception):
                     reply.fail(exception)
-
-                case Log():
-                    self._log(effect)
-
-    def _log(
-        self,
-        effect: Log,
-        /,
-    ) -> None:
-        record: Callable[..., None]
-        match effect.level:
-            case "debug":
-                record = record_debug
-
-            case "warning":
-                record = record_warning
-
-            case "error":
-                record = record_error
-
-        if effect.context is None:
-            record(effect.message, *effect.arguments)
-
-        else:
-            effect.context.run(record, effect.message, *effect.arguments)
-
-    def _store_session(self) -> TaskStoreSession:
-        assert self._session is not None  # nosec: B101
-        return self._session
-
-    def _coordinating(self) -> Coordinator:
-        assert self._coordinator is not None  # nosec: B101
-        return self._coordinator
-
-    def _task_group(self) -> TaskGroup:
-        assert self._group is not None  # nosec: B101
-        return self._group
 
     async def _guarded[T](
         self,
@@ -495,7 +418,7 @@ class RuntimeSession:
             return await call()
 
         except Exception as exc:
-            return StoreFailure(exc)
+            return StoreFailure(exception=exc)
 
         except CancelledError as exc:
             task: Task[object] | None = current_task()
@@ -506,7 +429,7 @@ class RuntimeSession:
             # is answered like any: no call of the runtime is left without a reply
             failure: RuntimeError = RuntimeError("A call of the store was cancelled")
             failure.__cause__ = exc
-            return StoreFailure(failure)
+            return StoreFailure(exception=failure)
 
     def _replied[T](
         self,
@@ -532,28 +455,6 @@ class RuntimeSession:
         else:
             self._post(reply(task.result()))
 
-    def _io[T](
-        self,
-        call: Callable[[], Coroutine[None, None, T]],
-        reply: Callable[[T | StoreFailure | CallCancelled], StoreReply],
-        context: Context | None,
-        /,
-    ) -> None:
-        # what a caller asked for runs until the store returns or fails
-        self._start(None, call, reply, context)
-
-    def _leased_io[T](
-        self,
-        operation: str,
-        call: Callable[[], Coroutine[None, None, T]],
-        reply: Callable[[T | StoreFailure | CallCancelled], StoreReply],
-        context: Context | None,
-        /,
-    ) -> None:
-        # a call a lease depends on: with leases, one which does not return in time is
-        # answered as failed, the lease is not waited for past its deadline
-        self._start(operation, call, reply, context)
-
     def _start[T](
         self,
         operation: str | None,
@@ -562,12 +463,12 @@ class RuntimeSession:
         context: Context | None,
         /,
     ) -> None:
-        task: Task[T | StoreFailure] = self._task_group().create_task(
+        task: Task[T | StoreFailure] = self._group.create_task(
             self._guarded(call),
             context=context,
         )
         timer: TimerHandle | None = None
-        coordination = self._store_session().coordination
+        coordination = self._session.coordination
         if operation is not None and isinstance(coordination, LeasedCoordination):
             timer = self._loop.call_later(
                 coordination.timings.call_timeout,
@@ -593,7 +494,11 @@ class RuntimeSession:
         self._abandoned.add(task)
         task.cancel()
         self._post(
-            reply(StoreFailure(TimeoutError(f"Task store {operation} did not return in time")))
+            reply(
+                StoreFailure(
+                    exception=TimeoutError(f"Task store {operation} did not return in time")
+                )
+            )
         )
 
     def _store_effect(
@@ -601,37 +506,39 @@ class RuntimeSession:
         effect: Claim | FailUnsupported | Renew | Read | Record | RecordInterruption | Release,
         /,
     ) -> None:
-        session: TaskStoreSession = self._store_session()
+        session: TaskStoreSession = self._session
         match effect:
             case Claim(limit=limit, issued=issued):
-                self._leased_io(
+                self._start(
                     "claim",
                     lambda: session.claim(self._runner, frozenset(self._tasks), limit=limit),
-                    lambda result: ClaimReplied(issued, result),
+                    lambda result: ClaimReplied(issued=issued, result=result),
                     None,
                 )
 
             case FailUnsupported(names=names):
-                self._leased_io(
+                self._start(
                     "fail_unsupported",
                     lambda: session.fail_unsupported(names),
-                    UnsupportedReplied,
+                    lambda result: UnsupportedReplied(result=result),
                     None,
                 )
 
             case Renew(asked=asked, issued=issued):
-                self._leased_io(
+                self._start(
                     "renew",
                     lambda: session.renew(self._runner, frozenset(asked)),
-                    lambda result: RenewReplied(asked, issued, result),
+                    lambda result: RenewReplied(asked=asked, issued=issued, result=result),
                     None,
                 )
 
             case Read(identifiers=identifiers, parks=parks, epoch=epoch):
-                self._leased_io(
+                self._start(
                     "read",
                     lambda: session.read(identifiers),
-                    lambda result: ReadReplied(identifiers, parks, epoch, result),
+                    lambda result: ReadReplied(
+                        asked=identifiers, parks=parks, epoch=epoch, result=result
+                    ),
                     None,
                 )
 
@@ -642,26 +549,32 @@ class RuntimeSession:
                 end=end,
                 context=ctx,
             ):
-                self._leased_io(
+                self._start(
                     "record",
                     lambda: session.record(self._runner, identifier, attempt, end),
-                    lambda result: RecordReplied(identifier, serial, attempt, result),
+                    lambda result: RecordReplied(
+                        identifier=identifier, serial=serial, attempt=attempt, result=result
+                    ),
                     None if ctx is None else ctx.copy(),
                 )
 
             case RecordInterruption(identifier=identifier, attempt=attempt, end=end):
-                self._leased_io(
+                self._start(
                     "record",
                     lambda: session.record(self._runner, identifier, attempt, end),
-                    lambda result: InterruptionRecorded(identifier, attempt, result),
+                    lambda result: InterruptionRecorded(
+                        identifier=identifier, attempt=attempt, result=result
+                    ),
                     None,
                 )
 
             case Release(identifier=identifier, serial=serial, attempt=attempt, context=ctx):
-                self._leased_io(
+                self._start(
                     "release",
                     lambda: session.release(self._runner, identifier, attempt),
-                    lambda result: ReleaseReplied(identifier, serial, attempt, result),
+                    lambda result: ReleaseReplied(
+                        identifier=identifier, serial=serial, attempt=attempt, result=result
+                    ),
                     None if ctx is None else ctx.copy(),
                 )
 
@@ -671,26 +584,29 @@ class RuntimeSession:
         /,
     ) -> None:
         # in the context of the caller, which made a copy of it for this call
-        session: TaskStoreSession = self._store_session()
+        session: TaskStoreSession = self._session
         match effect:
             case Insert(task=task, reply=reply, context=context):
-                self._io(
+                self._start(
+                    None,
                     lambda: session.insert(task),
-                    lambda result: InsertReplied(reply, result),
+                    lambda result: InsertReplied(reply=reply, result=result),
                     context,
                 )
 
             case CancelTask(identifier=identifier, reply=reply, context=context):
-                self._io(
+                self._start(
+                    None,
                     lambda: session.cancel(identifier),
-                    lambda result: CancelReplied(identifier, reply, result),
+                    lambda result: CancelReplied(identifier=identifier, reply=reply, result=result),
                     context,
                 )
 
             case StoreCallEffect(call=call, reply=reply, context=context):
-                self._io(
+                self._start(
+                    None,
                     call,
-                    lambda result: StoreCallReplied(reply, result),
+                    lambda result: StoreCallReplied(reply=reply, result=result),
                     context,
                 )
 
@@ -701,9 +617,9 @@ class RuntimeSession:
     ) -> None:
         match effect:
             case StartChanges(seen=seen):
-                coordination = self._store_session().coordination
+                coordination = self._session.coordination
                 assert isinstance(coordination, LocalCoordination)  # nosec: B101
-                task: Task[int | StoreFailure] = self._task_group().create_task(
+                task: Task[int | StoreFailure] = self._group.create_task(
                     self._guarded(lambda: coordination.changed(seen))
                 )
                 task.add_done_callback(self._changed)
@@ -719,11 +635,11 @@ class RuntimeSession:
         task: Task[int | StoreFailure],
         /,
     ) -> None:
-        self._post(ChangedReplied(ChangesCancelled() if task.cancelled() else task.result()))
+        self._post(ChangedReplied(result=ChangesCancelled() if task.cancelled() else task.result()))
 
     def _timer_effect(
         self,
-        effect: StartTimer | StopTimer | StopTimers,
+        effect: StartTimer | StopTimer | StopTimers | StopAllTimers,
         /,
     ) -> None:
         match effect:
@@ -736,6 +652,10 @@ class RuntimeSession:
 
             case StopTimers(kind=kind):
                 for key in [key for key in self._timers if key[0] == kind]:
+                    self._stop_timer(key)
+
+            case StopAllTimers():
+                for key in tuple(self._timers):
                     self._stop_timer(key)
 
     def _stop_timer(
@@ -768,7 +688,7 @@ class RuntimeSession:
                 assert self._owner is not None  # nosec: B101
                 commands: Queue[RunAttempt | ExitHost] = Queue()
                 self._commands[serial] = commands
-                self._task_group().create_task(
+                self._group.create_task(
                     self._host(task, serial, commands),
                     context=self._root.context(self._owner),
                 )
@@ -795,14 +715,16 @@ class RuntimeSession:
                 observability=self._backend,
             ):
                 entered = True
-                self._post(ScopeEntered(task.identifier, serial, copy_context()))
+                self._post(
+                    ScopeEntered(identifier=task.identifier, serial=serial, context=copy_context())
+                )
                 await self._commanded(task, serial, commands)
 
         except BaseException as exc:
             self._post(
-                ScopeExited(task.identifier, serial, exc)
+                ScopeExited(identifier=task.identifier, serial=serial, exception=exc)
                 if entered
-                else ScopeFailed(task.identifier, serial, exc)
+                else ScopeFailed(identifier=task.identifier, serial=serial, exception=exc)
             )
             if isinstance(exc, CancelledError):
                 raise
@@ -814,7 +736,7 @@ class RuntimeSession:
                 raise CancelledError from exc
 
         else:
-            self._post(ScopeExited(task.identifier, serial, None))
+            self._post(ScopeExited(identifier=task.identifier, serial=serial, exception=None))
 
         finally:
             self._commands.pop(serial, None)
@@ -831,10 +753,10 @@ class RuntimeSession:
                 case RunAttempt(claimed=claimed, termination=termination):
                     self._post(
                         AttemptEnded(
-                            task.identifier,
-                            serial,
-                            claimed.attempt,
-                            await run_attempt(
+                            identifier=task.identifier,
+                            serial=serial,
+                            attempt=claimed.attempt,
+                            result=await run_attempt(
                                 self._tasks[task.name],
                                 claimed.task.argument,
                                 name=task.name,
@@ -877,38 +799,14 @@ class RuntimeSession:
         call: Callable[[], Coroutine[None, None, T]],
         /,
     ) -> T:
-        return await self._ask(lambda reply: StoreCallAsked(call, reply, copy_context()))
-
-    def _closed(self) -> bool:
-        return isinstance(self._coordinating().lifecycle, Closed)
-
-    async def _available(self) -> bool:
-        return isinstance(self._coordinating().lifecycle, Open)
-
-    def _handle(
-        self,
-        identifier: UUID,
-        name: str,
-        /,
-    ) -> ManagedTask[State | None]:
-        async def status() -> TaskStatus:
-            return await self._status(identifier)
-
-        async def outcome() -> TaskOutcome[State | None]:
-            return await self._outcome(identifier, name)
-
-        async def cancel() -> TaskCancellation:
-            return await self._cancel(identifier, name)
-
-        return new_handle(
-            identifier=identifier,
-            name=name,
-            status=status,
-            outcome=outcome,
-            cancel=cancel,
+        return await self._ask(
+            lambda reply: StoreCallAsked(call=call, reply=reply, context=copy_context())
         )
 
-    async def _spawn[Result: State | None](
+    def _closed(self) -> bool:
+        return self._coordinator.lifecycle == "closed"
+
+    async def spawn[Result: State | None](
         self,
         call: RegisteredTaskCall[Result],
         /,
@@ -917,7 +815,7 @@ class RuntimeSession:
         origin: ObservabilityLink | None,
     ) -> ManagedTask[Result]:
         self._require_loop()
-        if not isinstance(self._coordinating().lifecycle, Open):
+        if self._coordinator.lifecycle != "open":
             raise RuntimeError("ManagedTasks runtime is closing or closed, nothing is spawned")
 
         registered: RegisteredTask[Never, State | None] | None = self._tasks.get(call.name)
@@ -935,16 +833,15 @@ class RuntimeSession:
             identifier=random_identifier(),
             name=call.name,
             argument=call.argument,
-            retry=registered.retry if registered.retry is not None else self._retry,
             time_limit=time_limit,
             origin=origin,
         )
-        await self._ask(lambda reply: SpawnAsked(task, reply, copy_context()))
+        await self._ask(lambda reply: SpawnAsked(task=task, reply=reply, context=copy_context()))
         # the registration of the call is the one of the task listed, so its result class
         # is the one of the handle
-        return cast(ManagedTask[Result], self._handle(task.identifier, task.name))
+        return cast(ManagedTask[Result], new_handle(self, task.identifier, task.name))
 
-    async def _lookup(
+    async def lookup(
         self,
         identifier: UUID,
         /,
@@ -954,15 +851,15 @@ class RuntimeSession:
             raise RuntimeError("ManagedTasks runtime is closed")
 
         stored: Mapping[UUID, StoredTask] = await self._call(
-            lambda: self._store_session().read(frozenset((identifier,)))
+            lambda: self._session.read(frozenset((identifier,)))
         )
         item: StoredTask | None = stored.get(identifier)
         if item is None:
             return None
 
-        return self._handle(identifier, item.task.name)
+        return new_handle(self, identifier, item.task.name)
 
-    async def _list(
+    async def listing(
         self,
         pagination: Pagination,
         /,
@@ -982,34 +879,38 @@ class RuntimeSession:
         if pagination.arguments:
             raise ValueError("Task listing takes no pagination arguments, use matching")
 
-        after: TaskKeyset | None = decode_task_page_token(pagination.token)
+        after: TaskKeyset | None = None
+        if pagination.token is not None:
+            if not isinstance(pagination.token, str):
+                raise ValueError("Task page token has to be a string")
+
+            after = TaskKeyset.from_json(pagination.token)
+
         summaries: Sequence[TaskSummary] = await self._call(
-            lambda: self._store_session().query(matching, after=after, limit=limit)
+            lambda: self._session.query(matching, after=after, limit=limit)
         )
         # a token is given for a full page only, so that a partial page ends a traversal
         token: str | None = None
         if len(summaries) >= limit:
             last: TaskSummary = summaries[limit - 1]
-            token = encode_task_page_token(
-                TaskKeyset(created=last.created, identifier=last.identifier)
-            )
+            token = TaskKeyset(created=last.created, identifier=last.identifier).to_json()
 
         return Paginated(summaries[:limit], pagination=pagination.with_token(token))
 
-    async def _status(
+    async def status(
         self,
         identifier: UUID,
         /,
     ) -> TaskStatus:
         self._require_loop()
         if self._closed():
-            if self._coordinating().released(identifier) is not None:
+            if self._coordinator.released(identifier) is not None:
                 return "finished"
 
             raise RuntimeError("ManagedTasks runtime is closed")
 
         stored: Mapping[UUID, StoredTask] = await self._call(
-            lambda: self._store_session().read(frozenset((identifier,)))
+            lambda: self._session.read(frozenset((identifier,)))
         )
         item: StoredTask | None = stored.get(identifier)
         if item is None:
@@ -1017,15 +918,15 @@ class RuntimeSession:
 
         return item.status.status
 
-    async def _outcome(
+    async def outcome(
         self,
         identifier: UUID,
         name: str,
         /,
-    ) -> TaskOutcome[State | None]:
+    ) -> TaskResult[State | None]:
         self._require_loop()
         if self._closed():
-            released: TaskOutcome[State | None] | None = self._coordinating().released(identifier)
+            released: TaskResult[State | None] | None = self._coordinator.released(identifier)
             if released is None:
                 raise RuntimeError("ManagedTasks runtime is closed")
 
@@ -1040,11 +941,11 @@ class RuntimeSession:
         # a task decided by this runtime is resolved when it records, any other is
         # read from the store, at the next polling interval at the latest
         return await self._ask(
-            lambda reply: OutcomeAsked(identifier, reply),
-            lambda reply: OutcomeAbandoned(identifier, reply),
+            lambda reply: OutcomeAsked(identifier=identifier, reply=reply),
+            lambda reply: OutcomeAbandoned(identifier=identifier, reply=reply),
         )
 
-    async def _cancel(
+    async def cancel(
         self,
         identifier: UUID,
         name: str,
@@ -1052,16 +953,40 @@ class RuntimeSession:
     ) -> TaskCancellation:
         self._require_loop()
         if self._closed():
-            if self._coordinating().released(identifier) is not None:
+            if self._coordinator.released(identifier) is not None:
                 return "finished"
 
             raise RuntimeError("ManagedTasks runtime is closed")
 
         result: TaskCancellation = await self._ask(
-            lambda reply: CancelAsked(identifier, reply, copy_context())
+            lambda reply: CancelAsked(identifier=identifier, reply=reply, context=copy_context())
         )
         if result == "cancelled":
             # no runtime holds a task scope for a task which was not running
-            record_debug("Managed task %s cancelled before it ran: %s", name, identifier)
+            ContextObservability.record_log(
+                ObservabilityLevel.DEBUG,
+                "Managed task %s cancelled before it ran: %s",
+                (
+                    name,
+                    identifier,
+                ),
+                exception=None,
+            )
 
         return result
+
+
+async def _finished(
+    main: Task[None],
+    /,
+) -> CancelledError | None:
+    # the steps of a close are not abandoned, a cancellation follows them
+    cancelled: CancelledError | None = None
+    while not main.done():
+        try:
+            await wait({main})
+
+        except CancelledError as exc:
+            cancelled = exc
+
+    return cancelled

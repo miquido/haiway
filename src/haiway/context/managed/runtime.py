@@ -9,9 +9,7 @@ from haiway.context.managed.root import TaskRoot, take_root_snapshot
 from haiway.context.managed.session import RuntimeSession
 from haiway.context.managed.state import ManagedTasks
 from haiway.context.managed.store import TaskStore
-from haiway.context.managed.types import TaskRetryPolicy
 from haiway.context.observability import LoggerObservability, Observability
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
 __all__ = ("TaskRuntime",)
 
@@ -87,10 +85,6 @@ class TaskRuntime:
     store : TaskStore
         Where the tasks are kept. The block spawns and runs the registered tasks the
         store lists, and never claims a stored task of any other registered name.
-    retry : TaskRetryPolicy, default=TaskRetryPolicy(delays=(1.0, 5.0))
-        The retry policy of a task whose registered task gives none. The default allows
-        3 attempts in all, retried after 1 and 5 seconds. ``TaskRetryPolicy()`` allows
-        no retry.
     grace_period : float, default=0.0
         Seconds for which a close lets running attempts finish before cancelling the
         rest, finite and at least 0. The default cancels them at once. A ``record`` of
@@ -150,7 +144,6 @@ class TaskRuntime:
         "_entered",
         "_grace_period",
         "_observability",
-        "_retry",
         "_store",
         "_unsupported",
     )
@@ -159,7 +152,6 @@ class TaskRuntime:
         self,
         *,
         store: TaskStore,
-        retry: TaskRetryPolicy = TaskRetryPolicy(delays=(1.0, 5.0)),  # noqa: B008
         grace_period: float = 0.0,
         concurrency_limit: int | None = None,
         observability: Observability | Logger | None = None,
@@ -183,22 +175,13 @@ class TaskRuntime:
                 f"Managed tasks unsupported has to be 'leave' or 'fail': {unsupported!r}"
             )
 
-        self._store: TaskStore
-        object.__setattr__(self, "_store", store)
-        self._retry: TaskRetryPolicy
-        object.__setattr__(self, "_retry", retry)
-        self._grace_period: float
-        object.__setattr__(self, "_grace_period", float(grace_period))
-        self._concurrency_limit: int | None
-        object.__setattr__(self, "_concurrency_limit", concurrency_limit)
-        self._observability: Observability | Logger | None
-        object.__setattr__(self, "_observability", observability)
-        self._unsupported: Literal["leave", "fail"]
-        object.__setattr__(self, "_unsupported", unsupported)
-        self._entered: bool
-        object.__setattr__(self, "_entered", False)
-        self._block: AbstractAsyncContextManager[ManagedTasks] | None
-        object.__setattr__(self, "_block", None)
+        self._store: TaskStore = store
+        self._grace_period: float = float(grace_period)
+        self._concurrency_limit: int | None = concurrency_limit
+        self._observability: Observability | Logger | None = observability
+        self._unsupported: Literal["leave", "fail"] = unsupported
+        self._entered: bool = False
+        self._block: AbstractAsyncContextManager[ManagedTasks] | None = None
 
     async def __aenter__(self) -> ManagedTasks:
         """
@@ -221,7 +204,7 @@ class TaskRuntime:
             observability=None,
         )
         tasks: ManagedTasks = await block.__aenter__()
-        object.__setattr__(self, "_block", block)
+        self._block = block
         return tasks
 
     async def __aexit__(
@@ -249,7 +232,7 @@ class TaskRuntime:
         """
         block: AbstractAsyncContextManager[ManagedTasks] | None = self._block
         assert block is not None, "TaskRuntime is exited without being entered"  # nosec: B101
-        object.__setattr__(self, "_block", None)
+        self._block = None
         return await block.__aexit__(exc_type, exc_val, exc_tb)
 
     @asynccontextmanager
@@ -293,7 +276,7 @@ class TaskRuntime:
         if self._entered:
             raise RuntimeError("TaskRuntime was entered before, a runtime is entered once")
 
-        object.__setattr__(self, "_entered", True)
+        self._entered = True
         backend: Observability
         match self._observability:
             case None:
@@ -309,20 +292,13 @@ class TaskRuntime:
             case configured:
                 backend = configured
 
-        session: RuntimeSession = RuntimeSession(
+        async with RuntimeSession.running(
             store=self._store,
             tasks=self._store.tasks,
-            retry=self._retry,
             grace_period=self._grace_period,
             concurrency_limit=self._concurrency_limit,
             backend=backend,
             root=root,
             unsupported=self._unsupported,
-        )
-        async with session.running() as tasks:
+        ) as tasks:
             yield tasks
-
-    __setattr__ = refuse_assignment
-    __delattr__ = refuse_deletion
-    __copy__ = same_copy
-    __deepcopy__ = same_deepcopy

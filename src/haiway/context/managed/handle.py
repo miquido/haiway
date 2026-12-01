@@ -1,10 +1,12 @@
-from collections.abc import Callable, Coroutine
-from typing import final
+from typing import TYPE_CHECKING, cast, final
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.context.managed.types import TaskCancellation, TaskOutcome, TaskStatus
+from haiway.context.managed.types import TaskCancellation, TaskResult, TaskStatus
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+
+if TYPE_CHECKING:
+    from haiway.context.managed.session import RuntimeSession
 
 __all__ = ("ManagedTask",)
 
@@ -30,11 +32,9 @@ class ManagedTask[Result: State | None]:
     """
 
     __slots__ = (
-        "_cancel",
         "_identifier",
         "_name",
-        "_outcome",
-        "_status",
+        "_session",
     )
 
     def __init__(
@@ -42,25 +42,19 @@ class ManagedTask[Result: State | None]:
         construction: _Construction,
         /,
         *,
+        session: RuntimeSession,
         identifier: UUID,
         name: str,
-        status: Callable[[], Coroutine[None, None, TaskStatus]],
-        outcome: Callable[[], Coroutine[None, None, TaskOutcome[Result]]],
-        cancel: Callable[[], Coroutine[None, None, TaskCancellation]],
     ) -> None:
         if construction is not _CONSTRUCTION:
             raise TypeError("ManagedTask is created by spawning or looking up a task")
 
+        self._session: RuntimeSession
+        object.__setattr__(self, "_session", session)
         self._identifier: UUID
         object.__setattr__(self, "_identifier", identifier)
         self._name: str
         object.__setattr__(self, "_name", name)
-        self._status: Callable[[], Coroutine[None, None, TaskStatus]]
-        object.__setattr__(self, "_status", status)
-        self._outcome: Callable[[], Coroutine[None, None, TaskOutcome[Result]]]
-        object.__setattr__(self, "_outcome", outcome)
-        self._cancel: Callable[[], Coroutine[None, None, TaskCancellation]]
-        object.__setattr__(self, "_cancel", cancel)
 
     @property
     def identifier(self) -> UUID:
@@ -98,21 +92,21 @@ class ManagedTask[Result: State | None]:
         LookupError
             When the store no longer holds the task, naming its identifier.
         """
-        return await self._status()
+        return await self._session.status(self._identifier)
 
-    async def outcome(self) -> TaskOutcome[Result]:
+    async def outcome(self) -> TaskResult[Result]:
         """
         Wait for the outcome of the task.
 
         Cancelling the awaiting coroutine does not affect the task, and every awaiter of
-        one task receives an equal outcome. The task's own exception is never raised: it
-        is reported as ``TaskFailed``.
+        one task receives an equal result. The task's own exception is never raised: it
+        is reported as a ``TaskError`` in the ``content`` of the result.
 
         Returns
         -------
-        TaskOutcome[Result]
-            ``TaskCompleted`` with the value decoded from the store, ``TaskFailed`` with
-            the failure of the last attempt, or ``TaskCancelled``.
+        TaskResult[Result]
+            The finish time fixed by the store and the ``content``: the value decoded from
+            the store, the ``TaskError`` of the last attempt, or ``TaskCancelled``.
 
         Raises
         ------
@@ -126,7 +120,12 @@ class ManagedTask[Result: State | None]:
             When the registered name of the task is not listed by the store of the runtime,
             so that its result class is unknown.
         """
-        return await self._outcome()
+        # the registration of the task is the one listed by the runtime, so its result class
+        # is the one of this handle
+        return cast(
+            TaskResult[Result],
+            await self._session.outcome(self._identifier, self._name),
+        )
 
     async def cancel(self) -> TaskCancellation:
         """
@@ -141,10 +140,10 @@ class ManagedTask[Result: State | None]:
         Returns
         -------
         TaskCancellation
-            ``"cancelled"`` when the task was queued or waiting for a retry, it finishes as
-            ``TaskCancelled`` at once. ``"pending"`` when it was running: the request is
-            kept, delivered to the attempt, and the task finishes as ``TaskCancelled`` when
-            the attempt ends, whatever the attempt returned. ``"finished"`` when the task
+            ``"cancelled"`` when the task was queued or waiting for a retry, it finishes with
+            ``TaskCancelled`` content at once. ``"pending"`` when it was running: the request is
+            kept, delivered to the attempt, and the task finishes with ``TaskCancelled`` content
+            when the attempt ends, whatever the attempt returned. ``"finished"`` when the task
             had its outcome already, nothing is changed.
 
         Raises
@@ -155,7 +154,7 @@ class ManagedTask[Result: State | None]:
         LookupError
             When the store no longer holds the task, naming its identifier.
         """
-        return await self._cancel()
+        return await self._session.cancel(self._identifier, self._name)
 
     __setattr__ = refuse_assignment
     __delattr__ = refuse_deletion
@@ -163,19 +162,10 @@ class ManagedTask[Result: State | None]:
     __deepcopy__ = same_deepcopy
 
 
-def new_handle[Result: State | None](
-    *,
+def new_handle(
+    session: RuntimeSession,
     identifier: UUID,
     name: str,
-    status: Callable[[], Coroutine[None, None, TaskStatus]],
-    outcome: Callable[[], Coroutine[None, None, TaskOutcome[Result]]],
-    cancel: Callable[[], Coroutine[None, None, TaskCancellation]],
-) -> ManagedTask[Result]:
-    return ManagedTask(
-        _CONSTRUCTION,
-        identifier=identifier,
-        name=name,
-        status=status,
-        outcome=outcome,
-        cancel=cancel,
-    )
+    /,
+) -> ManagedTask[State | None]:
+    return ManagedTask(_CONSTRUCTION, session=session, identifier=identifier, name=name)

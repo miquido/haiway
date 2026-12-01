@@ -4,10 +4,9 @@ from typing import Literal, Never, cast, final
 
 from haiway.attributes import State
 from haiway.context.disposables import Disposables
-from haiway.context.managed.encoding import encode_task_result
 from haiway.context.managed.outcomes import exception_type_name
 from haiway.context.managed.registration import RegisteredTask
-from haiway.context.managed.types import TaskFailureRecord
+from haiway.context.managed.stored import StoredPreparationFailed, StoredRaised
 from haiway.context.scope import ContextScope
 
 __all__ = (
@@ -98,27 +97,15 @@ class AttemptTermination:
 
 
 @final
-class AttemptReturned:
-    __slots__ = ("text",)
-
-    def __init__(
-        self,
-        text: str,
-        /,
-    ) -> None:
-        self.text: str = text
+class AttemptReturned(State):
+    text: str
 
 
 @final
-class AttemptRaised:
-    __slots__ = ("failure",)
-
-    def __init__(
-        self,
-        failure: TaskFailureRecord,
-        /,
-    ) -> None:
-        self.failure: TaskFailureRecord = failure
+class AttemptRaised(State):
+    # the exception is what the retry decision of the task receives, it is never recorded
+    failure: StoredRaised | StoredPreparationFailed
+    exception: BaseException
 
 
 @final
@@ -129,21 +116,10 @@ class AttemptInterrupted:
 
 
 @final
-class AttemptTerminated:
-    __slots__ = (
-        "discarded",
-        "reason",
-    )
-
-    def __init__(
-        self,
-        reason: Termination,
-        discarded: Literal["returned", "raised"] | None,
-        /,
-    ) -> None:
-        self.reason: Termination = reason
-        # what the attempt did after the request, which is not recorded
-        self.discarded: Literal["returned", "raised"] | None = discarded
+class AttemptTerminated(State):
+    reason: Termination
+    # what the attempt did after the request, which is not recorded
+    discarded: Literal["returned", "raised"] | None
 
 
 type AttemptResult = AttemptReturned | AttemptRaised | AttemptInterrupted | AttemptTerminated
@@ -185,7 +161,7 @@ async def _attempt(
         if not isinstance(value, registered.result):
             raise TypeError(f"Managed task '{name}' returned a value of an unexpected class")
 
-        return encode_task_result(value)
+        return "null" if value is None else value.to_json()
 
 
 def _leaves(
@@ -253,23 +229,27 @@ async def run_attempt(
 
     if reason is not None:
         if exception is None:
-            return AttemptTerminated(reason, "returned")
+            return AttemptTerminated(reason=reason, discarded="returned")
 
         if _is_cancellation(exception):
             # a value which the function returned before the release of its scope was cut
-            return AttemptTerminated(reason, "returned" if preparation.returned else None)
+            return AttemptTerminated(
+                reason=reason, discarded="returned" if preparation.returned else None
+            )
 
-        return AttemptTerminated(reason, "raised")
+        return AttemptTerminated(reason=reason, discarded="raised")
 
     if exception is None:
-        return AttemptReturned(task.result())
+        return AttemptReturned(text=task.result())
 
     if _is_cancellation(exception):
         return AttemptInterrupted()
 
-    return AttemptRaised(
-        TaskFailureRecord(
-            kind="raised" if preparation.completed else "preparation",
-            exception_type=exception_type_name(exception),
-        )
-    )
+    failure: StoredRaised | StoredPreparationFailed
+    if preparation.completed:
+        failure = StoredRaised(exception_type=exception_type_name(exception))
+
+    else:
+        failure = StoredPreparationFailed(exception_type=exception_type_name(exception))
+
+    return AttemptRaised(failure=failure, exception=exception)

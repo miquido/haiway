@@ -1,5 +1,6 @@
 from collections.abc import Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager
+from datetime import datetime
 from typing import Literal, Never, Protocol, final
 from uuid import UUID
 
@@ -15,7 +16,6 @@ from haiway.context.managed.stored import (
     StoredStatus,
     StoredTask,
 )
-from haiway.context.managed.types import TaskCancellation
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
 __all__ = (
@@ -300,16 +300,17 @@ class CancelRequesting(Protocol):
 
     Returns
     -------
-    TaskCancellation | None
-        ``"cancelled"`` for a task which was not running, ``"pending"`` for a running one,
-        ``"finished"`` for a finished one, and ``None`` when the store holds no such task.
+    datetime | Literal["pending", "finished"] | None
+        The finish time the store fixed, timezone-aware, for a task which was not running and
+        finished as cancelled now, ``"pending"`` for a running one, ``"finished"`` for a task
+        which was already finished, and ``None`` when the store holds no such task.
     """
 
     async def __call__(
         self,
         identifier: UUID,
         /,
-    ) -> TaskCancellation | None: ...
+    ) -> datetime | Literal["pending", "finished"] | None: ...
 
 
 class UnsupportedFailing(Protocol):
@@ -317,9 +318,9 @@ class UnsupportedFailing(Protocol):
     Finish the due tasks whose registered name is not listed.
 
     Finishes every ``queued`` or ``retry_pending`` task which is due and whose name is not
-    listed: one attempt is recorded as failed with ``TaskUnsupported`` and the task finishes
-    with ``StoredFailed``, whatever retries its policy leaves. A ``running`` or ``finished``
-    task is never touched, nor a task which is not due yet.
+    listed: one attempt is recorded as failed with ``StoredUnsupported`` and the task finishes
+    with ``StoredFailed`` carrying it, whatever retries its policy leaves. A ``running`` or
+    ``finished`` task is never touched, nor a task which is not due yet.
 
     Parameters
     ----------

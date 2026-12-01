@@ -45,12 +45,9 @@ from haiway.context.managed import (
     StoredRetryPending,
     StoredRunning,
     StoredTask,
-    TaskFailed,
-    TaskFailureRecord,
     TaskFilter,
-    TaskInterrupted,
     TaskKeyset,
-    TaskRetryPolicy,
+    TaskRaised,
     TaskRuntime,
     TasksFinished,
     TaskStoreSession,
@@ -59,11 +56,16 @@ from haiway.context.managed import (
     TasksUnfinished,
     TaskTimeBefore,
     TaskTimeFrom,
-    TaskTimeLimitExceeded,
-    TaskUnsupported,
     managed_task,
 )
 from haiway.context.managed.registration import RegisteredTask
+from haiway.context.managed.stored import (
+    StoredInterrupted,
+    StoredPreparationFailed,
+    StoredRaised,
+    StoredTimeLimit,
+    StoredUnsupported,
+)
 from haiway.postgres import PostgresConnectionPool, PostgresException, PostgresTaskStore
 from haiway.postgres import tasks as tasks_module
 
@@ -74,7 +76,7 @@ pytestmark = pytest.mark.skipif(
     reason="HAIWAY_TEST_POSTGRES_DSN is not set, no PostgreSQL server to test against",
 )
 
-RAISED = TaskFailureRecord(kind="raised", exception_type="builtins.ValueError")
+RAISED = StoredRaised(exception_type="builtins.ValueError")
 
 
 class Database:
@@ -173,7 +175,6 @@ def new_task(
     name: str = "r",
     *,
     identifier: UUID | None = None,
-    delays: Sequence[float] = (0.0,),
     time_limit: float | None = None,
     argument: str = '{"a": 1}',
 ) -> NewTask:
@@ -181,7 +182,6 @@ def new_task(
         identifier=identifier or uuid4(),
         name=name,
         argument=argument,
-        retry=TaskRetryPolicy(delays=delays),
         time_limit=time_limit,
         origin=None,
     )
@@ -311,12 +311,12 @@ async def test_open_refuses_a_table_below_the_latest_version(blank: Database) ->
 @pytest.mark.parametrize(
     "columns",
     [
-        "status, due_at, lease_expires_at, started_at, retry_delays, argument, name, id)"
-        " VALUES ('running', NULL, now(), now(), '{}', '{}', 'r', gen_random_uuid()",
-        "status, outcome, finished_at, retry_delays, argument, name, id)"
-        " VALUES ('finished', 'completed', now(), '{}', '{}', 'r', gen_random_uuid()",
-        "status, due_at, retry_delays, argument, name, id)"
-        " VALUES ('queued', now(), '{NULL}', '{}', 'r', gen_random_uuid()",
+        "status, due_at, lease_expires_at, started_at, argument, name, id)"
+        " VALUES ('running', NULL, now(), now(), '{}', 'r', gen_random_uuid()",
+        "status, outcome, finished_at, argument, name, id)"
+        " VALUES ('finished', 'completed', now(), '{}', 'r', gen_random_uuid()",
+        "status, due_at, cancel_requested_at, argument, name, id)"
+        " VALUES ('queued', now(), now(), '{}', 'r', gen_random_uuid()",
     ],
 )
 async def test_invalid_rows_are_refused(database: Database, columns: str) -> None:
@@ -334,7 +334,6 @@ async def test_insert_writes_a_queued_due_row(database: Database) -> None:
 
     row = await database.task(identifier)
     assert (row["status"], row["name"], row["time_limit"]) == ("queued", "r", 2.5)
-    assert row["retry_delays"] == [0.0]
     assert json.loads(row["argument"]) == {"n": {"m": [1, 2]}}
     assert row["due_at"] is not None
     assert row["created_at"] is not None
@@ -408,14 +407,14 @@ async def test_store_works_over_a_pool_with_or_without_the_connection_reset(
 
 
 async def insert_poison(database: Database, identifier: UUID, origin: str = "NULL") -> None:
-    # the table refuses negative delays, which a task cannot be built with
+    # the table refuses a time limit below 0, which a task cannot be built with
     await database.admin.execute(
-        "ALTER TABLE haiway_managed_tasks DROP CONSTRAINT haiway_managed_tasks_retry_delays_check"
+        "ALTER TABLE haiway_managed_tasks DROP CONSTRAINT haiway_managed_tasks_time_limit_check"
     )
     await database.admin.execute(
         "INSERT INTO haiway_managed_tasks"
-        " (id, name, argument, retry_delays, origin, status, due_at, created_at)"
-        " VALUES ($1, 'r', '{}'::jsonb, ARRAY[-1.0]::double precision[],"
+        " (id, name, argument, time_limit, origin, status, due_at, created_at)"
+        " VALUES ($1, 'r', '{}'::jsonb, -1.0,"
         f" {origin}, 'queued', statement_timestamp(), statement_timestamp())",
         identifier,
     )
@@ -451,8 +450,8 @@ async def test_an_undecodable_origin_does_not_stop_the_task(database: Database) 
     identifier = uuid4()
     async with database.store(lease=30.0).open() as session:
         await database.admin.execute(
-            "INSERT INTO haiway_managed_tasks (id, name, argument, retry_delays, origin, status,"
-            " due_at, created_at) VALUES ($1, 'r', '{}'::jsonb, ARRAY[0.0]::double precision[],"
+            "INSERT INTO haiway_managed_tasks (id, name, argument, origin, status,"
+            " due_at, created_at) VALUES ($1, 'r', '{}'::jsonb,"
             " '{\"unknown\": true}'::jsonb, 'queued', statement_timestamp(),"
             " statement_timestamp())",
             identifier,
@@ -486,12 +485,11 @@ async def test_a_result_the_database_would_refuse_fails_the_task(database: Datab
     async def surrogate(request: Text) -> Text:
         return Text(text="a\ud800")
 
-    async with TaskRuntime(store=database.store(tasks=(surrogate,)), retry=TaskRetryPolicy()):
+    async with TaskRuntime(store=database.store(tasks=(surrogate,))):
         task = await ManagedTasks.spawn(surrogate(Text(text="x")))
         outcome = await asyncio.wait_for(task.outcome(), 10.0)
 
-    assert isinstance(outcome, TaskFailed)
-    assert outcome.failure == TaskFailureRecord(kind="raised", exception_type="builtins.ValueError")
+    assert outcome.content == TaskRaised("builtins.ValueError")
 
 
 @pytest.mark.asyncio
@@ -632,12 +630,12 @@ async def test_renew_extends_held_leases_only(database: Database) -> None:
     [
         (
             AttemptCompleted(result='{"v": 1}'),
-            StoredFinished(outcome=StoredCompleted(result='{"v": 1}')),
+            StoredCompleted(result='{"v": 1}'),
             "completed",
         ),
         (AttemptRetried(failure=RAISED, delay=0.0), StoredRetryPending(), None),
-        (AttemptFailed(failure=RAISED), StoredFinished(outcome=StoredFailed()), "failed"),
-        (AttemptCancelled(), StoredFinished(outcome=StoredCancelled()), "cancelled"),
+        (AttemptFailed(failure=RAISED), StoredFailed(failure=RAISED), "failed"),
+        (AttemptCancelled(), StoredCancelled(), "cancelled"),
     ],
 )
 async def test_record_writes_each_end(
@@ -652,15 +650,19 @@ async def test_record_writes_each_end(
         started_at = (await database.task(identifier))["started_at"]
         recorded = await session.record(runner, identifier, 1, end)
 
-    if isinstance(status, StoredFinished) and isinstance(status.outcome, StoredCompleted):
+    row = await database.task(identifier)
+    if isinstance(status, StoredCompleted):
         assert isinstance(recorded, StoredFinished)
         assert isinstance(recorded.outcome, StoredCompleted)
         assert json.loads(recorded.outcome.result) == {"v": 1}
+        assert recorded.finished == row["finished_at"]
+
+    elif isinstance(status, StoredFailed | StoredCancelled):
+        assert recorded == StoredFinished(outcome=status, finished=row["finished_at"])
 
     else:
         assert recorded == status
 
-    row = await database.task(identifier)
     assert_cleared(row, "lease_owner", "lease_expires_at", "started_at", "cancel_requested_at")
     assert row["outcome"] == outcome
     if outcome is None:
@@ -686,10 +688,10 @@ async def test_record_stores_every_failure_kind(database: Database) -> None:
     runner = uuid4()
     failures = (
         (RAISED, ("raised", "builtins.ValueError", None)),
-        (TaskTimeLimitExceeded(time_limit=3.0), ("time_limit", None, 3.0)),
-        (TaskInterrupted(), ("interrupted", None, None)),
+        (StoredTimeLimit(time_limit=3.0), ("time_limit", None, 3.0)),
+        (StoredInterrupted(), ("interrupted", None, None)),
         (
-            TaskFailureRecord(kind="preparation", exception_type="x.Error"),
+            StoredPreparationFailed(exception_type="x.Error"),
             ("preparation", "x.Error", None),
         ),
     )
@@ -719,11 +721,10 @@ async def test_record_after_cancel_finishes_the_task_cancelled(
         identifier = await running(database, session, runner)
         started_at = (await database.task(identifier))["started_at"]
         assert await session.cancel(identifier) == "pending"
-        assert await session.record(runner, identifier, 1, end) == StoredFinished(
-            outcome=StoredCancelled()
-        )
+        recorded = await session.record(runner, identifier, 1, end)
 
     row = await database.task(identifier)
+    assert recorded == StoredFinished(outcome=StoredCancelled(), finished=row["finished_at"])
     assert (row["status"], row["outcome"]) == ("finished", "cancelled")
     assert_cleared(row, "due_at", "cancel_requested_at", "result", "lease_owner")
     (attempt,) = await database.attempts(identifier)
@@ -842,8 +843,11 @@ async def test_retry_then_completion_keeps_both_attempts(database: Database) -> 
         await session.record(runner, identifier, 2, AttemptCompleted(result="null"))
         stored = (await session.read({identifier}))[identifier]
 
-    assert [attempt.result for attempt in stored.attempts] == [RAISED, "completed"]
-    assert stored.status == StoredFinished(outcome=StoredCompleted(result="null"))
+    assert stored.failures == (RAISED,)
+    assert stored.status == StoredFinished(
+        outcome=StoredCompleted(result="null"),
+        finished=(await database.task(identifier))["finished_at"],
+    )
 
 
 @pytest.mark.asyncio
@@ -856,10 +860,15 @@ async def test_interrupted_attempt_is_recorded_by_the_claimer(database: Database
         (claim,) = await claimed(session, second)
         assert isinstance(claim, ClaimedInterrupted)
         assert claim.attempt == 1
-        await session.record(second, identifier, 1, AttemptFailed(failure=TaskInterrupted()))
+        await session.record(second, identifier, 1, AttemptFailed(failure=StoredInterrupted()))
         stored = (await session.read({identifier}))[identifier]
 
-    assert stored.attempts[0].result == TaskInterrupted()
+    # a failed end finishes the task: its failure is the outcome's, no earlier attempt failed
+    assert stored.failures == ()
+    assert stored.status == StoredFinished(
+        outcome=StoredFailed(failure=StoredInterrupted()),
+        finished=(await database.task(identifier))["finished_at"],
+    )
     assert (await database.attempts(identifier))[0]["started_at"] == started_at
 
 
@@ -871,12 +880,13 @@ async def test_release_writes_queued_or_cancelled(database: Database) -> None:
         marked = await running(database, session, runner)
         await session.cancel(marked)
         assert await session.release(runner, plain, 1) == StoredQueued()
-        assert await session.release(runner, marked, 1) == StoredFinished(outcome=StoredCancelled())
+        released = await session.release(runner, marked, 1)
         # a second runtime takes the released task
         (again,) = await claimed(session, uuid4())
 
     assert again.task.identifier == plain
     row = await database.task(marked)
+    assert released == StoredFinished(outcome=StoredCancelled(), finished=row["finished_at"])
     assert (row["status"], row["outcome"]) == ("finished", "cancelled")
     assert row["finished_at"] is not None
     assert_cleared(row, "due_at", "lease_owner", "lease_expires_at", "started_at")
@@ -889,8 +899,9 @@ async def test_cancel_writes_by_status(database: Database) -> None:
     runner = uuid4()
     async with database.store().open() as session:
         queued = await inserted(session)
-        assert await session.cancel(queued) == "cancelled"
+        cancelled = await session.cancel(queued)
         row = await database.task(queued)
+        assert cancelled == row["finished_at"]
         assert (row["status"], row["outcome"]) == ("finished", "cancelled")
         assert row["finished_at"] is not None
         assert_cleared(row, "due_at")
@@ -899,8 +910,10 @@ async def test_cancel_writes_by_status(database: Database) -> None:
 
         retrying = await running(database, session, runner)
         await session.record(runner, retrying, 1, AttemptRetried(failure=RAISED, delay=3600.0))
-        assert await session.cancel(retrying) == "cancelled"
+        cancelled = await session.cancel(retrying)
+        assert isinstance(cancelled, datetime)
         assert (await database.task(retrying))["outcome"] == "cancelled"
+        assert (await database.task(retrying))["finished_at"] == cancelled
 
         live = await running(database, session, runner)
         assert await session.cancel(live) == "pending"
@@ -929,7 +942,7 @@ async def test_cancel_racing_a_claim_never_violates_a_constraint(database: Datab
                 assert row["cancel_requested_at"] is not None
 
             else:
-                assert cancellation == "cancelled"
+                assert cancellation == row["finished_at"]
                 assert row["outcome"] == "cancelled"
 
 
@@ -974,8 +987,11 @@ async def test_fail_unsupported_finishes_due_rows_of_unlisted_names(database: Da
             assert dict(await database.task(identifier)) == dict(before)
 
         stored = (await session.read({retried}))[retried]
-        assert stored.status == StoredFinished(outcome=StoredFailed())
-        assert stored.attempts[-1].result == TaskUnsupported()
+        assert stored.status == StoredFinished(
+            outcome=StoredFailed(failure=StoredUnsupported()),
+            finished=(await database.task(retried))["finished_at"],
+        )
+        assert len(stored.failures) == 1
 
 
 @pytest.mark.asyncio
@@ -1047,15 +1063,14 @@ async def test_read_returns_what_another_runtime_recorded(database: Database) ->
             runner,
             identifier,
             1,
-            AttemptRetried(failure=TaskTimeLimitExceeded(time_limit=1.5), delay=0.0),
+            AttemptRetried(failure=StoredTimeLimit(time_limit=1.5), delay=0.0),
         )
         await claimed(writer, runner)
         await writer.record(runner, identifier, 2, AttemptCompleted(result='{"v": [1]}'))
         stored = (await reader.read({identifier}))[identifier]
 
     assert json.loads(stored.task.argument) == {"a": {"b": [1, {"c": None}]}}
-    assert stored.attempts[0].result == TaskTimeLimitExceeded(time_limit=1.5)
-    assert stored.attempts[1].result == "completed"
+    assert stored.failures == (StoredTimeLimit(time_limit=1.5),)
     assert isinstance(stored.status, StoredFinished)
     assert isinstance(stored.status.outcome, StoredCompleted)
     assert json.loads(stored.status.outcome.result) == {"v": [1]}
@@ -1216,8 +1231,8 @@ async def test_statements_are_served_by_their_indexes(database: Database) -> Non
     await admin.execute(
         """
         INSERT INTO haiway_managed_tasks
-            (id, name, argument, retry_delays, status, outcome, finished_at, created_at)
-        SELECT gen_random_uuid(), 'n' || (g % 200), '{}', '{}', 'finished', 'cancelled',
+            (id, name, argument, status, outcome, finished_at, created_at)
+        SELECT gen_random_uuid(), 'n' || (g % 200), '{}', 'finished', 'cancelled',
             statement_timestamp(), statement_timestamp() - g * interval '1 second'
         FROM generate_series(1, 200000) AS g
         """
@@ -1225,8 +1240,8 @@ async def test_statements_are_served_by_their_indexes(database: Database) -> Non
     await admin.execute(
         """
         INSERT INTO haiway_managed_tasks
-            (id, name, argument, retry_delays, status, due_at)
-        SELECT gen_random_uuid(), 'n1', '{}', '{}', 'queued',
+            (id, name, argument, status, due_at)
+        SELECT gen_random_uuid(), 'n1', '{}', 'queued',
             statement_timestamp() - interval '1 minute'
         FROM generate_series(1, 100)
         """

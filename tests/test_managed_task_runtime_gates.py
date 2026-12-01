@@ -7,7 +7,6 @@ without sleeping for it to happen.
 """
 
 import asyncio
-from collections.abc import Sequence
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -23,14 +22,14 @@ from haiway.context.managed import (
     NewTask,
     StoredRetryPending,
     TaskCancelled,
-    TaskCompleted,
-    TaskFailed,
     TaskInterrupted,
-    TaskRetryPolicy,
     TaskRuntime,
     managed_task,
 )
 from haiway.context.managed.session import RuntimeSession
+from haiway.context.managed.stored import (
+    StoredInterrupted,
+)
 from tests.managed_helpers import (
     Gate,
     LeasedStore,
@@ -47,14 +46,12 @@ FAST = LeaseTimings(lease=1.0, renewal=0.1, polling=0.05)
 
 def waiting_task(
     name: str,
-    delays: Sequence[float] = (),
     identifier: UUID | None = None,
 ) -> NewTask:
     return NewTask(
         identifier=identifier if identifier is not None else uuid4(),
         name=name,
         argument="{}",
-        retry=TaskRetryPolicy(delays=tuple(delays)),
         time_limit=None,
         origin=None,
     )
@@ -108,7 +105,7 @@ async def test_a_claim_reply_arriving_after_a_poll_runs_the_retry_in_the_same_sc
     recording = Recording()
     calls: list[int] = []
 
-    @managed_task(name="flaky", retry=TaskRetryPolicy(delays=(0.2,)))
+    @managed_task(name="flaky", retry_limit=1, retry_delay=0.2)
     async def flaky(request: Request) -> Output:
         calls.append(1)
         if len(calls) == 1:
@@ -137,7 +134,7 @@ async def test_a_claim_reply_arriving_after_a_poll_runs_the_retry_in_the_same_sc
 
         claim_gate.release()
 
-        assert await wait_for(task.outcome(), 3.0) == TaskCompleted(Output(n=2))
+        assert (await wait_for(task.outcome(), 3.0)).content == Output(n=2)
 
     assert len(calls) == 2
     assert task_scopes(recording, "flaky") == 1
@@ -152,7 +149,7 @@ async def test_a_claim_reply_arriving_after_a_poll_runs_the_retry_in_the_same_sc
 async def test_a_record_reply_arriving_after_the_retry_was_claimed_does_not_record_twice() -> None:
     calls: list[int] = []
 
-    @managed_task(name="flaky", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="flaky", retry_limit=1, retry_delay=0.0)
     async def flaky(request: Request) -> Output:
         calls.append(1)
         if len(calls) == 1:
@@ -171,7 +168,7 @@ async def test_a_record_reply_arriving_after_the_retry_was_claimed_does_not_reco
         await eventually(lambda: store.committed == [1, 2], timeout=3.0)
         record_gate.release()
 
-        assert await wait_for(task.outcome(), 3.0) == TaskCompleted(Output(n=2))
+        assert (await wait_for(task.outcome(), 3.0)).content == Output(n=2)
 
     assert len(calls) == 2
     assert store.committed == [1, 2]
@@ -291,7 +288,7 @@ async def test_an_outcome_asked_as_a_record_reply_is_lost_resolves_within_two_po
         asked = asyncio.get_running_loop().time()
         record_gate.release()  # the reply of the record is lost from here
 
-        assert await wait_for(waiting, 2.0) == TaskCompleted(Output(n=1))
+        assert (await wait_for(waiting, 2.0)).content == Output(n=1)
         assert asyncio.get_running_loop().time() - asked < 2 * FAST.polling + 0.1
 
 
@@ -303,7 +300,9 @@ async def test_a_poll_asked_for_an_earlier_park_does_not_end_the_next_one() -> N
     recording = Recording()
     calls: list[int] = []
 
-    @managed_task(name="flaky", retry=TaskRetryPolicy(delays=(0.05, 0.5)))
+    @managed_task(
+        name="flaky", retry_limit=2, retry_delay=lambda retry, error: (0.05, 0.5)[retry - 1]
+    )
     async def flaky(request: Request) -> Output:
         calls.append(1)
         if len(calls) < 3:
@@ -324,7 +323,7 @@ async def test_a_poll_asked_for_an_earlier_park_does_not_end_the_next_one() -> N
         await asyncio.sleep(0.02)
         read_gate.release()  # the reply says the store waits for a retry after one attempt
 
-        assert await wait_for(task.outcome(), 4.0) == TaskCompleted(Output(n=3))
+        assert (await wait_for(task.outcome(), 4.0)).content == Output(n=3)
 
     assert len(calls) == 3
     assert task_scopes(recording, "flaky") == 1
@@ -339,7 +338,7 @@ async def test_a_task_failing_during_the_grace_period_leaves_no_timer_and_no_cla
     spy = TimerSpy()
     spy.install()
 
-    @managed_task(name="work", retry=TaskRetryPolicy(delays=(0.1,)))
+    @managed_task(name="work", retry_limit=1, retry_delay=0.1)
     async def work(request: Request) -> Output:
         started.set()
         await asyncio.sleep(0.1)
@@ -383,7 +382,7 @@ async def test_a_cancel_after_the_function_returned_wins_and_logs_the_lost_value
         assert await task.cancel() == "pending"
         record_gate.release()
 
-        assert await wait_for(task.outcome(), 2.0) == TaskCancelled()
+        assert (await wait_for(task.outcome(), 2.0)).content == TaskCancelled()
 
     warnings = recording.messages(level=ObservabilityLevel.WARNING, containing="discarded")
     assert len(warnings) == 1
@@ -404,7 +403,7 @@ async def test_a_lease_lost_cancels_the_attempt_without_a_record_and_the_next_cl
     cancelled_at: list[float] = []
     entered = asyncio.Event()
 
-    @managed_task(name="work", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="work", retry_limit=1, retry_delay=0.0)
     async def work(request: Request) -> Output:
         calls.append(1)
         if len(calls) == 1:
@@ -437,7 +436,7 @@ async def test_a_lease_lost_cancels_the_attempt_without_a_record_and_the_next_cl
                 other,
                 task.identifier,
                 1,
-                AttemptRetried(failure=TaskInterrupted(), delay=0.0),
+                AttemptRetried(failure=StoredInterrupted(), delay=0.0),
             )
 
         assert isinstance(status, StoredRetryPending)
@@ -445,7 +444,7 @@ async def test_a_lease_lost_cancels_the_attempt_without_a_record_and_the_next_cl
         await wait_for(store.claim_committed.wait())
         dying.set()
 
-        assert await wait_for(task.outcome(), 3.0) == TaskCompleted(Output(n=2))
+        assert (await wait_for(task.outcome(), 3.0)).content == Output(n=2)
 
     assert calls == [1, 1]
     assert store.committed == [2]  # what attempt 1 ended with was never recorded here
@@ -463,7 +462,7 @@ async def test_an_expired_lease_claimed_back_by_its_own_runtime_records_no_inter
     release = asyncio.Event()
     entered = asyncio.Event()
 
-    @managed_task(name="work", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="work", retry_limit=1, retry_delay=0.0)
     async def work(request: Request) -> Output:
         calls.append(1)
         entered.set()
@@ -481,7 +480,7 @@ async def test_an_expired_lease_claimed_back_by_its_own_runtime_records_no_inter
         assert store.calls["record"] == 0
         release.set()
 
-        assert await wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=1))
+        assert (await wait_for(task.outcome(), 2.0)).content == Output(n=1)
 
     assert calls == [1]
     assert [type(end) for end in store.recorded] == [AttemptCompleted]
@@ -497,13 +496,13 @@ async def test_an_interrupted_attempt_of_another_runtime_is_recorded_by_the_retr
 ) -> None:
     delays: tuple[float, ...] = (0.0,) if retries else ()
 
-    @managed_task(name="work", retry=TaskRetryPolicy(delays=delays))
+    @managed_task(name="work", retry_limit=len(delays), retry_delay=0.0)
     async def work(request: Request) -> Output:
         return Output(n=2)
 
     store = LeasedStore(timings=FAST, tasks=(work,))
 
-    new = waiting_task("work", delays)
+    new = waiting_task("work")
     async with holding(store.inner) as holder:
         await holder.insert(new)
         claimed = await holder.claim(uuid4(), {"work"}, limit=None)
@@ -520,12 +519,12 @@ async def test_an_interrupted_attempt_of_another_runtime_is_recorded_by_the_retr
         outcome = await wait_for(handle.outcome(), 3.0)
 
     if retries:
-        assert store.recorded[0] == AttemptRetried(failure=TaskInterrupted(), delay=0.0)
-        assert outcome == TaskCompleted(Output(n=2))
+        assert store.recorded[0] == AttemptRetried(failure=StoredInterrupted(), delay=0.0)
+        assert outcome.content == Output(n=2)
 
     else:
-        assert store.recorded == [AttemptFailed(failure=TaskInterrupted())]
-        assert outcome == TaskFailed(failure=TaskInterrupted(), attempts=1)
+        assert store.recorded == [AttemptFailed(failure=StoredInterrupted())]
+        assert outcome.content == TaskInterrupted()
 
 
 # --- a renewal result which is older than the grant of the lease ----------------------------
@@ -570,7 +569,7 @@ async def test_a_renewal_result_older_than_the_grant_does_not_cancel_the_attempt
         assert cancellations == []
         release.set()
 
-        assert await wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=1))
+        assert (await wait_for(task.outcome(), 2.0)).content == Output(n=1)
 
     assert store.committed == [1]
 
@@ -585,7 +584,7 @@ async def test_an_attempt_waiting_behind_a_discarded_one_is_renewed_and_kept() -
     entered = asyncio.Event()
     cancelled = asyncio.Event()
 
-    @managed_task(name="work", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="work", retry_limit=1, retry_delay=0.0)
     async def work(request: Request) -> Output:
         calls.append(1)
         if len(calls) == 1:
@@ -614,7 +613,7 @@ async def test_an_attempt_waiting_behind_a_discarded_one_is_renewed_and_kept() -
                 other,
                 task.identifier,
                 1,
-                AttemptRetried(failure=TaskInterrupted(), delay=0.0),
+                AttemptRetried(failure=StoredInterrupted(), delay=0.0),
             )
 
         await wait_for(store.claim_committed.wait())  # attempt 2 is held, behind attempt 1
@@ -629,7 +628,7 @@ async def test_an_attempt_waiting_behind_a_discarded_one_is_renewed_and_kept() -
         assert store.calls["record"] == 0
         dying.set()
 
-        assert await wait_for(task.outcome(), 3.0) == TaskCompleted(Output(n=2))
+        assert (await wait_for(task.outcome(), 3.0)).content == Output(n=2)
 
     assert calls == [1, 1]
     assert store.committed == [2]

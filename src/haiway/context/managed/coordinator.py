@@ -1,7 +1,9 @@
 from asyncio import CancelledError
 from collections.abc import Callable, Coroutine, Mapping, Sequence, Set
 from contextvars import Context
-from typing import Literal, Protocol, final
+from datetime import datetime
+from math import isfinite
+from typing import Literal, Never, Protocol, TypeIs, final, runtime_checkable
 from uuid import UUID
 
 from haiway.attributes import State
@@ -14,7 +16,8 @@ from haiway.context.managed.attempt import (
     AttemptTermination,
     is_interpreter_exit,
 )
-from haiway.context.managed.outcomes import exception_type_name, stored_outcome, task_outcome
+from haiway.context.managed.outcomes import exception_type_name, stored_result, task_result
+from haiway.context.managed.registration import RegisteredTask
 from haiway.context.managed.store import LocalCoordination, StoreCoordination
 from haiway.context.managed.stored import (
     AttemptCancelled,
@@ -30,44 +33,43 @@ from haiway.context.managed.stored import (
     LeaseState,
     LeaseTimings,
     NewTask,
+    StoredAttemptFailure,
     StoredCancelled,
-    StoredCompleted,
     StoredFailed,
+    StoredFailure,
     StoredFinished,
+    StoredInterrupted,
+    StoredPreparationFailed,
     StoredQueued,
+    StoredRaised,
     StoredRetryPending,
     StoredRunning,
     StoredStatus,
     StoredTask,
+    StoredTimeLimit,
+    StoredUnsupported,
 )
 from haiway.context.managed.types import (
-    AttemptFailure,
-    TaskCancellation,
     TaskCancelled,
-    TaskFailed,
-    TaskFailureRecord,
     TaskInterrupted,
-    TaskOutcome,
+    TaskResult,
     TaskTimeLimitExceeded,
 )
+from haiway.context.observability import ContextObservability, ObservabilityLevel
 
 __all__ = (
     "AttemptEnded",
     "Attempting",
     "CallCancelled",
-    "CallState",
     "CancelAsked",
     "CancelReplied",
     "CancelTask",
     "ChangedReplied",
     "ChangesCancelled",
-    "ChangesRetry",
     "Claim",
     "ClaimReplied",
     "CloseRequested",
-    "Closed",
     "Coordinator",
-    "CutOff",
     "Discarding",
     "Effect",
     "Entering",
@@ -75,20 +77,11 @@ __all__ = (
     "ExitHost",
     "Fail",
     "FailUnsupported",
-    "Grace",
     "GraceElapsed",
-    "Held",
-    "HostGone",
-    "HostLive",
-    "InFlight",
     "Insert",
     "InsertReplied",
-    "Interruption",
     "InterruptionRecorded",
     "LeaseElapsed",
-    "Lifecycle",
-    "Log",
-    "Open",
     "Opened",
     "OutcomeAbandoned",
     "OutcomeAsked",
@@ -108,10 +101,8 @@ __all__ = (
     "Renew",
     "RenewReplied",
     "RenewalTick",
-    "Reply",
     "Resolve",
     "RetryDue",
-    "Run",
     "RunAttempt",
     "ScopeEntered",
     "ScopeExited",
@@ -120,10 +111,10 @@ __all__ = (
     "StartChanges",
     "StartHost",
     "StartTimer",
+    "StopAllTimers",
     "StopChanges",
     "StopTimer",
     "StopTimers",
-    "StoreCall",
     "StoreCallAsked",
     "StoreCallEffect",
     "StoreCallReplied",
@@ -132,13 +123,13 @@ __all__ = (
     "TimeLimitElapsed",
     "TimerKey",
     "UnsupportedReplied",
-    "Waiting",
 )
 
 
 # --- how the coordinator talks to the world ---------------------------------------------
 
 
+@runtime_checkable
 class Reply(Protocol):
     """Where the coordinator hands what a caller waits for, resolved by the driver."""
 
@@ -156,21 +147,18 @@ class Reply(Protocol):
 
 
 @final
-class StoreFailure:
+class StoreFailure(State):
     # what a call of the store raised, delivered as the reply of that call
-    __slots__ = ("exception",)
-
-    def __init__(
-        self,
-        exception: Exception,
-        /,
-    ) -> None:
-        self.exception: Exception = exception
+    exception: Exception
 
 
 type StoreCall = Callable[[], Coroutine[None, None, object]]
 
-type TimerKey = tuple[str] | tuple[str, UUID | int]
+type TimerKind = Literal[
+    "poll", "renew", "read", "changes", "round", "grace", "lease", "limit", "retry"
+]
+
+type TimerKey = tuple[TimerKind] | tuple[TimerKind, UUID | int]
 
 
 @final
@@ -189,146 +177,64 @@ class CallCancelled:
 
 # --- lifecycle ---------------------------------------------------------------------------
 
-
-@final
-class Open:
-    __slots__ = ()
-
-
-@final
-class Grace:
-    # closing, running attempts are given the grace period to end
-    __slots__ = ()
-
-
-@final
-class CutOff:
-    # closing, the grace period elapsed
-    __slots__ = ()
-
-
-@final
-class Closed:
-    __slots__ = ()
-
-
-type Lifecycle = Open | Grace | CutOff | Closed
-
-_OPEN: Open = Open()
-_GRACE: Grace = Grace()
-_CUT_OFF: CutOff = CutOff()
-_CLOSED: Closed = Closed()
+# open, or closing: running attempts are given the grace period to end, then cut off
+type Lifecycle = Literal["open", "grace", "cut_off", "closed"]
 
 
 # --- runs --------------------------------------------------------------------------------
 
 
 @final
-class Held:
+class Held(State):
     """A claimed attempt this runtime holds the lease of, and when it was granted."""
 
-    __slots__ = (
-        "claimed",
-        "granted",
-        "issued",
-    )
+    claimed: ClaimedAttempt
+    # the step of the coordinator which granted, or granted again, the lease
+    granted: int
+    # the step at which the latest claim or renewal which granted the lease was issued,
+    # the lease is given up a deadline after it
+    issued: int
 
-    def __init__(
-        self,
-        claimed: ClaimedAttempt,
-        granted: int,
-        issued: int,
-        /,
-    ) -> None:
-        self.claimed: ClaimedAttempt = claimed
-        # the step of the coordinator which granted, or granted again, the lease
-        self.granted: int = granted
-        # the step at which the latest claim or renewal which granted the lease was issued,
-        # the lease is given up a deadline after it
-        self.issued: int = issued
-
-    def extend(
+    def renewed(
         self,
         issued: int,
+        granted: int | None = None,
         /,
-    ) -> None:
-        self.issued = max(self.issued, issued)
+    ) -> Held:
+        return self.updating(
+            granted=self.granted if granted is None else granted,
+            issued=max(self.issued, issued),
+        )
 
     @property
     def attempt(self) -> int:
         return self.claimed.attempt
 
 
-@final
-class InFlight:
-    # a call of the store which was started and did not return
-    __slots__ = ()
+# a call of the store which was started and did not return, or which failed and is started
+# again at the next renewal tick
+type CallState = Literal["in_flight", "waiting"]
 
 
 @final
-class Waiting:
-    # a call of the store which failed, started again at the next renewal tick
-    __slots__ = ()
-
-
-type CallState = InFlight | Waiting
-
-_IN_FLIGHT: InFlight = InFlight()
-_WAITING: Waiting = Waiting()
-
-
-@final
-class Entering:
+class Entering(State):
     # the host is entering the task scope, no attempt runs
-    __slots__ = (
-        "held",
-        "termination",
-    )
-
-    def __init__(
-        self,
-        held: Held,
-        termination: AttemptTermination,
-        /,
-    ) -> None:
-        self.held: Held = held
-        self.termination: AttemptTermination = termination
+    held: Held
+    termination: AttemptTermination
 
 
 @final
-class Attempting:
-    __slots__ = (
-        "held",
-        "termination",
-    )
-
-    def __init__(
-        self,
-        held: Held,
-        termination: AttemptTermination,
-        /,
-    ) -> None:
-        self.held: Held = held
-        self.termination: AttemptTermination = termination
+class Attempting(State):
+    held: Held
+    termination: AttemptTermination
 
 
 @final
-class Successor:
+class Successor(State):
     # the attempt the store handed this runtime while another is being discarded: its lease is
     # held and renewed, its termination collects a request made before it starts
-    __slots__ = (
-        "held",
-        "termination",
-    )
-
-    def __init__(
-        self,
-        held: Held,
-        termination: AttemptTermination,
-        /,
-    ) -> None:
-        self.held: Held = held
-        self.termination: AttemptTermination = termination
+    held: Held
+    termination: AttemptTermination
 
     @property
     def attempt(self) -> int:
@@ -336,89 +242,42 @@ class Successor:
 
 
 @final
-class Discarding:
+class Discarding(State):
     # the lease of the attempt was lost: its function is cancelled, whatever it ends with
     # is discarded. The successor is the attempt the store handed this runtime meanwhile.
-    __slots__ = (
-        "attempt",
-        "successor",
-        "termination",
-    )
-
-    def __init__(
-        self,
-        attempt: int,
-        termination: AttemptTermination,
-        successor: Successor | None,
-        /,
-    ) -> None:
-        self.attempt: int = attempt
-        self.termination: AttemptTermination = termination
-        self.successor: Successor | None = successor
+    attempt: int
+    termination: AttemptTermination
+    successor: Successor | None
 
 
 @final
-class Recording:
-    __slots__ = (
-        "call",
-        "end",
-        "failed",
-        "held",
-    )
-
-    def __init__(
-        self,
-        held: Held,
-        end: AttemptEnd,
-        /,
-    ) -> None:
-        self.held: Held = held
-        self.end: AttemptEnd = end
-        self.call: CallState = _IN_FLIGHT
-        # a record of this attempt failed, awaiters read the store from then on
-        self.failed: bool = False
+class Recording(State):
+    held: Held
+    end: AttemptEnd
+    call: CallState = "in_flight"
+    # a record of this attempt failed, awaiters read the store from then on
+    failed: bool = False
 
 
 @final
-class Releasing:
-    __slots__ = ("held",)
-
-    def __init__(
-        self,
-        held: Held,
-        /,
-    ) -> None:
-        self.held: Held = held
+class Releasing(State):
+    held: Held
 
 
 @final
-class Parked:
+class Parked(State):
     # the recorded attempt is to be retried, the task scope stays open and holds no slot
-    __slots__ = ("attempts",)
-
-    def __init__(
-        self,
-        attempts: int,
-        /,
-    ) -> None:
-        self.attempts: int = attempts
+    attempts: int
 
 
 type Phase = Entering | Attempting | Discarding | Recording | Releasing | Parked
 
 
 @final
-class HostLive:
+class HostLive(State):
     """The host task serves the task scope, its context known once the scope was entered."""
 
-    __slots__ = ("context",)
-
-    def __init__(
-        self,
-        context: Context | None,
-        /,
-    ) -> None:
-        self.context: Context | None = context
+    context: Context | None
 
 
 @final
@@ -442,11 +301,11 @@ class Run:
 
     def __init__(
         self,
+        *,
         task: NewTask,
         serial: int,
         host: HostLive | HostGone,
         phase: Phase,
-        /,
     ) -> None:
         self.task: NewTask = task
         # tells this run from an earlier or later one of the same task
@@ -456,24 +315,12 @@ class Run:
 
 
 @final
-class Interruption:
+class Interruption(State):
     # an interrupted attempt of another runtime, recorded by this one: it has no slot,
     # no scope and no host, and its lease is renewed and its record retried like any
-    __slots__ = (
-        "call",
-        "claimed",
-        "end",
-    )
-
-    def __init__(
-        self,
-        claimed: ClaimedInterrupted,
-        end: AttemptEnd,
-        /,
-    ) -> None:
-        self.claimed: ClaimedInterrupted = claimed
-        self.end: AttemptEnd = end
-        self.call: CallState = _IN_FLIGHT
+    claimed: ClaimedInterrupted
+    end: AttemptEnd
+    call: CallState = "in_flight"
 
 
 # --- events ------------------------------------------------------------------------------
@@ -490,289 +337,104 @@ class CloseRequested:
 
 
 @final
-class SpawnAsked:
-    __slots__ = (
-        "context",
-        "reply",
-        "task",
-    )
-
-    def __init__(
-        self,
-        task: NewTask,
-        reply: Reply,
-        context: Context,
-        /,
-    ) -> None:
-        self.task: NewTask = task
-        self.reply: Reply = reply
-        self.context: Context = context
+class SpawnAsked(State):
+    task: NewTask
+    reply: Reply
+    context: Context
 
 
 @final
-class CancelAsked:
-    __slots__ = (
-        "context",
-        "identifier",
-        "reply",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        reply: Reply,
-        context: Context,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.reply: Reply = reply
-        self.context: Context = context
+class CancelAsked(State):
+    identifier: UUID
+    reply: Reply
+    context: Context
 
 
 @final
-class OutcomeAsked:
-    __slots__ = (
-        "identifier",
-        "reply",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        reply: Reply,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.reply: Reply = reply
+class OutcomeAsked(State):
+    identifier: UUID
+    reply: Reply
 
 
 @final
-class OutcomeAbandoned:
-    __slots__ = (
-        "identifier",
-        "reply",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        reply: Reply,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.reply: Reply = reply
+class OutcomeAbandoned(State):
+    identifier: UUID
+    reply: Reply
 
 
 @final
-class StoreCallAsked:
-    __slots__ = (
-        "call",
-        "context",
-        "reply",
-    )
-
-    def __init__(
-        self,
-        call: StoreCall,
-        reply: Reply,
-        context: Context,
-        /,
-    ) -> None:
-        self.call: StoreCall = call
-        self.reply: Reply = reply
-        self.context: Context = context
+class StoreCallAsked(State):
+    call: StoreCall
+    reply: Reply
+    context: Context
 
 
 @final
-class ClaimReplied:
-    __slots__ = (
-        "issued",
-        "result",
-    )
-
-    def __init__(
-        self,
-        issued: int,
-        result: Sequence[ClaimedTask] | StoreFailure | CallCancelled,
-        /,
-    ) -> None:
-        self.issued: int = issued
-        self.result: Sequence[ClaimedTask] | StoreFailure | CallCancelled = result
+class ClaimReplied(State):
+    issued: int
+    result: Sequence[ClaimedTask] | StoreFailure | CallCancelled
 
 
 @final
-class UnsupportedReplied:
-    __slots__ = ("result",)
-
-    def __init__(
-        self,
-        result: Mapping[UUID, str] | StoreFailure | CallCancelled,
-        /,
-    ) -> None:
-        self.result: Mapping[UUID, str] | StoreFailure | CallCancelled = result
+class UnsupportedReplied(State):
+    result: Mapping[UUID, str] | StoreFailure | CallCancelled
 
 
 @final
-class RenewReplied:
-    __slots__ = (
-        "asked",
-        "issued",
-        "result",
-    )
-
-    def __init__(
-        self,
-        asked: Mapping[UUID, int],
-        issued: int,
-        result: LeaseRenewal | StoreFailure | CallCancelled,
-        /,
-    ) -> None:
-        self.asked: Mapping[UUID, int] = asked
-        self.issued: int = issued
-        self.result: LeaseRenewal | StoreFailure | CallCancelled = result
+class RenewReplied(State):
+    asked: Mapping[UUID, int]
+    issued: int
+    result: LeaseRenewal | StoreFailure | CallCancelled
 
 
 @final
-class ReadReplied:
-    __slots__ = (
-        "asked",
-        "epoch",
-        "parks",
-        "result",
-    )
-
-    def __init__(
-        self,
-        asked: Set[UUID],
-        parks: Mapping[UUID, tuple[int, int]],
-        epoch: int | None,
-        result: Mapping[UUID, StoredTask] | StoreFailure | CallCancelled,
-        /,
-    ) -> None:
-        self.asked: Set[UUID] = asked
-        self.parks: Mapping[UUID, tuple[int, int]] = parks
-        self.epoch: int | None = epoch
-        self.result: Mapping[UUID, StoredTask] | StoreFailure | CallCancelled = result
+class ReadReplied(State):
+    asked: Set[UUID]
+    parks: Mapping[UUID, tuple[int, int]]
+    epoch: int | None
+    result: Mapping[UUID, StoredTask] | StoreFailure | CallCancelled
 
 
 @final
-class RecordReplied:
-    __slots__ = (
-        "attempt",
-        "identifier",
-        "result",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int,
-        attempt: int,
-        result: StoredStatus | StoreFailure | CallCancelled | None,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.serial: int = serial
-        self.attempt: int = attempt
-        self.result: StoredStatus | StoreFailure | CallCancelled | None = result
+class RecordReplied(State):
+    identifier: UUID
+    serial: int
+    attempt: int
+    result: StoredStatus | StoreFailure | CallCancelled | None
 
 
 @final
-class InterruptionRecorded:
-    __slots__ = (
-        "attempt",
-        "identifier",
-        "result",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        attempt: int,
-        result: StoredStatus | StoreFailure | CallCancelled | None,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.attempt: int = attempt
-        self.result: StoredStatus | StoreFailure | CallCancelled | None = result
+class InterruptionRecorded(State):
+    identifier: UUID
+    attempt: int
+    result: StoredStatus | StoreFailure | CallCancelled | None
 
 
 @final
-class ReleaseReplied:
-    __slots__ = (
-        "attempt",
-        "identifier",
-        "result",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int | None,
-        attempt: int,
-        result: StoredStatus | StoreFailure | CallCancelled | None,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.serial: int | None = serial
-        self.attempt: int = attempt
-        self.result: StoredStatus | StoreFailure | CallCancelled | None = result
+class ReleaseReplied(State):
+    identifier: UUID
+    serial: int | None
+    attempt: int
+    result: StoredStatus | StoreFailure | CallCancelled | None
 
 
 @final
-class InsertReplied:
-    __slots__ = (
-        "reply",
-        "result",
-    )
-
-    def __init__(
-        self,
-        reply: Reply,
-        result: StoreFailure | CallCancelled | None,
-        /,
-    ) -> None:
-        self.reply: Reply = reply
-        self.result: StoreFailure | CallCancelled | None = result
+class InsertReplied(State):
+    reply: Reply
+    result: StoreFailure | CallCancelled | None
 
 
 @final
-class CancelReplied:
-    __slots__ = (
-        "identifier",
-        "reply",
-        "result",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        reply: Reply,
-        result: TaskCancellation | StoreFailure | CallCancelled | None,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.reply: Reply = reply
-        self.result: TaskCancellation | StoreFailure | CallCancelled | None = result
+class CancelReplied(State):
+    identifier: UUID
+    reply: Reply
+    result: datetime | Literal["pending", "finished"] | StoreFailure | CallCancelled | None
 
 
 @final
-class StoreCallReplied:
-    __slots__ = (
-        "reply",
-        "result",
-    )
-
-    def __init__(
-        self,
-        reply: Reply,
-        result: object | StoreFailure | CallCancelled,
-        /,
-    ) -> None:
-        self.reply: Reply = reply
-        self.result: object | StoreFailure | CallCancelled = result
+class StoreCallReplied(State):
+    reply: Reply
+    result: object | StoreFailure | CallCancelled
 
 
 type StoreReply = (
@@ -790,113 +452,42 @@ type StoreReply = (
 
 
 @final
-class ChangedReplied:
-    __slots__ = ("result",)
-
-    def __init__(
-        self,
-        result: int | StoreFailure | ChangesCancelled,
-        /,
-    ) -> None:
-        self.result: int | StoreFailure | ChangesCancelled = result
+class ChangedReplied(State):
+    result: int | StoreFailure | ChangesCancelled
 
 
 @final
-class ScopeEntered:
-    __slots__ = (
-        "context",
-        "identifier",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int,
-        context: Context,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.serial: int = serial
-        self.context: Context = context
+class ScopeEntered(State):
+    identifier: UUID
+    serial: int
+    context: Context
 
 
 @final
-class ScopeFailed:
-    __slots__ = (
-        "exception",
-        "identifier",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int,
-        exception: BaseException,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.serial: int = serial
-        self.exception: BaseException = exception
+class ScopeFailed(State):
+    identifier: UUID
+    serial: int
+    exception: BaseException
 
 
 @final
-class AttemptEnded:
-    __slots__ = (
-        "attempt",
-        "identifier",
-        "result",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int,
-        attempt: int,
-        result: AttemptResult,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.serial: int = serial
-        self.attempt: int = attempt
-        self.result: AttemptResult = result
+class AttemptEnded(State):
+    identifier: UUID
+    serial: int
+    attempt: int
+    result: AttemptResult
 
 
 @final
-class ScopeExited:
-    __slots__ = (
-        "exception",
-        "identifier",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int,
-        exception: BaseException | None,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.serial: int = serial
-        self.exception: BaseException | None = exception
+class ScopeExited(State):
+    identifier: UUID
+    serial: int
+    exception: BaseException | None
 
 
 @final
-class PollTick:
-    __slots__ = ()
-
-    def __eq__(
-        self,
-        other: object,
-        /,
-    ) -> bool:
-        return isinstance(other, PollTick)
-
-    def __hash__(self) -> int:
-        return hash(PollTick)
+class PollTick(State):
+    pass
 
 
 @final
@@ -920,51 +511,21 @@ class ChangesRetry:
 
 
 @final
-class GraceElapsed:
-    __slots__ = ()
-
-    def __eq__(
-        self,
-        other: object,
-        /,
-    ) -> bool:
-        return isinstance(other, GraceElapsed)
-
-    def __hash__(self) -> int:
-        return hash(GraceElapsed)
+class GraceElapsed(State):
+    pass
 
 
 @final
-class LeaseElapsed:
-    __slots__ = ("issued",)
-
-    def __init__(
-        self,
-        issued: int,
-        /,
-    ) -> None:
-        # every lease granted by a call issued at this step or before is given up
-        self.issued: int = issued
+class LeaseElapsed(State):
+    # every lease granted by a call issued at this step or before is given up
+    issued: int
 
 
 @final
-class TimeLimitElapsed:
-    __slots__ = (
-        "attempt",
-        "identifier",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int,
-        attempt: int,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.serial: int = serial
-        self.attempt: int = attempt
+class TimeLimitElapsed(State):
+    identifier: UUID
+    serial: int
+    attempt: int
 
 
 type Event = (
@@ -1005,247 +566,81 @@ type Event = (
 
 
 @final
-class Claim:
-    __slots__ = (
-        "issued",
-        "limit",
-    )
-
-    def __init__(
-        self,
-        limit: int | None,
-        issued: int,
-        /,
-    ) -> None:
-        self.limit: int | None = limit
-        self.issued: int = issued
-
-    def __eq__(
-        self,
-        other: object,
-        /,
-    ) -> bool:
-        return isinstance(other, Claim) and (self.limit, self.issued) == (other.limit, other.issued)
-
-    def __hash__(self) -> int:
-        return hash((self.limit, self.issued))
+class Claim(State):
+    limit: int | None
+    issued: int
 
 
 @final
-class FailUnsupported:
-    __slots__ = ("names",)
-
-    def __init__(
-        self,
-        names: Set[str],
-        /,
-    ) -> None:
-        # the registered names the runtime lists, the tasks of any other are failed
-        self.names: Set[str] = names
+class FailUnsupported(State):
+    # the registered names the runtime lists, the tasks of any other are failed
+    names: Set[str]
 
 
 @final
-class Renew:
-    __slots__ = (
-        "asked",
-        "issued",
-    )
-
-    def __init__(
-        self,
-        asked: Mapping[UUID, int],
-        issued: int,
-        /,
-    ) -> None:
-        self.asked: Mapping[UUID, int] = asked
-        self.issued: int = issued
+class Renew(State):
+    asked: Mapping[UUID, int]
+    issued: int
 
 
 @final
-class Read:
-    __slots__ = (
-        "epoch",
-        "identifiers",
-        "parks",
-    )
-
-    def __init__(
-        self,
-        identifiers: Set[UUID],
-        parks: Mapping[UUID, tuple[int, int]],
-        epoch: int | None,
-        /,
-    ) -> None:
-        self.identifiers: Set[UUID] = identifiers
-        # the parked runs the read is asked for: their serial and attempts
-        self.parks: Mapping[UUID, tuple[int, int]] = parks
-        # the claim epoch the read was issued at, none when a claim was in flight
-        self.epoch: int | None = epoch
+class Read(State):
+    identifiers: Set[UUID]
+    # the parked runs the read is asked for: their serial and attempts
+    parks: Mapping[UUID, tuple[int, int]]
+    # the claim epoch the read was issued at, none when a claim was in flight
+    epoch: int | None
 
 
 @final
-class Record:
-    __slots__ = (
-        "attempt",
-        "context",
-        "end",
-        "identifier",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int,
-        attempt: int,
-        end: AttemptEnd,
-        context: Context | None,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.serial: int = serial
-        self.attempt: int = attempt
-        self.end: AttemptEnd = end
-        self.context: Context | None = context
+class Record(State):
+    identifier: UUID
+    serial: int
+    attempt: int
+    end: AttemptEnd
+    context: Context | None
 
 
 @final
-class RecordInterruption:
-    __slots__ = (
-        "attempt",
-        "end",
-        "identifier",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        attempt: int,
-        end: AttemptEnd,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.attempt: int = attempt
-        self.end: AttemptEnd = end
+class RecordInterruption(State):
+    identifier: UUID
+    attempt: int
+    end: AttemptEnd
 
 
 @final
-class Release:
-    __slots__ = (
-        "attempt",
-        "context",
-        "identifier",
-        "serial",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        serial: int | None,
-        attempt: int,
-        context: Context | None,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        # none for a release no run waits for
-        self.serial: int | None = serial
-        self.attempt: int = attempt
-        self.context: Context | None = context
-
-    def __eq__(
-        self,
-        other: object,
-        /,
-    ) -> bool:
-        return (
-            isinstance(other, Release)
-            and self.identifier == other.identifier
-            and self.serial == other.serial
-            and self.attempt == other.attempt
-            and self.context == other.context
-        )
-
-    def __hash__(self) -> int:
-        return hash(
-            (
-                self.identifier,
-                self.serial,
-                self.attempt,
-                self.context,
-            )
-        )
+class Release(State):
+    identifier: UUID
+    # none for a release no run waits for
+    serial: int | None
+    attempt: int
+    context: Context | None
 
 
 @final
-class Insert:
-    __slots__ = (
-        "context",
-        "reply",
-        "task",
-    )
-
-    def __init__(
-        self,
-        task: NewTask,
-        reply: Reply,
-        context: Context,
-        /,
-    ) -> None:
-        self.task: NewTask = task
-        self.reply: Reply = reply
-        self.context: Context = context
+class Insert(State):
+    task: NewTask
+    reply: Reply
+    context: Context
 
 
 @final
-class CancelTask:
-    __slots__ = (
-        "context",
-        "identifier",
-        "reply",
-    )
-
-    def __init__(
-        self,
-        identifier: UUID,
-        reply: Reply,
-        context: Context,
-        /,
-    ) -> None:
-        self.identifier: UUID = identifier
-        self.reply: Reply = reply
-        self.context: Context = context
+class CancelTask(State):
+    identifier: UUID
+    reply: Reply
+    context: Context
 
 
 @final
-class StoreCallEffect:
-    __slots__ = (
-        "call",
-        "context",
-        "reply",
-    )
-
-    def __init__(
-        self,
-        call: StoreCall,
-        reply: Reply,
-        context: Context,
-        /,
-    ) -> None:
-        self.call: StoreCall = call
-        self.reply: Reply = reply
-        self.context: Context = context
+class StoreCallEffect(State):
+    call: StoreCall
+    reply: Reply
+    context: Context
 
 
 @final
-class StartChanges:
-    __slots__ = ("seen",)
-
-    def __init__(
-        self,
-        seen: int,
-        /,
-    ) -> None:
-        self.seen: int = seen
+class StartChanges(State):
+    seen: int
 
 
 @final
@@ -1254,184 +649,55 @@ class StopChanges:
 
 
 @final
-class StartHost:
-    __slots__ = (
-        "serial",
-        "task",
-    )
-
-    def __init__(
-        self,
-        task: NewTask,
-        serial: int,
-        /,
-    ) -> None:
-        self.task: NewTask = task
-        self.serial: int = serial
+class StartHost(State):
+    task: NewTask
+    serial: int
 
 
 @final
-class RunAttempt:
-    __slots__ = (
-        "claimed",
-        "serial",
-        "termination",
-    )
-
-    def __init__(
-        self,
-        serial: int,
-        claimed: ClaimedAttempt,
-        termination: AttemptTermination,
-        /,
-    ) -> None:
-        self.serial: int = serial
-        self.claimed: ClaimedAttempt = claimed
-        self.termination: AttemptTermination = termination
+class RunAttempt(State):
+    serial: int
+    claimed: ClaimedAttempt
+    termination: AttemptTermination
 
 
 @final
-class ExitHost:
-    __slots__ = ("serial",)
-
-    def __init__(
-        self,
-        serial: int,
-        /,
-    ) -> None:
-        self.serial: int = serial
-
-    def __eq__(
-        self,
-        other: object,
-        /,
-    ) -> bool:
-        return isinstance(other, ExitHost) and self.serial == other.serial
-
-    def __hash__(self) -> int:
-        return hash((self.serial,))
+class ExitHost(State):
+    serial: int
 
 
 @final
-class StartTimer:
-    __slots__ = (
-        "delay",
-        "event",
-        "key",
-    )
-
-    def __init__(
-        self,
-        key: TimerKey,
-        delay: float,
-        event: Event,
-        /,
-    ) -> None:
-        self.key: TimerKey = key
-        self.delay: float = delay
-        self.event: Event = event
+class StartTimer(State):
+    key: TimerKey
+    delay: float
+    event: Event
 
 
 @final
-class StopTimer:
-    __slots__ = ("key",)
-
-    def __init__(
-        self,
-        key: TimerKey,
-        /,
-    ) -> None:
-        self.key: TimerKey = key
-
-    def __eq__(
-        self,
-        other: object,
-        /,
-    ) -> bool:
-        return isinstance(other, StopTimer) and self.key == other.key
-
-    def __hash__(self) -> int:
-        return hash((self.key,))
+class StopTimer(State):
+    key: TimerKey
 
 
 @final
-class StopTimers:
-    __slots__ = ("kind",)
-
-    def __init__(
-        self,
-        kind: str,
-        /,
-    ) -> None:
-        self.kind: str = kind
-
-    def __eq__(
-        self,
-        other: object,
-        /,
-    ) -> bool:
-        return isinstance(other, StopTimers) and self.kind == other.kind
-
-    def __hash__(self) -> int:
-        return hash((self.kind,))
+class StopTimers(State):
+    kind: TimerKind
 
 
 @final
-class Resolve:
-    __slots__ = (
-        "reply",
-        "value",
-    )
-
-    def __init__(
-        self,
-        reply: Reply,
-        value: object,
-        /,
-    ) -> None:
-        self.reply: Reply = reply
-        self.value: object = value
+class StopAllTimers(State):
+    pass
 
 
 @final
-class Fail:
-    __slots__ = (
-        "exception",
-        "reply",
-    )
-
-    def __init__(
-        self,
-        reply: Reply,
-        exception: Exception,
-        /,
-    ) -> None:
-        self.reply: Reply = reply
-        self.exception: Exception = exception
+class Resolve(State):
+    reply: Reply
+    value: object
 
 
 @final
-class Log:
-    __slots__ = (
-        "arguments",
-        "context",
-        "level",
-        "message",
-    )
-
-    def __init__(
-        self,
-        level: Literal["debug", "warning", "error"],
-        message: str,
-        arguments: tuple[object, ...],
-        context: Context | None,
-        /,
-    ) -> None:
-        self.level: Literal["debug", "warning", "error"] = level
-        self.message: str = message
-        self.arguments: tuple[object, ...] = arguments
-        # the scope context of the run, none for the scope of the runtime
-        self.context: Context | None = context
+class Fail(State):
+    reply: Reply
+    exception: Exception
 
 
 type Effect = (
@@ -1453,32 +719,11 @@ type Effect = (
     | StartTimer
     | StopTimer
     | StopTimers
+    | StopAllTimers
     | Resolve
     | Fail
-    | Log
 )
 
-
-@final
-class _Leased:
-    # a store whose leases expire: its runtimes act on the ticks of these timings
-    __slots__ = ("timings",)
-
-    def __init__(
-        self,
-        timings: LeaseTimings,
-        /,
-    ) -> None:
-        self.timings: LeaseTimings = timings
-
-
-@final
-class _Local:
-    # a store whose runtimes wake on its changes
-    __slots__ = ()
-
-
-type _Coordination = _Leased | _Local
 
 # the renewal of the leases: asked for at a tick and issued by the next pump, in flight, or in
 # flight with the next one already asked for
@@ -1487,53 +732,37 @@ type _Renewal = Literal["idle", "wanted", "inflight", "inflight_wanted"]
 # the retry of a failing wait for changes of a store
 _CHANGES_RETRY: float = 0.1
 
+# retried at the next tick, or by the timer of a store with no ticks
+_ROUND_FAILED: str = "Managed tasks claim round failed: %s"
+
 
 def _cancelled_call() -> RuntimeError:
     return RuntimeError("A call of the store was cancelled")
 
 
 def _failure_description(
-    failure: AttemptFailure,
+    failure: StoredFailure,
     /,
 ) -> str:
     match failure:
-        case TaskFailureRecord(kind=kind, exception_type=exception_type):
-            return f"{kind} {exception_type}"
+        case StoredRaised(exception_type=exception_type):
+            return f"raised {exception_type}"
 
-        case TaskTimeLimitExceeded(time_limit=time_limit):
+        case StoredPreparationFailed(exception_type=exception_type):
+            return f"preparation {exception_type}"
+
+        case StoredTimeLimit(time_limit=time_limit):
             return f"time limit {time_limit}"
 
-        case TaskInterrupted():
+        case StoredInterrupted():
             return "interrupted"
 
-
-def _end_failure(
-    end: AttemptEnd,
-    /,
-) -> AttemptFailure | None:
-    match end:
-        case AttemptFailed(failure=failure) | AttemptRetried(failure=failure):
-            return failure
-
-        case AttemptCompleted() | AttemptCancelled():
-            return None
-
-
-def _failed_end(
-    task: NewTask,
-    attempt: int,
-    failure: AttemptFailure,
-    /,
-) -> AttemptEnd:
-    delays: Sequence[float] = tuple(task.retry.delays)
-    if attempt <= len(delays):
-        return AttemptRetried(failure=failure, delay=delays[attempt - 1])
-
-    return AttemptFailed(failure=failure)
+        case StoredUnsupported():
+            return "unsupported"
 
 
 def _timer_key(
-    kind: str,
+    kind: TimerKind,
     identifier: UUID | int | None = None,
     /,
 ) -> TimerKey:
@@ -1573,10 +802,10 @@ class Coordinator:
         "_read_inflight",
         "_released",
         "_renewal",
-        "_results",
         "_runs",
         "_serials",
         "_step",
+        "_tasks",
         "_unsupported",
         "_unsupported_inflight",
     )
@@ -1584,30 +813,26 @@ class Coordinator:
     def __init__(
         self,
         *,
-        results: Mapping[str, type[State] | type[None]],
+        tasks: Mapping[str, RegisteredTask[Never, State | None]],
         limit: int | None,
         grace_period: float,
         coordination: StoreCoordination,
         unsupported: Literal["leave", "fail"],
     ) -> None:
-        # the result classes of the registered names the runtime lists
-        self._results: Mapping[str, type[State] | type[None]] = results
+        # the registered tasks the runtime lists, which hold the result class and the retry
+        # policy of a name. A claim is limited to these names, so every task which reaches a
+        # decision has its registration here
+        self._tasks: Mapping[str, RegisteredTask[Never, State | None]] = tasks
         self._limit: int | None = limit
         self._grace_period: float = grace_period
-        self._coordination: _Coordination
-        match coordination:
-            case LeasedCoordination(timings=timings):
-                self._coordination = _Leased(timings)
-
-            case LocalCoordination():
-                self._coordination = _Local()
+        self._coordination: StoreCoordination = coordination
         self._unsupported: Literal["leave", "fail"] = unsupported
-        self._lifecycle: Lifecycle = _OPEN
+        self._lifecycle: Lifecycle = "open"
         self._runs: dict[UUID, Run] = {}
         self._interruptions: dict[tuple[UUID, int], Interruption] = {}
         self._awaiters: dict[UUID, list[Reply]] = {}
         # the outcomes a close fixed, the only ones handles return once it is done
-        self._released: dict[UUID, TaskOutcome[State | None]] = {}
+        self._released: dict[UUID, TaskResult[State | None]] = {}
         self._hosts: set[int] = set()
         self._serials: int = 0
         self._step: int = 0
@@ -1674,7 +899,7 @@ class Coordinator:
         self,
         identifier: UUID,
         /,
-    ) -> TaskOutcome[State | None] | None:
+    ) -> TaskResult[State | None] | None:
         return self._released.get(identifier)
 
     # --- the step ------------------------------------------------------------------------
@@ -1684,7 +909,7 @@ class Coordinator:
         event: Event,
         /,
     ) -> Sequence[Effect]:
-        if isinstance(self._lifecycle, Closed):
+        if self._lifecycle == "closed":
             return self._refused(event)
 
         self._step += 1
@@ -1697,7 +922,7 @@ class Coordinator:
 
     def abort(self) -> Sequence[Effect]:
         # the end of a runtime whose driver failed: nothing is waited for, what waits fails
-        if isinstance(self._lifecycle, Closed):
+        if self._lifecycle == "closed":
             return ()
 
         self._effects = []
@@ -1715,23 +940,35 @@ class Coordinator:
         match event:
             case SpawnAsked(reply=reply) | StoreCallAsked(reply=reply):
                 return (
-                    Fail(reply, RuntimeError("ManagedTasks runtime is closed, nothing was served")),
+                    Fail(
+                        reply=reply,
+                        exception=RuntimeError(
+                            "ManagedTasks runtime is closed, nothing was served"
+                        ),
+                    ),
                 )
 
             case CancelAsked(identifier=identifier, reply=reply):
                 if identifier in self._released:
-                    return (Resolve(reply, "finished"),)
+                    return (Resolve(reply=reply, value="finished"),)
 
                 return (
-                    Fail(reply, RuntimeError("ManagedTasks runtime is closed, nothing was served")),
+                    Fail(
+                        reply=reply,
+                        exception=RuntimeError(
+                            "ManagedTasks runtime is closed, nothing was served"
+                        ),
+                    ),
                 )
 
             case OutcomeAsked(identifier=identifier, reply=reply):
-                released: TaskOutcome[State | None] | None = self._released.get(identifier)
+                released: TaskResult[State | None] | None = self._released.get(identifier)
                 if released is not None:
-                    return (Resolve(reply, released),)
+                    return (Resolve(reply=reply, value=released),)
 
-                return (Fail(reply, RuntimeError("ManagedTasks runtime was closed")),)
+                return (
+                    Fail(reply=reply, exception=RuntimeError("ManagedTasks runtime was closed")),
+                )
 
             case _:
                 return ()
@@ -1789,11 +1026,11 @@ class Coordinator:
         /,
     ) -> None:
         match event:
-            case TimeLimitElapsed(identifier=identifier, serial=serial, attempt=attempt):
-                self._time_limit_elapsed(identifier, serial, attempt)
+            case TimeLimitElapsed():
+                self._time_limit_elapsed(event)
 
-            case LeaseElapsed(issued=issued):
-                self._lease_elapsed(issued)
+            case LeaseElapsed():
+                self._lease_elapsed(event)
 
     def _on_caller(
         self,
@@ -1801,24 +1038,30 @@ class Coordinator:
         /,
     ) -> None:
         match event:
-            case SpawnAsked(task=task, reply=reply, context=context):
-                self._spawn_asked(task, reply, context)
+            case SpawnAsked():
+                self._spawn_asked(event)
 
-            case CancelAsked(identifier=identifier, reply=reply, context=context):
+            case CancelAsked():
                 self._io += 1
-                self._emit(CancelTask(identifier, reply, context))
+                self._emit(
+                    CancelTask(
+                        identifier=event.identifier, reply=event.reply, context=event.context
+                    )
+                )
 
-            case OutcomeAsked(identifier=identifier, reply=reply):
-                self._awaiters.setdefault(identifier, []).append(reply)
-                if not self._local(identifier):
+            case OutcomeAsked():
+                self._awaiters.setdefault(event.identifier, []).append(event.reply)
+                if not self._local(event.identifier):
                     self._poll_wanted = True
 
-            case OutcomeAbandoned(identifier=identifier, reply=reply):
-                self._abandoned(identifier, reply)
+            case OutcomeAbandoned():
+                self._abandoned(event)
 
-            case StoreCallAsked(call=call, reply=reply, context=context):
+            case StoreCallAsked():
                 self._io += 1
-                self._emit(StoreCallEffect(call, reply, context))
+                self._emit(
+                    StoreCallEffect(call=event.call, reply=event.reply, context=event.context)
+                )
 
     def _on_store(
         self,
@@ -1832,39 +1075,29 @@ class Coordinator:
         /,
     ) -> None:
         match event:
-            case ClaimReplied(issued=issued, result=result):
-                self._claim_replied(issued, result)
+            case ClaimReplied():
+                self._claim_replied(event)
 
-            case UnsupportedReplied(result=result):
-                self._unsupported_replied(result)
+            case UnsupportedReplied():
+                self._unsupported_replied(event)
 
-            case RenewReplied(asked=asked, issued=issued, result=result):
-                self._renew_replied(asked, issued, result)
+            case RenewReplied():
+                self._renew_replied(event)
 
-            case ReadReplied(asked=asked, parks=parks, epoch=epoch, result=result):
-                self._read_replied(asked, parks, epoch, result)
+            case ReadReplied():
+                self._read_replied(event)
 
-            case RecordReplied(
-                identifier=identifier,
-                serial=serial,
-                attempt=attempt,
-                result=result,
-            ):
+            case RecordReplied():
                 self._io -= 1
-                self._record_replied(identifier, serial, attempt, result)
+                self._record_replied(event)
 
-            case InterruptionRecorded(identifier=identifier, attempt=attempt, result=result):
+            case InterruptionRecorded():
                 self._io -= 1
-                self._interruption_recorded(identifier, attempt, result)
+                self._interruption_recorded(event)
 
-            case ReleaseReplied(
-                identifier=identifier,
-                serial=serial,
-                attempt=attempt,
-                result=result,
-            ):
+            case ReleaseReplied():
                 self._io -= 1
-                self._release_replied(identifier, serial, attempt, result)
+                self._release_replied(event)
 
     def _on_call(
         self,
@@ -1872,26 +1105,19 @@ class Coordinator:
         /,
     ) -> None:
         match event:
-            case InsertReplied(reply=reply, result=result):
-                self._insert_replied(reply, result)
+            case InsertReplied():
+                self._insert_replied(event)
 
-            case CancelReplied(identifier=identifier, reply=reply, result=result):
-                self._cancel_replied(identifier, reply, result)
+            case CancelReplied():
+                self._cancel_replied(event)
 
-            case StoreCallReplied(reply=reply, result=result):
+            case StoreCallReplied():
                 self._io -= 1
-                match result:
-                    case StoreFailure(exception=exception):
-                        self._emit(Fail(reply, exception))
+                if not self._failed_call(event.result, event.reply):
+                    self._emit(Resolve(reply=event.reply, value=event.result))
 
-                    case CallCancelled():
-                        self._emit(Fail(reply, _cancelled_call()))
-
-                    case _:
-                        self._emit(Resolve(reply, result))
-
-            case ChangedReplied(result=result):
-                self._changed_replied(result)
+            case ChangedReplied():
+                self._changed_replied(event)
 
     def _on_host(
         self,
@@ -1899,17 +1125,17 @@ class Coordinator:
         /,
     ) -> None:
         match event:
-            case ScopeEntered(identifier=identifier, serial=serial, context=context):
-                self._scope_entered(identifier, serial, context)
+            case ScopeEntered():
+                self._scope_entered(event)
 
-            case ScopeFailed(identifier=identifier, serial=serial, exception=exception):
-                self._scope_failed(identifier, serial, exception)
+            case ScopeFailed():
+                self._scope_failed(event)
 
-            case AttemptEnded(identifier=identifier, serial=serial, attempt=attempt, result=result):
-                self._attempt_ended(identifier, serial, attempt, result)
+            case AttemptEnded():
+                self._attempt_ended(event)
 
-            case ScopeExited(identifier=identifier, serial=serial, exception=exception):
-                self._scope_exited(identifier, serial, exception)
+            case ScopeExited():
+                self._scope_exited(event)
 
     def _on_tick(
         self,
@@ -1930,10 +1156,19 @@ class Coordinator:
                 self._read_cooling = False
 
             case ChangesRetry():
-                if isinstance(self._lifecycle, Open):
+                if self._lifecycle == "open":
                     self._start_changes()
 
     # --- helpers -------------------------------------------------------------------------
+
+    def _timings(self) -> LeaseTimings | None:
+        # none for a store whose runtimes wake on its changes, which has no tick of leases
+        match self._coordination:
+            case LeasedCoordination(timings=timings):
+                return timings
+
+            case LocalCoordination():
+                return None
 
     def _emit(
         self,
@@ -1944,17 +1179,90 @@ class Coordinator:
 
     def _log(
         self,
-        level: Literal["debug", "warning", "error"],
+        level: ObservabilityLevel,
         run: Run | None,
         message: str,
         /,
         *arguments: object,
     ) -> None:
+        # in the scope context of the run when its host has entered the scope, otherwise in
+        # the scope of the runtime, which is the one this is called in
         context: Context | None = None
         if run is not None and isinstance(run.host, HostLive):
             context = run.host.context
 
-        self._emit(Log(level, message, arguments, context))
+        if context is None:
+            ContextObservability.record_log(level, message, arguments, exception=None)
+
+        else:
+            context.run(
+                ContextObservability.record_log,
+                level,
+                message,
+                arguments,
+                exception=None,
+            )
+
+    def _log_attempt(
+        self,
+        level: ObservabilityLevel,
+        run: Run | None,
+        task: NewTask,
+        attempt: int,
+        message: str,
+        /,
+        *arguments: object,
+    ) -> None:
+        # the task and its attempt lead the message and its arguments
+        self._log(
+            level,
+            run,
+            f"Managed task %s attempt %d {message}",
+            task.name,
+            attempt,
+            *arguments,
+        )
+
+    def _failed_store(
+        self,
+        result: object,
+        message: str,
+        /,
+        *,
+        retry_round: bool = False,
+    ) -> TypeIs[StoreFailure | CallCancelled]:
+        # a reply which holds no result: the failure of the store is logged, the error itself
+        # is for the backend of the store, and a cancelled call has nothing to report
+        if isinstance(result, StoreFailure):
+            self._log(
+                ObservabilityLevel.ERROR,
+                None,
+                message,
+                exception_type_name(result.exception),
+            )
+            if retry_round:
+                self._retry_round()
+
+        return isinstance(result, StoreFailure | CallCancelled)
+
+    def _failed_call(
+        self,
+        result: object,
+        reply: Reply,
+        /,
+    ) -> TypeIs[StoreFailure | CallCancelled]:
+        # a call of the store which holds no result fails what waits for it
+        match result:
+            case StoreFailure(exception=exception):
+                self._emit(Fail(reply=reply, exception=exception))
+                return True
+
+            case CallCancelled():
+                self._emit(Fail(reply=reply, exception=_cancelled_call()))
+                return True
+
+            case _:
+                return False
 
     def _run(
         self,
@@ -2015,16 +1323,16 @@ class Coordinator:
         run: Run,
         /,
     ) -> bool:
-        return isinstance(self._lifecycle, Open) and isinstance(run.host, HostLive)
+        return self._lifecycle == "open" and isinstance(run.host, HostLive)
 
     def _resolve(
         self,
         identifier: UUID,
-        outcome: TaskOutcome[State | None],
+        result: TaskResult[State | None],
         /,
     ) -> None:
         for reply in self._awaiters.pop(identifier, ()):
-            self._emit(Resolve(reply, outcome))
+            self._emit(Resolve(reply=reply, value=result))
 
     def _fail_awaiters(
         self,
@@ -2033,24 +1341,23 @@ class Coordinator:
         /,
     ) -> None:
         for reply in self._awaiters.pop(identifier, ()):
-            self._emit(Fail(reply, exception))
+            self._emit(Fail(reply=reply, exception=exception))
 
     def _abandoned(
         self,
-        identifier: UUID,
-        reply: Reply,
+        event: OutcomeAbandoned,
         /,
     ) -> None:
-        replies: list[Reply] | None = self._awaiters.get(identifier)
+        replies: list[Reply] | None = self._awaiters.get(event.identifier)
         if replies is None:
             return
 
-        remaining: list[Reply] = [waiting for waiting in replies if waiting is not reply]
+        remaining: list[Reply] = [waiting for waiting in replies if waiting is not event.reply]
         if remaining:
-            self._awaiters[identifier] = remaining
+            self._awaiters[event.identifier] = remaining
 
         else:
-            del self._awaiters[identifier]
+            del self._awaiters[event.identifier]
 
     def _end(
         self,
@@ -2059,12 +1366,12 @@ class Coordinator:
     ) -> None:
         # the logs of the run are emitted before, none is delivered once its scope exited
         del self._runs[run.task.identifier]
-        self._emit(StopTimer(_timer_key("limit", run.task.identifier)))
+        self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
         if isinstance(run.phase, Parked):
-            self._emit(StopTimer(_timer_key("retry", run.task.identifier)))
+            self._emit(StopTimer(key=_timer_key("retry", run.task.identifier)))
 
         if isinstance(run.host, HostLive):
-            self._emit(ExitHost(run.serial))
+            self._emit(ExitHost(serial=run.serial))
 
         self._claim_wanted = True
         if run.task.identifier in self._awaiters:
@@ -2078,7 +1385,7 @@ class Coordinator:
     ) -> None:
         # a claim which is not run: released by the attempt, no run waits for its reply
         self._io += 1
-        self._emit(Release(task.identifier, None, attempt, None))
+        self._emit(Release(identifier=task.identifier, serial=None, attempt=attempt, context=None))
 
     def _impossible(
         self,
@@ -2088,12 +1395,12 @@ class Coordinator:
         what: str,
         /,
     ) -> None:
-        self._log(
-            "error",
+        self._log_attempt(
+            ObservabilityLevel.ERROR,
             run,
-            "Managed task %s attempt %d impossible state, %s: %s",
-            task.name,
+            task,
             attempt,
+            "impossible state, %s: %s",
             what,
             task.identifier,
         )
@@ -2102,13 +1409,15 @@ class Coordinator:
 
     def _opened(self) -> None:
         self._claim_wanted = True
-        match self._coordination:
-            case _Local():
-                self._start_changes()
+        timings: LeaseTimings | None = self._timings()
+        if timings is None:
+            self._start_changes()
 
-            case _Leased(timings=timings):
-                self._emit(StartTimer(_timer_key("poll"), timings.polling, PollTick()))
-                self._emit(StartTimer(_timer_key("renew"), timings.renewal, RenewalTick()))
+        else:
+            self._emit(StartTimer(key=_timer_key("poll"), delay=timings.polling, event=PollTick()))
+            self._emit(
+                StartTimer(key=_timer_key("renew"), delay=timings.renewal, event=RenewalTick())
+            )
 
     def _start_changes(self) -> None:
         if self._changes_inflight:
@@ -2116,104 +1425,104 @@ class Coordinator:
 
         self._changes_inflight = True
         self._io += 1
-        self._emit(StartChanges(self._changes_seen))
+        self._emit(StartChanges(seen=self._changes_seen))
 
     def _changed_replied(
         self,
-        result: int | StoreFailure | ChangesCancelled,
+        event: ChangedReplied,
         /,
     ) -> None:
         self._io -= 1
         self._changes_inflight = False
-        match result:
+        match event.result:
             case ChangesCancelled():
                 return
 
             case StoreFailure(exception=exception):
                 self._log(
-                    "error",
+                    ObservabilityLevel.ERROR,
                     None,
                     "Managed tasks waiting for changes failed: %s",
                     exception_type_name(exception),
                 )
-                if isinstance(self._lifecycle, Open):
-                    self._emit(StartTimer(_timer_key("changes"), _CHANGES_RETRY, ChangesRetry()))
+                if self._lifecycle == "open":
+                    self._emit(
+                        StartTimer(
+                            key=_timer_key("changes"), delay=_CHANGES_RETRY, event=ChangesRetry()
+                        )
+                    )
 
             case int() as counter:
                 self._changes_seen = counter
                 # every change is the polling and the renewal tick of its store
                 self._poll_tick()
                 self._renewal_tick()
-                if isinstance(self._lifecycle, Open):
+                if self._lifecycle == "open":
                     self._start_changes()
 
     def _poll_tick(self) -> None:
-        if isinstance(self._lifecycle, Open):
+        if self._lifecycle == "open":
             self._claim_wanted = True
 
         self._poll_wanted = True
-        match self._coordination:
-            case _Leased(timings=timings):
-                self._emit(StartTimer(_timer_key("poll"), timings.polling, PollTick()))
-
-            case _Local():
-                pass
+        timings: LeaseTimings | None = self._timings()
+        if timings is not None:
+            self._emit(StartTimer(key=_timer_key("poll"), delay=timings.polling, event=PollTick()))
 
     def _renewal_tick(self) -> None:
         for run in self._runs.values():
             phase: Phase = run.phase
-            if isinstance(phase, Recording) and isinstance(phase.call, Waiting):
-                phase.call = _IN_FLIGHT
+            if isinstance(phase, Recording) and phase.call == "waiting":
+                run.phase = phase.updating(call="in_flight")
                 self._io += 1
                 self._emit(
                     Record(
-                        run.task.identifier,
-                        run.serial,
-                        phase.held.attempt,
-                        phase.end,
-                        self._context(run),
+                        identifier=run.task.identifier,
+                        serial=run.serial,
+                        attempt=phase.held.attempt,
+                        end=phase.end,
+                        context=self._context(run),
                     )
                 )
 
         for key, interruption in self._interruptions.items():
-            if isinstance(interruption.call, Waiting):
-                interruption.call = _IN_FLIGHT
+            if interruption.call == "waiting":
+                self._interruptions[key] = interruption.updating(call="in_flight")
                 self._io += 1
-                self._emit(RecordInterruption(key[0], key[1], interruption.end))
+                self._emit(
+                    RecordInterruption(identifier=key[0], attempt=key[1], end=interruption.end)
+                )
 
         # issued by the pump, a renewal in flight is followed by one
         self._renewal = (
             "inflight_wanted" if self._renewal in ("inflight", "inflight_wanted") else "wanted"
         )
-        match self._coordination:
-            case _Leased(timings=timings):
-                # at a fixed rate, whatever the renewals returned
-                self._emit(StartTimer(_timer_key("renew"), timings.renewal, RenewalTick()))
-
-            case _Local():
-                pass
+        timings: LeaseTimings | None = self._timings()
+        if timings is not None:
+            # at a fixed rate, whatever the renewals returned
+            self._emit(
+                StartTimer(key=_timer_key("renew"), delay=timings.renewal, event=RenewalTick())
+            )
 
     def _lease_timer(self) -> None:
         # the local deadline of the leases the call issued at this step grants, started before
         # the call so that no lease is relied on past the time the store keeps it
-        match self._coordination:
-            case _Leased(timings=timings):
-                self._emit(
-                    StartTimer(
-                        _timer_key("lease", self._step),
-                        timings.deadline,
-                        LeaseElapsed(self._step),
-                    )
+        timings: LeaseTimings | None = self._timings()
+        if timings is not None:
+            self._emit(
+                StartTimer(
+                    key=_timer_key("lease", self._step),
+                    delay=timings.deadline,
+                    event=LeaseElapsed(issued=self._step),
                 )
-
-            case _Local():
-                pass
+            )
 
     def _lease_elapsed(
         self,
-        issued: int,
+        event: LeaseElapsed,
         /,
     ) -> None:
+        issued: int = event.issued
         self._elapsed = issued if self._elapsed is None else max(self._elapsed, issued)
         # a recording and the record of an interruption are kept: no body runs under them, and
         # the store fences their records
@@ -2227,16 +1536,7 @@ class Coordinator:
                 and phase.successor is not None
                 and phase.successor.held.issued <= issued
             ):
-                self._log(
-                    "warning",
-                    run,
-                    "Managed task %s attempt %d lease lost before it started, it is dropped: %s",
-                    run.task.name,
-                    phase.successor.attempt,
-                    run.task.identifier,
-                )
-                phase.successor = None
-                self._emit(StopTimer(_timer_key("limit", run.task.identifier)))
+                self._drop_successor(run, phase, phase.successor)
 
     def _leases(self) -> Mapping[UUID, int]:
         # the leases this runtime holds: attempts being entered, run and recorded, the next
@@ -2272,32 +1572,32 @@ class Coordinator:
                 self._renewal = "inflight"
                 self._io += 1
                 self._lease_timer()
-                self._emit(Renew(asked, self._step))
+                self._emit(Renew(asked=asked, issued=self._step))
 
     def _pump(self) -> None:
         self._pump_renewal()
         if (
-            isinstance(self._lifecycle, Open)
+            self._lifecycle == "open"
             and self._claim_wanted
             and not self._claim_inflight
             and not self._unsupported_inflight
-            and (self._results or self._unsupported == "fail")
+            and (self._tasks or self._unsupported == "fail")
         ):
             # a round: the claim of the names the runtime lists, when it lists any, and the
             # failing of the tasks of the others, when the runtime was asked to
             self._claim_wanted = False
-            if self._results:
+            if self._tasks:
                 self._claim_inflight = True
                 self._claim_epoch += 1
                 self._io += 1
                 free: int | None = None if self._limit is None else max(self._limit - self.slots, 0)
                 self._lease_timer()
-                self._emit(Claim(free, self._step))
+                self._emit(Claim(limit=free, issued=self._step))
 
             if self._unsupported == "fail":
                 self._unsupported_inflight = True
                 self._io += 1
-                self._emit(FailUnsupported(frozenset(self._results)))
+                self._emit(FailUnsupported(names=frozenset(self._tasks)))
 
         if self._poll_wanted and not self._read_inflight and not self._read_cooling:
             parks: Mapping[UUID, tuple[int, int]] = self._parks()
@@ -2313,18 +1613,19 @@ class Coordinator:
                 self._poll_wanted = False
                 self._read_inflight = True
                 self._io += 1
-                self._emit(Read(frozenset(wanted), parks, self._stable_epoch()))
-                match self._coordination:
-                    case _Leased(timings=timings):
-                        # one read for each polling interval at most, whoever asks for it
-                        self._read_cooling = True
-                        self._emit(StartTimer(_timer_key("read"), timings.polling, PollDue()))
-
-                    case _Local():
-                        pass
+                self._emit(
+                    Read(identifiers=frozenset(wanted), parks=parks, epoch=self._stable_epoch())
+                )
+                timings: LeaseTimings | None = self._timings()
+                if timings is not None:
+                    # one read for each polling interval at most, whoever asks for it
+                    self._read_cooling = True
+                    self._emit(
+                        StartTimer(key=_timer_key("read"), delay=timings.polling, event=PollDue())
+                    )
 
         if (
-            isinstance(self._lifecycle, Grace | CutOff)
+            self._lifecycle in ("grace", "cut_off")
             and not self._runs
             and not self._interruptions
             and self._io == 0
@@ -2336,15 +1637,8 @@ class Coordinator:
         return None if self._claim_inflight else self._claim_epoch
 
     def _finalize(self) -> None:
-        self._lifecycle = _CLOSED
-        self._emit(StopTimers("poll"))
-        self._emit(StopTimers("renew"))
-        self._emit(StopTimers("lease"))
-        self._emit(StopTimers("read"))
-        self._emit(StopTimers("retry"))
-        self._emit(StopTimers("round"))
-        self._emit(StopTimers("grace"))
-        self._emit(StopTimers("changes"))
+        self._lifecycle = "closed"
+        self._emit(StopAllTimers())
         for identifier in tuple(self._awaiters):
             self._fail_awaiters(identifier, RuntimeError("ManagedTasks runtime was closed"))
 
@@ -2352,83 +1646,79 @@ class Coordinator:
 
     def _spawn_asked(
         self,
-        task: NewTask,
-        reply: Reply,
-        context: Context,
+        event: SpawnAsked,
         /,
     ) -> None:
-        if not isinstance(self._lifecycle, Open):
+        if self._lifecycle != "open":
             self._emit(
-                Fail(reply, RuntimeError("ManagedTasks runtime is closing, nothing is spawned"))
+                Fail(
+                    reply=event.reply,
+                    exception=RuntimeError("ManagedTasks runtime is closing, nothing is spawned"),
+                )
             )
             return
 
         self._io += 1
-        self._emit(Insert(task, reply, context))
+        self._emit(Insert(task=event.task, reply=event.reply, context=event.context))
 
     def _insert_replied(
         self,
-        reply: Reply,
-        result: StoreFailure | CallCancelled | None,
+        event: InsertReplied,
         /,
     ) -> None:
         self._io -= 1
-        match result:
-            case StoreFailure(exception=exception):
-                self._emit(Fail(reply, exception))
-
-            case CallCancelled():
-                self._emit(Fail(reply, _cancelled_call()))
-
-            case None:
-                self._emit(Resolve(reply, None))
-                self._claim_wanted = True
+        if not self._failed_call(event.result, event.reply):
+            self._emit(Resolve(reply=event.reply, value=None))
+            self._claim_wanted = True
 
     def _cancel_replied(
         self,
-        identifier: UUID,
-        reply: Reply,
-        result: TaskCancellation | StoreFailure | CallCancelled | None,
+        event: CancelReplied,
         /,
     ) -> None:
         self._io -= 1
+        identifier: UUID = event.identifier
+        reply: Reply = event.reply
+        result = event.result
+        if self._failed_call(result, reply):
+            return
+
         run: Run | None = self._runs.get(identifier)
         match result:
-            case StoreFailure(exception=exception):
-                self._emit(Fail(reply, exception))
-
-            case CallCancelled():
-                self._emit(Fail(reply, _cancelled_call()))
-
             case None:
                 self._emit(
-                    Fail(reply, LookupError(f"Managed task {identifier} is not held by the store"))
+                    Fail(
+                        reply=reply,
+                        exception=LookupError(
+                            f"Managed task {identifier} is not held by the store"
+                        ),
+                    )
                 )
 
             case "pending":
-                self._emit(Resolve(reply, result))
+                self._emit(Resolve(reply=reply, value=result))
                 if run is not None and isinstance(run.phase, Entering | Attempting):
                     run.phase.termination.request("cancel")
 
-            case "cancelled":
-                self._emit(Resolve(reply, result))
-                self._resolve(identifier, TaskCancelled())
+            case datetime() as finished:
+                self._emit(Resolve(reply=reply, value="cancelled"))
+                self._resolve(identifier, TaskResult(finished=finished, content=TaskCancelled()))
                 if run is not None and isinstance(run.phase, Parked):
                     self._end(run)
 
             case "finished":
-                self._emit(Resolve(reply, result))
+                self._emit(Resolve(reply=reply, value=result))
 
     # --- close ---------------------------------------------------------------------------
 
     def _close(self) -> None:
-        if not isinstance(self._lifecycle, Open):
+        if self._lifecycle != "open":
             return
 
-        self._lifecycle = _GRACE
-        self._emit(StopTimers("retry"))
-        self._emit(StopTimers("round"))
-        self._emit(StopTimers("changes"))
+        self._lifecycle = "grace"
+        self._emit(StopTimers(kind="retry"))
+        self._emit(StopTimers(kind="round"))
+        self._emit(StopTimers(kind="changes"))
         if self._changes_inflight:
             self._emit(StopChanges())
 
@@ -2439,28 +1729,35 @@ class Coordinator:
 
             elif isinstance(phase, Entering):
                 # nothing was run, the claim is given back
-                self._emit(StopTimer(_timer_key("limit", run.task.identifier)))
-                run.phase = Releasing(phase.held)
+                self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
+                run.phase = Releasing(held=phase.held)
                 self._io += 1
                 self._emit(
-                    Release(run.task.identifier, run.serial, phase.held.attempt, self._context(run))
+                    Release(
+                        identifier=run.task.identifier,
+                        serial=run.serial,
+                        attempt=phase.held.attempt,
+                        context=self._context(run),
+                    )
                 )
 
             elif isinstance(phase, Discarding) and phase.successor is not None:
                 self._orphan_release(run.task, phase.successor.attempt)
-                phase.successor = None
+                run.phase = phase.updating(successor=None)
 
         if self._grace_period <= 0:
             self._cut_off()
 
         else:
-            self._emit(StartTimer(_timer_key("grace"), self._grace_period, GraceElapsed()))
+            self._emit(
+                StartTimer(key=_timer_key("grace"), delay=self._grace_period, event=GraceElapsed())
+            )
 
     def _cut_off(self) -> None:
-        if not isinstance(self._lifecycle, Grace):
+        if self._lifecycle != "grace":
             return
 
-        self._lifecycle = _CUT_OFF
+        self._lifecycle = "cut_off"
         for run in tuple(self._runs.values()):
             phase: Phase = run.phase
             if isinstance(phase, Attempting):
@@ -2469,7 +1766,7 @@ class Coordinator:
                 if phase.termination.request("close"):
                     # in the scope of the runtime, as the close itself
                     self._log(
-                        "error",
+                        ObservabilityLevel.ERROR,
                         None,
                         "Managed task cut off by close: %s, named %s, status running",
                         run.task.identifier,
@@ -2479,12 +1776,12 @@ class Coordinator:
             elif isinstance(phase, Discarding):
                 phase.termination.deliver()
 
-            elif isinstance(phase, Recording) and isinstance(phase.call, Waiting):
+            elif isinstance(phase, Recording) and phase.call == "waiting":
                 self._abandon_record(run.task, phase.held.attempt, run)
                 self._end(run)
 
         for key, interruption in tuple(self._interruptions.items()):
-            if isinstance(interruption.call, Waiting):
+            if interruption.call == "waiting":
                 self._abandon_record(interruption.claimed.task, key[1], None)
                 del self._interruptions[key]
 
@@ -2495,12 +1792,12 @@ class Coordinator:
         run: Run | None,
         /,
     ) -> None:
-        self._log(
-            "error",
+        self._log_attempt(
+            ObservabilityLevel.ERROR,
             run,
-            "Managed task %s attempt %d record abandoned by the close: %s",
-            task.name,
+            task,
             attempt,
+            "record abandoned by the close: %s",
             task.identifier,
         )
 
@@ -2508,90 +1805,60 @@ class Coordinator:
 
     def _claim_replied(
         self,
-        issued: int,
-        result: Sequence[ClaimedTask] | StoreFailure | CallCancelled,
+        event: ClaimReplied,
         /,
     ) -> None:
         self._io -= 1
         self._claim_inflight = False
         self._claim_epoch += 1
-        match result:
-            case StoreFailure(exception=exception):
-                # retried at the next tick, or by the timer of a store with no ticks, the
-                # error itself is for the backend of the store
-                self._log(
-                    "error",
-                    None,
-                    "Managed tasks claim round failed: %s",
-                    exception_type_name(exception),
-                )
-                self._retry_round()
-                return
+        claimed: Sequence[ClaimedTask] | StoreFailure | CallCancelled = event.result
+        if self._failed_store(claimed, _ROUND_FAILED, retry_round=True):
+            return
 
-            case CallCancelled():
-                return
-
-            case _:
-                pass
-
-        if self.lapsed(issued):
+        if self.lapsed(event.issued):
             # a reply after the deadline of its own claim: the leases it grants were given up.
             # They are not released, a release is fenced by the runner and the attempt only and
             # could take a newer lease of this runtime on the same attempt: they expire in the
             # store and are claimed as interrupted
-            if result:
+            if claimed:
                 self._log(
-                    "warning",
+                    ObservabilityLevel.WARNING,
                     None,
                     "Managed tasks %d claimed leases dropped, the claim returned after their"
                     " deadline",
-                    len(result),
+                    len(claimed),
                 )
             return
 
-        for claimed in result:
-            match claimed:
+        for task in claimed:
+            match task:
                 case ClaimedAttempt():
-                    self._granted(Held(claimed, self._step, issued))
+                    self._granted(Held(claimed=task, granted=self._step, issued=event.issued))
 
                 case ClaimedInterrupted():
-                    self._interrupted(claimed, issued)
+                    self._interrupted(task, event.issued)
 
     def _retry_round(self) -> None:
         # a store whose runtimes wake on its changes has no tick to retry a failed round,
         # and a change may never come
-        if isinstance(self._coordination, _Local) and isinstance(self._lifecycle, Open):
-            self._emit(StartTimer(_timer_key("round"), _CHANGES_RETRY, RetryDue()))
+        if self._timings() is None and self._lifecycle == "open":
+            self._emit(StartTimer(key=_timer_key("round"), delay=_CHANGES_RETRY, event=RetryDue()))
 
     def _unsupported_replied(
         self,
-        result: Mapping[UUID, str] | StoreFailure | CallCancelled,
+        event: UnsupportedReplied,
         /,
     ) -> None:
         self._io -= 1
         self._unsupported_inflight = False
-        match result:
-            case StoreFailure(exception=exception):
-                # retried at the next tick, as a claim round
-                self._log(
-                    "error",
-                    None,
-                    "Managed tasks claim round failed: %s",
-                    exception_type_name(exception),
-                )
-                self._retry_round()
-                return
-
-            case CallCancelled():
-                return
-
-            case _:
-                pass
+        result: Mapping[UUID, str] | StoreFailure | CallCancelled = event.result
+        if self._failed_store(result, _ROUND_FAILED, retry_round=True):
+            return
 
         for identifier, name in result.items():
             # in the scope of the runtime, no task scope exists for a task which never ran
             self._log(
-                "error",
+                ObservabilityLevel.ERROR,
                 None,
                 "Managed task failed: %s, named %s, failure unsupported",
                 identifier,
@@ -2605,7 +1872,7 @@ class Coordinator:
         /,
     ) -> None:
         termination: AttemptTermination = AttemptTermination()
-        run.phase = Attempting(held, termination)
+        run.phase = Attempting(held=held, termination=termination)
         self._arm_limit(run, held)
         self._announce(run, held, termination)
 
@@ -2616,15 +1883,15 @@ class Coordinator:
         termination: AttemptTermination,
         /,
     ) -> None:
-        self._log(
-            "debug",
+        self._log_attempt(
+            ObservabilityLevel.DEBUG,
             run,
-            "Managed task %s attempt %d started: %s",
-            run.task.name,
+            run.task,
             held.attempt,
+            "started: %s",
             run.task.identifier,
         )
-        self._emit(RunAttempt(run.serial, held.claimed, termination))
+        self._emit(RunAttempt(serial=run.serial, claimed=held.claimed, termination=termination))
 
     def _begin_successor(
         self,
@@ -2632,14 +1899,16 @@ class Coordinator:
         successor: Successor,
         /,
     ) -> None:
-        run.phase = Attempting(successor.held, successor.termination)
+        run.phase = Attempting(held=successor.held, termination=successor.termination)
         reason = successor.termination.reason
         if reason is None:
             self._announce(run, successor.held, successor.termination)
 
         else:
             # asked to end before it started, as an attempt entering is
-            self._finish_attempt(run, successor.held, AttemptTerminated(reason, None))
+            self._finish_attempt(
+                run, successor.held, AttemptTerminated(reason=reason, discarded=None)
+            )
 
     def _arm_limit(
         self,
@@ -2651,9 +1920,11 @@ class Coordinator:
         if run.task.time_limit is not None:
             self._emit(
                 StartTimer(
-                    _timer_key("limit", run.task.identifier),
-                    run.task.time_limit,
-                    TimeLimitElapsed(run.task.identifier, run.serial, held.attempt),
+                    key=_timer_key("limit", run.task.identifier),
+                    delay=run.task.time_limit,
+                    event=TimeLimitElapsed(
+                        identifier=run.task.identifier, serial=run.serial, attempt=held.attempt
+                    ),
                 )
             )
 
@@ -2663,7 +1934,7 @@ class Coordinator:
         /,
     ) -> None:
         task: NewTask = held.claimed.task
-        if not isinstance(self._lifecycle, Open):
+        if self._lifecycle != "open":
             # claimed as the close began, no attempt starts during a close
             self._orphan_release(task, held.attempt)
             return
@@ -2672,15 +1943,15 @@ class Coordinator:
         if run is None:
             self._serials += 1
             run = Run(
-                task,
-                self._serials,
-                HostLive(None),
-                Entering(held, AttemptTermination()),
+                task=task,
+                serial=self._serials,
+                host=HostLive(context=None),
+                phase=Entering(held=held, termination=AttemptTermination()),
             )
             self._runs[task.identifier] = run
             self._hosts.add(run.serial)
             self._arm_limit(run, held)
-            self._emit(StartHost(task, run.serial))
+            self._emit(StartHost(task=task, serial=run.serial))
             return
 
         phase: Phase = run.phase
@@ -2694,7 +1965,9 @@ class Coordinator:
             if phase.successor is not None:
                 self._orphan_release(task, phase.successor.attempt)
 
-            phase.successor = Successor(held, AttemptTermination())
+            run.phase = phase.updating(
+                successor=Successor(held=held, termination=AttemptTermination())
+            )
             # counted from the claim
             self._arm_limit(run, held)
 
@@ -2709,7 +1982,7 @@ class Coordinator:
         /,
     ) -> None:
         if held.attempt > phase.attempts:
-            self._emit(StopTimer(_timer_key("retry", run.task.identifier)))
+            self._emit(StopTimer(key=_timer_key("retry", run.task.identifier)))
             self._new_attempt(run, held)
 
         else:
@@ -2726,8 +1999,7 @@ class Coordinator:
         task: NewTask = run.task
         if held.attempt == phase.held.attempt:
             # the same lease, granted again
-            phase.held.granted = self._step
-            phase.held.extend(held.issued)
+            run.phase = phase.updating(held=phase.held.renewed(held.issued, self._step))
 
         elif held.attempt < phase.held.attempt:
             self._impossible(run, task, held.attempt, "claimed an older attempt")
@@ -2735,24 +2007,12 @@ class Coordinator:
 
         elif isinstance(phase, Entering):
             # the attempt never started
-            run.phase = Entering(held, AttemptTermination())
+            run.phase = Entering(held=held, termination=AttemptTermination())
             self._arm_limit(run, held)
 
         elif isinstance(phase, Attempting):
-            self._log(
-                "warning",
-                run,
-                "Managed task %s attempt %d lease lost, its attempt is cancelled and discarded: %s",
-                task.name,
-                phase.held.attempt,
-                task.identifier,
-            )
-            phase.termination.deliver()
-            self._emit(StopTimer(_timer_key("limit", task.identifier)))
-            run.phase = Discarding(
-                phase.held.attempt,
-                phase.termination,
-                Successor(held, AttemptTermination()),
+            self._discard_attempt(
+                run, phase, Successor(held=held, termination=AttemptTermination())
             )
             self._arm_limit(run, held)
 
@@ -2773,73 +2033,71 @@ class Coordinator:
         task: NewTask = claimed.task
         attempt: int = claimed.attempt
         run: Run | None = self._runs.get(task.identifier)
-        if run is not None and isinstance(run.phase, Discarding):
-            # the attempt this runtime holds next, kept under the renewed lease
-            successor = run.phase.successor
-            if successor is not None and successor.attempt == attempt:
-                successor.held.granted = self._step
-                successor.held.extend(issued)
-                if claimed.cancel_requested:
-                    successor.termination.request("cancel")
+        serving: Successor | Entering | Attempting | Recording | None = None
+        if run is not None:
+            # the attempt this runtime still serves, or holds next, kept under the renewed lease
+            match run.phase:
+                case Discarding(successor=successor) if (
+                    successor is not None and successor.attempt == attempt
+                ):
+                    serving = successor
 
-                return
+                case Entering() | Attempting() | Recording() as phase if (
+                    phase.held.attempt == attempt
+                ):
+                    serving = phase
 
-        if (
-            run is not None
-            and isinstance(run.phase, Entering | Attempting | Recording)
-            and run.phase.held.attempt == attempt
-        ):
-            # this runtime still serves the attempt, kept under the renewed lease
-            run.phase.held.granted = self._step
-            run.phase.held.extend(issued)
-            if claimed.cancel_requested and not isinstance(run.phase, Recording):
-                run.phase.termination.request("cancel")
+                case _:
+                    pass
+
+        if run is not None and serving is not None:
+            self._hold(run, issued, self._step)
+            if claimed.cancel_requested and not isinstance(serving, Recording):
+                serving.termination.request("cancel")
 
             return
 
         if (task.identifier, attempt) in self._interruptions:
             return
 
-        end: AttemptEnd = _failed_end(task, attempt, TaskInterrupted())
-        self._interruptions[task.identifier, attempt] = Interruption(claimed, end)
+        end: AttemptEnd = self._failed_end(
+            run, task, attempt, StoredInterrupted(), TaskInterrupted()
+        )
+        self._interruptions[task.identifier, attempt] = Interruption(claimed=claimed, end=end)
         self._io += 1
-        self._emit(RecordInterruption(task.identifier, attempt, end))
+        self._emit(RecordInterruption(identifier=task.identifier, attempt=attempt, end=end))
 
     # --- host ----------------------------------------------------------------------------
 
     def _scope_entered(
         self,
-        identifier: UUID,
-        serial: int,
-        context: Context,
+        event: ScopeEntered,
         /,
     ) -> None:
-        run: Run | None = self._run(identifier, serial)
+        run: Run | None = self._run(event.identifier, event.serial)
         if run is None:
             return
 
-        run.host = HostLive(context)
+        run.host = HostLive(context=event.context)
         phase: Phase = run.phase
         if not isinstance(phase, Entering):
             return
 
         reason = phase.termination.reason
         if reason is None:
-            run.phase = Attempting(phase.held, phase.termination)
+            run.phase = Attempting(held=phase.held, termination=phase.termination)
             self._announce(run, phase.held, phase.termination)
 
         else:
-            self._finish_attempt(run, phase.held, AttemptTerminated(reason, None))
+            self._finish_attempt(run, phase.held, AttemptTerminated(reason=reason, discarded=None))
 
     def _scope_failed(
         self,
-        identifier: UUID,
-        serial: int,
-        exception: BaseException,
+        event: ScopeFailed,
         /,
     ) -> None:
-        self._hosts.discard(serial)
-        run: Run | None = self._run(identifier, serial)
+        self._hosts.discard(event.serial)
+        run: Run | None = self._run(event.identifier, event.serial)
         if run is None:
             return
 
@@ -2850,63 +2108,54 @@ class Coordinator:
 
         reason = phase.termination.reason
         if reason is not None:
-            self._finish_attempt(run, phase.held, AttemptTerminated(reason, None))
+            self._finish_attempt(run, phase.held, AttemptTerminated(reason=reason, discarded=None))
             return
 
         self._log(
-            "error",
+            ObservabilityLevel.ERROR,
             None,
             "Managed task %s scope could not be entered: %s, %s",
             run.task.name,
-            identifier,
-            exception_type_name(exception),
+            event.identifier,
+            exception_type_name(event.exception),
         )
         self._finish_attempt(
             run,
             phase.held,
             AttemptRaised(
-                TaskFailureRecord(
-                    kind="preparation",
-                    exception_type=exception_type_name(exception),
-                )
+                failure=StoredPreparationFailed(
+                    exception_type=exception_type_name(event.exception)
+                ),
+                exception=event.exception,
             ),
         )
 
     def _scope_exited(
         self,
-        identifier: UUID,
-        serial: int,
-        exception: BaseException | None,
+        event: ScopeExited,
         /,
     ) -> None:
-        self._hosts.discard(serial)
-        run: Run | None = self._run(identifier, serial)
-        if run is None:
-            if exception is not None and not isinstance(exception, CancelledError):
-                self._log(
-                    "error",
-                    None,
-                    "Managed task run failed: %s",
-                    exception_type_name(exception),
-                )
-
-            return
-
-        if exception is not None and is_interpreter_exit(exception):
+        exception: BaseException | None = event.exception
+        self._hosts.discard(event.serial)
+        run: Run | None = self._run(event.identifier, event.serial)
+        if run is not None and exception is not None and is_interpreter_exit(exception):
             # an interpreter exit, which records and releases nothing: the lease is left
             # to expire and the attempt is found as interrupted when the store outlives it
             run.host = _HOST_GONE
             self._end(run)
             return
 
+        # a cancelled host is the end of a run which the runtime itself cut short
         if exception is not None and not isinstance(exception, CancelledError):
-            # a cancelled host is the end of a run which the runtime itself cut short
             self._log(
-                "error",
+                ObservabilityLevel.ERROR,
                 None,
                 "Managed task run failed: %s",
                 exception_type_name(exception),
             )
+
+        if run is None:
+            return
 
         run.host = _HOST_GONE
         phase: Phase = run.phase
@@ -2931,23 +2180,21 @@ class Coordinator:
 
     def _attempt_ended(
         self,
-        identifier: UUID,
-        serial: int,
-        attempt: int,
-        result: AttemptResult,
+        event: AttemptEnded,
         /,
     ) -> None:
-        run: Run | None = self._run(identifier, serial)
+        run: Run | None = self._run(event.identifier, event.serial)
         if run is None:
             return
 
         phase: Phase = run.phase
+        attempt: int = event.attempt
         if isinstance(phase, Attempting) and phase.held.attempt == attempt:
-            self._finish_attempt(run, phase.held, result)
+            self._finish_attempt(run, phase.held, event.result)
 
         elif isinstance(phase, Discarding) and phase.attempt == attempt:
             successor: Successor | None = phase.successor
-            if successor is not None and isinstance(self._lifecycle, Open):
+            if successor is not None and self._lifecycle == "open":
                 self._begin_successor(run, successor)
 
             else:
@@ -2966,18 +2213,83 @@ class Coordinator:
         result: AttemptResult,
         /,
     ) -> None:
-        self._emit(StopTimer(_timer_key("limit", run.task.identifier)))
+        self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
         end: AttemptEnd | None = self._attempt_end(run, held, result)
         if end is None:
-            run.phase = Releasing(held)
+            run.phase = Releasing(held=held)
             self._io += 1
-            self._emit(Release(run.task.identifier, run.serial, held.attempt, self._context(run)))
+            self._emit(
+                Release(
+                    identifier=run.task.identifier,
+                    serial=run.serial,
+                    attempt=held.attempt,
+                    context=self._context(run),
+                )
+            )
             return
 
-        recording: Recording = Recording(held, end)
+        recording: Recording = Recording(held=held, end=end)
         run.phase = recording
         self._io += 1
-        self._emit(Record(run.task.identifier, run.serial, held.attempt, end, self._context(run)))
+        self._emit(
+            Record(
+                identifier=run.task.identifier,
+                serial=run.serial,
+                attempt=held.attempt,
+                end=end,
+                context=self._context(run),
+            )
+        )
+
+    def _failed_end(
+        self,
+        run: Run | None,
+        task: NewTask,
+        attempt: int,
+        failure: StoredAttemptFailure,
+        error: BaseException,
+        /,
+    ) -> AttemptEnd:
+        # decides by the policy of the registered task, which a retry decision of the user
+        # shapes: it is given the original exception, never recorded, and when it raises or
+        # gives a delay which is no finite number of at least 0 the task fails as it did
+        registered: RegisteredTask[Never, State | None] = self._tasks[task.name]
+        if attempt > registered.retry_limit or not isinstance(error, Exception):
+            # an error which is not an `Exception`, a group holding a cancellation, is
+            # never caught, as `retry` does
+            return AttemptFailed(failure=failure)
+
+        delay: float = 0.0
+        try:
+            if not registered.retry_catching(error):
+                return AttemptFailed(failure=failure)
+
+            delay_of = registered.retry_delay
+            if delay_of is not None:
+                delay = float(delay_of(attempt, error))
+
+        except Exception as exc:
+            self._log(
+                ObservabilityLevel.ERROR,
+                run,
+                "Managed task %s retry decision raised, it is not retried: %s, %s",
+                task.name,
+                task.identifier,
+                exception_type_name(exc),
+            )
+            return AttemptFailed(failure=failure)
+
+        if not isfinite(delay) or delay < 0:
+            self._log(
+                ObservabilityLevel.ERROR,
+                run,
+                "Managed task %s retry delay is not finite or is negative, it is not retried: %s",
+                task.name,
+                task.identifier,
+            )
+            return AttemptFailed(failure=failure)
+
+        return AttemptRetried(failure=failure, delay=delay)
 
     def _attempt_end(
         self,
@@ -2992,21 +2304,22 @@ class Coordinator:
             case AttemptReturned(text=text):
                 return AttemptCompleted(result=text)
 
-            case AttemptRaised(failure=failure):
-                return _failed_end(task, held.attempt, failure)
+            case AttemptRaised(failure=failure, exception=exception):
+                return self._failed_end(run, task, held.attempt, failure, exception)
 
             case AttemptInterrupted():
-                return _failed_end(task, held.attempt, TaskInterrupted())
+                return self._failed_end(
+                    run, task, held.attempt, StoredInterrupted(), TaskInterrupted()
+                )
 
             case AttemptTerminated(reason=reason, discarded=discarded):
                 if discarded is not None:
-                    self._log(
-                        "warning",
+                    self._log_attempt(
+                        ObservabilityLevel.WARNING,
                         run,
-                        "Managed task %s attempt %d %s after %s was requested,"
-                        " what it did is discarded: %s",
-                        task.name,
+                        task,
                         held.attempt,
+                        "%s after %s was requested, what it did is discarded: %s",
                         discarded,
                         reason,
                         task.identifier,
@@ -3018,10 +2331,12 @@ class Coordinator:
 
                     case "time_limit":
                         assert task.time_limit is not None  # nosec: B101
-                        return _failed_end(
+                        return self._failed_end(
+                            run,
                             task,
                             held.attempt,
-                            TaskTimeLimitExceeded(time_limit=task.time_limit),
+                            StoredTimeLimit(time_limit=task.time_limit),
+                            TaskTimeLimitExceeded(task.time_limit),
                         )
 
                     case "close":
@@ -3029,23 +2344,21 @@ class Coordinator:
 
     def _time_limit_elapsed(
         self,
-        identifier: UUID,
-        serial: int,
-        attempt: int,
+        event: TimeLimitElapsed,
         /,
     ) -> None:
-        run: Run | None = self._run(identifier, serial)
+        run: Run | None = self._run(event.identifier, event.serial)
         if run is None:
             return
 
         phase: Phase = run.phase
-        if isinstance(phase, Entering | Attempting) and phase.held.attempt == attempt:
+        if isinstance(phase, Entering | Attempting) and phase.held.attempt == event.attempt:
             phase.termination.request("time_limit")
 
         elif (
             isinstance(phase, Discarding)
             and phase.successor is not None
-            and phase.successor.attempt == attempt
+            and phase.successor.attempt == event.attempt
         ):
             phase.successor.termination.request("time_limit")
 
@@ -3053,16 +2366,18 @@ class Coordinator:
 
     def _record_replied(
         self,
-        identifier: UUID,
-        serial: int,
-        attempt: int,
-        result: StoredStatus | StoreFailure | CallCancelled | None,
+        event: RecordReplied,
         /,
     ) -> None:
-        run: Run | None = self._run(identifier, serial)
-        if run is None or not isinstance(run.phase, Recording) or run.phase.held.attempt != attempt:
+        run: Run | None = self._run(event.identifier, event.serial)
+        if (
+            run is None
+            or not isinstance(run.phase, Recording)
+            or run.phase.held.attempt != event.attempt
+        ):
             return
 
+        result: StoredStatus | StoreFailure | CallCancelled | None = event.result
         if isinstance(result, StoreFailure | CallCancelled):
             self._record_failed(run, run.phase, result)
 
@@ -3081,25 +2396,24 @@ class Coordinator:
     ) -> None:
         task: NewTask = run.task
         if isinstance(failure, StoreFailure):
-            self._log(
-                "error",
+            self._log_attempt(
+                ObservabilityLevel.ERROR,
                 run,
-                "Managed task %s attempt %d could not be recorded, retrying: %s, %s",
-                task.name,
+                task,
                 phase.held.attempt,
+                "could not be recorded, retrying: %s, %s",
                 task.identifier,
                 exception_type_name(failure.exception),
             )
 
         # awaiters read the store from now on, the lease is renewed meanwhile
-        phase.failed = True
         self._poll_wanted = True
-        if isinstance(self._lifecycle, CutOff):
+        if self._lifecycle == "cut_off":
             self._abandon_record(task, phase.held.attempt, run)
             self._end(run)
 
         else:
-            phase.call = _WAITING
+            run.phase = phase.updating(failed=True, call="waiting")
 
     def _record_unheld(
         self,
@@ -3109,18 +2423,18 @@ class Coordinator:
     ) -> None:
         # another runtime holds the task, or this attempt is not its current one: what this
         # attempt ended with is discarded, the store knows the outcome
-        self._log(
-            "warning",
+        self._log_attempt(
+            ObservabilityLevel.WARNING,
             run,
-            "Managed task %s attempt %d not recorded, its lease is not held,"
-            " the outcome is unknown here and is read from the store: %s",
-            run.task.name,
+            run.task,
             phase.held.attempt,
+            "not recorded, its lease is not held,"
+            " the outcome is unknown here and is read from the store: %s",
             run.task.identifier,
         )
         self._poll_wanted = True
         if isinstance(phase.end, AttemptRetried) and self._can_park(run):
-            run.phase = Parked(phase.held.attempt)
+            run.phase = Parked(attempts=phase.held.attempt)
             self._claim_wanted = True
 
         else:
@@ -3134,8 +2448,8 @@ class Coordinator:
         /,
     ) -> None:
         match status:
-            case StoredFinished(outcome=stored):
-                self._finished(run, phase, stored)
+            case StoredFinished() as finished:
+                self._finished(run, phase, finished)
 
             case StoredRetryPending():
                 self._record_retried(run, phase)
@@ -3163,19 +2477,23 @@ class Coordinator:
             self._end(run)
             return
 
-        self._log(
-            "warning",
+        self._log_attempt(
+            ObservabilityLevel.WARNING,
             run,
-            "Managed task %s attempt %d failed, retrying in %s s: %s, %s",
-            task.name,
+            task,
             attempt,
+            "failed, retrying in %s s: %s, %s",
             end.delay,
             _failure_description(end.failure),
             task.identifier,
         )
         if self._can_park(run):
-            run.phase = Parked(attempt)
-            self._emit(StartTimer(_timer_key("retry", task.identifier), end.delay, RetryDue()))
+            run.phase = Parked(attempts=attempt)
+            self._emit(
+                StartTimer(
+                    key=_timer_key("retry", task.identifier), delay=end.delay, event=RetryDue()
+                )
+            )
             self._poll_wanted = True
             self._claim_wanted = True
 
@@ -3186,92 +2504,96 @@ class Coordinator:
         self,
         run: Run,
         phase: Recording,
-        stored: StoredCompleted | StoredFailed | StoredCancelled,
+        finished: StoredFinished,
         /,
     ) -> None:
         task: NewTask = run.task
         attempt: int = phase.held.attempt
-        if isinstance(phase.end, AttemptCompleted) and isinstance(stored, StoredCancelled):
+        if isinstance(phase.end, AttemptCompleted) and isinstance(
+            finished.outcome, StoredCancelled
+        ):
             # a cancel the store accepted wins over what the attempt returned
-            self._log(
-                "warning",
+            self._log_attempt(
+                ObservabilityLevel.WARNING,
                 run,
-                "Managed task %s attempt %d returned after its cancellation was accepted,"
-                " what it returned is discarded: %s",
-                task.name,
+                task,
                 attempt,
+                "returned after its cancellation was accepted, what it returned is discarded: %s",
                 task.identifier,
             )
 
-        self._fix_outcome(run, task, stored, _end_failure(phase.end), attempt)
+        self._fix_result(run, task, finished, attempt)
         self._end(run)
 
-    def _fix_outcome(
+    def _fix_result(
         self,
         run: Run | None,
         task: NewTask,
-        stored: StoredCompleted | StoredFailed | StoredCancelled,
-        failure: AttemptFailure | None,
+        finished: StoredFinished,
         attempts: int,
         /,
     ) -> None:
         try:
-            outcome: TaskOutcome[State | None] = task_outcome(
-                stored,
-                failure=failure,
-                attempts=attempts,
-                result=self._results[task.name],
+            result: TaskResult[State | None] = task_result(
+                finished,
+                result=self._tasks[task.name].result,
             )
 
         except Exception as exc:
             self._fail_awaiters(task.identifier, exc)
             return
 
-        if isinstance(outcome, TaskFailed) and failure is not None:
+        if isinstance(finished.outcome, StoredFailed):
             self._log(
-                "error",
+                ObservabilityLevel.ERROR,
                 run,
                 "Managed task %s failed after %d attempts, last: %s: %s",
                 task.name,
-                outcome.attempts,
-                _failure_description(failure),
+                attempts,
+                _failure_description(finished.outcome.failure),
                 task.identifier,
             )
 
-        self._log("debug", run, "Managed task %s outcome fixed: %s", task.name, task.identifier)
-        self._resolve(task.identifier, outcome)
+        self._log(
+            ObservabilityLevel.DEBUG,
+            run,
+            "Managed task %s outcome fixed: %s",
+            task.name,
+            task.identifier,
+        )
+        self._resolve(task.identifier, result)
 
     def _interruption_recorded(
         self,
-        identifier: UUID,
-        attempt: int,
-        result: StoredStatus | StoreFailure | CallCancelled | None,
+        event: InterruptionRecorded,
         /,
     ) -> None:
+        identifier: UUID = event.identifier
+        attempt: int = event.attempt
         interruption: Interruption | None = self._interruptions.get((identifier, attempt))
         if interruption is None:
             return
 
         task: NewTask = interruption.claimed.task
+        result: StoredStatus | StoreFailure | CallCancelled | None = event.result
         if isinstance(result, StoreFailure | CallCancelled):
             if isinstance(result, StoreFailure):
-                self._log(
-                    "error",
+                self._log_attempt(
+                    ObservabilityLevel.ERROR,
                     None,
-                    "Managed task %s attempt %d interruption could not be recorded, retrying:"
-                    " %s, %s",
-                    task.name,
+                    task,
                     attempt,
+                    "interruption could not be recorded, retrying: %s, %s",
                     identifier,
                     exception_type_name(result.exception),
                 )
 
-            if isinstance(self._lifecycle, CutOff):
+            if self._lifecycle == "cut_off":
                 self._abandon_record(task, attempt, None)
                 del self._interruptions[identifier, attempt]
 
             else:
-                interruption.call = _WAITING
+                self._interruptions[identifier, attempt] = interruption.updating(call="waiting")
 
             return
 
@@ -3279,8 +2601,8 @@ class Coordinator:
         run: Run | None = self._runs.get(identifier)
         parked: Run | None = run if run is not None and isinstance(run.phase, Parked) else None
         match result:
-            case StoredFinished(outcome=stored):
-                self._fix_outcome(None, task, stored, _end_failure(interruption.end), attempt)
+            case StoredFinished() as finished:
+                self._fix_result(None, task, finished, attempt)
                 if parked is not None:
                     self._end(parked)
 
@@ -3302,36 +2624,40 @@ class Coordinator:
         if not isinstance(end, AttemptRetried):
             return
 
-        self._log(
-            "warning",
+        self._log_attempt(
+            ObservabilityLevel.WARNING,
             None,
-            "Managed task %s attempt %d failed, retrying in %s s: %s, %s",
-            task.name,
+            task,
             attempt,
+            "failed, retrying in %s s: %s, %s",
             end.delay,
             _failure_description(end.failure),
             task.identifier,
         )
         if parked is not None and isinstance(parked.phase, Parked):
             if parked.phase.attempts == attempt - 1:
-                parked.phase.attempts = attempt
+                parked.phase = Parked(attempts=attempt)
 
-        if isinstance(self._lifecycle, Open):
-            self._emit(StartTimer(_timer_key("retry", task.identifier), end.delay, RetryDue()))
+        if self._lifecycle == "open":
+            self._emit(
+                StartTimer(
+                    key=_timer_key("retry", task.identifier), delay=end.delay, event=RetryDue()
+                )
+            )
 
     def _release_replied(
         self,
-        identifier: UUID,
-        serial: int | None,
-        attempt: int,
-        result: StoredStatus | StoreFailure | CallCancelled | None,
+        event: ReleaseReplied,
         /,
     ) -> None:
-        run: Run | None = None if serial is None else self._run(identifier, serial)
+        identifier: UUID = event.identifier
+        attempt: int = event.attempt
+        result: StoredStatus | StoreFailure | CallCancelled | None = event.result
+        run: Run | None = None if event.serial is None else self._run(identifier, event.serial)
         if isinstance(result, StoreFailure):
             # the lease is left to expire
             self._log(
-                "error",
+                ObservabilityLevel.ERROR,
                 run,
                 "Managed task attempt %d could not be released: %s, %s",
                 attempt,
@@ -3343,10 +2669,16 @@ class Coordinator:
             pass  # the lease is left to expire, nothing the store did
 
         elif isinstance(result, StoredFinished) and isinstance(result.outcome, StoredCancelled):
-            self._released[identifier] = TaskCancelled()
+            cancelled: TaskResult[State | None] = TaskResult(
+                finished=result.finished,
+                content=TaskCancelled(),
+            )
+            self._released[identifier] = cancelled
             name: str = "?" if run is None else run.task.name
-            self._log("debug", run, "Managed task %s outcome fixed: %s", name, identifier)
-            self._resolve(identifier, TaskCancelled())
+            self._log(
+                ObservabilityLevel.DEBUG, run, "Managed task %s outcome fixed: %s", name, identifier
+            )
+            self._resolve(identifier, cancelled)
 
         if (
             run is not None
@@ -3357,42 +2689,28 @@ class Coordinator:
 
     def _renew_replied(
         self,
-        asked: Mapping[UUID, int],
-        issued: int,
-        result: LeaseRenewal | StoreFailure | CallCancelled,
+        event: RenewReplied,
         /,
     ) -> None:
         self._io -= 1
         self._renewal = "wanted" if self._renewal == "inflight_wanted" else "idle"
-        match result:
-            case StoreFailure(exception=exception):
-                self._log(
-                    "error",
-                    None,
-                    "Managed tasks lease renewal failed: %s",
-                    exception_type_name(exception),
-                )
-                return
+        result: LeaseRenewal | StoreFailure | CallCancelled = event.result
+        if self._failed_store(result, "Managed tasks lease renewal failed: %s"):
+            return
 
-            case CallCancelled():
-                return
+        for identifier in event.asked.keys() & result.leases.keys():
+            self._refresh(identifier, event.issued)
 
-            case LeaseRenewal():
-                pass
-
-        for identifier in asked.keys() & result.leases.keys():
-            self._refresh(identifier, issued)
-
-        for identifier, attempt in asked.items():
+        for identifier, attempt in event.asked.items():
             run: Run | None = self._runs.get(identifier)
             if run is not None and isinstance(run.phase, Discarding):
-                self._successor_lease(run, run.phase, attempt, issued, result, identifier)
+                self._successor_lease(run, run.phase, attempt, event.issued, result)
 
             elif (
                 run is not None
                 and isinstance(run.phase, Entering | Attempting)
                 and run.phase.held.attempt == attempt
-                and run.phase.held.granted < issued
+                and run.phase.held.granted < event.issued
             ):
                 self._lease(run, run.phase, result.leases.get(identifier))
 
@@ -3405,12 +2723,28 @@ class Coordinator:
         # the store kept the lease on this task, the holds of the run are as young as the call
         run: Run | None = self._runs.get(identifier)
         if run is not None:
-            phase: Phase = run.phase
-            if isinstance(phase, Entering | Attempting | Recording):
-                phase.held.extend(issued)
+            self._hold(run, issued)
 
-            elif isinstance(phase, Discarding) and phase.successor is not None:
-                phase.successor.held.extend(issued)
+    def _hold(
+        self,
+        run: Run,
+        issued: int,
+        granted: int | None = None,
+        /,
+    ) -> None:
+        # the lease held for the run: the one of its attempt, or of the successor of a
+        # discarded one
+        match run.phase:
+            case Entering() | Attempting() | Recording() as phase:
+                run.phase = phase.updating(held=phase.held.renewed(issued, granted))
+
+            case Discarding(successor=successor) as phase if successor is not None:
+                run.phase = phase.updating(
+                    successor=successor.updating(held=successor.held.renewed(issued, granted))
+                )
+
+            case _:
+                pass
 
     def _successor_lease(
         self,
@@ -3419,7 +2753,6 @@ class Coordinator:
         attempt: int,
         issued: int,
         result: LeaseRenewal,
-        identifier: UUID,
         /,
     ) -> None:
         successor: Successor | None = phase.successor
@@ -3427,21 +2760,30 @@ class Coordinator:
             successor is None
             or successor.attempt != attempt
             or successor.held.granted >= issued
-            or identifier in result.leases
+            or run.task.identifier in result.leases
         ):
             return
 
+        self._drop_successor(run, phase, successor)
+
+    def _drop_successor(
+        self,
+        run: Run,
+        phase: Discarding,
+        successor: Successor,
+        /,
+    ) -> None:
         # the lease is gone, nothing is left to release
-        self._log(
-            "warning",
+        self._log_attempt(
+            ObservabilityLevel.WARNING,
             run,
-            "Managed task %s attempt %d lease lost before it started, it is dropped: %s",
-            run.task.name,
-            attempt,
-            identifier,
+            run.task,
+            successor.attempt,
+            "lease lost before it started, it is dropped: %s",
+            run.task.identifier,
         )
-        phase.successor = None
-        self._emit(StopTimer(_timer_key("limit", identifier)))
+        run.phase = phase.updating(successor=None)
+        self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
 
     def _lease(
         self,
@@ -3450,57 +2792,54 @@ class Coordinator:
         state: LeaseState | None,
         /,
     ) -> None:
-        task: NewTask = run.task
         if state is None:
-            self._log(
-                "warning",
-                run,
-                "Managed task %s attempt %d lease lost, its attempt is cancelled and discarded: %s",
-                task.name,
-                phase.held.attempt,
-                task.identifier,
-            )
-            if isinstance(phase, Entering):
-                self._end(run)
-
-            else:
-                phase.termination.deliver()
-                self._emit(StopTimer(_timer_key("limit", task.identifier)))
-                run.phase = Discarding(phase.held.attempt, phase.termination, None)
+            self._discard_attempt(run, phase, None)
 
         elif state == "cancel_requested":
             phase.termination.request("cancel")
 
+    def _discard_attempt(
+        self,
+        run: Run,
+        phase: Entering | Attempting,
+        successor: Successor | None,
+        /,
+    ) -> None:
+        # the lease of the attempt is lost: an attempt not started is ended, one running is
+        # cancelled and discarded
+        self._log_attempt(
+            ObservabilityLevel.WARNING,
+            run,
+            run.task,
+            phase.held.attempt,
+            "lease lost, its attempt is cancelled and discarded: %s",
+            run.task.identifier,
+        )
+        if isinstance(phase, Entering):
+            self._end(run)
+            return
+
+        phase.termination.deliver()
+        self._emit(StopTimer(key=_timer_key("limit", run.task.identifier)))
+        run.phase = Discarding(
+            attempt=phase.held.attempt, termination=phase.termination, successor=successor
+        )
+
     def _read_replied(
         self,
-        asked: Set[UUID],
-        parks: Mapping[UUID, tuple[int, int]],
-        epoch: int | None,
-        result: Mapping[UUID, StoredTask] | StoreFailure | CallCancelled,
+        event: ReadReplied,
         /,
     ) -> None:
         self._io -= 1
         self._read_inflight = False
-        match result:
-            case StoreFailure(exception=exception):
-                self._log(
-                    "error",
-                    None,
-                    "Managed tasks outcome poll failed: %s",
-                    exception_type_name(exception),
-                )
-                return
+        result: Mapping[UUID, StoredTask] | StoreFailure | CallCancelled = event.result
+        if self._failed_store(result, "Managed tasks outcome poll failed: %s"):
+            return
 
-            case CallCancelled():
-                return
-
-            case _:
-                pass
-
-        stable: bool = epoch is not None and epoch == self._claim_epoch
-        for identifier in asked:
+        stable: bool = event.epoch is not None and event.epoch == self._claim_epoch
+        for identifier in event.asked:
             item: StoredTask | None = result.get(identifier)
-            self._unpark(identifier, parks.get(identifier), item, stable)
+            self._unpark(identifier, event.parks.get(identifier), item, stable)
             if identifier in self._awaiters:
                 self._read_outcome(identifier, item)
 
@@ -3523,7 +2862,7 @@ class Coordinator:
         ):
             return
 
-        if item is None or len(item.attempts) != park[1] or isinstance(item.status, StoredFinished):
+        if item is None or len(item.failures) != park[1] or isinstance(item.status, StoredFinished):
             self._end(run)  # run elsewhere, finished, or no more
 
         elif item.status.status == "running":
@@ -3544,12 +2883,14 @@ class Coordinator:
             )
             return
 
-        result: type[State] | type[None] | None = self._results.get(item.task.name)
-        if result is None:
+        registered: RegisteredTask[Never, State | None] | None = self._tasks.get(item.task.name)
+        if registered is None:
             return
 
+        result: type[State] | type[None] = registered.result
+
         try:
-            outcome: TaskOutcome[State | None] | None = stored_outcome(item, result=result)
+            outcome: TaskResult[State | None] | None = stored_result(item, result=result)
 
         except Exception as exc:
             self._fail_awaiters(identifier, exc)

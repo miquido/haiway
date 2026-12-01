@@ -419,7 +419,8 @@ async with ctx.scope("app"):
 The three timings have no defaults, the values above are the example's own:
 
 - `lease` - seconds a claim or renewal holds a task for a runtime. A task whose lease expires is
-  recovered by another runtime as interrupted, and the retry policy decides what follows.
+  recovered by another runtime as interrupted, and the retry settings of the task decide what
+  follows.
 - `lease_renewal` - seconds between renewals, above 0 and at most `lease / 2`; any other value
   raises `ValueError`.
 - `polling` - seconds between claim rounds and outcome polls.

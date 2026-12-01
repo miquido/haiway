@@ -21,7 +21,6 @@ from haiway.context.managed import (
     TaskTimeFrom,
     TaskTimeRange,
 )
-from haiway.context.managed.listing import decode_task_page_token, encode_task_page_token
 
 _T = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
 _NAIVE = datetime(2026, 1, 1)
@@ -277,10 +276,7 @@ def test_summary_holds_nothing_but_listing_data() -> None:
 
 def test_keyset_round_trip_is_the_page_token() -> None:
     keyset = TaskKeyset(created=_T, identifier=UUID(int=7))
-    token = encode_task_page_token(keyset)
-
-    assert token == keyset.to_json()
-    assert decode_task_page_token(token) == keyset
+    assert TaskKeyset.from_json(keyset.to_json()) == keyset
 
 
 def test_keyset_keeps_microseconds_and_offset() -> None:
@@ -288,38 +284,15 @@ def test_keyset_keeps_microseconds_and_offset() -> None:
     keyset = TaskKeyset(
         created=datetime(2026, 3, 4, 5, 6, 7, 8, tzinfo=zone), identifier=UUID(int=7)
     )
-    decoded = decode_task_page_token(encode_task_page_token(keyset))
+    decoded = TaskKeyset.from_json(keyset.to_json())
 
-    assert decoded is not None
     assert decoded.created == keyset.created
     assert decoded.created.microsecond == 8
-
-
-def test_page_token_none_decodes_to_no_position() -> None:
-    assert decode_task_page_token(None) is None
 
 
 def test_keyset_rejects_naive_time() -> None:
     with raises(ValueError):
         TaskKeyset(created=_NAIVE, identifier=UUID(int=7))
-
-
-@mark.parametrize(
-    "token",
-    (
-        "",
-        "not json",
-        "[]",
-        "{}",
-        '{"created":"2026-01-01T00:00:00","identifier":"00000000-0000-0000-0000-000000000007"}',
-        '{"created":"2026-01-01T00:00:00+00:00","identifier":"nope"}',
-        UUID(int=1),
-        12,
-    ),
-)
-def test_page_token_that_is_not_a_keyset_is_rejected(token: str | UUID | int) -> None:
-    with raises(ValueError):
-        decode_task_page_token(token)
 
 
 _NAIVE_UPDATES: tuple[tuple[Any, dict[str, Any]], ...] = (

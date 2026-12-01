@@ -1,124 +1,22 @@
 from contextvars import Context, ContextVar, Token
 from math import isfinite
 from types import TracebackType
-from typing import ClassVar, Final, Protocol, final
+from typing import TYPE_CHECKING, ClassVar, Final, final
 from uuid import UUID
 
 from haiway.attributes import State
 from haiway.context.managed.handle import ManagedTask
 from haiway.context.managed.listing import TaskFilter, TaskSummary
-from haiway.context.managed.records import record_debug
 from haiway.context.managed.registration import RegisteredTaskCall
-from haiway.context.observability import ObservabilityLink
+from haiway.context.observability import ContextObservability, ObservabilityLevel, ObservabilityLink
 from haiway.context.types import ContextMissing, ManagedTasksMissing
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 from haiway.utils.pagination import Paginated, Pagination
 
+if TYPE_CHECKING:
+    from haiway.context.managed.session import RuntimeSession
+
 __all__ = ("ManagedTasks",)
-
-
-class TaskAvailability(Protocol):
-    """
-    Tells whether the runtime accepts spawns.
-
-    Returns
-    -------
-    bool
-        ``True`` exactly while the runtime is open.
-    """
-
-    async def __call__(self) -> bool: ...
-
-
-class RegisteredTaskSpawning(Protocol):
-    """
-    Stores a registered task call and hands it to the runtime.
-
-    Parameters
-    ----------
-    call : RegisteredTaskCall[Result]
-        The registered task bound to its argument.
-    time_limit : float | None
-        Seconds each attempt may run, unlimited when absent.
-    origin : ObservabilityLink | None
-        The scope which spawned the task, when there is one.
-
-    Returns
-    -------
-    ManagedTask[Result]
-        The handle of the stored task.
-
-    Raises
-    ------
-    ValueError
-        When the name or the registration of the call is not the one listed in the runtime.
-    RuntimeError
-        When the runtime is closing or closed, or on another event loop.
-    """
-
-    async def __call__[Result: State | None](
-        self,
-        call: RegisteredTaskCall[Result],
-        /,
-        *,
-        time_limit: float | None,
-        origin: ObservabilityLink | None,
-    ) -> ManagedTask[Result]: ...
-
-
-class TaskLookup(Protocol):
-    """
-    Looks a task up by its identifier.
-
-    Returns
-    -------
-    ManagedTask[State | None] | None
-        The handle while the store holds the task, ``None`` otherwise.
-
-    Raises
-    ------
-    RuntimeError
-        When the runtime is closed, or on another event loop.
-    """
-
-    async def __call__(
-        self,
-        identifier: UUID,
-        /,
-    ) -> ManagedTask[State | None] | None: ...
-
-
-class TaskListing(Protocol):
-    """
-    Lists the stored tasks a page at a time, see ``ManagedTasks.tasks``.
-
-    Parameters
-    ----------
-    pagination : Pagination
-        The page requested.
-    matching : TaskFilter
-        The conditions a listed task meets.
-
-    Returns
-    -------
-    Paginated[TaskSummary]
-        The page, with the token of the next one for a full page.
-
-    Raises
-    ------
-    ValueError
-        For a limit outside 1 to 1,000, a token no listing returned, or arguments.
-    RuntimeError
-        When the runtime is closed, or on another event loop.
-    """
-
-    async def __call__(
-        self,
-        pagination: Pagination,
-        /,
-        *,
-        matching: TaskFilter,
-    ) -> Paginated[TaskSummary]: ...
 
 
 # every task, the default of a listing
@@ -169,29 +67,15 @@ class ManagedTasks:
     """
 
     _context: ClassVar[ContextVar[ManagedTasks]] = ContextVar("ManagedTasks")
-    __slots__ = (
-        "availability",
-        "listing",
-        "lookup",
-        "spawning",
-    )
+    __slots__ = ("session",)
 
     def __init__(
         self,
         *,
-        availability: TaskAvailability,
-        spawning: RegisteredTaskSpawning,
-        lookup: TaskLookup,
-        listing: TaskListing,
+        session: RuntimeSession,
     ) -> None:
-        self.availability: TaskAvailability
-        object.__setattr__(self, "availability", availability)
-        self.spawning: RegisteredTaskSpawning
-        object.__setattr__(self, "spawning", spawning)
-        self.lookup: TaskLookup
-        object.__setattr__(self, "lookup", lookup)
-        self.listing: TaskListing
-        object.__setattr__(self, "listing", listing)
+        self.session: RuntimeSession
+        object.__setattr__(self, "session", session)
 
     def installing(
         self,
@@ -212,23 +96,6 @@ class ManagedTasks:
             raise ManagedTasksMissing("ManagedTasks is not defined in current context")
 
         return tasks
-
-    @classmethod
-    async def available(cls) -> bool:
-        """
-        Check whether managed tasks can be spawned.
-
-        Returns
-        -------
-        bool
-            ``True`` exactly when the current context holds a ``ManagedTasks`` whose
-            runtime is open, ``False`` otherwise, also outside any scope.
-        """
-        tasks: ManagedTasks | None = cls._context.get(None)
-        if tasks is None:
-            return False
-
-        return await tasks.availability()
 
     @classmethod
     async def spawn[Result: State | None](
@@ -259,7 +126,8 @@ class ManagedTasks:
             The registered task bound to its argument.
         time_limit : float | None, default=None
             Seconds each attempt may run, counted from the claim of the attempt. Exceeding
-            it fails the attempt, which the retry policy may retry. Unlimited when absent.
+            it fails the attempt, which the retry settings of the task may retry. Unlimited when
+            absent.
 
         Returns
         -------
@@ -291,13 +159,21 @@ class ManagedTasks:
         except ContextMissing:
             origin = None  # spawned outside of any scope
 
-        task: ManagedTask[Result] = await tasks.spawning(
+        task: ManagedTask[Result] = await tasks.session.spawn(
             call,
             time_limit=time_limit,
             origin=origin,
         )
         if origin is not None:
-            record_debug("Managed task %s spawned: %s", task.name, task.identifier)
+            ContextObservability.record_log(
+                ObservabilityLevel.DEBUG,
+                "Managed task %s spawned: %s",
+                (
+                    task.name,
+                    task.identifier,
+                ),
+                exception=None,
+            )
 
         return task
 
@@ -332,7 +208,7 @@ class ManagedTasks:
             When the runtime is closed, or on another event loop than the one the block
             was entered on.
         """
-        return await cls._current().lookup(identifier)
+        return await cls._current().session.lookup(identifier)
 
     @classmethod
     async def tasks(
@@ -385,7 +261,7 @@ class ManagedTasks:
             When the runtime is closed, or on another event loop than the one the block was
             entered on.
         """
-        return await cls._current().listing(pagination, matching=matching)
+        return await cls._current().session.listing(pagination, matching=matching)
 
     __setattr__ = refuse_assignment
     __delattr__ = refuse_deletion

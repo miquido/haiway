@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from heapq import heappop, heappush
 from math import isfinite
 from time import monotonic
-from typing import Never, final
+from typing import Literal, Never, final
 from uuid import UUID
 
 from haiway.attributes import State
@@ -38,7 +38,7 @@ from haiway.context.managed.stored import (
     LeaseRenewal,
     LeaseState,
     NewTask,
-    StoredAttempt,
+    StoredAttemptFailure,
     StoredCancelled,
     StoredCompleted,
     StoredFailed,
@@ -48,8 +48,8 @@ from haiway.context.managed.stored import (
     StoredRunning,
     StoredStatus,
     StoredTask,
+    StoredUnsupported,
 )
-from haiway.context.managed.types import TaskCancellation, TaskUnsupported
 
 __all__ = ("InMemoryTaskStore",)
 
@@ -128,6 +128,7 @@ class _Entry:
     __slots__ = (
         "attempts",
         "created",
+        "failures",
         "state",
         "task",
     )
@@ -142,7 +143,10 @@ class _Entry:
         self.task: NewTask = task
         self.created: datetime = created
         self.state: _State = state
-        self.attempts: tuple[StoredAttempt, ...] = ()
+        # the counted attempts, whatever they ended with
+        self.attempts: int = 0
+        # the failures of the ones which failed, but for the last one of a failed task
+        self.failures: tuple[StoredAttemptFailure, ...] = ()
 
     @property
     def status(self) -> StoredStatus:
@@ -153,8 +157,8 @@ class _Entry:
             case _Running(cancel_requested=cancel_requested):
                 return StoredRunning(cancel_requested=cancel_requested)
 
-            case _Finished(outcome=outcome):
-                return StoredFinished(outcome=outcome)
+            case _Finished(outcome=outcome, wall=wall):
+                return StoredFinished(outcome=outcome, finished=wall)
 
 
 def _in_range(
@@ -232,7 +236,7 @@ def _summary(entry: _Entry) -> TaskSummary:
         identifier=entry.task.identifier,
         name=entry.task.name,
         status=status,
-        attempts=len(entry.attempts),
+        attempts=entry.attempts,
         created=entry.created,
     )
 
@@ -424,14 +428,15 @@ class InMemoryTaskStore:
         *,
         outcome: StoredCompleted | StoredFailed | StoredCancelled,
         now: float,
-    ) -> StoredStatus:
+    ) -> StoredFinished:
+        wall: datetime = _wall_now()
         entry.state = _Finished(
             outcome=outcome,
-            wall=_wall_now(),
+            wall=wall,
             monotonic=now,
         )
         self._expiry.append((now, entry.task.identifier))
-        return StoredFinished(outcome=outcome)
+        return StoredFinished(outcome=outcome, finished=wall)
 
     def _refresh(self) -> float:
         # drops what retention expired and counts the due moments which passed, which
@@ -535,7 +540,7 @@ class InMemoryTaskStore:
             claimed.append(
                 ClaimedAttempt(
                     task=entry.task,
-                    attempt=len(entry.attempts) + 1,
+                    attempt=entry.attempts + 1,
                 )
             )
 
@@ -582,20 +587,20 @@ class InMemoryTaskStore:
             entry is None
             or not isinstance(state, _Running)
             or state.owner != runner
-            or len(entry.attempts) + 1 != attempt
+            or entry.attempts + 1 != attempt
         ):
             self._bump()
             return None
 
         status: StoredStatus
         if state.cancel_requested:
-            entry.attempts = (*entry.attempts, StoredAttempt(result="cancelled"))
+            entry.attempts += 1
             status = self._finish(entry, outcome=StoredCancelled(), now=now)
 
         else:
             match end:
                 case AttemptCompleted(result=result):
-                    entry.attempts = (*entry.attempts, StoredAttempt(result="completed"))
+                    entry.attempts += 1
                     status = self._finish(
                         entry,
                         outcome=StoredCompleted(result=result),
@@ -603,16 +608,17 @@ class InMemoryTaskStore:
                     )
 
                 case AttemptRetried(failure=failure, delay=delay):
-                    entry.attempts = (*entry.attempts, StoredAttempt(result=failure))
+                    entry.attempts += 1
+                    entry.failures = (*entry.failures, failure)
                     status = StoredRetryPending()
                     entry.state = self._enqueue(entry.task, status, due=now + delay, now=now)
 
                 case AttemptFailed(failure=failure):
-                    entry.attempts = (*entry.attempts, StoredAttempt(result=failure))
-                    status = self._finish(entry, outcome=StoredFailed(), now=now)
+                    entry.attempts += 1
+                    status = self._finish(entry, outcome=StoredFailed(failure=failure), now=now)
 
                 case AttemptCancelled():
-                    entry.attempts = (*entry.attempts, StoredAttempt(result="cancelled"))
+                    entry.attempts += 1
                     status = self._finish(entry, outcome=StoredCancelled(), now=now)
 
         self._bump()
@@ -633,7 +639,7 @@ class InMemoryTaskStore:
             entry is None
             or not isinstance(state, _Running)
             or state.owner != runner
-            or len(entry.attempts) + 1 != attempt
+            or entry.attempts + 1 != attempt
         ):
             self._bump()
             return None
@@ -648,19 +654,18 @@ class InMemoryTaskStore:
         self,
         identifier: UUID,
         /,
-    ) -> TaskCancellation | None:
+    ) -> datetime | Literal["pending", "finished"] | None:
         self._require_loop()
         now: float = self._refresh()
         entry: _Entry | None = self._tasks.get(identifier)
-        result: TaskCancellation | None
+        result: datetime | Literal["pending", "finished"] | None
         if entry is None:
             result = None
 
         else:
             match entry.state:
                 case _Waiting():
-                    self._finish(entry, outcome=StoredCancelled(), now=now)
-                    result = "cancelled"
+                    result = self._finish(entry, outcome=StoredCancelled(), now=now).finished
 
                 case _Running() as running:
                     running.cancel_requested = True
@@ -688,8 +693,8 @@ class InMemoryTaskStore:
             while (top := self._top(heap)) is not None and top[0] <= now:
                 heappop(heap)
                 entry: _Entry = self._tasks[top[2]]
-                entry.attempts = (*entry.attempts, StoredAttempt(result=TaskUnsupported()))
-                self._finish(entry, outcome=StoredFailed(), now=now)
+                entry.attempts += 1
+                self._finish(entry, outcome=StoredFailed(failure=StoredUnsupported()), now=now)
                 failed[top[2]] = name
 
             if not heap:
@@ -738,7 +743,7 @@ class InMemoryTaskStore:
             identifier: StoredTask(
                 task=entry.task,
                 status=entry.status,
-                attempts=entry.attempts,
+                failures=entry.failures,
             )
             for identifier in identifiers
             if (entry := self._tasks.get(identifier)) is not None

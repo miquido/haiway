@@ -13,9 +13,12 @@ import heapq
 import random
 from collections.abc import Callable, Mapping, Sequence, Set
 from contextvars import copy_context
-from typing import Any, Literal, final
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal, Never, final
+from unittest.mock import patch
 from uuid import UUID
 
+from haiway import State
 from haiway.context.managed import (
     AttemptCancelled,
     AttemptCompleted,
@@ -29,7 +32,6 @@ from haiway.context.managed import (
     LeaseState,
     LeaseTimings,
     NewTask,
-    StoredAttempt,
     StoredCancelled,
     StoredCompleted,
     StoredFailed,
@@ -39,12 +41,10 @@ from haiway.context.managed import (
     StoredRunning,
     StoredStatus,
     StoredTask,
-    TaskCancellation,
     TaskCancelled,
-    TaskCompleted,
-    TaskFailed,
-    TaskFailure,
-    TaskRetryPolicy,
+    TaskError,
+    TaskResult,
+    managed_task,
 )
 from haiway.context.managed.attempt import (
     AttemptRaised,
@@ -61,7 +61,6 @@ from haiway.context.managed.coordinator import (
     ChangesCancelled,
     Claim,
     ClaimReplied,
-    Closed,
     CloseRequested,
     Coordinator,
     Discarding,
@@ -74,8 +73,6 @@ from haiway.context.managed.coordinator import (
     InsertReplied,
     InterruptionRecorded,
     LeaseElapsed,
-    Log,
-    Open,
     Opened,
     OutcomeAsked,
     Parked,
@@ -99,6 +96,7 @@ from haiway.context.managed.coordinator import (
     StartChanges,
     StartHost,
     StartTimer,
+    StopAllTimers,
     StopChanges,
     StopTimer,
     StopTimers,
@@ -107,13 +105,21 @@ from haiway.context.managed.coordinator import (
     StoreCallReplied,
     StoreFailure,
 )
-from haiway.context.managed.types import TaskFailureRecord
+from haiway.context.managed.outcomes import task_error
+from haiway.context.managed.registration import RegisteredTask, registered_tasks_by_name
+from haiway.context.managed.stored import StoredAttemptFailure, StoredRaised
+from haiway.context.observability import ContextObservability, ObservabilityLevel
 from tests.managed_helpers import coordination_of
 
 LEASE: float = 1.0
 RENEWAL: float = 0.3
 POLLING: float = 0.1
 TIMINGS: LeaseTimings = LeaseTimings(lease=LEASE, renewal=RENEWAL, polling=POLLING)
+EPOCH: datetime = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def wall(now: float) -> datetime:
+    return EPOCH + timedelta(seconds=now)
 
 
 async def store_call() -> object:
@@ -122,6 +128,32 @@ async def store_call() -> object:
 
 class Violation(Exception):
     pass
+
+
+class Nothing(State):
+    pass
+
+
+def _registered(
+    name: str,
+    limit: int,
+    delay: Callable[[int, Exception], float] | float | None,
+) -> RegisteredTask[Nothing, None]:
+    @managed_task(name=name, retry_limit=limit, retry_delay=delay)
+    async def run(argument: Nothing) -> None:
+        return None
+
+    return run
+
+
+# names of different retry policies, a task of each is spawned
+TASKS: Mapping[str, RegisteredTask[Never, State | None]] = registered_tasks_by_name(
+    (
+        _registered("t0", 0, None),
+        _registered("t1", 1, 0.05),
+        _registered("t2", 2, lambda attempt, error: (0.0, 0.2)[attempt - 1]),
+    )
+)
 
 
 @final
@@ -133,12 +165,15 @@ class Entry:
     ) -> None:
         self.task: NewTask = task
         self.status: Literal["queued", "running", "retry_pending", "finished"] = "queued"
-        self.attempts: list[StoredAttempt] = []
+        # the counted attempts, and the failures of the ones which retry
+        self.attempts: int = 0
+        self.failures: list[StoredAttemptFailure] = []
         self.owner: str | None = None
         self.expiry: float = 0.0
         self.due: float = now
         self.cancel: bool = False
         self.outcome: StoredCompleted | StoredFailed | StoredCancelled | None = None
+        self.finished: datetime | None = None
 
     def stored(self) -> StoredTask:
         status: StoredStatus
@@ -154,19 +189,21 @@ class Entry:
 
             case "finished":
                 assert self.outcome is not None
-                status = StoredFinished(outcome=self.outcome)
+                assert self.finished is not None
+                status = StoredFinished(outcome=self.outcome, finished=self.finished)
 
-        return StoredTask(task=self.task, status=status, attempts=tuple(self.attempts))
+        return StoredTask(task=self.task, status=status, failures=tuple(self.failures))
 
     def finish(
         self,
         outcome: StoredCompleted | StoredFailed | StoredCancelled,
-        result: Literal["completed", "cancelled"] | TaskFailure,
+        finished: datetime,
     ) -> StoredStatus:
-        self.attempts.append(StoredAttempt(result=result))
+        self.attempts += 1
         self.status = "finished"
         self.outcome = outcome
-        return StoredFinished(outcome=outcome)
+        self.finished = finished
+        return StoredFinished(outcome=outcome, finished=finished)
 
 
 @final
@@ -193,9 +230,8 @@ class SimStore:
         entry: Entry = self.entries[identifier]
         if entry.status == "running":
             entry.owner = "X"
-            entry.attempts.append(
-                StoredAttempt(result=TaskFailureRecord(kind="raised", exception_type="x"))
-            )
+            entry.attempts += 1
+            entry.failures.append(StoredRaised(exception_type="x"))
             entry.status = "retry_pending"
             entry.due = self.now
             self.version += 1
@@ -221,7 +257,7 @@ class SimStore:
                     claimed.append(
                         ClaimedInterrupted(
                             task=entry.task,
-                            attempt=len(entry.attempts) + 1,
+                            attempt=entry.attempts + 1,
                             cancel_requested=entry.cancel,
                         )
                     )
@@ -236,7 +272,7 @@ class SimStore:
             entry.owner = runner
             entry.expiry = self.now + LEASE
             entry.cancel = False
-            claimed.append(ClaimedAttempt(task=entry.task, attempt=len(entry.attempts) + 1))
+            claimed.append(ClaimedAttempt(task=entry.task, attempt=entry.attempts + 1))
 
         if claimed:
             self.version += 1
@@ -254,7 +290,7 @@ class SimStore:
             entry is None
             or entry.status != "running"
             or entry.owner != runner
-            or len(entry.attempts) + 1 != attempt
+            or entry.attempts + 1 != attempt
         ):
             return None
 
@@ -287,20 +323,21 @@ class SimStore:
             return None
 
         if entry.cancel:
-            return entry.finish(StoredCancelled(), "cancelled")
+            return entry.finish(StoredCancelled(), wall(self.now))
 
         match end:
             case AttemptCompleted(result=result):
-                return entry.finish(StoredCompleted(result=result), "completed")
+                return entry.finish(StoredCompleted(result=result), wall(self.now))
 
             case AttemptCancelled():
-                return entry.finish(StoredCancelled(), "cancelled")
+                return entry.finish(StoredCancelled(), wall(self.now))
 
             case AttemptFailed(failure=failure):
-                return entry.finish(StoredFailed(), failure)
+                return entry.finish(StoredFailed(failure=failure), wall(self.now))
 
             case AttemptRetried(failure=failure, delay=delay):
-                entry.attempts.append(StoredAttempt(result=failure))
+                entry.attempts += 1
+                entry.failures.append(failure)
                 entry.status = "retry_pending"
                 entry.due = self.now if self.local else self.now + delay
                 return StoredRetryPending()
@@ -319,7 +356,8 @@ class SimStore:
         if entry.cancel or self.local:
             entry.status = "finished"
             entry.outcome = StoredCancelled()
-            return StoredFinished(outcome=entry.outcome)
+            entry.finished = wall(self.now)
+            return StoredFinished(outcome=entry.outcome, finished=entry.finished)
 
         entry.status = "queued"
         entry.due = self.now
@@ -328,7 +366,7 @@ class SimStore:
     def cancel(
         self,
         identifier: UUID,
-    ) -> TaskCancellation | None:
+    ) -> datetime | Literal["pending", "finished"] | None:
         entry: Entry | None = self.entries.get(identifier)
         self.version += 1
         if entry is None:
@@ -337,7 +375,8 @@ class SimStore:
         if entry.status in ("queued", "retry_pending"):
             entry.status = "finished"
             entry.outcome = StoredCancelled()
-            return "cancelled"
+            entry.finished = wall(self.now)
+            return entry.finished
 
         if entry.status == "running":
             entry.cancel = True
@@ -416,7 +455,7 @@ class Runtime:
     ) -> None:
         self.name: str = name
         self.coordinator: Coordinator = Coordinator(
-            results={"t": type(None)},
+            tasks=TASKS,
             limit=limit,
             grace_period=grace,
             coordination=coordination_of(None if local else TIMINGS),
@@ -439,6 +478,7 @@ class Sim:
         seed: int,
     ) -> None:
         self.random: random.Random = random.Random(seed)
+        self.feeding: Runtime | None = None
         self.local: bool = self.random.random() < 0.25
         self.expiring: bool = not self.local and self.random.random() < 0.6
         self.store: SimStore = SimStore(self.expiring, self.local)
@@ -474,12 +514,13 @@ class Sim:
         parked: dict[UUID, int] = self._parked(runtime)
         # a claim answered after its deadline: its leases are given up, left to expire
         late: bool = isinstance(event, ClaimReplied) and runtime.coordinator.lapsed(event.issued)
+        self.feeding = runtime
         effects: Sequence[Effect] = runtime.coordinator.handle(event)
         if isinstance(event, LeaseElapsed) or late:
             # what passed its local deadline is left to expire in the store
             for identifier, entry in self.store.entries.items():
                 if entry.status == "running" and entry.owner == runtime.name:
-                    attempt: int = len(entry.attempts) + 1
+                    attempt: int = entry.attempts + 1
                     phase = runtime.coordinator.phase(identifier)
                     if not self._accounted(runtime, identifier, attempt) or (
                         isinstance(phase, Discarding) and phase.attempt == attempt
@@ -524,7 +565,7 @@ class Sim:
                 item is not None
                 and runtime.coordinator.phase(identifier) is None
                 and item.status.status == "running"
-                and len(item.attempts) == attempts
+                and len(item.failures) == attempts
                 and self.store.entries[identifier].owner == runtime.name
             ):
                 runtime.own_unparks.append((identifier, attempts + 1))
@@ -552,14 +593,14 @@ class Sim:
             outcome: Any
             roll: float = self.random.random() if self.faults else 1.0
             if roll < 0.05 and (self.expiring or label in ("read", "renew", "claim")):
-                outcome = StoreFailure(OSError("lost before the commit"))
+                outcome = StoreFailure(exception=OSError("lost before the commit"))
 
             elif roll < 0.10 and self.expiring:
                 committed: Any = commit()
                 if lost is not None:
                     lost(committed)
 
-                outcome = StoreFailure(OSError("reply lost"))
+                outcome = StoreFailure(exception=OSError("reply lost"))
 
             else:
                 outcome = commit()
@@ -588,7 +629,12 @@ class Sim:
                 self._insert_effect(runtime, task, reply)
 
             case StoreCallEffect(reply=reply):
-                self.io(runtime, "call", lambda: 1, lambda result: StoreCallReplied(reply, result))
+                self.io(
+                    runtime,
+                    "call",
+                    lambda: 1,
+                    lambda result: StoreCallReplied(reply=reply, result=result),
+                )
 
             case StartChanges() | StopChanges():
                 self._changes_effect(runtime, effect)
@@ -596,11 +642,8 @@ class Sim:
             case StartHost() | RunAttempt() | ExitHost():
                 self._host_effect(runtime, effect)
 
-            case StartTimer() | StopTimer() | StopTimers():
+            case StartTimer() | StopTimer() | StopTimers() | StopAllTimers():
                 self._timer_effect(runtime, effect)
-
-            case Log():
-                self._log_effect(runtime, effect)
 
             case Resolve() | Fail() | CancelTask():
                 pass
@@ -616,11 +659,13 @@ class Sim:
     ) -> None:
         replied: Event
         if self.faults and self.random.random() < 0.05:
-            replied = InsertReplied(reply, StoreFailure(OSError("insert failed")))
+            replied = InsertReplied(
+                reply=reply, result=StoreFailure(exception=OSError("insert failed"))
+            )
 
         else:
             self.store.insert(task)
-            replied = InsertReplied(reply, None)
+            replied = InsertReplied(reply=reply, result=None)
 
         self.pending.append(Step(runtime, "insert.reply", lambda: self.feed(runtime, replied)))
 
@@ -634,7 +679,7 @@ class Sim:
                 step = Step(
                     runtime,
                     "changes.reply",
-                    lambda: self.feed(runtime, ChangedReplied(self.store.version)),
+                    lambda: self.feed(runtime, ChangedReplied(result=self.store.version)),
                     lambda: self.store.version != seen,
                 )
                 runtime.changes = step
@@ -649,14 +694,14 @@ class Sim:
                     Step(
                         runtime,
                         "changes.reply",
-                        lambda: self.feed(runtime, ChangedReplied(ChangesCancelled())),
+                        lambda: self.feed(runtime, ChangedReplied(result=ChangesCancelled())),
                     )
                 )
 
     def _timer_effect(
         self,
         runtime: Runtime,
-        effect: StartTimer | StopTimer | StopTimers,
+        effect: StartTimer | StopTimer | StopTimers | StopAllTimers,
     ) -> None:
         match effect:
             case StartTimer(key=key, delay=delay, event=event):
@@ -669,19 +714,29 @@ class Sim:
                 for key in [key for key in runtime.timers if key[0] == kind]:
                     del runtime.timers[key]
 
-    def _log_effect(
+            case StopAllTimers():
+                runtime.timers.clear()
+
+    def _record(
         self,
-        runtime: Runtime,
-        effect: Log,
+        level: ObservabilityLevel,
+        message: str,
+        args: tuple[Any, ...] = (),
+        /,
+        *,
+        exception: BaseException | None,
     ) -> None:
-        if "impossible state" in effect.message:
-            raise Violation(f"{runtime.name}: {effect.message % effect.arguments}")
+        # the records of the coordinator being fed, which the simulation checks
+        runtime: Runtime | None = self.feeding
+        assert runtime is not None
+        if "impossible state" in message:
+            raise Violation(f"{runtime.name}: {message % args}")
 
-        if "abandoned" in effect.message:
-            self._left(runtime, effect.arguments[2], effect.arguments[1])
+        if "abandoned" in message:
+            self._left(runtime, args[2], args[1])
 
-        elif "could not be released" in effect.message:
-            self._left(runtime, effect.arguments[1], effect.arguments[0])
+        elif "could not be released" in message:
+            self._left(runtime, args[1], args[0])
 
     def _left(
         self,
@@ -705,7 +760,7 @@ class Sim:
                     runtime,
                     "claim",
                     lambda: store.claim(runtime.name, limit),
-                    lambda result: ClaimReplied(issued, result),
+                    lambda result: ClaimReplied(issued=issued, result=result),
                     lambda claimed: runtime.lost.update(
                         (item.task.identifier, item.attempt) for item in claimed
                     ),
@@ -716,7 +771,9 @@ class Sim:
                     runtime,
                     "read",
                     lambda: store.read(identifiers),
-                    lambda result: ReadReplied(identifiers, parks, epoch, result),
+                    lambda result: ReadReplied(
+                        asked=identifiers, parks=parks, epoch=epoch, result=result
+                    ),
                 )
 
             case Renew(asked=asked, issued=issued):
@@ -725,7 +782,7 @@ class Sim:
                     runtime,
                     "renew",
                     lambda: store.renew(runtime.name, frozenset(asked)),
-                    lambda result: RenewReplied(asked, issued, result),
+                    lambda result: RenewReplied(asked=asked, issued=issued, result=result),
                 )
 
     def _renewing(
@@ -758,7 +815,9 @@ class Sim:
                     runtime,
                     "record",
                     lambda: store.record(runtime.name, identifier, attempt, end),
-                    lambda result: RecordReplied(identifier, serial, attempt, result),
+                    lambda result: RecordReplied(
+                        identifier=identifier, serial=serial, attempt=attempt, result=result
+                    ),
                 )
 
             case RecordInterruption(identifier=identifier, attempt=attempt, end=end):
@@ -766,7 +825,9 @@ class Sim:
                     runtime,
                     "record",
                     lambda: store.record(runtime.name, identifier, attempt, end),
-                    lambda result: InterruptionRecorded(identifier, attempt, result),
+                    lambda result: InterruptionRecorded(
+                        identifier=identifier, attempt=attempt, result=result
+                    ),
                 )
 
             case Release(identifier=identifier, serial=serial, attempt=attempt):
@@ -774,7 +835,9 @@ class Sim:
                     runtime,
                     "release",
                     lambda: store.release(runtime.name, identifier, attempt),
-                    lambda result: ReleaseReplied(identifier, serial, attempt, result),
+                    lambda result: ReleaseReplied(
+                        identifier=identifier, serial=serial, attempt=attempt, result=result
+                    ),
                 )
 
     def _host_effect(
@@ -815,7 +878,9 @@ class Sim:
                         "host.exit",
                         lambda: self.feed(
                             runtime,
-                            ScopeExited(exiting.identifier, serial, None),
+                            ScopeExited(
+                                identifier=exiting.identifier, serial=serial, exception=None
+                            ),
                         ),
                         lambda: exiting.entered,
                     )
@@ -836,7 +901,7 @@ class Sim:
         if (
             entry.status != "running"
             or entry.owner != runtime.name
-            or len(entry.attempts) + 1 != attempt
+            or entry.attempts + 1 != attempt
         ):
             raise Violation(f"{runtime.name} runs {identifier}#{attempt} which it does not hold")
 
@@ -848,10 +913,16 @@ class Sim:
     ) -> None:
         host.entered = True
         if self.faults and self.random.random() < 0.05:
-            self.feed(runtime, ScopeFailed(host.identifier, serial, OSError("scope")))
+            self.feed(
+                runtime,
+                ScopeFailed(identifier=host.identifier, serial=serial, exception=OSError("scope")),
+            )
 
         else:
-            self.feed(runtime, ScopeEntered(host.identifier, serial, copy_context()))
+            self.feed(
+                runtime,
+                ScopeEntered(identifier=host.identifier, serial=serial, context=copy_context()),
+            )
 
     def _finish(
         self,
@@ -868,25 +939,35 @@ class Sim:
                 Step(
                     runtime,
                     "attempt.deliver",
-                    lambda: self.feed(runtime, ScopeExited(identifier, serial, RuntimeError())),
+                    lambda: self.feed(
+                        runtime,
+                        ScopeExited(identifier=identifier, serial=serial, exception=RuntimeError()),
+                    ),
                 )
             )
             return
 
         if termination.reason is not None:
-            result = AttemptTerminated(termination.reason, None)
+            result = AttemptTerminated(reason=termination.reason, discarded=None)
 
         elif self.random.random() < 0.4:
-            result = AttemptReturned("null")
+            result = AttemptReturned(text="null")
 
         else:
-            result = AttemptRaised(TaskFailureRecord(kind="raised", exception_type="x"))
+            result = AttemptRaised(
+                failure=StoredRaised(exception_type="x"), exception=RuntimeError("x")
+            )
 
         self.pending.append(
             Step(
                 runtime,
                 "attempt.deliver",
-                lambda: self.feed(runtime, AttemptEnded(identifier, serial, attempt, result)),
+                lambda: self.feed(
+                    runtime,
+                    AttemptEnded(
+                        identifier=identifier, serial=serial, attempt=attempt, result=result
+                    ),
+                ),
             )
         )
 
@@ -936,20 +1017,22 @@ class Sim:
         roll: float = self.random.random()
         runtime: Runtime = self.random.choice(self.runtimes)
         known: list[UUID] = list(self.store.entries)
-        if roll < 0.35 and self.tasks < 4 and isinstance(runtime.coordinator.lifecycle, Open):
+        if roll < 0.35 and self.tasks < 4 and runtime.coordinator.lifecycle == "open":
             self.spawn(runtime)
 
-        elif roll < 0.5 and known and not isinstance(runtime.coordinator.lifecycle, Closed):
+        elif roll < 0.5 and known and runtime.coordinator.lifecycle != "closed":
             self.cancel(runtime, self.random.choice(known))
 
-        elif roll < 0.75 and known and not isinstance(runtime.coordinator.lifecycle, Closed):
+        elif roll < 0.75 and known and runtime.coordinator.lifecycle != "closed":
             reply: Reply = Reply()
             identifier = self.random.choice(known)
             runtime.awaited.append((reply, identifier))
-            self.feed(runtime, OutcomeAsked(identifier, reply))
+            self.feed(runtime, OutcomeAsked(identifier=identifier, reply=reply))
 
-        elif roll < 0.78 and not isinstance(runtime.coordinator.lifecycle, Closed):
-            self.feed(runtime, StoreCallAsked(store_call, Reply(), copy_context()))
+        elif roll < 0.78 and runtime.coordinator.lifecycle != "closed":
+            self.feed(
+                runtime, StoreCallAsked(call=store_call, reply=Reply(), context=copy_context())
+            )
 
         elif roll < 0.80 and self.expiring:
             # a blackout: time passes, timers fire, no call of a store moves
@@ -971,18 +1054,14 @@ class Sim:
         runtime: Runtime,
     ) -> None:
         self.tasks += 1
-        delays: tuple[float, ...] = tuple(
-            self.random.choice([0.0, 0.05, 0.2]) for _ in range(self.random.choice([0, 1, 2, 2]))
-        )
         task: NewTask = NewTask(
             identifier=UUID(int=self.tasks),
-            name="t",
+            name=self.random.choice(tuple(TASKS)),
             argument="{}",
-            retry=TaskRetryPolicy(delays=delays),
             time_limit=self.random.choice([None, None, 0.15]),
             origin=None,
         )
-        self.feed(runtime, SpawnAsked(task, Reply(), copy_context()))
+        self.feed(runtime, SpawnAsked(task=task, reply=Reply(), context=copy_context()))
 
     def cancel(
         self,
@@ -991,14 +1070,24 @@ class Sim:
     ) -> None:
         store: SimStore = self.store
         reply: Reply = Reply()
-        self.feed(runtime, CancelAsked(identifier, reply, copy_context()))
+        self.feed(runtime, CancelAsked(identifier=identifier, reply=reply, context=copy_context()))
 
         def replied() -> None:
             if self.faults and self.random.random() < 0.05:
-                self.feed(runtime, CancelReplied(identifier, reply, StoreFailure(OSError())))
+                self.feed(
+                    runtime,
+                    CancelReplied(
+                        identifier=identifier, reply=reply, result=StoreFailure(exception=OSError())
+                    ),
+                )
 
             else:
-                self.feed(runtime, CancelReplied(identifier, reply, store.cancel(identifier)))
+                self.feed(
+                    runtime,
+                    CancelReplied(
+                        identifier=identifier, reply=reply, result=store.cancel(identifier)
+                    ),
+                )
 
         # the store answers without faults, a cancel is not retried
         self.pending.append(Step(runtime, "cancel.reply", replied))
@@ -1014,7 +1103,7 @@ class Sim:
 
         for identifier, entry in self.store.entries.items():
             if entry.status == "running" and entry.owner == runtime.name:
-                attempt: int = len(entry.attempts) + 1
+                attempt: int = entry.attempts + 1
                 if not self._accounted(runtime, identifier, attempt):
                     raise Violation(
                         f"{runtime.name} holds {identifier}#{attempt} in the store"
@@ -1059,7 +1148,7 @@ class Sim:
                     isinstance(phase, Attempting)
                     and entry.status == "running"
                     and entry.owner == runtime.name
-                    and len(entry.attempts) + 1 == phase.held.attempt
+                    and entry.attempts + 1 == phase.held.attempt
                     and entry.expiry <= self.store.now
                 ):
                     raise Violation(
@@ -1082,6 +1171,10 @@ class Sim:
     # --- a run ---------------------------------------------------------------------------
 
     def run(self) -> None:
+        with patch.object(ContextObservability, "record_log", self._record):
+            self.simulate()
+
+    def simulate(self) -> None:
         for _ in range(400):
             self.step(True)
             self.check()
@@ -1107,7 +1200,7 @@ class Sim:
         self,
         runtime: Runtime,
     ) -> bool:
-        return isinstance(runtime.coordinator.lifecycle, Closed)
+        return runtime.coordinator.lifecycle == "closed"
 
     def close(self) -> None:
         steps: int = 0
@@ -1116,13 +1209,26 @@ class Sim:
             if steps > 30000 or not self.step(False):
                 raise Violation("a close does not end")
 
+    def content_matches(
+        self,
+        entry: Entry,
+        content: object,
+    ) -> bool:
+        match entry.outcome:
+            case StoredCancelled():
+                return content == TaskCancelled()
+
+            case StoredFailed(failure=failure):
+                return content == task_error(failure)
+
+            case StoredCompleted():
+                return not isinstance(content, TaskError)
+
+            case None:
+                return False
+
     def outcomes(self) -> None:
         # what an awaiter was given is what the store fixed
-        expected = {
-            StoredCompleted: TaskCompleted,
-            StoredFailed: TaskFailed,
-            StoredCancelled: TaskCancelled,
-        }
         for runtime in self.runtimes:
             for reply, identifier in runtime.awaited:
                 if reply.exception is not None:
@@ -1130,8 +1236,13 @@ class Sim:
                         raise Violation(f"an awaiter failed with {reply.exception!r}")
 
                 elif reply.done:
-                    outcome = self.store.entries[identifier].outcome
-                    if outcome is None or not isinstance(reply.value, expected[type(outcome)]):
+                    entry = self.store.entries[identifier]
+                    if (
+                        entry.outcome is None
+                        or not isinstance(reply.value, TaskResult)
+                        or reply.value.finished != entry.finished
+                        or not self.content_matches(entry, reply.value.content)
+                    ):
                         raise Violation(f"an awaiter of {identifier} was given {reply.value!r}")
 
     def leftovers(self) -> None:

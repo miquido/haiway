@@ -12,8 +12,6 @@ from haiway.context.managed import (
     ManagedTask,
     ManagedTasks,
     NewTask,
-    TaskCompleted,
-    TaskRetryPolicy,
     TaskRuntime,
     managed_task,
 )
@@ -67,7 +65,7 @@ async def test_outcomes_of_another_runtime_are_read_once_for_each_polling_interv
             )
 
     assert sorted(
-        outcome.value.n for outcome in outcomes if isinstance(outcome, TaskCompleted)
+        outcome.content.n for outcome in outcomes if isinstance(outcome.content, Output)
     ) == list(range(50))
     times = [moment for moment, _ in awaiting.reads]
     assert len(times) >= 2
@@ -88,7 +86,7 @@ async def test_an_awaiter_is_woken_when_a_committed_record_raised() -> None:
     async with TaskRuntime(store=store):
         task = await ManagedTasks.spawn(work(Request()))
         begun = time.monotonic()
-        assert await asyncio.wait_for(task.outcome(), 1.0) == TaskCompleted(Output(n=1))
+        assert (await asyncio.wait_for(task.outcome(), 1.0)).content == Output(n=1)
         assert time.monotonic() - begun < 0.3  # two polling intervals and the margin
         # the retry at the renewal tick finds the task recorded already
         await eventually(lambda: store.calls["record"] >= 2, timeout=1.0)
@@ -114,7 +112,7 @@ async def test_a_record_failing_repeatedly_keeps_the_lease_and_the_outcome(
 
     async with TaskRuntime(store=store, observability=recording.observability):
         task = await ManagedTasks.spawn(work(Request()))
-        assert await asyncio.wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=1))
+        assert (await asyncio.wait_for(task.outcome(), 2.0)).content == Output(n=1)
 
     renewing = [identifiers for identifiers in store.renewals if task.identifier in identifiers]
     assert len(renewing) >= 2
@@ -143,14 +141,13 @@ async def test_a_failing_claim_round_is_logged_and_the_next_one_claims(
                     identifier=identifier,
                     name="work",
                     argument="{}",
-                    retry=TaskRetryPolicy(),
                     time_limit=None,
                     origin=None,
                 )
             )
             task = await ManagedTasks.task(identifier)
             assert task is not None
-            assert await asyncio.wait_for(task.outcome(), 1.0) == TaskCompleted(Output(n=1))
+            assert (await asyncio.wait_for(task.outcome(), 1.0)).content == Output(n=1)
 
         errors = [
             record for record in recording.records if record.level == ObservabilityLevel.ERROR
@@ -181,7 +178,6 @@ async def test_a_task_of_another_runtime_is_claimed_at_the_polling_tick() -> Non
                     identifier=uuid4(),
                     name="work",
                     argument="{}",
-                    retry=TaskRetryPolicy(),
                     time_limit=None,
                     origin=None,
                 )
@@ -299,7 +295,7 @@ async def test_a_retry_claimed_before_a_lost_record_reply_keeps_slots_and_record
     # the record of attempt 1 committed, the retry was claimed again
     attempts: list[int] = []
 
-    @managed_task(name="flaky", retry=TaskRetryPolicy(delays=(0.0,)))
+    @managed_task(name="flaky", retry_limit=1, retry_delay=0.0)
     async def flaky(request: Request) -> Output:
         attempts.append(1)
         if len(attempts) == 1:
@@ -318,9 +314,9 @@ async def test_a_retry_claimed_before_a_lost_record_reply_keeps_slots_and_record
 
     async with TaskRuntime(store=store, concurrency_limit=1):
         task = await ManagedTasks.spawn(flaky(Request()))
-        assert await asyncio.wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=2))
+        assert (await asyncio.wait_for(task.outcome(), 2.0)).content == Output(n=2)
         later = await ManagedTasks.spawn(after(Request()))
-        assert await asyncio.wait_for(later.outcome(), 1.0) == TaskCompleted(Output(n=9))
+        assert (await asyncio.wait_for(later.outcome(), 1.0)).content == Output(n=9)
 
     assert len(store.recorded) == 3
 
@@ -343,7 +339,6 @@ async def test_a_failed_claim_round_of_a_local_store_is_retried_without_a_change
                 identifier=identifier,
                 name="work",
                 argument="{}",
-                retry=TaskRetryPolicy(),
                 time_limit=None,
                 origin=None,
             )
@@ -351,7 +346,7 @@ async def test_a_failed_claim_round_of_a_local_store_is_retried_without_a_change
         async with TaskRuntime(store=store):
             task = await ManagedTasks.task(identifier)
             assert task is not None
-            assert await asyncio.wait_for(task.outcome(), 2.0) == TaskCompleted(Output(n=1))
+            assert (await asyncio.wait_for(task.outcome(), 2.0)).content == Output(n=1)
 
 
 # --- an attempt does not outlive its lease --------------------------------------------------
@@ -367,7 +362,7 @@ async def test_an_attempt_does_not_outlive_its_lease_when_renewals_stop(mode: st
     started: list[float] = []
     ended: list[float] = []
 
-    @managed_task(name="work", retry=TaskRetryPolicy(delays=(0.0, 0.0)))
+    @managed_task(name="work", retry_limit=2, retry_delay=0.0)
     async def work(request: Request) -> Output:
         nonlocal running, most
         running += 1

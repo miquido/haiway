@@ -28,11 +28,8 @@ from haiway.context.managed import (
     StoredQueued,
     StoredRetryPending,
     StoredRunning,
-    TaskFailureRecord,
     TaskFilter,
-    TaskInterrupted,
     TaskKeyset,
-    TaskRetryPolicy,
     TasksFinished,
     TaskSummaryFinished,
     TaskSummaryUnfinished,
@@ -40,9 +37,14 @@ from haiway.context.managed import (
     TaskTimeBefore,
     TaskTimeBetween,
     TaskTimeFrom,
-    TaskTimeLimitExceeded,
-    TaskUnsupported,
     managed_task,
+)
+from haiway.context.managed.stored import (
+    AttemptEnd,
+    StoredInterrupted,
+    StoredRaised,
+    StoredTimeLimit,
+    StoredUnsupported,
 )
 from haiway.postgres import PostgresConnectionPool, PostgresException, PostgresTaskStore
 from haiway.postgres import client as client_module
@@ -211,10 +213,10 @@ def _task_columns(**overrides: Any) -> dict[str, Any]:
         "name": "task",
         "argument": '{"a": 1}',
         "time_limit": None,
-        "retry_delays": [0.5, 1.0],
         "origin": None,
         "status": "queued",
         "outcome": None,
+        "finished_at": None,
         "cancel_requested": False,
         "result": None,
         "attempt_number": None,
@@ -228,7 +230,6 @@ def _new_task() -> NewTask:
         identifier=IDENTIFIER,
         name="task",
         argument='{"a": 1}',
-        retry=TaskRetryPolicy(delays=(0.5, 1.0)),
         time_limit=2.5,
         origin=None,
     )
@@ -471,7 +472,7 @@ async def test_insert_maps_the_task_to_parameters(monkeypatch: MonkeyPatch) -> N
     assert _statements(pool) == [
         (
             tasks_module.TASK_INSERT_STATEMENT,
-            (IDENTIFIER, "task", '{"a": 1}', 2.5, [0.5, 1.0], None),
+            (IDENTIFIER, "task", '{"a": 1}', 2.5, None),
         )
     ]
 
@@ -502,7 +503,7 @@ async def test_undecodable_values_are_reported_as_postgres_exception(
         assert _statements(pool)[-1][0] == tasks_module.TASK_FAIL_REJECTED_STATEMENT
 
         # a task which cannot be decoded is left out of a read
-        pool.connection.rows = [_task_columns(retry_delays="not delays")]
+        pool.connection.rows = [_task_columns(argument=None)]
         assert await session.read({IDENTIFIER}) == {}
 
 
@@ -665,17 +666,17 @@ async def test_renew_maps_leases_with_the_stores_lease(monkeypatch: MonkeyPatch)
         (AttemptCompleted(result='{"x": 1}'), ("completed", '{"x": 1}', None, None, None, None)),
         (
             AttemptRetried(
-                failure=TaskFailureRecord(kind="raised", exception_type="builtins.ValueError"),
+                failure=StoredRaised(exception_type="builtins.ValueError"),
                 delay=0.5,
             ),
             ("retried", None, 0.5, "raised", "builtins.ValueError", None),
         ),
         (
-            AttemptFailed(failure=TaskTimeLimitExceeded(time_limit=3.0)),
+            AttemptFailed(failure=StoredTimeLimit(time_limit=3.0)),
             ("failed", None, None, "time_limit", None, 3.0),
         ),
         (
-            AttemptFailed(failure=TaskInterrupted()),
+            AttemptFailed(failure=StoredInterrupted()),
             ("failed", None, None, "interrupted", None, None),
         ),
         (AttemptCancelled(), ("cancelled", None, None, None, None, None)),
@@ -697,32 +698,115 @@ async def test_record_maps_every_end_to_parameters(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("row", "status"),
+    ("row", "end", "status"),
     [
-        ({"status": "retry_pending", "outcome": None, "result": None}, StoredRetryPending()),
         (
-            {"status": "finished", "outcome": "completed", "result": "null"},
-            StoredFinished(outcome=StoredCompleted(result="null")),
+            {"status": "retry_pending", "outcome": None, "result": None, "finished_at": None},
+            AttemptCancelled(),
+            StoredRetryPending(),
         ),
         (
-            {"status": "finished", "outcome": "failed", "result": None},
-            StoredFinished(outcome=StoredFailed()),
+            {"status": "finished", "outcome": "completed", "result": "null", "finished_at": NOW},
+            AttemptCancelled(),
+            StoredFinished(outcome=StoredCompleted(result="null"), finished=NOW),
         ),
         (
-            {"status": "finished", "outcome": "cancelled", "result": None},
-            StoredFinished(outcome=StoredCancelled()),
+            {"status": "finished", "outcome": "failed", "result": None, "finished_at": NOW},
+            AttemptFailed(failure=StoredRaised(exception_type="builtins.OSError")),
+            StoredFinished(
+                outcome=StoredFailed(failure=StoredRaised(exception_type="builtins.OSError")),
+                finished=NOW,
+            ),
+        ),
+        (
+            {"status": "finished", "outcome": "cancelled", "result": None, "finished_at": NOW},
+            AttemptCancelled(),
+            StoredFinished(outcome=StoredCancelled(), finished=NOW),
         ),
     ],
 )
 async def test_record_decodes_the_returned_status(
     monkeypatch: MonkeyPatch,
     row: Mapping[str, Any],
+    end: AttemptEnd,
     status: Any,
 ) -> None:
+    # a failed outcome carries the failure of the end which was recorded
     store, pool = _store(monkeypatch)
     async with store.open() as session:
         pool.connection.rows = [row]
-        assert await session.record(RUNNER, IDENTIFIER, 1, AttemptCancelled()) == status
+        assert await session.record(RUNNER, IDENTIFIER, 1, end) == status
+
+
+@pytest.mark.asyncio
+async def test_record_refuses_a_failed_status_of_an_end_which_is_no_failure(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        pool.connection.rows = [
+            {"status": "finished", "outcome": "failed", "result": None, "finished_at": NOW}
+        ]
+        with raises(PostgresException):
+            await session.record(RUNNER, IDENTIFIER, 1, AttemptCancelled())
+
+
+@pytest.mark.asyncio
+async def test_record_refuses_a_finished_status_without_a_finish_time(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        pool.connection.rows = [
+            {"status": "finished", "outcome": "cancelled", "result": None, "finished_at": None}
+        ]
+        with raises(PostgresException):
+            await session.record(RUNNER, IDENTIFIER, 1, AttemptCancelled())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        '{"t": "a\\u0000b"}',
+        '{"t": "a\\ud800"}',
+        '{"a\\u0000": "v"}',
+        '{"t": ["x", {"u": "\\udc00"}]}',
+    ],
+)
+async def test_record_refuses_a_result_jsonb_cannot_keep_and_records_a_failure(
+    monkeypatch: MonkeyPatch,
+    result: str,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        pool.connection.rows = [
+            {"status": "finished", "outcome": "failed", "result": None, "finished_at": NOW}
+        ]
+        recorded = await session.record(RUNNER, IDENTIFIER, 1, AttemptCompleted(result=result))
+
+    assert recorded == StoredFinished(
+        outcome=StoredFailed(failure=StoredRaised(exception_type="builtins.ValueError")),
+        finished=NOW,
+    )
+    (statement, arguments) = _statements(pool)[0]
+    assert statement == tasks_module.TASK_RECORD_STATEMENT
+    # the end is the failure of the attempt, no result is sent
+    assert arguments[3:] == ("failed", None, None, "raised", "builtins.ValueError", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["null", '{"t": "\\\\u0000"}', '{"t": "\U0001f600"}'])
+async def test_record_keeps_a_result_jsonb_can_hold(monkeypatch: MonkeyPatch, result: str) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        pool.connection.rows = [
+            {"status": "finished", "outcome": "completed", "result": result, "finished_at": NOW}
+        ]
+        await session.record(RUNNER, IDENTIFIER, 1, AttemptCompleted(result=result))
+
+    (_, arguments) = _statements(pool)[0]
+    assert arguments[3:5] == ("completed", result)
 
 
 @pytest.mark.asyncio
@@ -730,24 +814,35 @@ async def test_release_decodes_status_and_none(monkeypatch: MonkeyPatch) -> None
     store, pool = _store(monkeypatch)
     async with store.open() as session:
         assert await session.release(RUNNER, IDENTIFIER, 2) is None
-        pool.connection.rows = [{"status": "queued", "outcome": None}]
+        pool.connection.rows = [{"status": "queued", "outcome": None, "finished_at": None}]
         assert await session.release(RUNNER, IDENTIFIER, 2) == StoredQueued()
-        pool.connection.rows = [{"status": "finished", "outcome": "cancelled"}]
+        pool.connection.rows = [{"status": "finished", "outcome": "cancelled", "finished_at": NOW}]
         assert await session.release(RUNNER, IDENTIFIER, 2) == StoredFinished(
-            outcome=StoredCancelled()
+            outcome=StoredCancelled(), finished=NOW
         )
 
     assert _statements(pool)[0] == (tasks_module.TASK_RELEASE_STATEMENT, (RUNNER, IDENTIFIER, 2))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancellation", ["cancelled", "pending", "finished"])
-async def test_cancel_decodes(monkeypatch: MonkeyPatch, cancellation: str) -> None:
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ({"cancellation": "cancelled", "finished_at": NOW}, NOW),
+        ({"cancellation": "pending", "finished_at": None}, "pending"),
+        ({"cancellation": "finished", "finished_at": None}, "finished"),
+    ],
+)
+async def test_cancel_decodes(
+    monkeypatch: MonkeyPatch,
+    row: Mapping[str, Any],
+    expected: Any,
+) -> None:
     store, pool = _store(monkeypatch)
     async with store.open() as session:
         assert await session.cancel(IDENTIFIER) is None
-        pool.connection.rows = [{"cancellation": cancellation}]
-        assert await session.cancel(IDENTIFIER) == cancellation
+        pool.connection.rows = [row]
+        assert await session.cancel(IDENTIFIER) == expected
 
 
 @pytest.mark.asyncio
@@ -779,7 +874,7 @@ async def test_a_claimed_row_which_cannot_be_decoded_is_failed_and_the_others_re
     poison, good = UUID(int=7), UUID(int=8)
     async with store.open() as session:
         pool.connection.rows = [
-            _task_columns(id=poison, claim="attempt", attempt=3, retry_delays="not delays"),
+            _task_columns(id=poison, claim="attempt", attempt=3, argument=None),
             _task_columns(id=good, claim="attempt", attempt=1),
         ]
         claimed = await session.claim(RUNNER, {"task"}, limit=None)
@@ -789,7 +884,7 @@ async def test_a_claimed_row_which_cannot_be_decoded_is_failed_and_the_others_re
     assert statements[0][0] == tasks_module.TASK_CLAIM_STATEMENT
     assert statements[1][0] == tasks_module.TASK_FAIL_REJECTED_STATEMENT
     # fenced by this runner for the attempt of each row
-    assert statements[1][1] == (RUNNER, [poison], [3], ["haiway.postgres.types.PostgresException"])
+    assert statements[1][1] == (RUNNER, [poison], [3], ["builtins.ValueError"])
 
 
 @pytest.mark.asyncio
@@ -800,7 +895,7 @@ async def test_a_claimed_row_which_cannot_be_failed_is_left_to_expire(
     good = UUID(int=8)
     async with store.open() as session:
         pool.connection.rows = [
-            _task_columns(id=UUID(int=7), claim="attempt", attempt=3, retry_delays="not delays"),
+            _task_columns(id=UUID(int=7), claim="attempt", attempt=3, argument=None),
             _task_columns(id=good, claim="attempt", attempt=1),
         ]
         pool.connection.errors = {"held.cancel_requested_at": OSError("record failed")}
@@ -826,6 +921,7 @@ async def test_read_groups_attempts_and_decodes_every_variant(monkeypatch: Monke
                 id=failed,
                 status="finished",
                 outcome="failed",
+                finished_at=NOW,
                 origin=origin,
                 attempt_number=1,
                 attempt_result="failed",
@@ -836,6 +932,7 @@ async def test_read_groups_attempts_and_decodes_every_variant(monkeypatch: Monke
                 id=failed,
                 status="finished",
                 outcome="failed",
+                finished_at=NOW,
                 origin=origin,
                 attempt_number=2,
                 attempt_result="failed",
@@ -855,6 +952,7 @@ async def test_read_groups_attempts_and_decodes_every_variant(monkeypatch: Monke
                 id=done,
                 status="finished",
                 outcome="completed",
+                finished_at=NOW,
                 result='{"v": 1}',
                 attempt_number=1,
                 attempt_result="completed",
@@ -863,19 +961,19 @@ async def test_read_groups_attempts_and_decodes_every_variant(monkeypatch: Monke
         stored = await session.read({failed, running, queued, done, UUID(int=99)})
 
     assert set(stored) == {failed, running, queued, done}
-    assert stored[failed].attempts[0].result == TaskTimeLimitExceeded(time_limit=3.0)
-    assert stored[failed].attempts[1].result == TaskUnsupported()
-    assert stored[failed].status == StoredFinished(outcome=StoredFailed())
+    assert stored[failed].failures == (StoredTimeLimit(time_limit=3.0),)
+    assert stored[failed].status == StoredFinished(
+        outcome=StoredFailed(failure=StoredUnsupported()), finished=NOW
+    )
     assert stored[failed].task.origin is not None
     assert stored[running].status == StoredRunning(cancel_requested=True)
-    assert stored[running].attempts[0].result == TaskFailureRecord(
-        kind="raised", exception_type="builtins.ValueError"
-    )
+    assert stored[running].failures == (StoredRaised(exception_type="builtins.ValueError"),)
     assert stored[queued].status == StoredQueued()
-    assert stored[queued].attempts == ()
-    assert stored[queued].task.retry == TaskRetryPolicy(delays=(0.5, 1.0))
-    assert stored[done].status == StoredFinished(outcome=StoredCompleted(result='{"v": 1}'))
-    assert stored[done].attempts[0].result == "completed"
+    assert stored[queued].failures == ()
+    assert stored[done].status == StoredFinished(
+        outcome=StoredCompleted(result='{"v": 1}'), finished=NOW
+    )
+    assert stored[done].failures == ()
     assert _statements(pool)[0][1] == (sorted({failed, running, queued, done, UUID(int=99)}),)
 
 
@@ -886,6 +984,37 @@ async def test_read_leaves_out_a_task_with_an_unexpected_column_value(
     store, pool = _store(monkeypatch)
     async with store.open() as session:
         pool.connection.rows = [_task_columns(status="bogus")]
+        assert await session.read({IDENTIFIER}) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attempts",
+    [
+        # a failed task whose last attempt did not fail
+        [("completed", None)],
+        # an unsupported failure of an attempt which is not the last
+        [("failed", "unsupported"), ("failed", "raised")],
+    ],
+)
+async def test_read_leaves_out_a_task_whose_attempts_do_not_fit_its_outcome(
+    monkeypatch: MonkeyPatch,
+    attempts: list[tuple[str, str | None]],
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        pool.connection.rows = [
+            _task_columns(
+                status="finished",
+                outcome="failed",
+                finished_at=NOW,
+                attempt_number=number,
+                attempt_result=result,
+                failure_kind=kind,
+                exception_type="builtins.ValueError" if kind == "raised" else None,
+            )
+            for number, (result, kind) in enumerate(attempts, start=1)
+        ]
         assert await session.read({IDENTIFIER}) == {}
 
 
@@ -1013,7 +1142,7 @@ async def test_rejected_claims_are_failed_by_one_statement(monkeypatch: MonkeyPa
     first, second, good = UUID(int=7), UUID(int=8), UUID(int=9)
     async with store.open() as session:
         pool.connection.rows = [
-            _task_columns(id=first, claim="attempt", attempt=3, retry_delays="x"),
+            _task_columns(id=first, claim="attempt", attempt=3, argument=None),
             _task_columns(id=good, claim="attempt", attempt=1),
             _task_columns(id=second, claim="attempt", attempt=2, name=None),
         ]

@@ -14,7 +14,6 @@ from haiway.context.managed import (
     NewTask,
     TaskFilter,
     TaskKeyset,
-    TaskRetryPolicy,
     TaskRuntime,
     TasksFinished,
     TaskSummary,
@@ -30,6 +29,7 @@ from tests.managed_helpers import (
     ListingStore,
     Output,
     Request,
+    closing_signal,
     holding,
     wait_for,
 )
@@ -103,6 +103,13 @@ async def test_listing_outside_any_scope_raises_managed_tasks_missing() -> None:
         Pagination.of(limit=1001),
         Pagination.of(limit=10, token=7),
         Pagination.of(limit=10, token="x"),
+        Pagination.of(limit=10, token=""),
+        Pagination.of(limit=10, token="[]"),
+        Pagination.of(limit=10, token="{}"),
+        Pagination.of(
+            limit=10,
+            token='{"created":"2026-01-01T00:00:00+00:00","identifier":"nope"}',
+        ),
         Pagination.of(limit=10, token=UUID(int=1)),
         Pagination.of(limit=10, kind="a"),
         Pagination.of(
@@ -205,7 +212,7 @@ async def test_listing_from_another_event_loop_raises() -> None:
 
         def other_loop() -> None:
             async def list_tasks() -> None:
-                await tasks.listing(Pagination.of(limit=10), matching=TaskFilter())
+                await tasks.session.listing(Pagination.of(limit=10), matching=TaskFilter())
 
             try:
                 asyncio.run(list_tasks())
@@ -233,7 +240,10 @@ async def test_a_store_error_reaches_the_caller_unchanged() -> None:
 
 
 @mark.asyncio
-async def test_a_listing_is_served_while_closing_and_prolongs_the_close() -> None:
+async def test_a_listing_is_served_while_closing_and_prolongs_the_close(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    closing = closing_signal(monkeypatch)
     store = LeasedStore(tasks=(work,))
     gate = Gate(after=False)
     store.query_gate = gate
@@ -243,8 +253,7 @@ async def test_a_listing_is_served_while_closing_and_prolongs_the_close() -> Non
 
     async def second() -> None:
         # once the close has begun: the first listing keeps it from ending
-        while await ManagedTasks.available():
-            await asyncio.sleep(0.001)
+        await closing.wait()
 
         results.append(await ManagedTasks.tasks(Pagination.of(limit=10)))
         loop.call_later(0.01, gate.release)
@@ -309,7 +318,6 @@ async def test_tasks_inserted_by_other_runtimes_are_listed_once_each_across_page
             identifier=UUID(int=number),
             name="work",
             argument="{}",
-            retry=TaskRetryPolicy(),
             time_limit=None,
             origin=None,
         )

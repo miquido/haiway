@@ -1,16 +1,11 @@
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Literal, Self, final
+from typing import TYPE_CHECKING, Literal, final
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.context.managed.encoding import require_json_object_or_null
-from haiway.context.managed.types import (
-    AttemptFailure,
-    TaskFailure,
-    TaskRetryPolicy,
-    TaskUnsupported,
-)
+from haiway.context.managed.types import checks, require_aware
 from haiway.context.observability import ObservabilityLink
 
 __all__ = (
@@ -27,31 +22,99 @@ __all__ = (
     "LeaseTimings",
     "LeasedCoordination",
     "NewTask",
-    "StoredAttempt",
+    "StoredAttemptFailure",
     "StoredCancelled",
     "StoredCompleted",
     "StoredFailed",
+    "StoredFailure",
     "StoredFinished",
+    "StoredInterrupted",
+    "StoredPreparationFailed",
     "StoredQueued",
+    "StoredRaised",
     "StoredRetryPending",
     "StoredRunning",
     "StoredStatus",
     "StoredTask",
+    "StoredTimeLimit",
+    "StoredUnsupported",
 )
 
 
 @final
-class StoredAttempt(State):
+class StoredRaised(State):
     """
-    The end of one counted attempt, its number being its position in the task plus 1.
+    Failure of an attempt whose function, or the exit of its attempt scope, raised.
 
     Parameters
     ----------
-    result : Literal["completed", "cancelled"] | TaskFailure
-        How the attempt ended.
+    exception_type : str
+        ``__module__`` and ``__qualname__`` of the exception joined by ``.``. Neither the
+        message nor the traceback of the exception is recorded.
     """
 
-    result: Literal["completed", "cancelled"] | TaskFailure
+    kind: Literal["raised"] = "raised"
+    exception_type: str
+
+
+@final
+class StoredPreparationFailed(State):
+    """
+    Failure of an attempt which could not be prepared.
+
+    Parameters
+    ----------
+    exception_type : str
+        ``__module__`` and ``__qualname__`` of the exception joined by ``.``. Neither the
+        message nor the traceback of the exception is recorded.
+    """
+
+    kind: Literal["preparation"] = "preparation"
+    exception_type: str
+
+
+@final
+class StoredTimeLimit(State):
+    """
+    Failure of an attempt whose time limit elapsed first.
+
+    Parameters
+    ----------
+    time_limit : float
+        The limit in seconds, as given at spawn.
+    """
+
+    kind: Literal["time_limit"] = "time_limit"
+    time_limit: float
+
+
+@final
+class StoredInterrupted(State):
+    """
+    Failure of an attempt which did not end through the task: its runtime stopped without
+    closing, or its body was cancelled although no cancel was requested. Carries nothing.
+    """
+
+    kind: Literal["interrupted"] = "interrupted"
+
+
+@final
+class StoredUnsupported(State):
+    """
+    Failure of a task whose registered name the failing runtime does not list.
+
+    Only the attempt recorded by a store when it fails an unsupported task ends with it,
+    it is never retried. Carries nothing, the name being the task's.
+    """
+
+    kind: Literal["unsupported"] = "unsupported"
+
+
+type StoredAttemptFailure = (
+    StoredRaised | StoredPreparationFailed | StoredTimeLimit | StoredInterrupted
+)
+
+type StoredFailure = StoredAttemptFailure | StoredUnsupported
 
 
 @final
@@ -97,39 +160,25 @@ class StoredCompleted(State):
     ----------
     result : str
         JSON of the returned ``State``, or ``"null"``.
-
-    Raises
-    ------
-    ValueError
-        When ``result`` is not JSON text of an object or ``null``.
     """
 
     outcome: Literal["completed"] = "completed"
     result: str
 
-    if not TYPE_CHECKING:
-
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            require_json_object_or_null(self.result)
-
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            require_json_object_or_null(updated.result)
-            return updated
-
-        __replace__ = updating
-
 
 @final
 class StoredFailed(State):
     """
-    Failed outcome of a stored task, its failure and the number of attempts being derived
-    from ``StoredTask.attempts``.
+    Failed outcome of a stored task.
+
+    Parameters
+    ----------
+    failure : StoredFailure
+        Why the last attempt failed, ``StoredUnsupported`` for a task failed as unsupported.
     """
 
     outcome: Literal["failed"] = "failed"
+    failure: StoredFailure
 
 
 @final
@@ -141,6 +190,13 @@ class StoredCancelled(State):
     outcome: Literal["cancelled"] = "cancelled"
 
 
+def _check_stored_finished(
+    checked: StoredFinished,
+    /,
+) -> None:
+    require_aware(checked.finished, name="finished", owner="StoredFinished")
+
+
 @final
 class StoredFinished(State):
     """
@@ -150,13 +206,33 @@ class StoredFinished(State):
     ----------
     outcome : StoredCompleted | StoredFailed | StoredCancelled
         The outcome of the task.
+    finished : datetime
+        Finish time as fixed by the store, timezone-aware.
+
+    Raises
+    ------
+    ValueError
+        When ``finished`` is naive.
     """
 
     status: Literal["finished"] = "finished"
     outcome: StoredCompleted | StoredFailed | StoredCancelled
+    finished: datetime
+
+    if not TYPE_CHECKING:
+        __init__, updating, __replace__ = checks(_check_stored_finished)
 
 
 type StoredStatus = StoredQueued | StoredRunning | StoredRetryPending | StoredFinished
+
+
+def _check_new_task(
+    checked: NewTask,
+    /,
+) -> None:
+    time_limit: float | None = checked.time_limit
+    if time_limit is not None and (not isfinite(time_limit) or time_limit <= 0):
+        raise ValueError(f"NewTask time_limit has to be finite and above 0: {time_limit}")
 
 
 @final
@@ -172,8 +248,6 @@ class NewTask(State):
         Registered name of the task.
     argument : str
         JSON of the argument ``State``.
-    retry : TaskRetryPolicy
-        The effective retry policy of the task.
     time_limit : float | None
         Seconds per attempt, ``None`` when not limited, otherwise finite and above 0.
     origin : ObservabilityLink | None
@@ -188,28 +262,11 @@ class NewTask(State):
     identifier: UUID
     name: str
     argument: str
-    retry: TaskRetryPolicy
     time_limit: float | None
     origin: ObservabilityLink | None
 
     if not TYPE_CHECKING:
-
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _check_time_limit(self.time_limit)
-
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _check_time_limit(updated.time_limit)
-            return updated
-
-        __replace__ = updating
-
-
-def _check_time_limit(time_limit: float | None) -> None:
-    if time_limit is not None and (not isfinite(time_limit) or time_limit <= 0):
-        raise ValueError(f"NewTask time_limit has to be finite and above 0: {time_limit}")
+        __init__, updating, __replace__ = checks(_check_new_task)
 
 
 def _check_attempt_number(
@@ -220,72 +277,12 @@ def _check_attempt_number(
         raise ValueError(f"{owner} attempt has to be at least 1: {attempt}")
 
 
-def _check_retry_delay(delay: float) -> None:
-    if not isfinite(delay) or delay < 0:
-        raise ValueError(f"AttemptRetried delay has to be finite and at least 0: {delay}")
-
-
-def _is_failure(attempt: StoredAttempt) -> bool:
-    return not isinstance(attempt.result, str)
-
-
-def _requires_attempts(status: StoredStatus) -> bool:
-    match status:
-        case StoredQueued() | StoredRunning():
-            return False
-
-        case StoredRetryPending():
-            return True
-
-        case StoredFinished():
-            match status.outcome:
-                case StoredCancelled():
-                    return False
-
-                case StoredCompleted() | StoredFailed():
-                    return True
-
-
-def _accepts_last(
-    status: StoredStatus,
-    attempt: StoredAttempt,
-) -> bool:
-    result: Literal["completed", "cancelled"] | TaskFailure = attempt.result
-    match status:
-        case StoredQueued() | StoredRunning() | StoredRetryPending():
-            return _is_failure(attempt) and not isinstance(result, TaskUnsupported)
-
-        case StoredFinished():
-            match status.outcome:
-                case StoredCompleted():
-                    return result == "completed"
-
-                case StoredFailed():
-                    return _is_failure(attempt)
-
-                case StoredCancelled():
-                    # the last attempt can also be cancelled
-                    return result == "cancelled" or (
-                        _is_failure(attempt) and not isinstance(result, TaskUnsupported)
-                    )
-
-
 def _check_stored_task(
-    status: StoredStatus,
-    attempts: Sequence[StoredAttempt],
+    checked: StoredTask,
+    /,
 ) -> None:
-    # only the last attempt can end otherwise than failed, and only the last
-    # attempt of a failed task can be unsupported
-    for attempt in attempts[:-1]:
-        if not _is_failure(attempt) or isinstance(attempt.result, TaskUnsupported):
-            raise ValueError("Only the last attempt of a StoredTask can end otherwise than failed")
-
-    if not attempts:
-        if _requires_attempts(status):
-            raise ValueError("A retry pending, completed or failed StoredTask needs attempts")
-
-    elif not _accepts_last(status, attempts[-1]):
-        raise ValueError("The last attempt of a StoredTask does not agree with its status")
+    if isinstance(checked.status, StoredRetryPending) and not checked.failures:
+        raise ValueError("A retry pending StoredTask has at least 1 failure")
 
 
 @final
@@ -293,8 +290,9 @@ class StoredTask(State):
     """
     What a store holds for a registered task.
 
-    The status and the attempts have to agree: every combination no transition produces
-    is rejected at construction, also when decoded or nested in another decoded value.
+    A retry pending task has at least one failure: the check is made at construction, also
+    when decoded or nested in another decoded value. Nothing else has to agree, the
+    final failure of a failed task being carried by its outcome.
 
     Parameters
     ----------
@@ -302,33 +300,30 @@ class StoredTask(State):
         The task as inserted.
     status : StoredStatus
         The status of the task.
-    attempts : Sequence[StoredAttempt]
-        The counted attempts, in number order. A failed task's failure and its count
-        of attempts are derived from them.
+    failures : Sequence[StoredAttemptFailure]
+        The failures of the counted attempts which failed, in number order, not the last
+        attempt of a failed task, which its outcome carries. The number of failures is the
+        number of counted attempts of a task which is not finished.
 
     Raises
     ------
     ValueError
-        When the status and the attempts do not agree.
+        When a retry pending task has no failure.
     """
 
     task: NewTask
     status: StoredStatus
-    attempts: Sequence[StoredAttempt]
+    failures: Sequence[StoredAttemptFailure]
 
     if not TYPE_CHECKING:
+        __init__, updating, __replace__ = checks(_check_stored_task)
 
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _check_stored_task(self.status, self.attempts)
 
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _check_stored_task(updated.status, updated.attempts)
-            return updated
-
-        __replace__ = updating
+def _check_claimed_attempt(
+    checked: ClaimedAttempt,
+    /,
+) -> None:
+    _check_attempt_number(checked.attempt, "ClaimedAttempt")
 
 
 @final
@@ -353,18 +348,14 @@ class ClaimedAttempt(State):
     attempt: int
 
     if not TYPE_CHECKING:
+        __init__, updating, __replace__ = checks(_check_claimed_attempt)
 
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _check_attempt_number(self.attempt, "ClaimedAttempt")
 
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _check_attempt_number(updated.attempt, "ClaimedAttempt")
-            return updated
-
-        __replace__ = updating
+def _check_claimed_interrupted(
+    checked: ClaimedInterrupted,
+    /,
+) -> None:
+    _check_attempt_number(checked.attempt, "ClaimedInterrupted")
 
 
 @final
@@ -392,18 +383,7 @@ class ClaimedInterrupted(State):
     cancel_requested: bool
 
     if not TYPE_CHECKING:
-
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _check_attempt_number(self.attempt, "ClaimedInterrupted")
-
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _check_attempt_number(updated.attempt, "ClaimedInterrupted")
-            return updated
-
-        __replace__ = updating
+        __init__, updating, __replace__ = checks(_check_claimed_interrupted)
 
 
 type ClaimedTask = ClaimedAttempt | ClaimedInterrupted
@@ -436,29 +416,18 @@ class AttemptCompleted(State):
     ----------
     result : str
         JSON of the returned ``State``, or ``"null"``.
-
-    Raises
-    ------
-    ValueError
-        When ``result`` is not JSON text of an object or ``null``.
     """
 
     end: Literal["completed"] = "completed"
     result: str
 
-    if not TYPE_CHECKING:
 
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            require_json_object_or_null(self.result)
-
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            require_json_object_or_null(updated.result)
-            return updated
-
-        __replace__ = updating
+def _check_attempt_retried(
+    checked: AttemptRetried,
+    /,
+) -> None:
+    if not isfinite(checked.delay) or checked.delay < 0:
+        raise ValueError(f"AttemptRetried delay has to be finite and at least 0: {checked.delay}")
 
 
 @final
@@ -468,7 +437,7 @@ class AttemptRetried(State):
 
     Parameters
     ----------
-    failure : AttemptFailure
+    failure : StoredAttemptFailure
         Why the attempt failed.
     delay : float
         Seconds until the next attempt is due.
@@ -479,22 +448,11 @@ class AttemptRetried(State):
     """
 
     end: Literal["retried"] = "retried"
-    failure: AttemptFailure
+    failure: StoredAttemptFailure
     delay: float
 
     if not TYPE_CHECKING:
-
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _check_retry_delay(self.delay)
-
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _check_retry_delay(updated.delay)
-            return updated
-
-        __replace__ = updating
+        __init__, updating, __replace__ = checks(_check_attempt_retried)
 
 
 @final
@@ -504,12 +462,12 @@ class AttemptFailed(State):
 
     Parameters
     ----------
-    failure : AttemptFailure
+    failure : StoredAttemptFailure
         Why the attempt failed.
     """
 
     end: Literal["failed"] = "failed"
-    failure: AttemptFailure
+    failure: StoredAttemptFailure
 
 
 @final
@@ -525,10 +483,10 @@ type AttemptEnd = AttemptCompleted | AttemptRetried | AttemptFailed | AttemptCan
 
 
 def _check_lease_timings(
-    lease: float,
-    renewal: float,
-    polling: float,
+    checked: LeaseTimings,
+    /,
 ) -> None:
+    lease, renewal, polling = checked.lease, checked.renewal, checked.polling
     if not isfinite(lease) or lease <= 0:
         raise ValueError(f"LeaseTimings lease has to be finite and above 0: {lease}")
 
@@ -587,18 +545,7 @@ class LeaseTimings(State):
         return self.lease - self.margin
 
     if not TYPE_CHECKING:
-
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            _check_lease_timings(self.lease, self.renewal, self.polling)
-
-        def updating(self, **kwargs: Any) -> Self:
-            """Copy with the updates applied, which re-runs the construction checks."""
-            updated = super().updating(**kwargs)
-            _check_lease_timings(updated.lease, updated.renewal, updated.polling)
-            return updated
-
-        __replace__ = updating
+        __init__, updating, __replace__ = checks(_check_lease_timings)
 
 
 @final
