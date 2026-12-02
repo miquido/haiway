@@ -564,6 +564,10 @@ async with ManagedTasks.scope(store=store):
 ```
 
 - Tasks and their state are lost with the process, and nothing resumes them.
+- Every process has a store of its own. A server running several worker processes, such as Granian
+  or Uvicorn with `--workers 2`, has one store per worker: a task spawned through one worker is
+  unknown to the others, so a request served by another worker gets `None` from
+  `ManagedTasks.task(...)`. Use `PostgresTaskStore` when more than one process serves the tasks.
 - A finished task is kept `retention` seconds after it finished - `3600.0` by default, finite and at
   least 0 - and dropped afterwards. Nothing else bounds the store, so memory grows with the number
   of tasks finished within one retention period. After that, `ManagedTasks.task(...)` returns `None`

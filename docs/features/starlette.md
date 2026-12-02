@@ -606,9 +606,9 @@ async def start_report(request: Request) -> Response:
 
 The lifespan opens the runtime after the disposables are prepared and closes it before they are
 released. The runtime takes its root snapshot of the state of the disposables and the declared
-state, and of the presets. The `ManagedTasks` of the runtime is bound around every request scope,
-not added to its state, so routes spawn with `ManagedTasks.spawn(...)`. Without `tasks`, no managed
-tasks are available in requests, and `ManagedTasks.spawn(...)` raises `ManagedTasksMissing`.
+state, and of the presets. The runtime is bound around every request scope, not added to its state,
+so routes spawn with `ManagedTasks.spawn(...)`. Without `tasks`, no managed tasks are available in
+requests, and `ManagedTasks.spawn(...)` raises `ManagedTasksMissing`.
 
 - **Entering starts executing stored tasks.** With a store which keeps tasks - `PostgresTaskStore`
   with a database holding due tasks - tasks start as the lifespan is entered, before the first
