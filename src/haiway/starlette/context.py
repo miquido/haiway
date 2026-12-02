@@ -19,8 +19,9 @@ from haiway.context import (
     Observability,
     ctx,
 )
-from haiway.context.managed import ManagedTasks, TaskRuntime
-from haiway.context.managed.runtime import managed_tasks_block
+from haiway.context.managed.binding import SessionBinding
+from haiway.context.managed.runtime import TaskRuntime
+from haiway.context.managed.session import RuntimeSession
 from haiway.context.observability import LoggerObservability
 from haiway.starlette.trace import request_trace_context
 from haiway.starlette.types import ObservabilityPreparing
@@ -137,10 +138,10 @@ class ServerContext:
         Defaults to logging through the root logger, which is where a logging
         setup always applies - a named one of ours would be silenced by a
         ``setup_logging`` call made after this module was imported.
-    tasks : TaskRuntime | None
-        Runtime of managed tasks, which the lifespan opens after the disposables
-        are prepared and closes before they are released, and whose
-        ``ManagedTasks`` is bound around every request scope, so it is available to
+    tasks : AbstractAsyncContextManager[None] | None
+        Runtime of managed tasks returned by ``ManagedTasks.scope(...)``, which the
+        lifespan opens after the disposables are prepared and closes before they are
+        released, and which is bound around every request scope, so it is available to
         the handler and to what it spawns, without being part of the state. Tasks run in a
         context built from the
         state of the disposables and the declared state, and from the presets, and record
@@ -150,6 +151,11 @@ class ServerContext:
         the runtime, so a task can start before the first request is served.
         Requires ``lifespan`` to be installed as the application lifespan.
         Without it, no managed tasks are available in requests.
+
+    Raises
+    ------
+    TypeError
+        When ``tasks`` is not what ``ManagedTasks.scope(...)`` returned.
 
     Examples
     --------
@@ -184,14 +190,20 @@ class ServerContext:
         disposables: Iterable[Disposable | None] = (),
         presets: Iterable[ContextPresets] = (),
         observability: Observability | Logger | ObservabilityPreparing = DEFAULT_LOGGER,
-        tasks: TaskRuntime | None = None,
+        tasks: AbstractAsyncContextManager[None] | None = None,
     ) -> None:
         self._state: Sequence[State] = tuple(element for element in state if element is not None)
         self.state: Sequence[State]
-        self._managed: ManagedTasks | None
+        self._managed: RuntimeSession | None
         self._disposables: Disposables = Disposables.of(*disposables)
         self.presets: Collection[ContextPresets] = tuple(presets)
-        self._tasks: TaskRuntime | None = tasks
+        self._tasks: TaskRuntime | None
+        match tasks:
+            case None | TaskRuntime():
+                self._tasks = tasks
+
+            case _:
+                raise TypeError("ServerContext tasks has to be returned by ManagedTasks.scope")
         self._observability: _ServerObservability = _server_observability(observability)
 
     def lifespan(
@@ -257,14 +269,12 @@ class ServerContext:
                             yield  # suspend until shutdown
 
                         else:
-                            async with managed_tasks_block(
-                                self._tasks,
-                                observability=self._tasks_observability(),
-                            ) as managed:
-                                self.state = declared
-                                self._managed = managed
-                                DEFAULT_LOGGER.info("...server state initialized...")
-                                yield  # suspend until shutdown
+                            async with self._tasks.opening(self._tasks_observability()) as managed:
+                                with SessionBinding(managed):
+                                    self.state = declared
+                                    self._managed = managed
+                                    DEFAULT_LOGGER.info("...server state initialized...")
+                                    yield  # suspend until shutdown
 
                 finally:
                     DEFAULT_LOGGER.info("...closing server...")
@@ -338,7 +348,7 @@ class ServerContext:
             ``request_state``.
         """
         try:
-            tasks: ManagedTasks | None = self._managed
+            tasks: RuntimeSession | None = self._managed
 
         except AttributeError:
             raise ContextMissing(
@@ -351,7 +361,7 @@ class ServerContext:
         if tasks is None:
             return NoopContext.instance
 
-        return tasks.binding()
+        return SessionBinding(tasks)
 
     def request_observability(
         self,

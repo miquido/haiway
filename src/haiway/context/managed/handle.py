@@ -120,7 +120,7 @@ class ManagedTask[Result: State | None]:
             When the registered name of the task is not listed by the store of the runtime,
             so that its result class is unknown.
         """
-        # the registration of the task is the one listed by the runtime, so its result class
+        # the task of the handle is the one listed by the runtime, so its result class
         # is the one of this handle
         return cast(
             TaskResult[Result],

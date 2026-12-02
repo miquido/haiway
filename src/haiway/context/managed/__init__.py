@@ -16,11 +16,9 @@ from haiway.context.managed.listing import (
 from haiway.context.managed.memory import InMemoryTaskStore
 from haiway.context.managed.registration import (
     RegisteredTask,
-    RegisteredTaskCall,
     managed_task,
 )
 from haiway.context.managed.root import TaskRoot
-from haiway.context.managed.runtime import TaskRuntime
 from haiway.context.managed.state import (
     ManagedTasks,
 )
@@ -110,7 +108,6 @@ __all__ = (
     "ManagedTasks",
     "NewTask",
     "RegisteredTask",
-    "RegisteredTaskCall",
     "StoreCoordination",
     "StoredAttemptFailure",
     "StoredCancelled",
@@ -146,7 +143,6 @@ __all__ = (
     "TaskReleasing",
     "TaskResult",
     "TaskRoot",
-    "TaskRuntime",
     "TaskStatus",
     "TaskStatusFilter",
     "TaskStore",

@@ -7,7 +7,6 @@ from haiway.context.managed import (
     ManagedTask,
     ManagedTasks,
     RegisteredTask,
-    RegisteredTaskCall,
     TaskResult,
     managed_task,
 )
@@ -43,8 +42,10 @@ def accept_content(result: TaskResult[State | None]) -> object:
     return result.content
 
 
-def accept_call(call: RegisteredTaskCall[State | None]) -> RegisteredTaskCall[State | None]:
-    return call
+def accept_task(
+    task: RegisteredTask[Argument, State | None],
+) -> RegisteredTask[Argument, State | None]:
+    return task
 
 
 def narrow_result(result: TaskResult[State | None]) -> TaskResult[Result]:
@@ -64,10 +65,9 @@ def test_registered_tasks_assignable_to_listed_tasks() -> None:
     assert accept_tasks((returning, returning_none)) == 2
 
 
-def test_task_call_widens() -> None:
-    call: RegisteredTaskCall[Result] = returning(Argument(n=1))
-    assert accept_call(call).name == "returning"
-    assert accept_call(returning_none(Argument(n=1))).name == "returning_none"
+def test_task_result_widens() -> None:
+    assert accept_task(returning).name == "returning"
+    assert accept_task(returning_none).name == "returning_none"
 
 
 def test_result_widens() -> None:
@@ -91,12 +91,12 @@ def narrow_handle(handle: ManagedTask[State | None]) -> ManagedTask[Result]:
 
 
 async def spawn_gives_the_result_of_the_task() -> ManagedTask[Result]:
-    return await ManagedTasks.spawn(returning(Argument(n=1)))
+    return await ManagedTasks.spawn(returning, Argument(n=1))
 
 
 async def spawned_handles_widen() -> ManagedTask[State | None]:
-    return accept_handle(await ManagedTasks.spawn(returning(Argument(n=1))))
+    return accept_handle(await ManagedTasks.spawn(returning, Argument(n=1)))
 
 
 async def spawned_handle_of_none_widens() -> ManagedTask[State | None]:
-    return accept_handle(await ManagedTasks.spawn(returning_none(Argument(n=1))))
+    return accept_handle(await ManagedTasks.spawn(returning_none, Argument(n=1)))

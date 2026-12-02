@@ -25,9 +25,8 @@ from haiway.context.managed import (
     InMemoryTaskStore,
     ManagedTask,
     ManagedTasks,
-    RegisteredTaskCall,
+    RegisteredTask,
     TaskResult,
-    TaskRuntime,
     managed_task,
 )
 from haiway.starlette import ServerContext, application
@@ -113,18 +112,19 @@ def fresh_seen() -> None:
 handles: list[ManagedTask[Any]] = []
 
 
-async def outcome_of[Result: State | None](
+async def outcome_of[Argument: State, Result: State | None](
     context: ServerContext,
-    call: RegisteredTaskCall[Result],
+    task: RegisteredTask[Argument, Result],
+    argument: Argument,
 ) -> TaskResult[Result]:
     # as a request of the server does
     with context.request_tasks, ctx.presets(*context.presets):
         async with ctx.scope("request", *context.request_state):
-            return await (await ManagedTasks.spawn(call)).outcome()
+            return await (await ManagedTasks.spawn(task, argument)).outcome()
 
 
 async def spawning(request: HTTPRequest) -> Response:
-    handles.append(await ManagedTasks.spawn(work(Request())))
+    handles.append(await ManagedTasks.spawn(work, Request()))
     return PlainTextResponse("spawned")
 
 
@@ -143,6 +143,18 @@ async def reachability(request: HTTPRequest) -> Response:
     return PlainTextResponse(str(await reachable()))
 
 
+def test_tasks_not_returned_by_managed_tasks_scope_are_rejected() -> None:
+    class Block:
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    with pytest.raises(TypeError, match=r"ManagedTasks\.scope"):
+        ServerContext(tasks=Block())
+
+
 @mark.asyncio
 async def test_a_request_spawns_a_task_which_runs_in_the_state_of_the_server() -> None:
     handles.clear()
@@ -151,7 +163,7 @@ async def test_a_request_spawns_a_task_which_runs_in_the_state_of_the_server() -
         ServerContext(
             Config(),
             disposables=(Pool(log),),
-            tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,))),
+            tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(work,))),
         ),
         routes=[Route("/example", spawning)],
     )
@@ -176,7 +188,7 @@ async def test_a_task_still_running_at_shutdown_is_cut_off_before_the_disposable
         ServerContext(
             Config(),
             disposables=(Pool(log),),
-            tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,))),
+            tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(work,))),
         ),
         routes=[Route("/example", spawning)],
     )
@@ -193,7 +205,7 @@ async def test_a_task_still_running_at_shutdown_is_cut_off_before_the_disposable
 async def test_a_route_of_a_mounted_sub_application_reaches_the_managed_tasks() -> None:
     sub = Starlette(routes=[Route("/reachable", reachability)])
     app: Starlette = application(
-        ServerContext(tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,)))),
+        ServerContext(tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(work,)))),
         routes=[Mount("/sub", app=sub)],
     )
 
@@ -219,7 +231,7 @@ async def test_concurrent_requests_all_reach_the_managed_tasks() -> None:
         return PlainTextResponse(str(await reachable()))
 
     app: Starlette = application(
-        ServerContext(tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,)))),
+        ServerContext(tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(work,)))),
         routes=[Route("/waiting", waiting)],
     )
 
@@ -237,7 +249,9 @@ async def test_concurrent_requests_all_reach_the_managed_tasks() -> None:
 
 @mark.asyncio
 async def test_the_request_state_does_not_carry_the_managed_tasks() -> None:
-    context = ServerContext(Config(), tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(work,))))
+    context = ServerContext(
+        Config(), tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(work,)))
+    )
 
     async with context.lifespan():
         assert [type(element) for element in context.request_state] == [Config]
@@ -263,14 +277,14 @@ async def test_without_a_runtime_no_managed_tasks_are_reachable() -> None:
 
 @mark.asyncio
 async def test_a_preset_of_the_server_is_entered_by_the_attempt_scope_of_a_task() -> None:
-    runtime = TaskRuntime(store=InMemoryTaskStore(tasks=(with_preset,)))
+    runtime = ManagedTasks.scope(store=InMemoryTaskStore(tasks=(with_preset,)))
     context = ServerContext(
         presets=(ContextPresets.of("preset", PresetState(value="from preset")),),
         tasks=runtime,
     )
 
     async with context.lifespan():
-        await outcome_of(context, with_preset(Request()))
+        await outcome_of(context, with_preset, Request())
 
     assert seen.values == ["from preset"]
 
@@ -285,10 +299,10 @@ async def test_the_backend_a_preparing_returns_without_trace_headers_records_the
         return recording.observability
 
     context = ServerContext(
-        observability=preparing, tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(logs,)))
+        observability=preparing, tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(logs,)))
     )
     async with context.lifespan():
-        await outcome_of(context, logs(Request()))
+        await outcome_of(context, logs, Request())
 
     assert len(recordings) == 1
     recording, traceparent, tracestate = recordings[0]
@@ -301,10 +315,12 @@ async def test_the_backend_of_the_runtime_wins_over_the_one_of_the_server() -> N
     own, declared = Recording(), Recording()
     context = ServerContext(
         observability=declared.observability,
-        tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(logs,)), observability=own.observability),
+        tasks=ManagedTasks.scope(
+            store=InMemoryTaskStore(tasks=(logs,)), observability=own.observability
+        ),
     )
     async with context.lifespan():
-        await outcome_of(context, logs(Request()))
+        await outcome_of(context, logs, Request())
 
     assert own.messages(containing="from-the-task") == ["from-the-task"]
     assert declared.records == []
@@ -322,11 +338,11 @@ async def test_the_default_observability_gives_the_tasks_one_backend_without_a_s
         return original(*args, debug_context=debug_context)
 
     monkeypatch.setattr(server_context_module, "LoggerObservability", spy)
-    context = ServerContext(tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(logs,))))
+    context = ServerContext(tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(logs,))))
     with LogCapture(server_context_module.DEFAULT_LOGGER) as captured:
         async with context.lifespan():
-            await outcome_of(context, logs(Request()))
-            await outcome_of(context, logs(Request()))
+            await outcome_of(context, logs, Request())
+            await outcome_of(context, logs, Request())
 
     # one backend for both tasks, the one of the lifespan, and no summary of a tree
     assert created == [False]

@@ -14,7 +14,6 @@ from haiway.context.managed import (
     TaskInterrupted,
     TaskRaised,
     TaskResult,
-    TaskRuntime,
     TaskTimeLimitExceeded,
     managed_task,
 )
@@ -30,11 +29,11 @@ async def run_task(
     # the result and the number of attempts the store counted
     store = InMemoryTaskStore(tasks=(task,))
     async with holding(store) as holder:
-        async with TaskRuntime(
+        async with ManagedTasks.scope(
             store=store,
             observability=None if recording is None else recording.observability,
         ):
-            handle = await ManagedTasks.spawn(task(Request()), time_limit=time_limit)
+            handle = await ManagedTasks.spawn(task, Request(), time_limit=time_limit)
             result: TaskResult[Output] = await wait_for(handle.outcome(), 5.0)
 
         stored = (await holder.read({handle.identifier}))[handle.identifier]
@@ -263,11 +262,11 @@ async def test_failed_results_of_two_runtimes_are_equal() -> None:
         raise ValueError
 
     inner = InMemoryTaskStore(tasks=(failing,))
-    async with TaskRuntime(store=inner):
-        task = await ManagedTasks.spawn(failing(Request()))
+    async with ManagedTasks.scope(store=inner):
+        task = await ManagedTasks.spawn(failing, Request())
         finished: TaskResult[Output] = await wait_for(task.outcome(), 5.0)
 
-        async with TaskRuntime(store=inner):
+        async with ManagedTasks.scope(store=inner):
             remote = await ManagedTasks.task(task.identifier)
             assert remote is not None
             read: TaskResult[Output] = await wait_for(remote.outcome(), 5.0)
@@ -290,8 +289,8 @@ async def test_a_result_the_store_cannot_keep_fails_the_attempt_and_is_retried()
         calls.append(1)
         return Text(text="a\ud800" if len(calls) == 1 else "fine")
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(surrogate,))):
-        handle = await ManagedTasks.spawn(surrogate(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(surrogate,))):
+        handle = await ManagedTasks.spawn(surrogate, Request())
         result = await wait_for(handle.outcome(), 5.0)
 
     assert result.content == Text(text="fine")
@@ -308,8 +307,8 @@ async def test_a_result_with_nul_or_a_lone_surrogate_ends_as_raised(text: str) -
     async def unstorable(request: Request) -> Text:
         return Text(text=text)
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(unstorable,))):
-        handle = await ManagedTasks.spawn(unstorable(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(unstorable,))):
+        handle = await ManagedTasks.spawn(unstorable, Request())
         result = await wait_for(handle.outcome(), 5.0)
 
     assert result.content == TaskRaised("builtins.ValueError")
@@ -324,8 +323,8 @@ async def test_escaped_nul_text_in_a_result_is_kept() -> None:
     async def escaped(request: Request) -> Text:
         return Text(text="\\u0000")
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(escaped,))):
-        handle = await ManagedTasks.spawn(escaped(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(escaped,))):
+        handle = await ManagedTasks.spawn(escaped, Request())
         result = await wait_for(handle.outcome(), 5.0)
 
     assert result.content == Text(text="\\u0000")

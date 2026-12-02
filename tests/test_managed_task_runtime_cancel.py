@@ -12,7 +12,6 @@ from haiway.context.managed import (
     ManagedTasks,
     TaskCancelled,
     TaskInterrupted,
-    TaskRuntime,
     managed_task,
 )
 from tests.managed_helpers import (
@@ -39,8 +38,8 @@ async def test_cancelling_a_running_task_returns_pending_and_the_outcome_follows
         await asyncio.sleep(10)
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(sleeps,))):
-        task = await ManagedTasks.spawn(sleeps(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(sleeps,))):
+        task = await ManagedTasks.spawn(sleeps, Request())
         await started.wait()
         await asyncio.sleep(0.01)
         loop = asyncio.get_running_loop()
@@ -57,8 +56,8 @@ async def test_cancelling_a_finished_task_changes_nothing() -> None:
     async def quick(request: Request) -> Output:
         return Output(n=3)
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(quick,))):
-        task = await ManagedTasks.spawn(quick(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(quick,))):
+        task = await ManagedTasks.spawn(quick, Request())
         outcome = await task.outcome()
 
         assert await task.cancel() == "finished"
@@ -76,8 +75,8 @@ async def test_two_cancels_of_a_running_task_are_both_pending() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(sleeps,))):
-        task = await ManagedTasks.spawn(sleeps(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(sleeps,))):
+        task = await ManagedTasks.spawn(sleeps, Request())
         await started.wait()
 
         assert [await task.cancel(), await task.cancel()] == ["pending", "pending"]
@@ -98,13 +97,13 @@ async def test_cancelling_a_queued_task_finishes_it_at_once_and_logs_it_for_the_
         return Output()
 
     async with ctx.scope("caller", observability=recording.observability):
-        async with TaskRuntime(
+        async with ManagedTasks.scope(
             store=InMemoryTaskStore(tasks=(busy,)),
             concurrency_limit=1,
             observability=recording.observability,
         ):
-            first = await ManagedTasks.spawn(busy(Request(n=1)))
-            second = await ManagedTasks.spawn(busy(Request(n=2)))
+            first = await ManagedTasks.spawn(busy, Request(n=1))
+            second = await ManagedTasks.spawn(busy, Request(n=2))
             await started.wait()
 
             assert await second.cancel() == "cancelled"
@@ -133,8 +132,8 @@ async def test_a_cancel_during_the_cleanup_of_a_time_limit_is_the_outcome() -> N
 
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(slow_cleanup,))):
-        task = await ManagedTasks.spawn(slow_cleanup(Request()), time_limit=0.05)
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(slow_cleanup,))):
+        task = await ManagedTasks.spawn(slow_cleanup, Request(), time_limit=0.05)
         await asyncio.sleep(0.1)
 
         assert await task.cancel() == "pending"
@@ -157,8 +156,8 @@ async def test_a_time_limit_elapsing_during_the_cleanup_of_a_cancel_is_the_cance
 
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(slow_cleanup,))):
-        task = await ManagedTasks.spawn(slow_cleanup(Request()), time_limit=0.1)
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(slow_cleanup,))):
+        task = await ManagedTasks.spawn(slow_cleanup, Request(), time_limit=0.1)
         await asyncio.sleep(0.01)
 
         assert await task.cancel() == "pending"
@@ -187,10 +186,10 @@ async def test_a_cancel_while_the_attempt_scope_is_released_after_the_function_r
         return Output(n=4242)
 
     with ctx.presets(ContextPresets.of("returns", disposables=(slow_release,))):
-        async with TaskRuntime(
+        async with ManagedTasks.scope(
             store=InMemoryTaskStore(tasks=(returns,)), observability=recording.observability
         ):
-            task = await ManagedTasks.spawn(returns(Request()))
+            task = await ManagedTasks.spawn(returns, Request())
             await releasing.wait()
 
             assert await task.cancel() == "pending"
@@ -210,8 +209,8 @@ async def test_a_cancel_of_a_task_the_store_does_not_hold_raises_lookup_error() 
 
     store = InMemoryTaskStore(retention=0.05, tasks=(quick,))
 
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(quick(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(quick, Request())
         await task.outcome()
         await asyncio.sleep(0.2)
 
@@ -233,10 +232,10 @@ async def test_a_cancel_after_the_close_is_finished_only_for_what_the_close_canc
     async def quick(request: Request) -> Output:
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(sleeps, quick))):
-        cut = await ManagedTasks.spawn(sleeps(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(sleeps, quick))):
+        cut = await ManagedTasks.spawn(sleeps, Request())
         await started.wait()
-        done = await ManagedTasks.spawn(quick(Request()))
+        done = await ManagedTasks.spawn(quick, Request())
         await done.outcome()
 
     assert await cut.cancel() == "finished"
@@ -264,10 +263,10 @@ async def test_a_cancel_from_another_runtime_of_one_in_memory_store_reaches_the_
 
     running = ListingStore(inner, tasks=(sleeps,))
     cancelling = ListingStore(inner, tasks=(other,))
-    async with TaskRuntime(store=running):
-        task = await ManagedTasks.spawn(sleeps(Request()))
+    async with ManagedTasks.scope(store=running):
+        task = await ManagedTasks.spawn(sleeps, Request())
         await started.wait()
-        async with TaskRuntime(store=cancelling):
+        async with ManagedTasks.scope(store=cancelling):
             remote: ManagedTask[State | None] | None = await ManagedTasks.task(task.identifier)
             assert remote is not None
             loop = asyncio.get_running_loop()
@@ -297,10 +296,10 @@ async def test_a_cancel_from_another_runtime_of_a_leased_store_arrives_at_a_rene
 
     running = LeasedStore(inner, timings=timings, tasks=(sleeps,))
     cancelling = LeasedStore(inner, timings=timings, tasks=(other,))
-    async with TaskRuntime(store=running):
-        task = await ManagedTasks.spawn(sleeps(Request()))
+    async with ManagedTasks.scope(store=running):
+        task = await ManagedTasks.spawn(sleeps, Request())
         await started.wait()
-        async with TaskRuntime(store=cancelling):
+        async with ManagedTasks.scope(store=cancelling):
             remote = await ManagedTasks.task(task.identifier)
             assert remote is not None
             loop = asyncio.get_running_loop()
@@ -326,8 +325,8 @@ async def test_a_cancel_carried_by_a_claim_of_the_own_lease_reaches_the_attempt(
 
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.5, polling=0.05), tasks=(sleeps,))
 
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(sleeps(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(sleeps, Request())
         await started.wait()
         async with holding(store.inner) as holder:
             assert await holder.cancel(task.identifier) == "pending"
@@ -357,8 +356,8 @@ async def test_a_body_cancelled_without_a_request_is_retried_like_a_failure(leas
         return Output(n=len(calls))
 
     store = LeasedStore(tasks=(strays,)) if leased else InMemoryTaskStore(tasks=(strays,))
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(strays(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(strays, Request())
         assert (await wait_for(task.outcome(), 2.0)).content == Output(n=2)
 
     assert len(calls) == 2
@@ -374,6 +373,6 @@ async def test_a_body_cancelled_without_a_request_fails_when_no_retry_is_left(
         raise asyncio.CancelledError
 
     store = LeasedStore(tasks=(strays,)) if leased else InMemoryTaskStore(tasks=(strays,))
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(strays(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(strays, Request())
         assert (await wait_for(task.outcome(), 2.0)).content == TaskInterrupted()

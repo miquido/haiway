@@ -1,8 +1,7 @@
 import inspect
 import json
 from collections.abc import Callable, Coroutine, Iterable, Mapping
-from typing import Any, Never, cast, final
-from uuid import UUID, uuid4
+from typing import Any, Never, cast, final, overload
 
 from haiway.attributes import State
 from haiway.context.managed.types import require_delay
@@ -11,7 +10,6 @@ from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
 
 __all__ = (
     "RegisteredTask",
-    "RegisteredTaskCall",
     "managed_task",
     "registered_tasks_by_name",
     "reject_unstorable",
@@ -27,70 +25,6 @@ _CONSTRUCTION: _Construction = _Construction()
 
 
 @final
-class RegisteredTaskCall[Result: State | None]:
-    """
-    A registered task bound to its encoded argument, ready to be spawned.
-
-    Created only by ``RegisteredTask.__call__``, so the argument of every call has passed
-    its checks.
-    """
-
-    __slots__ = (
-        "_argument",
-        "_name",
-        "_registration",
-        "_result",
-    )
-
-    def __init__(
-        self,
-        construction: _Construction,
-        /,
-        *,
-        name: str,
-        argument: str,
-        result: type[Result],
-        registration: UUID,
-    ) -> None:
-        if construction is not _CONSTRUCTION:
-            raise TypeError("RegisteredTaskCall is created by calling a registered task")
-
-        self._name: str
-        object.__setattr__(self, "_name", name)
-        self._argument: str
-        object.__setattr__(self, "_argument", argument)
-        self._result: type[Result]
-        object.__setattr__(self, "_result", result)
-        self._registration: UUID
-        object.__setattr__(self, "_registration", registration)
-
-    @property
-    def name(self) -> str:
-        """The registered name."""
-        return self._name
-
-    @property
-    def argument(self) -> str:
-        """The JSON of the argument, checked by ``RegisteredTask.__call__``."""
-        return self._argument
-
-    @property
-    def result(self) -> type[Result]:
-        """The result class of the registered task, ``NoneType`` for ``None``."""
-        return self._result
-
-    @property
-    def registration(self) -> UUID:
-        """The registration of the ``RegisteredTask`` this call was made of."""
-        return self._registration
-
-    __setattr__ = refuse_assignment
-    __delattr__ = refuse_deletion
-    __copy__ = same_copy
-    __deepcopy__ = same_deepcopy
-
-
-@final
 class RegisteredTask[Argument: State, Result: State | None]:
     """
     A coroutine function registered with ``managed_task``.
@@ -102,11 +36,11 @@ class RegisteredTask[Argument: State, Result: State | None]:
         "_bind",
         "_encode",
         "_name",
-        "_registration",
         "_result",
         "_retry_catching",
         "_retry_delay",
         "_retry_limit",
+        "_run",
     )
 
     def __init__(
@@ -119,7 +53,7 @@ class RegisteredTask[Argument: State, Result: State | None]:
         retry_delay: Callable[[int, Exception], float],
         retry_catching: Callable[[Exception], bool],
         result: type[Result],
-        registration: UUID,
+        run: Callable[[State], Coroutine[None, None, Result]],
         encode: Callable[[State], str],
         bind: Callable[[str], Callable[[], Coroutine[None, None, Result]]],
     ) -> None:
@@ -137,8 +71,8 @@ class RegisteredTask[Argument: State, Result: State | None]:
         object.__setattr__(self, "_retry_catching", retry_catching)
         self._result: type[Result]
         object.__setattr__(self, "_result", result)
-        self._registration: UUID
-        object.__setattr__(self, "_registration", registration)
+        self._run: Callable[[State], Coroutine[None, None, Result]]
+        object.__setattr__(self, "_run", run)
         self._encode: Callable[[State], str]
         object.__setattr__(self, "_encode", encode)
         self._bind: Callable[[str], Callable[[], Coroutine[None, None, Result]]]
@@ -169,18 +103,41 @@ class RegisteredTask[Argument: State, Result: State | None]:
         """The annotated return class, ``NoneType`` for ``None``."""
         return self._result
 
-    @property
-    def registration(self) -> UUID:
-        """The identifier drawn when ``managed_task`` was applied."""
-        return self._registration
-
     def __call__(
         self,
         argument: Argument,
         /,
-    ) -> RegisteredTaskCall[Result]:
+    ) -> Coroutine[None, None, Result]:
         """
-        Bind the task to an argument.
+        Call the function directly, in the current context, as a plain coroutine.
+
+        Nothing is stored and no retry or time limit applies. ``ManagedTasks.spawn``
+        runs it as a managed task.
+
+        Parameters
+        ----------
+        argument : Argument
+            The argument of the function.
+
+        Returns
+        -------
+        Coroutine[None, None, Result]
+            The coroutine of the function.
+
+        Raises
+        ------
+        TypeError
+            When ``argument`` is not an instance of the parameter's class.
+        """
+        return self._run(argument)
+
+    def encode(
+        self,
+        argument: Argument,
+        /,
+    ) -> str:
+        """
+        Encode an argument for the store.
 
         Parameters
         ----------
@@ -189,24 +146,18 @@ class RegisteredTask[Argument: State, Result: State | None]:
 
         Returns
         -------
-        RegisteredTaskCall[Result]
-            The call holding the registered name, the encoded argument, the result class
-            and the registration.
+        str
+            The JSON stored as the argument of the task.
 
         Raises
         ------
         TypeError
             When ``argument`` is not an instance of the parameter's class.
         ValueError
-            When ``argument`` fails to encode or to decode back.
+            When ``argument`` fails to encode, to decode back, or holds text a store
+            cannot keep.
         """
-        return RegisteredTaskCall(
-            _CONSTRUCTION,
-            name=self._name,
-            argument=self._encode(argument),
-            result=self._result,
-            registration=self._registration,
-        )
+        return self._encode(argument)
 
     def bind(
         self,
@@ -292,6 +243,14 @@ def _check_retry(
         require_delay(delay, name="retry_delay", owner="managed_task")
 
 
+@overload
+def managed_task[Argument: State, Result: State | None](
+    function: Callable[[Argument], Coroutine[None, None, Result]],
+    /,
+) -> RegisteredTask[Argument, Result]: ...
+
+
+@overload
 def managed_task[Argument: State, Result: State | None](
     *,
     name: str | None = None,
@@ -301,9 +260,29 @@ def managed_task[Argument: State, Result: State | None](
 ) -> Callable[
     [Callable[[Argument], Coroutine[None, None, Result]]],
     RegisteredTask[Argument, Result],
-]:
+]: ...
+
+
+def managed_task[Argument: State, Result: State | None](
+    function: Callable[[Argument], Coroutine[None, None, Result]] | None = None,
+    /,
+    *,
+    name: str | None = None,
+    retry_limit: int = 0,
+    retry_delay: Callable[[int, Exception], float] | float | int | None = None,
+    retry_catching: Callable[[Exception], bool] | type[Exception] = Exception,
+) -> (
+    Callable[
+        [Callable[[Argument], Coroutine[None, None, Result]]],
+        RegisteredTask[Argument, Result],
+    ]
+    | RegisteredTask[Argument, Result]
+):
     """
     Register a coroutine function as a managed task.
+
+    Used bare (``@managed_task``) it registers the function with the defaults, or
+    configured with keyword arguments (``@managed_task(name=..., retry_limit=...)``).
 
     The function takes exactly one positional parameter without a default, annotated with
     a ``State`` class, and returns a ``State`` class or ``None``. Its argument and result
@@ -320,6 +299,8 @@ def managed_task[Argument: State, Result: State | None](
 
     Parameters
     ----------
+    function : Callable[[Argument], Coroutine[None, None, Result]] | None, default=None
+        The function to register, given when the decorator is used bare.
     name : str | None, default=None
         The registered name. When absent, the ``__name__`` of the function.
     retry_limit : int, default=0
@@ -339,9 +320,9 @@ def managed_task[Argument: State, Result: State | None](
 
     Returns
     -------
-    Callable[[Callable[[Argument], Coroutine[None, None, Result]]], RegisteredTask]
-        The decorator returning the ``RegisteredTask``, which gets a new registration
-        each time it is applied.
+    Callable[[Callable[[Argument], Coroutine[None, None, Result]]], RegisteredTask] | RegisteredTask
+        ``@managed_task`` returns the ``RegisteredTask``. ``@managed_task(...)`` returns the
+        decorator returning it. Each application creates a distinct task.
 
     Raises
     ------
@@ -365,34 +346,26 @@ def managed_task[Argument: State, Result: State | None](
         function: Callable[[Argument], Coroutine[None, None, Result]],
         /,
     ) -> RegisteredTask[Argument, Result]:
-        registered_name: str
-        if name is not None:
-            registered_name = name
-
-        else:
-            function_name: object = getattr(function, "__name__", None)
-            if not isinstance(function_name, str):
-                raise TypeError(
-                    "managed_task needs a name, the function has no __name__ of type str"
-                )
-
-            if not function_name:
-                raise ValueError("managed_task needs a name, the function __name__ is empty")
-
-            registered_name = function_name
+        registered_name: str = name if name is not None else _function_name(function)
 
         # the classes were read from the signature, which the annotations of `function` mirror
         argument_class: type[Argument] = cast(type[Argument], _argument_class(function))
         result_class: type[Result] = cast(type[Result], _result_class(function))
 
-        def encode(argument: State, /) -> str:
+        def checked(argument: State, /) -> Argument:
             if not isinstance(argument, argument_class):
                 raise TypeError(
                     f"Argument of '{registered_name}' has to be {argument_class.__qualname__},"
                     f" not {type(argument).__qualname__}"
                 )
 
-            text: str = argument.to_json()
+            return argument
+
+        def run(argument: State, /) -> Coroutine[None, None, Result]:
+            return function(checked(argument))
+
+        def encode(argument: State, /) -> str:
+            text: str = checked(argument).to_json()
             # the argument has to survive the round trip the task depends on
             argument_class.from_json(text)
             reject_unstorable(text)
@@ -413,12 +386,29 @@ def managed_task[Argument: State, Result: State | None](
             retry_delay=delay_function,
             retry_catching=catching_predicate,
             result=result_class,
-            registration=uuid4(),
+            run=run,
             encode=encode,
             bind=bind,
         )
 
+    if function is not None:
+        return register(function)
+
     return register
+
+
+def _function_name(
+    function: Callable[..., Any],
+    /,
+) -> str:
+    name: object = getattr(function, "__name__", None)
+    if not isinstance(name, str):
+        raise TypeError("managed_task needs a name, the function has no __name__ of type str")
+
+    if not name:
+        raise ValueError("managed_task needs a name, the function __name__ is empty")
+
+    return name
 
 
 def _signature(

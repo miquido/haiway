@@ -10,7 +10,6 @@ from haiway.context.managed import (
     ManagedTasks,
     TaskCancelled,
     TaskResult,
-    TaskRuntime,
     TaskSummary,
     TaskSummaryFinished,
     managed_task,
@@ -33,11 +32,11 @@ async def finish_summary(identifier: UUID) -> TaskSummaryFinished:
 @mark.asyncio
 async def test_a_result_read_by_another_runtime_equals_the_finishing_ones() -> None:
     inner = InMemoryTaskStore()
-    async with TaskRuntime(store=ListingStore(inner, tasks=(work,))):
-        task = await ManagedTasks.spawn(work(Request(n=3)))
+    async with ManagedTasks.scope(store=ListingStore(inner, tasks=(work,))):
+        task = await ManagedTasks.spawn(work, Request(n=3))
         finished: TaskResult[Output] = await wait_for(task.outcome(), 2.0)
 
-        async with TaskRuntime(store=ListingStore(inner, tasks=(work,))):
+        async with ManagedTasks.scope(store=ListingStore(inner, tasks=(work,))):
             remote: ManagedTask[Output] | None = await ManagedTasks.task(task.identifier)
             assert remote is not None
             read: TaskResult[Output] = await wait_for(remote.outcome(), 2.0)
@@ -51,8 +50,8 @@ async def test_a_result_read_by_another_runtime_equals_the_finishing_ones() -> N
 
 @mark.asyncio
 async def test_the_finish_time_of_a_result_is_the_listed_one() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
-        task = await ManagedTasks.spawn(work(Request(n=1)))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(work,))):
+        task = await ManagedTasks.spawn(work, Request(n=1))
         result: TaskResult[Output] = await wait_for(task.outcome(), 2.0)
 
         assert (await finish_summary(task.identifier)).finished == result.finished
@@ -68,9 +67,9 @@ async def test_cancelling_a_queued_task_gives_a_result_with_the_listed_finish_ti
         await asyncio.sleep(10)
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(held,)), concurrency_limit=1):
-        first = await ManagedTasks.spawn(held(Request(n=1)))
-        second = await ManagedTasks.spawn(held(Request(n=2)))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(held,)), concurrency_limit=1):
+        first = await ManagedTasks.spawn(held, Request(n=1))
+        second = await ManagedTasks.spawn(held, Request(n=2))
         await started.wait()
 
         assert await second.cancel() == "cancelled"

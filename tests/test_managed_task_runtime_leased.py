@@ -12,7 +12,6 @@ from haiway.context.managed import (
     ManagedTask,
     ManagedTasks,
     NewTask,
-    TaskRuntime,
     managed_task,
 )
 from tests.managed_helpers import (
@@ -52,10 +51,10 @@ async def test_outcomes_of_another_runtime_are_read_once_for_each_polling_interv
 
     awaiting = LeasedStore(inner, tasks=(twin, blocker))
 
-    async with TaskRuntime(store=running):
-        spawned = [await ManagedTasks.spawn(work(Request(n=n))) for n in range(50)]
-        async with TaskRuntime(store=awaiting, concurrency_limit=1):
-            await ManagedTasks.spawn(blocker(Request()))
+    async with ManagedTasks.scope(store=running):
+        spawned = [await ManagedTasks.spawn(work, Request(n=n)) for n in range(50)]
+        async with ManagedTasks.scope(store=awaiting, concurrency_limit=1):
+            await ManagedTasks.spawn(blocker, Request())
             await blocked.wait()
             handles = [await ManagedTasks.task(task.identifier) for task in spawned]
             assert all(handle is not None for handle in handles)
@@ -83,8 +82,8 @@ async def test_an_awaiter_is_woken_when_a_committed_record_raised() -> None:
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.1), tasks=(work,))
     store.record_error_after_commit = 1
 
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(work, Request())
         begun = time.monotonic()
         assert (await asyncio.wait_for(task.outcome(), 1.0)).content == Output(n=1)
         assert time.monotonic() - begun < 0.3  # two polling intervals and the margin
@@ -110,8 +109,8 @@ async def test_a_record_failing_repeatedly_keeps_the_lease_and_the_outcome(
     store = LeasedStore(timings=LeaseTimings(lease=0.5, renewal=0.1, polling=0.05), tasks=(work,))
     store.record_failures = 3
 
-    async with TaskRuntime(store=store, observability=recording.observability):
-        task = await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=store, observability=recording.observability):
+        task = await ManagedTasks.spawn(work, Request())
         assert (await asyncio.wait_for(task.outcome(), 2.0)).content == Output(n=1)
 
     renewing = [identifiers for identifiers in store.renewals if task.identifier in identifiers]
@@ -135,7 +134,7 @@ async def test_a_failing_claim_round_is_logged_and_the_next_one_claims(
     async with holding(store.inner) as holder:
         identifier: UUID = uuid4()
 
-        async with TaskRuntime(store=store, observability=recording.observability):
+        async with ManagedTasks.scope(store=store, observability=recording.observability):
             await holder.insert(
                 NewTask(
                     identifier=identifier,
@@ -171,7 +170,7 @@ async def test_a_task_of_another_runtime_is_claimed_at_the_polling_tick() -> Non
 
     store = LeasedStore(timings=LeaseTimings(lease=1.0, renewal=0.3, polling=0.1), tasks=(work,))
     async with holding(store.inner) as holder:
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             await asyncio.sleep(0.02)
             await holder.insert(
                 NewTask(
@@ -196,8 +195,8 @@ async def test_a_spawn_with_a_free_slot_starts_without_waiting_for_a_tick() -> N
 
     store = LeasedStore(timings=LeaseTimings(lease=20.0, renewal=10.0, polling=10.0), tasks=(work,))
 
-    async with TaskRuntime(store=store):
-        await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=store):
+        await ManagedTasks.spawn(work, Request())
         await asyncio.wait_for(started.wait(), 0.1)
 
 
@@ -228,8 +227,8 @@ async def test_a_failing_record_bounds_the_close_by_the_grace_period(
     store.record_failures = 10_000
 
     begun = 0.0
-    async with TaskRuntime(store=store, grace_period=grace_period):
-        await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=store, grace_period=grace_period):
+        await ManagedTasks.spawn(work, Request())
         await finished.wait()
         await asyncio.sleep(0.05)
         begun = time.monotonic()
@@ -252,8 +251,8 @@ async def test_a_status_call_in_progress_returns_before_the_session_closes() -> 
         await task.status()
         closed_when_returned.append(store.closed)
 
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(work, Request())
         await task.outcome()
         store.read_delay = 0.1
         reading = asyncio.create_task(read_status(task))
@@ -277,8 +276,8 @@ async def test_an_awaiter_of_a_task_left_resumable_raises_at_the_close() -> None
     store = LeasedStore(tasks=(work,))
     store.release_leaves_queued = True
 
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(work, Request())
         awaiting = asyncio.create_task(task.outcome())
         await started.wait()
         await asyncio.sleep(0.02)
@@ -312,10 +311,10 @@ async def test_a_retry_claimed_before_a_lost_record_reply_keeps_slots_and_record
     )
     store.record_error_after_commit = 1
 
-    async with TaskRuntime(store=store, concurrency_limit=1):
-        task = await ManagedTasks.spawn(flaky(Request()))
+    async with ManagedTasks.scope(store=store, concurrency_limit=1):
+        task = await ManagedTasks.spawn(flaky, Request())
         assert (await asyncio.wait_for(task.outcome(), 2.0)).content == Output(n=2)
-        later = await ManagedTasks.spawn(after(Request()))
+        later = await ManagedTasks.spawn(after, Request())
         assert (await asyncio.wait_for(later.outcome(), 1.0)).content == Output(n=9)
 
     assert len(store.recorded) == 3
@@ -343,7 +342,7 @@ async def test_a_failed_claim_round_of_a_local_store_is_retried_without_a_change
                 origin=None,
             )
         )
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             task = await ManagedTasks.task(identifier)
             assert task is not None
             assert (await asyncio.wait_for(task.outcome(), 2.0)).content == Output(n=1)
@@ -379,8 +378,8 @@ async def test_an_attempt_does_not_outlive_its_lease_when_renewals_stop(mode: st
     first = LeasedStore(inner, timings=timings, tasks=(work,))
     second = LeasedStore(inner, timings=timings, tasks=(work,))
 
-    async with TaskRuntime(store=first, grace_period=0):
-        task = await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=first, grace_period=0):
+        task = await ManagedTasks.spawn(work, Request())
         await eventually(lambda: len(started) == 1)
         await eventually(lambda: first.calls["renew"] >= 1)
         # from now no renewal of the first runtime succeeds: the store keeps its lease
@@ -395,7 +394,7 @@ async def test_an_attempt_does_not_outlive_its_lease_when_renewals_stop(mode: st
         last_renewed: float | None = first.last_renewed
         await asyncio.sleep(max(0.0, cut + timings.lease - time.monotonic()))
         expired: float = time.monotonic()
-        async with TaskRuntime(store=second, grace_period=0):
+        async with ManagedTasks.scope(store=second, grace_period=0):
             second.expire(task.identifier)
             await eventually(lambda: len(started) == 2, timeout=2.0)
             overlap: int = most

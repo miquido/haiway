@@ -1,16 +1,19 @@
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from contextvars import Context
-from typing import final
+from typing import TYPE_CHECKING, final
 
 from haiway.attributes import State
 from haiway.context.disposables import Disposables
-from haiway.context.managed.state import ManagedTasks
+from haiway.context.managed.binding import installing_session
 from haiway.context.observability import Observability, ObservabilityLink
 from haiway.context.presets import ContextPresets, ContextPresetsRegistry
 from haiway.context.scope import ContextScope
 from haiway.context.state import ContextState
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+
+if TYPE_CHECKING:
+    from haiway.context.managed.session import RuntimeSession
 
 __all__ = ("TaskRoot",)
 
@@ -32,7 +35,7 @@ class TaskRoot:
     block was entered. It does not change afterwards, so state merged or presets entered
     in the body of the block never reach a task.
 
-    Created only by a ``TaskRuntime`` block when it is entered.
+    Created only by a ``ManagedTasks.scope`` block when it is entered.
     """
 
     __slots__ = (
@@ -49,7 +52,7 @@ class TaskRoot:
         presets: ContextPresetsRegistry | None,
     ) -> None:
         if construction is not _CONSTRUCTION:
-            raise TypeError("TaskRoot is created by entering a TaskRuntime")
+            raise TypeError("TaskRoot is created by entering a ManagedTasks scope")
 
         self._state: Sequence[State]
         object.__setattr__(self, "_state", tuple(state))
@@ -63,7 +66,7 @@ class TaskRoot:
 
     def context(
         self,
-        owner: ManagedTasks,
+        owner: RuntimeSession,
         /,
     ) -> Context:
         """
@@ -71,9 +74,8 @@ class TaskRoot:
 
         Parameters
         ----------
-        owner : ManagedTasks
-            The ``ManagedTasks`` of the runtime running the task, bound as the
-            ``ManagedTasks`` of the context.
+        owner : RuntimeSession
+            The runtime running the task, bound as the ``ManagedTasks`` of the context.
 
         Returns
         -------
@@ -86,7 +88,7 @@ class TaskRoot:
         # a fresh instance for each context - the state of a scope is mutated when it
         # constructs a default on demand
         ContextState.installing(context, self._state)
-        owner.installing(context)
+        installing_session(context, owner)
         if self._presets is not None:
             self._presets.installing(context)
 

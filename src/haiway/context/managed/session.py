@@ -82,9 +82,8 @@ from haiway.context.managed.listing import (
     TaskSummary,
 )
 from haiway.context.managed.outcomes import exception_type_name
-from haiway.context.managed.registration import RegisteredTask, RegisteredTaskCall
+from haiway.context.managed.registration import RegisteredTask
 from haiway.context.managed.root import TaskRoot
-from haiway.context.managed.state import ManagedTasks
 from haiway.context.managed.store import (
     LeasedCoordination,
     LocalCoordination,
@@ -168,7 +167,6 @@ class RuntimeSession:
         "_coordinator",
         "_group",
         "_loop",
-        "_owner",
         "_queue",
         "_replies",
         "_root",
@@ -192,7 +190,6 @@ class RuntimeSession:
         self._group: TaskGroup = group
         self._backend: Observability = backend
         self._root: TaskRoot = root
-        self._owner: ManagedTasks = ManagedTasks(session=self)
         # draws the identity of this runtime among the holders of leases
         self._runner: UUID = uuid4()
         self._loop = get_running_loop()
@@ -219,7 +216,7 @@ class RuntimeSession:
         backend: Observability,
         root: TaskRoot,
         unsupported: TaskUnsupportedPolicy,
-    ) -> AsyncGenerator[ManagedTasks]:
+    ) -> AsyncGenerator[RuntimeSession]:
         loop = get_running_loop()
         # only ever completed with a result, the block waits for it together with the main task
         ready: Future[RuntimeSession] = loop.create_future()
@@ -274,7 +271,7 @@ class RuntimeSession:
 
         opened: RuntimeSession = ready.result()
         try:
-            yield opened._owner
+            yield opened
 
         finally:
             opened._post(CloseRequested())
@@ -683,12 +680,11 @@ class RuntimeSession:
     ) -> None:
         match effect:
             case StartHost(task=task, serial=serial):
-                assert self._owner is not None  # nosec: B101
                 commands: Queue[RunAttempt | ExitHost] = Queue()
                 self._commands[serial] = commands
                 self._group.create_task(
                     self._host(task, serial, commands),
-                    context=self._root.context(self._owner),
+                    context=self._root.context(self),
                 )
 
             case RunAttempt(serial=serial) | ExitHost(serial=serial):
@@ -804,9 +800,10 @@ class RuntimeSession:
     def _closed(self) -> bool:
         return self._coordinator.lifecycle == "closed"
 
-    async def spawn[Result: State | None](
+    async def spawn[Argument: State, Result: State | None](
         self,
-        call: RegisteredTaskCall[Result],
+        task: RegisteredTask[Argument, Result],
+        argument: Argument,
         /,
         *,
         time_limit: float | None,
@@ -817,29 +814,28 @@ class RuntimeSession:
             raise RuntimeError("ManagedTasks runtime is closing or closed, nothing is spawned")
 
         registered: RegisteredTask[Never, State | None] | None = self._coordinator.tasks.get(
-            call.name
+            task.name
         )
         if registered is None:
             raise ValueError(
-                f"Managed task '{call.name}' is not listed by the task store of this runtime"
+                f"Managed task '{task.name}' is not listed by the task store of this runtime"
             )
 
-        if registered.registration != call.registration:
+        if registered is not task:
             raise ValueError(
-                f"Managed task '{call.name}' is not the task listed in this runtime under its name"
+                f"Managed task '{task.name}' is not the task listed in this runtime under its name"
             )
 
-        task: NewTask = NewTask(
+        new: NewTask = NewTask(
             identifier=random_identifier(),
-            name=call.name,
-            argument=call.argument,
+            name=task.name,
+            argument=task.encode(argument),
             time_limit=time_limit,
             origin=origin,
         )
-        await self._ask(lambda reply: SpawnAsked(task=task, reply=reply, context=copy_context()))
-        # the registration of the call is the one of the task listed, so its result class
-        # is the one of the handle
-        return cast(ManagedTask[Result], new_handle(self, task.identifier, task.name))
+        await self._ask(lambda reply: SpawnAsked(task=new, reply=reply, context=copy_context()))
+        # the task is the one listed, so its result class is the one of the handle
+        return cast(ManagedTask[Result], new_handle(self, new.identifier, new.name))
 
     async def lookup(
         self,

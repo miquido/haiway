@@ -53,7 +53,6 @@ from haiway.context.managed import (
     TaskFilter,
     TaskKeyset,
     TaskRaised,
-    TaskRuntime,
     TasksFinished,
     TaskStoreSession,
     TaskSummaryFinished,
@@ -483,8 +482,8 @@ async def test_a_result_the_database_would_refuse_fails_the_task(database: Datab
     async def surrogate(request: Text) -> Text:
         return Text(text="a\ud800")
 
-    async with TaskRuntime(store=database.store(tasks=(surrogate,))):
-        task = await ManagedTasks.spawn(surrogate(Text(text="x")))
+    async with ManagedTasks.scope(store=database.store(tasks=(surrogate,))):
+        task = await ManagedTasks.spawn(surrogate, Text(text="x"))
         outcome = await asyncio.wait_for(task.outcome(), 10.0)
 
     assert outcome.content == TaskRaised("builtins.ValueError")

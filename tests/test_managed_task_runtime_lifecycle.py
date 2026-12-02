@@ -20,7 +20,6 @@ from haiway.context.managed import (
     StoredFinished,
     StoredRaised,
     TaskCancelled,
-    TaskRuntime,
     managed_task,
 )
 from haiway.context.managed.coordinator import Coordinator
@@ -57,8 +56,8 @@ async def test_a_lost_record_reply_does_not_run_or_record_an_attempt_twice() -> 
     store.record_delay = 0.2
     store.record_error_after_commit = 1
 
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(flaky(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(flaky, Request())
         assert (await asyncio.wait_for(task.outcome(), 4.0)).content == Output(n=2)
         async with holding(store.inner) as holder:
             stored = (await holder.read({task.identifier}))[task.identifier]
@@ -91,7 +90,7 @@ async def test_a_cancelled_entry_leaves_no_task_behind(leased: bool) -> None:
     before = asyncio.all_tasks()
     with raises(TimeoutError):
         async with asyncio.timeout(0.05):
-            async with TaskRuntime(store=store):
+            async with ManagedTasks.scope(store=store):
                 pass
 
     await asyncio.sleep(0.4)
@@ -140,7 +139,7 @@ async def test_a_cancelled_entry_ends_the_attempts_it_started() -> None:
         )
 
         async def block() -> None:
-            async with TaskRuntime(store=store):
+            async with ManagedTasks.scope(store=store):
                 await asyncio.sleep(5)
 
         before = asyncio.all_tasks()
@@ -173,10 +172,10 @@ async def test_close_cancels_again_an_attempt_which_swallowed_its_time_limit() -
         return Output()
 
     begun = 0.0
-    async with TaskRuntime(
+    async with ManagedTasks.scope(
         store=InMemoryTaskStore(tasks=(stubborn,)), observability=recording.observability
     ):
-        await ManagedTasks.spawn(stubborn(Request()), time_limit=0.05)
+        await ManagedTasks.spawn(stubborn, Request(), time_limit=0.05)
         await asyncio.sleep(0.2)
         begun = time.monotonic()
 
@@ -197,10 +196,10 @@ async def test_a_released_task_logs_its_outcome_fixed() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with TaskRuntime(
+    async with ManagedTasks.scope(
         store=InMemoryTaskStore(tasks=(waits,)), observability=recording.observability
     ):
-        task = await ManagedTasks.spawn(waits(Request()))
+        task = await ManagedTasks.spawn(waits, Request())
         await started.wait()
 
     assert recording.messages(level=ObservabilityLevel.DEBUG, containing="outcome fixed")
@@ -217,9 +216,9 @@ async def test_an_outcome_asked_while_a_run_ends_never_hangs() -> None:
     async def work(request: Request) -> Output:
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(work,))):
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(work,))):
         for _ in range(50):
-            task: ManagedTask[Output] = await ManagedTasks.spawn(work(Request()))
+            task: ManagedTask[Output] = await ManagedTasks.spawn(work, Request())
             while await task.status() != "finished":
                 await asyncio.sleep(0)
 
@@ -238,9 +237,9 @@ async def test_a_failing_wait_for_changes_is_retried() -> None:
     store = CountingStore(tasks=(work,))
     store.failing_waits = 1
 
-    async with TaskRuntime(store=store, observability=recording.observability):
+    async with ManagedTasks.scope(store=store, observability=recording.observability):
         await asyncio.sleep(0.3)  # the wait failed once and was called again
-        task = await ManagedTasks.spawn(work(Request()))
+        task = await ManagedTasks.spawn(work, Request())
         assert (await asyncio.wait_for(task.outcome(), 1.0)).content == Output(n=1)
 
     assert len(recording.messages(level=ObservabilityLevel.ERROR, containing="changes")) == 1
@@ -269,7 +268,7 @@ async def test_a_failing_close_does_not_swallow_the_cancellation_of_the_exit(
     released = asyncio.Event()
 
     async def block() -> None:
-        async with TaskRuntime(store=Failing()):
+        async with ManagedTasks.scope(store=Failing()):
             released.set()
 
     outer = asyncio.create_task(block())
@@ -312,8 +311,8 @@ async def test_a_failing_coordinator_cancels_everything_and_fails_what_waits(
     waiting: list[asyncio.Task[object]] = []
     before = asyncio.all_tasks()
     with raises(ExceptionGroup) as raised:
-        async with TaskRuntime(store=store):
-            task = await ManagedTasks.spawn(work(Request()))
+        async with ManagedTasks.scope(store=store):
+            task = await ManagedTasks.spawn(work, Request())
             await started.wait()
             waiting.append(asyncio.ensure_future(task.outcome()))
             await asyncio.sleep(0)
@@ -396,8 +395,8 @@ async def test_a_read_cancelled_from_inside_fails_its_caller_and_the_close_ends(
 
     store = CancellingStore(tasks=(work,))
 
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(work, Request())
         await task.outcome()
         store.armed.add("read")
 
@@ -418,8 +417,8 @@ async def test_a_claim_cancelled_from_inside_is_answered_and_the_next_claim_goes
     store = CancellingStore(tasks=(work,))
     store.armed.add("claim")
 
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(work(Request()))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(work, Request())
 
         assert (await wait_for(task.outcome(), 2.0)).content == Output(n=2)
 
@@ -433,9 +432,9 @@ async def test_a_wait_for_changes_cancelled_from_inside_is_called_again() -> Non
     store = CountingStore(tasks=(work,))
     store.cancelled_waits = 1
 
-    async with TaskRuntime(store=store):
+    async with ManagedTasks.scope(store=store):
         await asyncio.sleep(0.3)  # the retry of the wait
-        task = await ManagedTasks.spawn(work(Request()))
+        task = await ManagedTasks.spawn(work, Request())
 
         assert (await wait_for(task.outcome(), 1.0)).content == Output(n=1)
 
@@ -470,10 +469,10 @@ async def test_a_task_scope_which_could_not_be_entered_is_a_failure_which_is_ret
         calls.append(1)
         return Output(n=len(calls))
 
-    async with TaskRuntime(
+    async with ManagedTasks.scope(
         store=InMemoryTaskStore(tasks=(work,)), observability=recording.observability
     ):
-        task = await ManagedTasks.spawn(work(Request()))
+        task = await ManagedTasks.spawn(work, Request())
 
         assert (await wait_for(task.outcome(), 2.0)).content == Output(n=1)
 

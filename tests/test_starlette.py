@@ -6,6 +6,7 @@ from collections.abc import (
     MutableMapping,
     MutableSequence,
 )
+from contextlib import AbstractAsyncContextManager
 from logging import Logger, getLogger
 from typing import Any
 from uuid import UUID
@@ -29,20 +30,20 @@ from haiway import (
     ContextPresets,
     InMemoryTaskStore,
     LoggerObservability,
+    ManagedTasks,
     Observability,
     State,
-    TaskRuntime,
     ctx,
 )
+
+# where the backend recording a request is built out of a `Logger` - patched to
+# count how many of them a run of an application builds
 from haiway.starlette import (
     ContextMiddleware,
     ServerContext,
     application,
     request_trace_context,
 )
-
-# where the backend recording a request is built out of a `Logger` - patched to
-# count how many of them a run of an application builds
 from haiway.starlette import context as server_context_module
 from haiway.starlette.middleware import _MountTemplates  # pyright: ignore[reportPrivateUsage]
 from tests.asgi import (
@@ -330,11 +331,11 @@ async def test_lifespan_can_not_be_entered_twice() -> None:
 @mark.asyncio
 @mark.parametrize(
     "tasks",
-    [None, TaskRuntime(store=InMemoryTaskStore())],
+    [None, ManagedTasks.scope(store=InMemoryTaskStore())],
     ids=["without_tasks", "with_tasks"],
 )
 async def test_startup_work_sees_the_state_and_the_presets_of_the_context(
-    tasks: TaskRuntime | None,
+    tasks: AbstractAsyncContextManager[None] | None,
 ) -> None:
     context = ServerContext(
         ExampleState(value="declared"),

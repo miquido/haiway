@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pytest import mark, raises
 
-from haiway.context.managed import ManagedTasks, TaskRuntime, managed_task
+from haiway.context.managed import ManagedTasks, managed_task
 from tests.managed_helpers import LeasedStore, Output, Request
 
 type Source = Literal["attempt", "unrelated task with a store call in flight"]
@@ -49,10 +49,10 @@ def test_an_interpreter_exit_is_raised_unchanged_and_the_shutdown_of_asyncio_com
                 store.claim_delay = 10.0
                 exiters.append(asyncio.create_task(exiter(exception)))
 
-            async with TaskRuntime(store=store):
+            async with ManagedTasks.scope(store=store):
                 try:
                     if source == "attempt":
-                        await ManagedTasks.spawn(exits(Request()))
+                        await ManagedTasks.spawn(exits, Request())
 
                     await asyncio.sleep(5)
 

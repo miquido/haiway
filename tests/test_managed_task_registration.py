@@ -1,14 +1,12 @@
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any
-from uuid import UUID
 
 from pytest import mark, raises
 
 from haiway import State
 from haiway.context.managed import (
     RegisteredTask,
-    RegisteredTaskCall,
     managed_task,
 )
 from haiway.context.managed.registration import registered_tasks_by_name
@@ -36,7 +34,7 @@ class Names(State):
 
 
 def _register_process() -> RegisteredTask[A, R]:
-    @managed_task()
+    @managed_task
     async def process(argument: A) -> R:
         return R(x=argument.n)
 
@@ -48,22 +46,22 @@ async def named(argument: A) -> R:
     return R(x=argument.n)
 
 
-@managed_task()
+@managed_task
 async def process(argument: A) -> R:
     return R(x=argument.n)
 
 
-@managed_task()
+@managed_task
 async def nothing(argument: A) -> None:
     return None
 
 
-@managed_task()
+@managed_task
 async def boxed(argument: Box[int]) -> Box[str]:
     return Box(value=str(argument.value))
 
 
-@managed_task()
+@managed_task
 async def names(argument: Names) -> None:
     return None
 
@@ -85,6 +83,28 @@ def test_name_is_the_bare_name_of_a_nested_function() -> None:
         return inner
 
     assert outer().name == "inner"
+
+
+def test_bare_decorator_registers_with_defaults() -> None:
+    @managed_task
+    async def bare(argument: A) -> R:
+        return R(x=argument.n)
+
+    registered: RegisteredTask[A, R] = bare
+    assert registered.name == "bare"
+    assert registered.retry_limit == 0
+    assert registered.result is R
+    assert bare.encode(A(n=1)) == '{"n":1}'
+
+
+def test_bare_decorator_checks_the_signature() -> None:
+    async def untyped(argument: int) -> R:
+        return R(x=argument)
+
+    decorating: Any = managed_task
+
+    with raises(TypeError):
+        decorating(untyped)
 
 
 def test_given_name_wins_over_function_name() -> None:
@@ -136,16 +156,6 @@ def test_given_name_does_not_need_function_name() -> None:
             return R(x=1)
 
     assert managed_task(name="r")(Callable()).name == "r"
-
-
-def test_applied_directly_raises_type_error() -> None:
-    async def function(argument: A) -> R:
-        return R(x=1)
-
-    decorating: Any = managed_task
-
-    with raises(TypeError):
-        decorating(function)
 
 
 def test_docstring_explains_the_default_name() -> None:
@@ -225,12 +235,11 @@ def test_quoted_annotations_are_resolved() -> None:
     task = managed_task(name="q")(function)
 
     assert task.result is R
-    assert task(A(n=1)).argument == '{"n":1}'
-    assert task(A(n=1)).argument == '{"n":1}'
+    assert task.encode(A(n=1)) == '{"n":1}'
 
 
 def test_retry_defaults_to_none() -> None:
-    @managed_task()
+    @managed_task
     async def plain(argument: A) -> None:
         return None
 
@@ -279,40 +288,47 @@ def test_retry_settings_out_of_range_are_refused(settings: dict[str, Any]) -> No
         managed_task(**settings)
 
 
-def test_call_holds_name_argument_result_and_registration() -> None:
-    call = process(A(n=3))
+def test_encode_gives_the_stored_argument() -> None:
+    assert process.encode(A(n=3)) == '{"n":3}'
+    assert process.result is R
+    assert nothing.result is type(None)
 
-    assert call.name == "process"
-    assert call.argument == '{"n":3}'
-    assert call.result is R
-    assert call.registration == process.registration
-    assert nothing(A(n=3)).result is type(None)
+
+@mark.asyncio
+async def test_direct_call_runs_the_function() -> None:
+    assert await process(A(n=3)) == R(x=3)
+
+
+@mark.parametrize("argument", (B(m=1), None, '{"n":1}', 1))
+def test_direct_call_with_wrong_argument_raises_type_error(argument: Any) -> None:
+    with raises(TypeError):
+        process(argument)
 
 
 def test_call_of_a_specialized_generic_argument() -> None:
-    assert boxed(Box[int](value=1)).argument == '{"value":1}'
+    assert boxed.encode(Box[int](value=1)) == '{"value":1}'
     wrong: Any = Box[str](value="a")
 
     with raises(TypeError):
-        boxed(wrong)
+        boxed.encode(wrong)
 
 
 @mark.parametrize("argument", (B(m=1), None, '{"n":1}', 1))
 def test_call_with_wrong_argument_raises_type_error(argument: Any) -> None:
     with raises(TypeError):
-        process(argument)
+        process.encode(argument)
 
 
 def test_call_with_nan_raises_value_error() -> None:
     class Floating(State):
         x: float
 
-    @managed_task()
+    @managed_task
     async def floating(argument: Floating) -> None:
         return None
 
     with raises(ValueError):
-        floating(Floating(x=math.nan))
+        floating.encode(Floating(x=math.nan))
 
 
 @mark.parametrize(
@@ -329,21 +345,21 @@ def test_call_with_nan_raises_value_error() -> None:
 )
 def test_call_with_nul_or_unpaired_surrogate_raises_value_error(argument: Names) -> None:
     with raises(ValueError):
-        names(argument)
+        names.encode(argument)
 
 
 def test_call_with_a_paired_surrogate_is_accepted() -> None:
-    assert names(Names(values={"k": "\U0001f600"})).argument is not None
+    assert names.encode(Names(values={"k": "\U0001f600"})) is not None
 
 
 def test_call_with_escaped_nul_text_is_accepted() -> None:
     argument = Names(values={"k": "\\u0000"})
 
-    assert names(argument).argument == '{"values":{"k":"\\\\u0000"},"items":[]}'
+    assert names.encode(argument) == '{"values":{"k":"\\\\u0000"},"items":[]}'
 
 
 def test_call_with_nested_non_ascii_text_is_accepted() -> None:
-    assert names(Names(values={"ключ": "значение"}, items=("😀",))).name == "names"
+    assert names.encode(Names(values={"ключ": "значение"}, items=("😀",))) is not None
 
 
 @mark.asyncio
@@ -376,7 +392,7 @@ def test_bind_raises_value_error_when_decoding_fails(stored: str) -> None:
 def test_bind_runs_nothing_before_it_is_called() -> None:
     calls: list[int] = []
 
-    @managed_task()
+    @managed_task
     async def recording(argument: A) -> None:
         calls.append(argument.n)
 
@@ -385,26 +401,12 @@ def test_bind_runs_nothing_before_it_is_called() -> None:
     assert calls == []
 
 
-def test_registration_is_drawn_for_each_application() -> None:
+def test_each_application_creates_a_distinct_task() -> None:
     first = _register_process()
     second = _register_process()
 
-    assert isinstance(first.registration, UUID)
-    assert first.registration != second.registration
+    assert first is not second
     assert first.name == second.name
-    assert first(A(n=1)).registration != second(A(n=1)).registration
-
-
-def test_applying_one_decorator_twice_draws_two_registrations() -> None:
-    decorator = managed_task(name="r")
-
-    async def first(argument: A) -> R:
-        return R(x=1)
-
-    async def second(argument: A) -> R:
-        return R(x=2)
-
-    assert decorator(first).registration != decorator(second).registration
 
 
 def test_tasks_of_one_name_are_rejected_together() -> None:
@@ -430,32 +432,19 @@ def test_tasks_are_listed_by_name() -> None:
     assert registered_tasks_by_name(()) == {}
 
 
-def test_registered_task_and_call_have_no_public_constructor() -> None:
-    call = process(A(n=1))
-    constructing_call: Any = RegisteredTaskCall
+def test_registered_task_has_no_public_constructor() -> None:
     constructing_task: Any = RegisteredTask
 
-    with raises(TypeError):
-        constructing_call(
-            name="process", argument='{"n":1}', result=R, registration=process.registration
-        )
-    with raises(TypeError):
-        constructing_call(
-            object(), name="x", argument="{}", result=R, registration=call.registration
-        )
     with raises(TypeError):
         constructing_task()
 
 
-def test_registered_task_and_call_are_immutable() -> None:
+def test_registered_task_is_immutable() -> None:
     task: Any = process
-    call: Any = process(A(n=1))
 
     with raises(AttributeError):
         task.name = "other"
     with raises(AttributeError):
         del task.name
     with raises(AttributeError):
-        call.argument = "{}"
-    with raises(AttributeError):
-        call.extra = 1
+        task.extra = 1

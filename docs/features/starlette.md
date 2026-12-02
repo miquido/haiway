@@ -573,11 +573,12 @@ created on import, which `setup_logging` disables along with every other logger 
 
 ## Managed Tasks
 
-`ServerContext(tasks=...)` takes a `TaskRuntime` of [managed tasks](../guides/managed-tasks.md), for
-work which has to outlive the request which started it:
+`ServerContext(tasks=...)` takes a `ManagedTasks.scope(...)` of
+[managed tasks](../guides/managed-tasks.md), for work which has to outlive the request which started
+it:
 
 ```python
-from haiway import InMemoryTaskStore, ManagedTasks, State, TaskRuntime, managed_task
+from haiway import InMemoryTaskStore, ManagedTasks, State, managed_task
 from haiway.postgres import PostgresConnectionPool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -587,19 +588,19 @@ class ReportRequest(State):
     month: str
 
 
-@managed_task()
+@managed_task
 async def build_report(request: ReportRequest) -> None: ...
 
 
 context = ServerContext(
     ServiceConfig(),
     disposables=(PostgresConnectionPool(),),
-    tasks=TaskRuntime(store=InMemoryTaskStore(tasks=(build_report,)), concurrency_limit=8),
+    tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(build_report,)), concurrency_limit=8),
 )
 
 
 async def start_report(request: Request) -> Response:
-    task = await ManagedTasks.spawn(build_report(ReportRequest(month="2026-11")))
+    task = await ManagedTasks.spawn(build_report, ReportRequest(month="2026-11"))
     return JSONResponse({"task": str(task.identifier)}, status_code=202)
 ```
 

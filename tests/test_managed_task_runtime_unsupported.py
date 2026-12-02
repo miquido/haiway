@@ -23,7 +23,6 @@ from haiway.context.managed import (
     StoredRunning,
     StoredTask,
     StoredUnsupported,
-    TaskRuntime,
     TaskStoreSession,
     TaskUnsupported,
     managed_task,
@@ -115,16 +114,16 @@ def errors(
 @mark.parametrize("value", ["drop", "", "FAIL", None, True])
 def test_an_unknown_unsupported_setting_is_rejected(value: object) -> None:
     with raises(ValueError, match="unsupported"):
-        TaskRuntime(store=InMemoryTaskStore(), **{"unsupported": value})
+        ManagedTasks.scope(store=InMemoryTaskStore(), **{"unsupported": value})
 
 
 @mark.parametrize("value", ["leave", "fail"])
 def test_the_two_unsupported_settings_are_accepted(value: Literal["leave", "fail"]) -> None:
-    TaskRuntime(store=InMemoryTaskStore(), unsupported=value)
+    ManagedTasks.scope(store=InMemoryTaskStore(), unsupported=value)
 
 
 def test_managed_tasks_documents_what_failing_unsupported_tasks_does() -> None:
-    doc: str = TaskRuntime.__doc__ or ""
+    doc: str = ManagedTasks.scope.__doc__ or ""
     assert "unsupported" in doc
     assert "every due" in doc
 
@@ -135,7 +134,7 @@ async def test_by_default_a_due_task_of_an_unlisted_name_is_left_and_the_store_n
     async with holding(store.inner) as holder:
         task = waiting_task("x")
         await holder.insert(task)
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             await asyncio.sleep(0.3)
             assert (await stored_of(holder, task.identifier)).status == StoredQueued()
 
@@ -158,11 +157,11 @@ async def test_a_runtime_failing_unsupported_tasks_fails_what_another_leaves_unr
 
     leaving = CountingStore(shared, tasks=(unlisted, blocker))
     failing = CountingStore(shared, tasks=(listed,))
-    async with TaskRuntime(store=leaving, concurrency_limit=1):
+    async with ManagedTasks.scope(store=leaving, concurrency_limit=1):
         # the only slot is taken, the task of "x" waits in the store
-        await ManagedTasks.spawn(blocker(Request()))
-        queued = await ManagedTasks.spawn(unlisted(Secret(value="s3")))
-        async with TaskRuntime(
+        await ManagedTasks.spawn(blocker, Request())
+        queued = await ManagedTasks.spawn(unlisted, Secret(value="s3"))
+        async with ManagedTasks.scope(
             store=failing,
             unsupported="fail",
             observability=recording.observability,
@@ -173,7 +172,7 @@ async def test_a_runtime_failing_unsupported_tasks_fails_what_another_leaves_unr
             assert await queued.cancel() == "finished"
             assert (await queued.outcome()).content == TaskUnsupported()
             # the task the failing runtime lists is its own
-            own = await ManagedTasks.spawn(listed(Request(n=7)))
+            own = await ManagedTasks.spawn(listed, Request(n=7))
             assert (await wait_for(own.outcome())).content == Output(n=7)
 
         release.set()
@@ -201,7 +200,7 @@ async def test_the_opening_round_fails_an_unsupported_task_without_a_tick() -> N
     async with holding(store.inner) as holder:
         task = waiting_task("x")
         await holder.insert(task)
-        async with TaskRuntime(store=store, unsupported="fail"):
+        async with ManagedTasks.scope(store=store, unsupported="fail"):
             await wait_for(_until_finished(holder, task), 1.0)
 
     assert store.calls["fail_unsupported"] == 1
@@ -212,7 +211,7 @@ async def test_a_retry_pending_task_which_becomes_due_is_failed_after_its_attemp
     store = InMemoryTaskStore(tasks=(listed,))
     async with holding(store) as holder:
         task = await retry_pending(holder, "x", 0.0)
-        async with TaskRuntime(store=store, unsupported="fail"):
+        async with ManagedTasks.scope(store=store, unsupported="fail"):
             await wait_for(_until_finished(holder, task))
 
         stored = await stored_of(holder, task.identifier)
@@ -234,7 +233,7 @@ async def test_a_retry_pending_task_is_failed_when_its_delay_has_passed_and_not_
     store = InMemoryTaskStore(tasks=(listed,))
     async with holding(store) as holder:
         task = await retry_pending(holder, "x", 0.4)
-        async with TaskRuntime(store=store, unsupported="fail"):
+        async with ManagedTasks.scope(store=store, unsupported="fail"):
             await asyncio.sleep(0.1)
             assert (await stored_of(holder, task.identifier)).status == StoredRetryPending()
             await wait_for(_until_finished(holder, task))
@@ -246,7 +245,7 @@ async def test_a_due_task_of_a_listed_name_is_run_not_failed() -> None:
     async with holding(store) as holder:
         task = waiting_task("r")
         await holder.insert(task)
-        async with TaskRuntime(store=store, unsupported="fail"):
+        async with ManagedTasks.scope(store=store, unsupported="fail"):
             await wait_for(_until_finished(holder, task))
 
         stored = await stored_of(holder, task.identifier)
@@ -269,15 +268,15 @@ async def test_a_running_task_with_an_expired_lease_is_not_taken() -> None:
 
     owner = LeasedStore(shared, timings=FAST, tasks=(held,))
     failing = LeasedStore(shared, timings=FAST, tasks=(listed,))
-    async with TaskRuntime(store=owner):
-        task = await ManagedTasks.spawn(held(Request()))
+    async with ManagedTasks.scope(store=owner):
+        task = await ManagedTasks.spawn(held, Request())
         await wait_for(started.wait())
         async with holding(shared) as holder:
             assert (await stored_of(holder, task.identifier)).status == StoredRunning(
                 cancel_requested=False
             )
             failing.expire(task.identifier)
-            async with TaskRuntime(store=failing, unsupported="fail"):
+            async with ManagedTasks.scope(store=failing, unsupported="fail"):
                 await eventually(lambda: failing.calls["claim"] >= 3)
                 await eventually(lambda: failing.calls["fail_unsupported"] >= 3)
                 assert (await stored_of(holder, task.identifier)).status == StoredRunning(
@@ -296,7 +295,7 @@ async def test_a_task_cancelled_before_the_runtime_opens_stays_cancelled() -> No
         task = waiting_task("x")
         await holder.insert(task)
         assert isinstance(await holder.cancel(task.identifier), datetime)
-        async with TaskRuntime(store=store, unsupported="fail"):
+        async with ManagedTasks.scope(store=store, unsupported="fail"):
             await eventually(lambda: store.calls["fail_unsupported"] >= 2)
 
         stored = await stored_of(holder, task.identifier)
@@ -313,7 +312,7 @@ async def test_a_raising_call_is_logged_in_the_runtime_scope_and_the_next_round_
     async with holding(store.inner) as holder:
         task = waiting_task("x")
         await holder.insert(task)
-        async with TaskRuntime(
+        async with ManagedTasks.scope(
             store=store,
             unsupported="fail",
             observability=recording.observability,
@@ -343,8 +342,8 @@ async def test_a_full_round_still_fails_unsupported_tasks() -> None:
     store = CountingStore(tasks=(holds,))
 
     async with holding(store.inner) as holder:
-        async with TaskRuntime(store=store, concurrency_limit=1, unsupported="fail"):
-            await ManagedTasks.spawn(holds(Request()))
+        async with ManagedTasks.scope(store=store, concurrency_limit=1, unsupported="fail"):
+            await ManagedTasks.spawn(holds, Request())
             task = waiting_task("x")
             await holder.insert(task)
             await wait_for(_until_finished(holder, task))
@@ -359,7 +358,7 @@ async def test_a_runtime_listing_no_task_fails_every_due_task() -> None:
     async with holding(store) as holder:
         task = waiting_task("x")
         await holder.insert(task)
-        async with TaskRuntime(store=store, unsupported="fail"):
+        async with ManagedTasks.scope(store=store, unsupported="fail"):
             await wait_for(_until_finished(holder, task))
 
 
@@ -367,7 +366,7 @@ async def test_a_runtime_listing_no_task_fails_every_due_task() -> None:
 async def test_no_call_is_made_once_the_block_is_exited() -> None:
     # never while closing or closed
     store = CountingStore(tasks=(listed,))
-    async with TaskRuntime(store=store, unsupported="fail"):
+    async with ManagedTasks.scope(store=store, unsupported="fail"):
         await eventually(lambda: store.unsupported_calls >= 1)
 
     calls: int = store.unsupported_calls

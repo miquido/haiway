@@ -3,7 +3,6 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from copy import copy, deepcopy
 from typing import Any, Never
 from uuid import UUID, uuid4
 
@@ -22,10 +21,10 @@ from haiway.context.managed import (
     TaskPreparationFailed,
     TaskRaised,
     TaskResult,
-    TaskRuntime,
     TaskTimeLimitExceeded,
     managed_task,
 )
+from haiway.context.managed.binding import current_session
 from haiway.context.managed.registration import RegisteredTask
 from haiway.context.managed.store import TaskStoreSession
 from tests.managed_helpers import Output, Request, eventually, holding
@@ -50,13 +49,13 @@ async def fails(request: Request) -> Output:
 
 @mark.asyncio
 async def test_managed_tasks_is_not_part_of_the_state_of_a_scope() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(double,))):
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(double,))):
         async with ctx.scope("inner", Request()):
-            task = await ManagedTasks.spawn(double(Request(n=1)))
+            task = await ManagedTasks.spawn(double, Request(n=1))
             assert (await task.outcome()).content == Output(n=2)
 
         with ctx.updating(Request()):
-            task = await ManagedTasks.spawn(double(Request(n=2)))
+            task = await ManagedTasks.spawn(double, Request(n=2))
             assert (await task.outcome()).content == Output(n=4)
 
 
@@ -69,7 +68,7 @@ async def test_the_class_methods_raise_without_a_block() -> None:
 
         try:
             with raises(ManagedTasksMissing):
-                await ManagedTasks.spawn(double(Request(n=1)))
+                await ManagedTasks.spawn(double, Request(n=1))
             with raises(ManagedTasksMissing):
                 await ManagedTasks.task(uuid4())
             with raises(ManagedTasksMissing):
@@ -82,13 +81,13 @@ async def test_the_class_methods_raise_without_a_block() -> None:
 
 @mark.asyncio
 async def test_the_class_methods_work_in_a_block_only() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(double,))):
-        task = await ManagedTasks.spawn(double(Request(n=1)))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(double,))):
+        task = await ManagedTasks.spawn(double, Request(n=1))
         assert await ManagedTasks.task(task.identifier) is not None
         assert len(await ManagedTasks.tasks(Pagination.of(limit=10))) == 1
 
     with raises(ManagedTasksMissing):
-        await ManagedTasks.spawn(double(Request(n=1)))
+        await ManagedTasks.spawn(double, Request(n=1))
 
 
 @mark.asyncio
@@ -102,7 +101,7 @@ async def test_spawn_without_a_block_raises_and_calls_nothing() -> None:
 
     async with ctx.scope("s"):
         with raises(ManagedTasksMissing):
-            await ManagedTasks.spawn(report(Request()))
+            await ManagedTasks.spawn(report, Request())
 
     assert called == []
 
@@ -114,36 +113,34 @@ async def test_lookup_outside_any_scope_raises() -> None:
 
 
 @mark.asyncio
-async def test_block_yields_the_instance_it_binds_for_the_body() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore()) as tasks:
-        assert ManagedTasks._context.get() is tasks
+async def test_block_binds_its_runtime_for_the_body() -> None:
+    async with ManagedTasks.scope(store=InMemoryTaskStore()) as entered:
+        assert entered is None
+        current_session()
 
-    assert ManagedTasks._context.get(None) is None
+    with raises(ManagedTasksMissing):
+        current_session()
     with raises(ManagedTasksMissing):
         await ManagedTasks.task(uuid4())
 
 
 @mark.asyncio
 async def test_a_nested_block_restores_the_outer_instance_on_exit() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore()) as outer:
-        async with TaskRuntime(store=InMemoryTaskStore()) as inner:
-            assert ManagedTasks._context.get() is inner
+    async with ManagedTasks.scope(store=InMemoryTaskStore()):
+        outer = current_session()
+        async with ManagedTasks.scope(store=InMemoryTaskStore()):
+            assert current_session() is not outer
 
-        assert ManagedTasks._context.get() is outer
+        assert current_session() is outer
 
-    assert ManagedTasks._context.get(None) is None
+    with raises(ManagedTasksMissing):
+        current_session()
 
 
 @mark.asyncio
-async def test_managed_tasks_is_a_plain_immutable_object() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore()) as tasks:
-        assert not isinstance(tasks, State)
-        with raises(AttributeError):
-            tasks.session = tasks.session  # pyright: ignore[reportAttributeAccessIssue]
-        with raises(AttributeError):
-            del tasks.session
-        assert copy(tasks) is tasks
-        assert deepcopy(tasks) is tasks
+async def test_managed_tasks_is_not_instantiated() -> None:
+    with raises(TypeError):
+        ManagedTasks()
 
 
 @mark.asyncio
@@ -156,7 +153,7 @@ async def test_calls_without_a_block_raise_managed_tasks_missing(call: str) -> N
     async def attempt() -> None:
         match call:
             case "spawn":
-                await ManagedTasks.spawn(report(Request()))
+                await ManagedTasks.spawn(report, Request())
 
             case "task":
                 await ManagedTasks.task(uuid4())
@@ -186,13 +183,13 @@ async def test_spawn_returns_before_the_task_ends_and_stores_it() -> None:
 
     store = InMemoryTaskStore(tasks=(waits,))
     async with holding(store) as holder:
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             async with ctx.scope("a"):
                 async with ctx.scope("b"):
                     async with ctx.scope("c"):
                         async with ctx.scope("d"):
                             async with ctx.scope("e"):
-                                task = await ManagedTasks.spawn(waits(Request()))
+                                task = await ManagedTasks.spawn(waits, Request())
 
             # the nested scopes exited without waiting for the task
             assert task.identifier in await holder.read({task.identifier})
@@ -207,8 +204,8 @@ def test_spawn_docstring_mentions_transactions() -> None:
 
 @mark.asyncio
 async def test_identifiers_are_distinct() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(double,))):
-        tasks = [await ManagedTasks.spawn(double(Request(n=1))) for _ in range(1000)]
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(double,))):
+        tasks = [await ManagedTasks.spawn(double, Request(n=1)) for _ in range(1000)]
         assert len({task.identifier for task in tasks}) == 1000
         for task in tasks:
             await task.outcome()
@@ -222,9 +219,9 @@ def test_identifier_docstring_says_it_is_not_a_credential() -> None:
 async def test_spawn_of_an_unlisted_task_raises_and_stores_nothing() -> None:
     store = InMemoryTaskStore(tasks=(double,))
     async with holding(store) as holder:
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             with raises(ValueError, match="fails"):
-                await ManagedTasks.spawn(fails(Request()))
+                await ManagedTasks.spawn(fails, Request())
 
         assert await holder.query(TaskFilter(), after=None, limit=10) == []
 
@@ -237,11 +234,11 @@ async def test_spawn_of_another_task_under_a_listed_name_raises() -> None:
 
     store = InMemoryTaskStore(tasks=(double,))
     async with holding(store) as holder:
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             with raises(ValueError, match="double"):
-                await ManagedTasks.spawn(impostor(Request()))
+                await ManagedTasks.spawn(impostor, Request())
 
-            task = await ManagedTasks.spawn(double(Request(n=2)))
+            task = await ManagedTasks.spawn(double, Request(n=2))
             assert (await task.outcome()).content == Output(n=4)
 
         assert len(await holder.query(TaskFilter(), after=None, limit=10)) == 1
@@ -250,9 +247,9 @@ async def test_spawn_of_another_task_under_a_listed_name_raises() -> None:
 @mark.asyncio
 @mark.parametrize("limit", [0, -1, float("nan"), float("inf")])
 async def test_invalid_time_limit_raises(limit: float) -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(double,))):
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(double,))):
         with raises(ValueError):
-            await ManagedTasks.spawn(double(Request()), time_limit=limit)
+            await ManagedTasks.spawn(double, Request(), time_limit=limit)
 
 
 # --- status and outcomes -----------------------------------------------------------------
@@ -260,8 +257,8 @@ async def test_invalid_time_limit_raises(limit: float) -> None:
 
 @mark.asyncio
 async def test_completed_outcome_holds_the_decoded_value() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(double,))):
-        task = await ManagedTasks.spawn(double(Request(n=5)))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(double,))):
+        task = await ManagedTasks.spawn(double, Request(n=5))
         assert (await task.outcome()).content == Output(n=10)
         assert await task.status() == "finished"
         found = await ManagedTasks.task(task.identifier)
@@ -276,15 +273,15 @@ async def test_a_task_returning_none_completes_with_none() -> None:
     async def nothing(request: Request) -> None:
         return None
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(nothing,))):
-        task = await ManagedTasks.spawn(nothing(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(nothing,))):
+        task = await ManagedTasks.spawn(nothing, Request())
         assert (await task.outcome()).content is None
 
 
 @mark.asyncio
 async def test_failed_outcome_holds_the_failure() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(fails,))):
-        task = await ManagedTasks.spawn(fails(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(fails,))):
+        task = await ManagedTasks.spawn(fails, Request())
         outcome = await task.outcome()
 
     assert outcome.content == TaskRaised("builtins.ValueError")
@@ -301,8 +298,8 @@ async def test_a_failing_subtask_gives_its_own_error_type() -> None:
         await asyncio.sleep(10)
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(spawning,))):
-        task = await ManagedTasks.spawn(spawning(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(spawning,))):
+        task = await ManagedTasks.spawn(spawning, Request())
         outcome = await task.outcome()
 
     assert outcome.content == TaskRaised("builtins.KeyError")
@@ -314,8 +311,8 @@ async def test_a_value_encoding_failure_is_a_failure_of_the_attempt() -> None:
     async def nan(request: Request) -> Floating:
         return Floating(x=float("nan"))
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(nan,))):
-        task = await ManagedTasks.spawn(nan(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(nan,))):
+        task = await ManagedTasks.spawn(nan, Request())
         outcome = await task.outcome()
 
     assert outcome.content == TaskRaised("builtins.ValueError")
@@ -323,8 +320,8 @@ async def test_a_value_encoding_failure_is_a_failure_of_the_attempt() -> None:
 
 @mark.asyncio
 async def test_two_awaiters_receive_equal_outcomes() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(fails,))):
-        task = await ManagedTasks.spawn(fails(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(fails,))):
+        task = await ManagedTasks.spawn(fails, Request())
         first, second = await asyncio.gather(task.outcome(), task.outcome())
 
     assert first == second
@@ -340,8 +337,8 @@ async def test_cancelling_an_awaiter_leaves_the_task_running() -> None:
         await release.wait()
         return Output(n=1)
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(waits,))):
-        task = await ManagedTasks.spawn(waits(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(waits,))):
+        task = await ManagedTasks.spawn(waits, Request())
         awaiter = asyncio.create_task(task.outcome())
         other = asyncio.create_task(task.outcome())
         await asyncio.sleep(0.02)
@@ -365,9 +362,9 @@ async def test_status_follows_the_queue_under_a_concurrency_limit() -> None:
         await release.wait()
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(waits,)), concurrency_limit=1):
-        first = await ManagedTasks.spawn(waits(Request()))
-        second = await ManagedTasks.spawn(waits(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(waits,)), concurrency_limit=1):
+        first = await ManagedTasks.spawn(waits, Request())
+        second = await ManagedTasks.spawn(waits, Request())
         await eventually(lambda: True)
         await asyncio.sleep(0.02)
         assert await first.status() == "running"
@@ -393,9 +390,9 @@ async def test_a_second_task_runs_once_the_first_finished() -> None:
 
         return Output(n=request.n)
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(waits,)), concurrency_limit=1):
-        first = await ManagedTasks.spawn(waits(Request(n=1)))
-        second = await ManagedTasks.spawn(waits(Request(n=2)))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(waits,)), concurrency_limit=1):
+        first = await ManagedTasks.spawn(waits, Request(n=1))
+        second = await ManagedTasks.spawn(waits, Request(n=2))
         await asyncio.sleep(0.02)
         assert not started.is_set()
         release.set()
@@ -409,8 +406,8 @@ async def test_retry_pending_status_during_the_delay() -> None:
     async def fails_once(request: Request) -> Output:
         raise ValueError
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(fails_once,))):
-        task = await ManagedTasks.spawn(fails_once(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(fails_once,))):
+        task = await ManagedTasks.spawn(fails_once, Request())
         await eventually(lambda: True)
         await asyncio.sleep(0.1)
         assert await task.status() == "retry_pending"
@@ -423,9 +420,9 @@ async def test_retry_pending_status_during_the_delay() -> None:
 
 @mark.asyncio
 async def test_a_failing_task_does_not_affect_another() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(fails, double))):
-        failing = await ManagedTasks.spawn(fails(Request()))
-        returning = await ManagedTasks.spawn(double(Request(n=1)))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(fails, double))):
+        failing = await ManagedTasks.spawn(fails, Request())
+        returning = await ManagedTasks.spawn(double, Request(n=1))
         assert isinstance((await failing.outcome()).content, TaskRaised)
         assert (await returning.outcome()).content == Output(n=2)
 
@@ -436,15 +433,15 @@ async def test_a_task_in_a_retry_delay_does_not_delay_another() -> None:
     async def flaky(request: Request) -> Output:
         raise ValueError
 
-    async with TaskRuntime(
+    async with ManagedTasks.scope(
         store=InMemoryTaskStore(tasks=(flaky, double)),
         concurrency_limit=1,
     ):
-        retrying = await ManagedTasks.spawn(flaky(Request()))
+        retrying = await ManagedTasks.spawn(flaky, Request())
         await eventually(lambda: True)
         await asyncio.sleep(0.05)
         started = time.monotonic()
-        other = await ManagedTasks.spawn(double(Request(n=1)))
+        other = await ManagedTasks.spawn(double, Request(n=1))
         assert (await other.outcome()).content == Output(n=2)
         assert time.monotonic() - started < 0.2
         assert await retrying.status() in ("retry_pending", "queued", "running")
@@ -460,10 +457,10 @@ async def test_time_limit_fails_the_attempt() -> None:
         await asyncio.sleep(1)
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(sleeps,))):
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(sleeps,))):
         for _ in range(20):
             started = time.monotonic()
-            task = await ManagedTasks.spawn(sleeps(Request()), time_limit=0.05)
+            task = await ManagedTasks.spawn(sleeps, Request(), time_limit=0.05)
             outcome = await task.outcome()
             elapsed = time.monotonic() - started
             assert outcome.content == TaskTimeLimitExceeded(0.05)
@@ -489,8 +486,8 @@ async def test_time_limit_is_counted_per_attempt() -> None:
 
         return Output(n=len(attempts))
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(slow_then_quick,))):
-        task = await ManagedTasks.spawn(slow_then_quick(Request()), time_limit=0.05)
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(slow_then_quick,))):
+        task = await ManagedTasks.spawn(slow_then_quick, Request(), time_limit=0.05)
         assert (await task.outcome()).content == Output(n=2)
 
 
@@ -508,9 +505,9 @@ async def test_time_limit_does_not_count_the_queue() -> None:
 
         return Output(n=request.n)
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(waits,)), concurrency_limit=1):
-        await ManagedTasks.spawn(waits(Request(n=0)))
-        limited = await ManagedTasks.spawn(waits(Request(n=1)), time_limit=0.05)
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(waits,)), concurrency_limit=1):
+        await ManagedTasks.spawn(waits, Request(n=0))
+        limited = await ManagedTasks.spawn(waits, Request(n=1), time_limit=0.05)
         await asyncio.sleep(0.2)
         release.set()
         assert (await limited.outcome()).content == Output(n=1)
@@ -528,8 +525,8 @@ async def test_retries_follow_the_policy() -> None:
 
     store = InMemoryTaskStore(tasks=(failing_thrice,))
     async with holding(store) as holder:
-        async with TaskRuntime(store=store):
-            task = await ManagedTasks.spawn(failing_thrice(Request()))
+        async with ManagedTasks.scope(store=store):
+            task = await ManagedTasks.spawn(failing_thrice, Request())
             outcome = await task.outcome()
 
         stored = (await holder.read({task.identifier}))[task.identifier]
@@ -550,8 +547,8 @@ async def test_a_task_retries_by_its_own_policy() -> None:
         runs.append(1)
         raise ValueError
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(override,))):
-        task = await ManagedTasks.spawn(override(Request()))
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(override,))):
+        task = await ManagedTasks.spawn(override, Request())
         outcome = await task.outcome()
 
     assert len(runs) == 2
@@ -566,8 +563,8 @@ async def test_attempt_records_hold_no_messages() -> None:
 
     store = InMemoryTaskStore(tasks=(fails_twice,))
     async with holding(store) as holder:
-        async with TaskRuntime(store=store):
-            task = await ManagedTasks.spawn(fails_twice(Request()))
+        async with ManagedTasks.scope(store=store):
+            task = await ManagedTasks.spawn(fails_twice, Request())
             await task.outcome()
             stored = (await holder.read({task.identifier}))[task.identifier]
 
@@ -596,8 +593,8 @@ async def test_queue_keeps_the_order_and_the_limit() -> None:
         running -= 1
         return Output(n=request.n)
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(ordered,)), concurrency_limit=2):
-        tasks = [await ManagedTasks.spawn(ordered(Request(n=n))) for n in range(5)]
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(ordered,)), concurrency_limit=2):
+        tasks = [await ManagedTasks.spawn(ordered, Request(n=n)) for n in range(5)]
         for task in tasks:
             await task.outcome()
 
@@ -608,21 +605,21 @@ async def test_queue_keeps_the_order_and_the_limit() -> None:
 @mark.parametrize("limit", [0, -1])
 def test_concurrency_limit_below_one_raises(limit: int) -> None:
     with raises(ValueError, match="concurrency_limit"):
-        TaskRuntime(store=InMemoryTaskStore(), concurrency_limit=limit)
+        ManagedTasks.scope(store=InMemoryTaskStore(), concurrency_limit=limit)
 
 
 def test_managed_tasks_docstring_recommends_a_limit() -> None:
-    doc = TaskRuntime.__doc__ or ""
+    doc = ManagedTasks.scope.__doc__ or ""
     assert "concurrency_limit" in doc
     assert "shared store" in doc
 
 
 def test_settings_out_of_range_raise() -> None:
     with raises(ValueError, match="grace_period"):
-        TaskRuntime(store=InMemoryTaskStore(), grace_period=-0.1)
+        ManagedTasks.scope(store=InMemoryTaskStore(), grace_period=-0.1)
 
     with raises(ValueError, match="grace_period"):
-        TaskRuntime(store=InMemoryTaskStore(), grace_period=float("nan"))
+        ManagedTasks.scope(store=InMemoryTaskStore(), grace_period=float("nan"))
 
 
 def test_two_tasks_of_one_name_raise() -> None:
@@ -649,19 +646,19 @@ def test_two_tasks_of_one_name_raise() -> None:
 )
 def test_the_block_takes_a_store_and_no_lease_or_task_list(settings: dict[str, Any]) -> None:
     with raises(TypeError):
-        TaskRuntime(**settings)
+        ManagedTasks.scope(**settings)
 
 
 @mark.asyncio
 async def test_spawn_from_another_event_loop_raises() -> None:
     errors: list[BaseException] = []
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(double,))) as tasks:
-        call = double(Request())
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(double,))):
+        session = current_session()
 
         def other_loop() -> None:
             async def spawn() -> None:
-                await tasks.session.spawn(call, time_limit=None, origin=None)
+                await session.spawn(double, Request(), time_limit=None, origin=None)
 
             try:
                 asyncio.run(spawn())
@@ -682,11 +679,11 @@ async def test_concurrent_spawns_each_yield_one_outcome() -> None:
     async def spawn_ten(offset: int) -> list[ManagedTask[Output]]:
         async with ctx.scope(f"spawner-{offset}"):
             return [
-                await ManagedTasks.spawn(double(Request(n=offset * 10 + index)))
+                await ManagedTasks.spawn(double, Request(n=offset * 10 + index))
                 for index in range(10)
             ]
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(double,))):
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(double,))):
         spawned = await asyncio.gather(*(spawn_ten(offset) for offset in range(100)))
         tasks = [task for group in spawned for task in group]
         outcomes: Sequence[TaskResult[Output]] = await asyncio.gather(
@@ -707,11 +704,11 @@ async def test_spawning_scope_exit_does_not_wait() -> None:
         await asyncio.sleep(1)
         return Output()
 
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(sleeps,))):
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(sleeps,))):
         for _ in range(20):
             scope = ctx.scope("spawning")
             await scope.__aenter__()
-            await ManagedTasks.spawn(sleeps(Request()))
+            await ManagedTasks.spawn(sleeps, Request())
             started = time.monotonic()
             await scope.__aexit__(None, None, None)
             assert time.monotonic() - started < 0.010
@@ -722,7 +719,7 @@ async def test_spawning_scope_exit_does_not_wait() -> None:
 
 @mark.asyncio
 async def test_unknown_identifier_gives_none() -> None:
-    async with TaskRuntime(store=InMemoryTaskStore(tasks=(double,))):
+    async with ManagedTasks.scope(store=InMemoryTaskStore(tasks=(double,))):
         assert await ManagedTasks.task(uuid4()) is None
 
 
@@ -740,7 +737,7 @@ async def test_unlisted_name_gives_a_status_only_handle() -> None:
                 origin=None,
             )
         )
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             task = await ManagedTasks.task(identifier)
             assert task is not None
             assert await task.status() == "queued"
@@ -751,8 +748,8 @@ async def test_unlisted_name_gives_a_status_only_handle() -> None:
 @mark.asyncio
 async def test_retention_drops_the_task_from_lookup_and_handles() -> None:
     store = InMemoryTaskStore(retention=0.05, tasks=(double,))
-    async with TaskRuntime(store=store):
-        task = await ManagedTasks.spawn(double(Request(n=1)))
+    async with ManagedTasks.scope(store=store):
+        task = await ManagedTasks.spawn(double, Request(n=1))
         await task.outcome()
         assert await ManagedTasks.task(task.identifier) is not None
         await asyncio.sleep(0.2)
@@ -781,7 +778,7 @@ async def test_a_stored_argument_with_an_unknown_key_runs() -> None:
                 origin=None,
             )
         )
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             task = await ManagedTasks.task(identifier)
             assert task is not None
             assert (await task.outcome()).content == Output(n=8)
@@ -801,7 +798,7 @@ async def test_a_stored_argument_violating_its_schema_is_a_preparation_failure()
                 origin=None,
             )
         )
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             task = await ManagedTasks.task(identifier)
             assert task is not None
             outcome = await task.outcome()
@@ -829,7 +826,7 @@ async def test_a_task_left_in_a_store_runs_when_the_block_opens() -> None:
                 origin=None,
             )
         )
-        async with TaskRuntime(store=store):
+        async with ManagedTasks.scope(store=store):
             await asyncio.wait_for(done.wait(), 0.1)
 
 
@@ -842,7 +839,7 @@ async def test_a_store_failing_to_open_raises_from_the_block() -> None:
             raise OSError("open failed")
 
     with raises(OSError, match="open failed"):
-        async with TaskRuntime(store=Failing()):
+        async with ManagedTasks.scope(store=Failing()):
             raise AssertionError("not entered")
 
     with raises(ManagedTasksMissing):
@@ -850,7 +847,7 @@ async def test_a_store_failing_to_open_raises_from_the_block() -> None:
 
 
 def test_block_docstring_states_what_entering_does() -> None:
-    doc = TaskRuntime.__doc__ or ""
+    doc = ManagedTasks.scope.__doc__ or ""
     assert "starts executing" in doc
     assert "connection" in doc
 
@@ -860,8 +857,8 @@ async def test_stored_result_text_is_the_completed_outcome_of_the_store() -> Non
     # what the store holds is what handles see
     store = InMemoryTaskStore(tasks=(double,))
     async with holding(store) as holder:
-        async with TaskRuntime(store=store):
-            task = await ManagedTasks.spawn(double(Request(n=3)))
+        async with ManagedTasks.scope(store=store):
+            task = await ManagedTasks.spawn(double, Request(n=3))
             await task.outcome()
             stored = (await holder.read({task.identifier}))[task.identifier]
 

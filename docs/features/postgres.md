@@ -391,7 +391,7 @@ restart of the process, and any runtime opening the same database can run them. 
 minimum verified version.
 
 ```python
-from haiway import ManagedTasks, TaskRuntime, ctx
+from haiway import ManagedTasks, ctx
 from haiway.postgres import PostgresConnectionPool, PostgresTaskStore
 
 store = PostgresTaskStore(
@@ -411,8 +411,8 @@ store = PostgresTaskStore(
 await store.migrate()
 
 async with ctx.scope("app"):
-    async with TaskRuntime(store=store, concurrency_limit=8):
-        task = await ManagedTasks.spawn(build_report(ReportRequest(month="2026-11")))
+    async with ManagedTasks.scope(store=store, concurrency_limit=8):
+        task = await ManagedTasks.spawn(build_report, ReportRequest(month="2026-11"))
         outcome = await task.outcome()
 ```
 
