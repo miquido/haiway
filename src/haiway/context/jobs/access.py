@@ -142,18 +142,26 @@ class Jobs:
         name : str | None, default=None
             The registered name. When absent, the ``__name__`` of the function.
         time_limit : float, default=3600.0
-            Seconds a claim of the job may take. Kept on the ``JobFunction``, not applied by
-            the runtime yet.
+            Seconds one try of the job may take. Each claim of the job gets the deadline
+            ``time_limit`` after the claim, by the clock of the store, and the runtime cancels
+            the try once ``time_limit`` passed. A try past it fails with ``TimeoutError``,
+            also when the job turned its cancellation into another exception or returned
+            anyway.
         retry_limit : int, default=0
-            Number of retries after the first try. Kept on the ``JobFunction``, not applied
-            by the runtime yet.
+            Number of retries after the first try. A failed try which is retried gives the job
+            back to the store, to be claimed again by any runtime - every try is a claim of
+            its own. Claims which passed their deadline without a release, of a runtime which
+            stopped or crashed, count as tries as well: a job claimed once its tries are used
+            up fails with ``TimeoutError`` at once, without running.
         retry_delay : Callable[[int, Exception], float] | float | int | None, default=None
-            Seconds before a retry, as the ``delay`` of ``retry``. Kept on the
-            ``JobFunction``, not applied by the runtime yet.
+            Seconds before a retry, as the ``delay`` of ``retry``: called with the number of
+            the retry, ``1`` for the first, and the exception. The store counts them by its
+            own clock.
         retry_catching : Callable[[Exception], bool] | type[Exception], default=Exception
             Predicate or exception type deciding whether an exception is retried, as the
-            ``catching`` of ``retry``. Kept on the ``JobFunction``, not applied by the runtime
-            yet.
+            ``catching`` of ``retry``. A try past its time limit is decided with a
+            ``TimeoutError``. An argument which fails to decode and a cancellation are never
+            retried.
 
         Returns
         -------

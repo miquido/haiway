@@ -1,12 +1,22 @@
-from asyncio import Semaphore, Task, current_task, get_running_loop, shield
+from asyncio import (
+    CancelledError,
+    Semaphore,
+    Task,
+    Timeout,
+    current_task,
+    get_running_loop,
+    shield,
+    timeout_at,
+)
 from contextvars import copy_context
+from math import isfinite
 from typing import Any, final
 from uuid import UUID, uuid7
 
 from haiway.attributes import State
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
-from haiway.context.jobs.types import JobError, JobRequest, JobResult
+from haiway.context.jobs.types import JobError, JobRequest, JobResult, JobRetry
 from haiway.context.tasks import ContextTaskGroup
 
 __all__ = ("JobsExecutor",)
@@ -66,36 +76,31 @@ class JobsExecutor:
                 await slots.acquire()
 
     async def _execute_job(self) -> None:
+        # the store counts the deadline from within the claim, counting the time limit from
+        # before it keeps the local limit from ending past the deadline
+        claimed: float = get_running_loop().time()
         request: JobRequest | None = await self._store_session.claim(
-            names=JobsRegistry.registerd(),  # request only registered jobs
             runner=self.identifier,
+            limits=JobsRegistry.limits(),  # request only registered jobs
         )
         if request is None:
             return  # try again - polling
 
+        outcome: JobResult | JobError | JobRetry
         try:
-            registry_job: JobFunction[Any, Any] = JobsRegistry.job(request.name)
-            # TODO: add timeout and retries - retries must reclaim before
-
-            result: State = await registry_job(
-                registry_job._argument.from_json(  # pyright: ignore[reportPrivateUsage]
-                    request.content,
-                    ignore_extra=True,
-                )
+            outcome = await self._run(
+                request,
+                claimed=claimed,
             )
 
-            await shield(
-                self._store_session.release(
-                    runner=self.identifier,
-                    result=JobResult(
-                        name=request.name,
-                        identifier=request.identifier,
-                        content=result.to_json(),
-                    ),
-                )
+        except Exception as exc:  # the result or a retry setting of the job failed
+            outcome = JobError(
+                name=request.name,
+                identifier=request.identifier,
+                detail=exc.__class__.__qualname__,
             )
 
-        except BaseException as exc:
+        except BaseException as exc:  # cancelled or exiting, never retried
             await shield(
                 self._store_session.release(
                     runner=self.identifier,
@@ -106,11 +111,104 @@ class JobsExecutor:
                     ),
                 )
             )
+            raise
 
-        else:
-            await shield(
-                # release without result
-                self._store_session.release(
-                    runner=self.identifier,
-                )
+        await shield(
+            self._store_session.release(
+                runner=self.identifier,
+                result=outcome,
             )
+        )
+
+    async def _run(
+        self,
+        request: JobRequest,
+        /,
+        *,
+        claimed: float,
+    ) -> JobResult | JobError | JobRetry:
+        try:
+            job: JobFunction[Any, Any] = JobsRegistry.job(request.name)
+            if request.attempt > job._retry_limit + 1:  # pyright: ignore[reportPrivateUsage]
+                # the tries were used up by claims which passed their deadline without a release,
+                # of a runtime which stopped or crashed - the job is not run again
+                return JobError(
+                    name=request.name,
+                    identifier=request.identifier,
+                    detail=TimeoutError.__qualname__,
+                )
+
+            argument: State = job._argument.from_json(  # pyright: ignore[reportPrivateUsage]
+                request.content,
+                ignore_extra=True,
+            )
+
+        except Exception as exc:  # the same argument fails the same way, never retried
+            return JobError(
+                name=request.name,
+                identifier=request.identifier,
+                detail=exc.__class__.__qualname__,
+            )
+
+        limit: Timeout = timeout_at(claimed + job._time_limit)  # pyright: ignore[reportPrivateUsage]
+        try:
+            async with limit:
+                result: State = await job(argument)
+
+        except Exception as exc:
+            return self._failed(
+                job,
+                request,
+                exception=exc,
+                expired=limit.expired(),
+            )
+
+        if limit.expired():  # the job ignored its cancellation, the result came too late
+            return self._failed(
+                job,
+                request,
+                exception=TimeoutError(),
+                expired=True,
+            )
+
+        return JobResult(
+            name=request.name,
+            identifier=request.identifier,
+            content=result.to_json(),
+        )
+
+    def _failed(
+        self,
+        job: JobFunction[Any, Any],
+        request: JobRequest,
+        /,
+        *,
+        exception: Exception,
+        expired: bool,
+    ) -> JobError | JobRetry:
+        task: Task[Any] | None = current_task()
+        assert task is not None  # nosec: B101
+        if task.cancelling():
+            # cancelled meanwhile, the job turned its cancellation into another exception
+            raise CancelledError() from exception
+
+        # the job may turn the cancellation of its time limit into another exception as well
+        failure: Exception = TimeoutError() if expired else exception
+        if (
+            request.attempt <= job._retry_limit  # pyright: ignore[reportPrivateUsage]
+            and job._retry_catching(failure)  # pyright: ignore[reportPrivateUsage]
+        ):
+            delay: float = job._retry_delay(request.attempt, failure)  # pyright: ignore[reportPrivateUsage]
+            if isinstance(delay, bool) or not isfinite(delay) or delay < 0:
+                raise ValueError(f"Job retry delay has to be finite and not below 0: {delay!r}")
+
+            return JobRetry(
+                identifier=request.identifier,
+                delay=delay,
+            )
+
+        return JobError(
+            name=request.name,
+            identifier=request.identifier,
+            detail=failure.__class__.__qualname__,
+        )

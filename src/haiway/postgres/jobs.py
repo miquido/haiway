@@ -1,25 +1,20 @@
 from base64 import b64decode, urlsafe_b64encode
-from collections.abc import AsyncGenerator, Generator, Mapping, Sequence, Set
+from collections.abc import AsyncGenerator, Collection, Generator, Mapping, Sequence, Set
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from json import dumps, loads
 from math import isfinite
-from typing import Final, final, get_args
+from typing import Final, Literal, final, get_args
 from uuid import UUID, uuid4
 
 from haiway.context import ctx
-from haiway.context.jobs.store import (
-    JobsStore,
-    JobsStoreSession,
-    check_interruption_limit,
-    check_page_limit,
-)
+from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttempt,
     JobError,
-    JobFailureReason,
     JobRequest,
     JobResult,
+    JobRetry,
     JobStatus,
     JobSummary,
 )
@@ -71,14 +66,11 @@ CREATE TABLE haiway_jobs (
     argument JSONB NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending', 'failed', 'finished')),
     result JSONB,
-    failure_reason TEXT,
     failure_detail TEXT,
     created TIMESTAMPTZ NOT NULL,
     updated TIMESTAMPTZ NOT NULL,
     CHECK ((status = 'finished') = (result IS NOT NULL)),
-    CHECK ((status = 'failed') = (failure_reason IS NOT NULL)),
-    CHECK (failure_detail IS NULL OR failure_reason IS NOT NULL),
-    CHECK (failure_reason IS NULL OR (failure_reason = 'raised') = (failure_detail IS NOT NULL))
+    CHECK (failure_detail IS NULL OR status = 'failed')
 );
 
 CREATE INDEX haiway_jobs_claim ON haiway_jobs (name, created, identifier)
@@ -94,6 +86,7 @@ CREATE TABLE haiway_job_attempts (
     runner UUID NOT NULL,
     started TIMESTAMPTZ NOT NULL,
     deadline TIMESTAMPTZ NOT NULL CHECK (deadline >= started),
+    retry TIMESTAMPTZ CHECK (retry >= started),
     PRIMARY KEY (job, number)
 );\
 """
@@ -111,57 +104,62 @@ VALUES (
 );\
 """
 
-# the oldest pending job of the name after the keyset, which has no attempt or whose last attempt
-# expired, locked unless another claim holds it. $1 name, $2 created and $3 identifier of the
-# last candidate looked at, NULL for none
+# the oldest claimable pending job of any of the names after the keyset: one with no attempt,
+# whose last attempt expired, or whose last attempt gave it back and its retry came. The oldest
+# of each name is looked up on its own, each by an ordered scan of the claim index. Nothing is
+# locked yet. $1 names, $2 created and $3 identifier of the last candidate looked at, NULL for
+# none
 JOB_CLAIM_CANDIDATE_STATEMENT: Final[str] = """\
-SELECT j.identifier, j.created, j.argument::TEXT AS argument
-FROM haiway_jobs AS j
-WHERE j.status = 'pending'
-  AND j.name = $1::TEXT
-  AND (j.created, j.identifier) > (
-      COALESCE($2::TIMESTAMPTZ, '-infinity'),
-      COALESCE($3::UUID, '00000000-0000-0000-0000-000000000000')
-  )
-  AND COALESCE(
-      (
-          SELECT a.deadline FROM haiway_job_attempts AS a
-          WHERE a.job = j.identifier
-          ORDER BY a.number DESC
-          LIMIT 1
-      ) < statement_timestamp(),
-      TRUE
-  )
-ORDER BY j.created, j.identifier
-LIMIT 1
-FOR UPDATE OF j SKIP LOCKED;\
+SELECT c.identifier, c.name, c.created
+FROM unnest($1::TEXT[]) AS n (name)
+CROSS JOIN LATERAL (
+    SELECT j.identifier, j.name, j.created
+    FROM haiway_jobs AS j
+    WHERE j.status = 'pending'
+      AND j.name = n.name
+      AND (j.created, j.identifier) > (
+          COALESCE($2::TIMESTAMPTZ, '-infinity'),
+          COALESCE($3::UUID, '00000000-0000-0000-0000-000000000000')
+      )
+      AND COALESCE(
+          (
+              SELECT COALESCE(a.retry, a.deadline) FROM haiway_job_attempts AS a
+              WHERE a.job = j.identifier
+              ORDER BY a.number DESC
+              LIMIT 1
+          ) <= statement_timestamp(),
+          TRUE
+      )
+    ORDER BY j.created, j.identifier
+    LIMIT 1
+) AS c
+ORDER BY c.created, c.identifier
+LIMIT 1;\
+"""
+
+# locks a candidate unless another claim or release holds it. $1 identifier
+JOB_CLAIM_LOCK_STATEMENT: Final[str] = """\
+SELECT identifier FROM haiway_jobs
+WHERE identifier = $1::UUID
+FOR UPDATE SKIP LOCKED;\
 """
 
 # the state of a locked candidate as of a new statement: the claim which made it a candidate
 # may have been overtaken by a commit it did not see. $1 identifier
 JOB_CLAIM_RECHECK_STATEMENT: Final[str] = """\
-SELECT j.status,
+SELECT j.status, j.argument::TEXT AS argument,
     (SELECT count(*) FROM haiway_job_attempts AS a WHERE a.job = j.identifier) AS attempts,
     COALESCE(
         (
-            SELECT a.deadline FROM haiway_job_attempts AS a
+            SELECT COALESCE(a.retry, a.deadline) FROM haiway_job_attempts AS a
             WHERE a.job = j.identifier
             ORDER BY a.number DESC
             LIMIT 1
-        ) < statement_timestamp(),
+        ) <= statement_timestamp(),
         TRUE
-    ) AS expired
+    ) AS claimable
 FROM haiway_jobs AS j
 WHERE j.identifier = $1::UUID;\
-"""
-
-# $1 identifier
-JOB_INTERRUPT_STATEMENT: Final[str] = """\
-UPDATE haiway_jobs
-SET status = 'failed',
-    failure_reason = 'interrupted',
-    updated = statement_timestamp()
-WHERE identifier = $1::UUID;\
 """
 
 # $1 identifier, $2 attempt number, $3 runner, $4 time limit seconds
@@ -189,49 +187,90 @@ WHERE identifier = $1::UUID AND status = 'pending'
 FOR UPDATE;\
 """
 
-# $1 runner, $2 identifier, $3 status, $4 result, $5 failure reason, $6 failure detail
+# $1 runner, $2 identifier, $3 status, $4 result, $5 failure detail. Applies only while the
+# last attempt is the runner's and did not give the job back
 JOB_RELEASE_STATEMENT: Final[str] = """\
 UPDATE haiway_jobs AS j
 SET status = $3::TEXT,
     result = $4::JSONB,
-    failure_reason = $5::TEXT,
-    failure_detail = $6::TEXT,
+    failure_detail = $5::TEXT,
     updated = statement_timestamp()
 WHERE j.identifier = $2::UUID
   AND j.status = 'pending'
-  AND (
-      SELECT a.runner FROM haiway_job_attempts AS a
-      WHERE a.job = j.identifier
-      ORDER BY a.number DESC
-      LIMIT 1
-  ) = $1::UUID;\
+  AND EXISTS (
+      SELECT 1
+      FROM (
+          SELECT a.runner, a.retry FROM haiway_job_attempts AS a
+          WHERE a.job = j.identifier
+          ORDER BY a.number DESC
+          LIMIT 1
+      ) AS last
+      WHERE last.runner = $1::UUID AND last.retry IS NULL
+  );\
+"""
+
+# $1 runner, $2 identifier, $3 delay seconds. Gives the job back from its last attempt, only
+# while that attempt is the runner's and did not give it back already
+JOB_RETRY_STATEMENT: Final[str] = """\
+WITH attempt AS (
+    UPDATE haiway_job_attempts AS a
+    SET retry = statement_timestamp() + make_interval(secs => $3::DOUBLE PRECISION)
+    WHERE a.job = $2::UUID
+      AND a.number = (SELECT max(b.number) FROM haiway_job_attempts AS b WHERE b.job = $2::UUID)
+      AND a.runner = $1::UUID
+      AND a.retry IS NULL
+    RETURNING a.job
+)
+UPDATE haiway_jobs AS j
+SET updated = statement_timestamp()
+FROM attempt
+WHERE j.identifier = attempt.job;\
 """
 
 # $1 identifier
 JOB_RESULT_STATEMENT: Final[str] = """\
-SELECT name, status, result::TEXT AS result, failure_reason, failure_detail
+SELECT name, status, result::TEXT AS result, failure_detail
 FROM haiway_jobs
 WHERE identifier = $1::UUID;\
+"""
+
+# the status of a job as JobSummary derives it, by the clock of the database
+JOB_STATUS_EXPRESSION: Final[str] = """\
+CASE
+    WHEN j.status <> 'pending' THEN j.status
+    WHEN last.started IS NULL OR last.retry IS NOT NULL THEN 'pending'
+    WHEN last.deadline > statement_timestamp() THEN 'claimed'
+    ELSE 'pending'
+END\
 """
 
 # the page is cut before its attempts are joined, one statement reads both
 JOB_QUERY_HEAD: Final[str] = """\
 WITH page AS (
-    SELECT identifier, name, status, created, updated
-    FROM haiway_jobs\
+    SELECT j.identifier, j.name, j.status, j.created, j.updated
+    FROM haiway_jobs AS j
+    LEFT JOIN LATERAL (
+        SELECT a.started, a.deadline, a.retry FROM haiway_job_attempts AS a
+        WHERE a.job = j.identifier
+        ORDER BY a.number DESC
+        LIMIT 1
+    ) AS last ON TRUE\
 """
 JOB_QUERY_TAIL: Final[str] = """\
 )
 SELECT page.identifier, page.name, page.status, page.created, page.updated,
-    a.runner AS attempt_runner, a.started AS attempt_started, a.deadline AS attempt_deadline
+    a.runner AS attempt_runner, a.started AS attempt_started, a.deadline AS attempt_deadline,
+    a.retry AS attempt_retry
 FROM page
 LEFT JOIN haiway_job_attempts AS a ON a.job = page.identifier
 ORDER BY page.created, page.identifier, a.number;\
 """
 
-# the values a column may hold, from the types which are their single source
-_STATUSES: Final[tuple[JobStatus, ...]] = get_args(JobStatus.__value__)
-_FAILURE_REASONS: Final[tuple[JobFailureReason, ...]] = get_args(JobFailureReason.__value__)
+# the stored statuses, a job claimed is a pending one by the stored status
+type _StoredStatus = Literal["pending", "failed", "finished"]
+_STORED_STATUSES: Final[tuple[_StoredStatus, ...]] = get_args(_StoredStatus.__value__)
+MINIMUM_PAGE_LIMIT: Final[int] = 1
+MAXIMUM_PAGE_LIMIT: Final[int] = 1000
 
 
 def _encode_token(
@@ -274,9 +313,9 @@ def _unexpected(
     return PostgresException(f"Unexpected {what} in the stored jobs: {value!r}")
 
 
-def _status(row: PostgresRow) -> JobStatus:
+def _stored_status(row: PostgresRow) -> _StoredStatus:
     stored: str = row.get_str("status", required=True)
-    for status in _STATUSES:
+    for status in _STORED_STATUSES:
         if status == stored:
             return status
 
@@ -284,21 +323,12 @@ def _status(row: PostgresRow) -> JobStatus:
     raise _unexpected("status", stored)
 
 
-def _failure_reason(reason: str | None) -> JobFailureReason:
-    for known in _FAILURE_REASONS:
-        if known == reason:
-            return known
-
-    # a reason a newer version stored, or none for a failed job
-    raise _unexpected("failure reason", reason)
-
-
 def _outcome(
     identifier: UUID,
     row: PostgresRow,
 ) -> JobResult | JobError | Missing:
     name: str = row.get_str("name", required=True)
-    match _status(row):
+    match _stored_status(row):
         case "pending":
             return Missing
 
@@ -314,7 +344,6 @@ def _outcome(
             return JobError(
                 name=name,
                 identifier=identifier,
-                reason=_failure_reason(row.get_str("failure_reason")),
                 detail=Missing if detail is None else detail,
             )
 
@@ -336,11 +365,13 @@ def _summaries(rows: Sequence[PostgresRow]) -> Sequence[JobSummary]:
 
         runner: UUID | None = row.get_uuid("attempt_runner")
         if runner is not None:
+            retry: datetime | None = row.get_datetime("attempt_retry")
             attempts.append(
                 JobAttempt(
                     runner=runner,
                     started=row.get_datetime("attempt_started", required=True),
                     deadline=row.get_datetime("attempt_deadline", required=True),
+                    retry=Missing if retry is None else retry,
                 )
             )
 
@@ -354,14 +385,39 @@ def _summary(
     row: PostgresRow,
     attempts: Sequence[JobAttempt],
 ) -> JobSummary:
+    updated: datetime = row.get_datetime("updated", required=True)
     return JobSummary(
         name=row.get_str("name", required=True),
         identifier=row.get_uuid("identifier", required=True),
-        status=_status(row),
         attempts=tuple(attempts),
         created=row.get_datetime("created", required=True),
-        updated=row.get_datetime("updated", required=True),
+        updated=updated,
+        # nothing changes a finished job, its last update is its finish
+        finished=updated if _stored_status(row) == "finished" else Missing,
     )
+
+
+def _check_time_limit(
+    name: str,
+    time_limit: float,
+) -> None:
+    if isinstance(time_limit, bool) or not isfinite(time_limit) or time_limit <= 0:
+        raise ValueError(
+            f"Job claim time limit of {name!r} has to be finite and above 0: {time_limit!r}"
+        )
+
+
+def _check_retry_delay(delay: float) -> None:
+    if isinstance(delay, bool) or not isfinite(delay) or delay < 0:
+        raise ValueError(f"Job retry delay has to be finite and not below 0: {delay!r}")
+
+
+def _check_page_limit(limit: int) -> None:
+    if isinstance(limit, bool) or not MINIMUM_PAGE_LIMIT <= limit <= MAXIMUM_PAGE_LIMIT:
+        raise ValueError(
+            f"Job query limit has to be between {MINIMUM_PAGE_LIMIT}"
+            f" and {MAXIMUM_PAGE_LIMIT}: {limit!r}"
+        )
 
 
 @contextmanager
@@ -485,20 +541,14 @@ async def migrate_postgres_jobs(
 
 @final
 class _PostgresJobs:
-    __slots__ = (
-        "_interruption_limit",
-        "_pool",
-    )
+    __slots__ = ("_pool",)
 
     def __init__(
         self,
         pool: PostgresConnectionPool,
         /,
-        *,
-        interruption_limit: int,
     ) -> None:
         self._pool: PostgresConnectionPool = pool
-        self._interruption_limit: int = interruption_limit
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
@@ -509,7 +559,7 @@ class _PostgresJobs:
                 claiming=self._claim,
                 releasing=self._release,
                 querying=self._query,
-                fetching=self._fetch_result,
+                fetching=self._fetch,
             )
 
     async def _check_schema(self) -> None:
@@ -558,12 +608,15 @@ class _PostgresJobs:
     async def _claim(
         self,
         runner: UUID,
-        name: str,
-        time_limit: float,
+        limits: Mapping[str, float],
     ) -> JobRequest | None:
-        if isinstance(time_limit, bool) or not isfinite(time_limit) or time_limit <= 0:
-            raise ValueError(f"Job claim time_limit has to be finite and above 0: {time_limit!r}")
+        for name, time_limit in limits.items():
+            _check_time_limit(name, time_limit)
 
+        if not limits:
+            return None  # matches nothing, no statement needed
+
+        names: Sequence[str] = sorted(limits)
         with _operation("claim"):
             connection: PostgresConnection
             async with self._pool.acquire_connection() as connection:
@@ -575,7 +628,7 @@ class _PostgresJobs:
                     async with connection.transaction(isolation="read_committed"):
                         candidates: Sequence[PostgresRow] = await connection.fetch(
                             JOB_CLAIM_CANDIDATE_STATEMENT,
-                            name,
+                            names,
                             created,
                             identifier,
                         )
@@ -585,45 +638,54 @@ class _PostgresJobs:
                         candidate: PostgresRow = candidates[0]
                         created = candidate.get_datetime("created", required=True)
                         identifier = candidate.get_uuid("identifier", required=True)
+                        if not await connection.fetch(JOB_CLAIM_LOCK_STATEMENT, identifier):
+                            continue  # held by another claim or a release
+
                         state: PostgresRow = (
                             await connection.fetch(JOB_CLAIM_RECHECK_STATEMENT, identifier)
                         )[0]
                         if state.get_str("status") != "pending" or not state.get_bool(
-                            "expired", required=True
+                            "claimable", required=True
                         ):
                             # taken between the candidate query and the lock
                             continue
 
-                        attempts: int = state.get_int("attempts", required=True)
-                        if attempts >= self._interruption_limit:
-                            await connection.execute(JOB_INTERRUPT_STATEMENT, identifier)
-                            continue
-
+                        name: str = candidate.get_str("name", required=True)
+                        attempt: int = state.get_int("attempts", required=True) + 1
                         await connection.execute(
                             JOB_CLAIM_ATTEMPT_STATEMENT,
                             identifier,
-                            attempts + 1,
+                            attempt,
                             runner,
-                            time_limit,
+                            limits[name],
                         )
                         return JobRequest(
                             name=name,
                             identifier=identifier,
-                            content=candidate.get_str("argument", required=True),
+                            content=state.get_str("argument", required=True),
+                            attempt=attempt,
                         )
 
     async def _release(
         self,
         runner: UUID,
-        result: JobResult | JobError,
+        result: JobResult | JobError | JobRetry,
     ) -> None:
+        statement: str
         arguments: tuple[PostgresValue, ...]
         match result:
             case JobResult(content=content):
-                arguments = ("finished", content, None, None)
+                statement = JOB_RELEASE_STATEMENT
+                arguments = ("finished", content, None)
 
-            case JobError(reason=reason, detail=detail):
-                arguments = ("failed", None, reason, None if detail is Missing else detail)
+            case JobError(detail=detail):
+                statement = JOB_RELEASE_STATEMENT
+                arguments = ("failed", None, None if detail is Missing else detail)
+
+            case JobRetry(delay=delay):
+                _check_retry_delay(delay)
+                statement = JOB_RETRY_STATEMENT
+                arguments = (delay,)
 
         with _operation("release"):
             connection: PostgresConnection
@@ -633,7 +695,7 @@ class _PostgresJobs:
                         return
 
                     await connection.execute(
-                        JOB_RELEASE_STATEMENT,
+                        statement,
                         runner,
                         result.identifier,
                         *arguments,
@@ -642,12 +704,12 @@ class _PostgresJobs:
     async def _query(
         self,
         identifiers: Set[UUID] | None,
-        names: Set[str] | None,
-        statuses: Set[JobStatus] | None,
+        names: Collection[str] | None,
+        statuses: Collection[JobStatus] | None,
         pagination: Pagination,
     ) -> Paginated[JobSummary]:
         limit: int = pagination.limit
-        check_page_limit(limit)
+        _check_page_limit(limit)
         after: tuple[datetime, UUID] | None = (
             None if pagination.token is None else _decode_token(pagination.token)
         )
@@ -659,18 +721,18 @@ class _PostgresJobs:
         conditions: list[str] = []
         arguments: list[PostgresValue] = []
         for column, type_name, values in (
-            ("identifier", "UUID[]", identifiers),
-            ("name", "TEXT[]", names),
-            ("status", "TEXT[]", statuses),
+            ("j.identifier", "UUID[]", identifiers),
+            ("j.name", "TEXT[]", names),
+            (f"({JOB_STATUS_EXPRESSION})", "TEXT[]", statuses),
         ):
             if values is not None:
-                arguments.append(sorted(values, key=str))
+                arguments.append(sorted(set(values), key=str))
                 conditions.append(f"{column} = ANY(${len(arguments)}::{type_name})")
 
         if after is not None:
             arguments.extend(after)
             conditions.append(
-                f"(created, identifier) > (${len(arguments) - 1}::TIMESTAMPTZ,"
+                f"(j.created, j.identifier) > (${len(arguments) - 1}::TIMESTAMPTZ,"
                 f" ${len(arguments)}::UUID)"
             )
 
@@ -679,7 +741,7 @@ class _PostgresJobs:
             (
                 JOB_QUERY_HEAD,
                 *(("    WHERE " + "\n      AND ".join(conditions),) if conditions else ()),
-                "    ORDER BY created, identifier",
+                "    ORDER BY j.created, j.identifier",
                 f"    LIMIT ${len(arguments)}::BIGINT",
                 JOB_QUERY_TAIL,
             )
@@ -696,25 +758,23 @@ class _PostgresJobs:
 
         return Paginated(summaries, pagination=pagination.with_token(token))
 
-    async def _fetch_result(
+    async def _fetch(
         self,
         identifier: UUID,
     ) -> JobResult | JobError | Missing:
-        with _operation("fetch_result"):
+        with _operation("fetch"):
             rows: Sequence[PostgresRow] = await self._run(JOB_RESULT_STATEMENT, identifier)
 
         if not rows:
             return Missing
 
-        with _decoding("fetch_result"):
+        with _decoding("fetch"):
             return _outcome(identifier, rows[0])
 
 
 def PostgresJobStore(
     pool: PostgresConnectionPool,
     /,
-    *,
-    interruption_limit: int = 3,
 ) -> JobsStore:
     """
     Create a job store keeping jobs in PostgreSQL, shared by every runtime using the database.
@@ -722,9 +782,9 @@ def PostgresJobStore(
     Every runtime using one database is a worker of one shared work queue: any open runtime
     claims any pending job of a name it runs, so registered names have to be unique per
     database. Jobs survive a restart of the process. Every time stored or compared - creation,
-    update, claim and deadline - is read from the clock of the database server. Arguments and
-    results are kept as the JSON text given, in ``JSONB``, and returned as JSON text, never
-    decoded. Rows are never deleted by the store.
+    update, claim, deadline and retry - is read from the clock of the database server.
+    Arguments and results are kept as the JSON text given, in ``JSONB``, and returned as JSON
+    text, never decoded. Rows are never deleted by the store.
 
     The store owns ``pool``: opening the store enters it and the session's exit exits it. It has
     to be used by nothing else: neither entered by the caller, nor shared with job bodies. The
@@ -734,40 +794,39 @@ def PostgresJobStore(
     Install the schema first with ``migrate_postgres_jobs``; opening the store checks its
     version.
 
-    A claim is one transaction which locks the oldest claimable job with
-    ``FOR UPDATE SKIP LOCKED``, so concurrent claims, of one runtime or of many, never hand
-    out one job twice. Later schema versions are additive and compatible with stores of earlier
+    A claim looks up the oldest claimable job of each name and locks the oldest of them with
+    ``FOR UPDATE SKIP LOCKED``, so concurrent claims, of one runtime or of many, never hand out
+    one job twice. A claim gives the attempt the deadline of the time limit of its name. A
+    release giving a job back sets the retry of its last attempt, and the job is claimable
+    again once the retry came. The status listed as ``"claimed"`` is decided by the clock of
+    the database. Later schema versions are additive and compatible with stores of earlier
     versions: a store opens a schema of a higher version than its own. PostgreSQL 16 is the
     minimum verified version.
 
-    A row holding a status or failure reason which a newer version wrote and this one does not
-    know raises ``PostgresException`` naming the value when it is read.
+    A row holding a status which a newer version wrote and this one does not know raises
+    ``PostgresException`` naming the value when it is read.
 
     Parameters
     ----------
     pool : PostgresConnectionPool
         The pool of the store.
-    interruption_limit : int, default=3
-        How many times a job is handed out at most. A claimable job which was claimed that many
-        times already is failed with the reason ``"interrupted"`` instead. An integer of at
-        least 1.
 
     Returns
     -------
-    JobStore
+    JobsStore
         A store whose opening enters the pool and checks the schema version.
 
     Raises
     ------
     ValueError
-        When ``interruption_limit`` is not an integer of at least 1. From the operations of
-        its session: for a ``time_limit`` which is not finite and above 0 in ``claim``, and for
-        a limit outside 1 to 1000 or a pagination token the store did not make in ``query``.
+        From the operations of its session: for a time limit which is not finite and above 0
+        in ``claim``, for a retry delay which is not finite and at least 0 in ``release``, and
+        for a limit outside 1 to 1000 or a pagination token the store did not make in
+        ``query``.
     PostgresException
         From opening when the pool cannot be created, is entered already, or the schema is
         missing or older than the store's, from every operation when a statement fails or no
         connection is acquired in time, and from a value of a column this version does not
         know.
     """
-    check_interruption_limit(interruption_limit)
-    return JobsStore(opening=_PostgresJobs(pool, interruption_limit=interruption_limit).open)
+    return JobsStore(opening=_PostgresJobs(pool).open)

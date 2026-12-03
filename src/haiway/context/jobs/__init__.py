@@ -16,6 +16,7 @@ from haiway.context.jobs.types import (
     JobError,
     JobRequest,
     JobResult,
+    JobRetry,
     JobStatus,
     JobSummary,
 )
@@ -44,6 +45,7 @@ __all__ = (
     "JobReleasing",
     "JobRequest",
     "JobResult",
+    "JobRetry",
     "JobStatus",
     "JobStoreFailure",
     "JobSummary",

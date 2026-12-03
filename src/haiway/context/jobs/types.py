@@ -11,6 +11,7 @@ __all__ = (
     "JobError",
     "JobRequest",
     "JobResult",
+    "JobRetry",
     "JobStatus",
     "JobSummary",
 )
@@ -96,11 +97,32 @@ class JobRequest(State):
         The identifier of the job.
     content : str
         The argument of the job as the JSON text it was recorded with.
+    attempt : int
+        The number of this claim of the job, ``1`` for the first. Claims which passed their
+        deadline without a release count as well.
     """
 
     name: str
     identifier: UUID
     content: str
+    attempt: int
+
+
+@final
+class JobRetry(State):
+    """
+    A job given back to its store by the runner of its last claim, to be claimed again.
+
+    Attributes
+    ----------
+    identifier : UUID
+        The identifier of the job.
+    delay : float
+        Seconds, by the clock of the store, before the job can be claimed again.
+    """
+
+    identifier: UUID
+    delay: float
 
 
 @final
@@ -117,11 +139,15 @@ class JobAttempt(State):
     deadline : datetime
         When the claim expires, by the clock of the store. Once it passed without a release
         the job can be claimed again.
+    retry : datetime | Missing
+        When the job given back by this claim can be claimed again, by the clock of the
+        store, ``Missing`` unless the claim gave it back.
     """
 
     runner: UUID
     started: datetime
     deadline: datetime
+    retry: datetime | Missing = Missing
 
 
 @final
@@ -145,9 +171,10 @@ class JobSummary(State):
         When the job finished, by the clock of the store, ``Missing`` until then.
     status : JobStatus
         Derived from the other attributes: ``"finished"`` once ``finished`` is set,
-        ``"pending"`` without attempts, ``"failed"`` when the job changed after its last
-        attempt started, ``"claimed"`` while the deadline of its last attempt has not passed
-        by the local clock, and ``"pending"`` again once it has.
+        ``"pending"`` without attempts or when its last attempt gave it back, ``"failed"``
+        when the job changed after its last attempt started, ``"claimed"`` while the deadline
+        of its last attempt has not passed by the local clock, and ``"pending"`` again once it
+        has.
     """
 
     name: str
@@ -166,6 +193,9 @@ class JobSummary(State):
             return "pending"
 
         attempt: JobAttempt = self.attempts[-1]
+        if attempt.retry is not Missing:
+            return "pending"
+
         if self.updated > attempt.started:
             return "failed"
 

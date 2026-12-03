@@ -400,7 +400,6 @@ async with ctx.scope("migrate"):
 
 store = PostgresJobStore(
     PostgresConnectionPool(connection_limit=10, connection_reset="minimal"),
-    interruption_limit=3,
 )
 
 async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
@@ -408,9 +407,9 @@ async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
     report = await job.outcome()
 ```
 
-`interruption_limit` is how many times a job is handed out at most: a claimable job which was
-claimed that many times already, each claim expired, is failed with the reason `"interrupted"`
-instead. It is an integer of at least 1, `3` by default.
+Each claim of a job is a row in `haiway_job_attempts`, with the deadline the `time_limit` of its
+registration gives. A failed try which is retried gives the job back: the store sets the `retry`
+time of the last attempt, and the job is claimable again, by any runtime, once that time came.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool and the dispatcher and the `outcome()` pollers
@@ -456,20 +455,21 @@ job holds.
 ### Shared Queue and Registered Names
 
 Every runtime on one database is a worker of one shared queue: any open runtime claims any pending
-job of a name it runs, so registered names are unique per database. A claim is one transaction which
-locks the oldest claimable job with `FOR UPDATE SKIP LOCKED`, so concurrent claims, of one runtime
-or of many, never hand out one job twice. There is no `LISTEN` or `NOTIFY`: a runtime sees a job
-spawned by another one at its next polling round. A job whose name no runtime registers waits as it
-is, until one does. Runtimes of different applications sharing a database run each other's jobs of
-one name, each under its own snapshot of state.
+job of a name it runs, so registered names are unique per database. A claim looks up the oldest
+claimable job of each name the runtime registers, and locks the oldest of them with
+`FOR UPDATE SKIP LOCKED`, so concurrent claims, of one runtime or of many, never hand out one job
+twice. There is no `LISTEN` or `NOTIFY`: a runtime sees a job spawned by another one at its next
+polling round. A job whose name no runtime registers waits as it is, until one does. Runtimes of
+different applications sharing a database run each other's jobs of one name, each under its own
+snapshot of state.
 
-Every time the store stores or compares - creation, update, claim and deadline - is read from the
-clock of the database server, which can differ from the clock of the caller. Arguments and results
-are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded. `JSONB`
-cannot hold `\u0000`: a spawn with such a string raises `ValueError`.
+Every time the store stores or compares - creation, update, claim, deadline and retry - is read from
+the clock of the database server, which can differ from the clock of the caller. Arguments and
+results are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded.
+`JSONB` cannot hold `\u0000`: a spawn with such a string raises `ValueError`.
 
-A row holding a status or a failure reason which a newer version wrote and this one does not know
-raises `PostgresException` naming the value when it is read.
+A row holding a status which a newer version wrote and this one does not know raises
+`PostgresException` naming the value when it is read.
 
 ### Listing
 

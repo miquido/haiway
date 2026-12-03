@@ -1,10 +1,17 @@
-from collections.abc import Collection, Set
+from collections.abc import Collection, Mapping, Set
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol, final
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.context.jobs.types import JobError, JobRequest, JobResult, JobStatus, JobSummary
+from haiway.context.jobs.types import (
+    JobError,
+    JobRequest,
+    JobResult,
+    JobRetry,
+    JobStatus,
+    JobSummary,
+)
 from haiway.helpers.statemethods import statemethod
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
@@ -37,17 +44,17 @@ class JobClaiming(Protocol):
     async def __call__(
         self,
         runner: UUID,
-        names: Collection[str] | None,
+        limits: Mapping[str, float],
     ) -> JobRequest | None: ...
 
 
 class JobReleasing(Protocol):
-    """Fixes the outcome of a pending job whose last claim was made by the runner."""
+    """Settles a pending job whose last claim was made by the runner."""
 
     async def __call__(
         self,
         runner: UUID,
-        result: JobResult | JobError | Missing,
+        result: JobResult | JobError | JobRetry,
     ) -> None: ...
 
 
@@ -85,14 +92,19 @@ class JobsStoreSession(State):
     recording : JobRecording
         Stores a new pending job and returns its identifier.
     claiming : JobClaiming
-        Hands out the oldest claimable pending job of any of the names, ``None`` for any name,
-        or ``None`` when there is none, without waiting. A job is claimable when it has no
-        claim yet or its last claim passed its deadline. The claim is appended to its attempts
-        with a deadline the store sets, by its own clock.
+        Hands out the oldest claimable pending job of any of the names given, or ``None`` when
+        there is none, without waiting. An empty mapping matches nothing. A job is claimable
+        when it has no claim yet, its last claim passed its deadline, or its last claim gave
+        it back and the time of its retry passed. The claim is appended to its attempts with
+        the deadline its time limit gives: the seconds mapped to its name added to the time of
+        the claim, by the clock of the store. The request carries the number of the claim.
     releasing : JobReleasing
-        Fixes the outcome of a pending job whose last claim was made by the runner, also after
-        its deadline. It is ignored when the job is no longer pending or another runner
-        claimed it since.
+        Settles a pending job whose last claim was made by the runner, also after its
+        deadline. A ``JobResult`` or ``JobError`` fixes its outcome. A ``JobRetry`` gives it
+        back: it sets the retry of the last attempt to its delay added to the time of the
+        release, by the clock of the store, and the job stays pending. It is ignored when the
+        job is no longer pending, another runner claimed it since or the claim already gave
+        it back.
     fetching : JobFetching
         Returns the outcome of a job, ``Missing`` while it is pending or when the store does not
         hold it.
@@ -127,12 +139,12 @@ class JobsStoreSession(State):
         self,
         *,
         runner: UUID,
-        names: Collection[str] | None = None,
+        limits: Mapping[str, float],
     ) -> JobRequest | None:
         """Hand out the oldest claimable pending job of any of the names to the runner."""
         return await self.claiming(
             runner=runner,
-            names=names,
+            limits=limits,
         )
 
     @statemethod
@@ -140,9 +152,9 @@ class JobsStoreSession(State):
         self,
         *,
         runner: UUID,
-        result: JobResult | JobError | Missing = Missing,
+        result: JobResult | JobError | JobRetry,
     ) -> None:
-        """Fix the outcome of the pending job claimed last by the runner."""
+        """Fix the outcome of, or give back, the pending job claimed last by the runner."""
         return await self.releasing(
             runner=runner,
             result=result,

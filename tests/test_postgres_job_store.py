@@ -15,8 +15,8 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 from asyncpg.exceptions import UndefinedTableError, UniqueViolationError
 
 from haiway import Pagination
-from haiway.context.jobs.store import JobStore
-from haiway.context.jobs.types import JobFailure, JobResult
+from haiway.context.jobs.store import JobsStore
+from haiway.context.jobs.types import JobError, JobResult, JobRetry
 from haiway.postgres import (
     PostgresConnectionPool,
     PostgresException,
@@ -178,7 +178,7 @@ def _store(
     monkeypatch: MonkeyPatch,
     *,
     version: int | None = jobs_module.JOBS_LATEST_VERSION,
-) -> tuple[JobStore, _Pool]:
+) -> tuple[JobsStore, _Pool]:
     connection_pool, pool = _pool(monkeypatch, version=version)
     return PostgresJobStore(connection_pool), pool
 
@@ -190,13 +190,7 @@ def _token(created: object, identifier: object) -> str:
 
 
 def test_store_produces_a_job_store() -> None:
-    assert isinstance(PostgresJobStore(PostgresConnectionPool(connection_limit=2)), JobStore)
-
-
-@pytest.mark.parametrize("limit", [0, -1, True, 2.5])
-def test_interruption_limit_is_validated_at_construction(limit: Any) -> None:
-    with raises(ValueError, match="interruption_limit"):
-        PostgresJobStore(PostgresConnectionPool(connection_limit=2), interruption_limit=limit)
+    assert isinstance(PostgresJobStore(PostgresConnectionPool(connection_limit=2)), JobsStore)
 
 
 @pytest.mark.asyncio
@@ -217,7 +211,7 @@ async def test_token_of_a_full_page_is_read_back_as_its_keyset(monkeypatch: Monk
         await session.query(pagination=Pagination.of(token=page.token, limit=1))
 
     statement, args = pool.connection.calls[-1]
-    assert "(created, identifier) >" in statement
+    assert "(j.created, j.identifier) >" in statement
     assert args == (NOW, IDENTIFIER, 1)
 
 
@@ -304,15 +298,58 @@ async def test_query_with_an_empty_filter_matches_nothing_without_a_statement(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("time_limit", [0.0, -1.0, float("inf"), float("nan"), True])
+@pytest.mark.parametrize("others", [{}, {"fine": 60.0}])
 async def test_claim_refuses_a_time_limit_before_any_statement(
     monkeypatch: MonkeyPatch,
     time_limit: float,
+    others: Mapping[str, float],
 ) -> None:
     store, pool = _store(monkeypatch)
     async with store.open() as session:
         before = len(pool.connection.calls)
-        with raises(ValueError, match="time_limit"):
-            await session.claim(runner=RUNNER, name="job", time_limit=time_limit)
+        with raises(ValueError, match="time limit of 'job'"):
+            await session.claim(runner=RUNNER, limits={**others, "job": time_limit})
+
+        assert len(pool.connection.calls) == before
+
+
+@pytest.mark.asyncio
+async def test_claim_with_no_limits_matches_nothing_without_a_statement(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        acquired = pool.acquired
+        assert await session.claim(runner=RUNNER, limits={}) is None
+        assert len(pool.connection.calls) == before
+        assert pool.acquired == acquired
+
+
+@pytest.mark.asyncio
+async def test_claim_looks_up_the_names_sorted(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        assert await session.claim(runner=RUNNER, limits={"b": 1.0, "a": 2.0}) is None
+
+    statement, args = pool.connection.calls[-2]  # the transaction commits after it
+    assert statement == jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT
+    assert args == (["a", "b"], None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [-1.0, -0.001, float("inf"), float("-inf"), float("nan")])
+async def test_release_refuses_a_retry_delay_before_any_statement(
+    monkeypatch: MonkeyPatch,
+    delay: float,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        with raises(ValueError, match="retry delay"):
+            await session.release(
+                runner=RUNNER, result=JobRetry(identifier=IDENTIFIER, delay=delay)
+            )
 
         assert len(pool.connection.calls) == before
 
@@ -338,58 +375,45 @@ async def test_query_filters_are_bound_not_interpolated(monkeypatch: MonkeyPatch
     ("columns", "named"),
     [
         ({"status": "cancelled"}, "'cancelled'"),
-        ({"status": "failed", "failure_reason": "teleported"}, "'teleported'"),
-        ({"status": "failed", "failure_reason": None}, "None"),
         ({"status": "finished", "result": None}, None),
     ],
 )
-async def test_fetch_result_refuses_values_it_does_not_know(
+async def test_fetch_refuses_values_it_does_not_know(
     monkeypatch: MonkeyPatch,
     columns: Mapping[str, Any],
     named: str | None,
 ) -> None:
     store, pool = _store(monkeypatch)
-    pool.connection.rows = [{"name": "job", "result": None, "failure_reason": None, **columns}]
+    pool.connection.rows = [{"name": "job", "result": None, "failure_detail": None, **columns}]
     async with store.open() as session:
         with raises(PostgresException) as caught:
-            await session.fetch_result(IDENTIFIER)
+            await session.fetch(IDENTIFIER)
 
     if named is not None:
         assert named in str(caught.value)
 
 
 @pytest.mark.asyncio
-async def test_fetch_result_maps_every_outcome(monkeypatch: MonkeyPatch) -> None:
+async def test_fetch_maps_every_outcome(monkeypatch: MonkeyPatch) -> None:
     store, pool = _store(monkeypatch)
     async with store.open() as session:
-        assert await session.fetch_result(IDENTIFIER) is Missing
+        assert await session.fetch(IDENTIFIER) is Missing
 
         pool.connection.rows = [{"name": "job", "status": "pending"}]
-        assert await session.fetch_result(IDENTIFIER) is Missing
+        assert await session.fetch(IDENTIFIER) is Missing
 
         pool.connection.rows = [{"name": "job", "status": "finished", "result": "null"}]
-        assert await session.fetch_result(IDENTIFIER) == JobResult(
+        assert await session.fetch(IDENTIFIER) == JobResult(
             name="job", identifier=IDENTIFIER, content="null"
         )
 
-        pool.connection.rows = [
-            {
-                "name": "job",
-                "status": "failed",
-                "failure_reason": "raised",
-                "failure_detail": "ValueError",
-            }
-        ]
-        assert await session.fetch_result(IDENTIFIER) == JobFailure(
-            name="job", identifier=IDENTIFIER, reason="raised", detail="ValueError"
+        pool.connection.rows = [{"name": "job", "status": "failed", "failure_detail": "ValueError"}]
+        assert await session.fetch(IDENTIFIER) == JobError(
+            name="job", identifier=IDENTIFIER, detail="ValueError"
         )
 
-        pool.connection.rows = [
-            {"name": "job", "status": "failed", "failure_reason": "interrupted"}
-        ]
-        assert await session.fetch_result(IDENTIFIER) == JobFailure(
-            name="job", identifier=IDENTIFIER, reason="interrupted"
-        )
+        pool.connection.rows = [{"name": "job", "status": "failed"}]
+        assert await session.fetch(IDENTIFIER) == JobError(name="job", identifier=IDENTIFIER)
 
 
 @pytest.mark.asyncio
@@ -548,6 +572,8 @@ def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
     assert "haiway_jobs_migrations" not in jobs_module.JOBS_SCHEMA_VERSION_1
     for index in ("haiway_jobs_claim", "haiway_jobs_created", "haiway_jobs_names"):
         assert index in jobs_module.JOBS_SCHEMA_VERSION_1
+    assert "failure_reason" not in jobs_module.JOBS_SCHEMA_VERSION_1
+    assert "retry TIMESTAMPTZ CHECK (retry >= started)" in jobs_module.JOBS_SCHEMA_VERSION_1
 
 
 @pytest.mark.asyncio
