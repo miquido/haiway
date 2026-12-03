@@ -6,7 +6,6 @@ from collections.abc import (
     MutableMapping,
     MutableSequence,
 )
-from contextlib import AbstractAsyncContextManager
 from logging import Logger, getLogger
 from typing import Any
 from uuid import UUID
@@ -28,8 +27,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from haiway import (
     ContextMissing,
     ContextPresets,
-    InMemoryJobStore,
-    Jobs,
+    JobsStore,
     LoggerObservability,
     Observability,
     State,
@@ -56,6 +54,7 @@ from tests.asgi import (
     send_request,
     websocket_scope,
 )
+from tests.job_helpers import MemoryStore
 
 _TRACE_ID: UUID = UUID("0af7651916cd43dd8448eb211c80319c")
 
@@ -329,26 +328,16 @@ async def test_lifespan_can_not_be_entered_twice() -> None:
 
 
 @mark.asyncio
-@mark.parametrize(
-    "jobs",
-    [None, Jobs.scope(store=InMemoryJobStore())],
-    ids=["without_jobs", "with_jobs"],
-)
-async def test_startup_work_sees_the_state_and_the_presets_of_the_context(
-    jobs: AbstractAsyncContextManager[None] | None,
-) -> None:
+async def test_jobs_declared_with_a_store_see_the_state_of_the_context_in_the_lifespan() -> None:
     context = ServerContext(
         ExampleState(value="declared"),
         disposables=(ExampleDisposable([]),),
-        presets=(ContextPresets.of("preset", PresetState(value="from preset")),),
-        jobs=jobs,
+        jobs_store=JobsStore(opening=MemoryStore().open),
     )
 
     async with context.lifespan():
         assert ctx.state(ExampleState).value == "declared"
         assert ctx.state(DisposableState).value == "disposable"
-        async with ctx.scope("preset"):
-            assert ctx.state(PresetState).value == "from preset"
 
 
 @mark.asyncio

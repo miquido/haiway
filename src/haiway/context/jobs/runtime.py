@@ -1,6 +1,6 @@
-from collections.abc import Set
+from collections.abc import Generator, Set
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from types import TracebackType
 from typing import Any, ClassVar, Self, final
 from uuid import UUID
 
@@ -30,7 +30,6 @@ class JobsRuntime:
     ) -> None:
         self._store_session: JobsStoreSession = store
         self._executor: JobsExecutor = executor
-        self._token: Token[JobsRuntime] | None = None
 
     async def spawn[Argument: State, Result: State](
         self,
@@ -89,19 +88,15 @@ class JobsRuntime:
     async def _shutdown(self) -> None:
         await self._executor.shutdown()
 
-    def __enter__(self) -> None:
-        assert self._token is None, "Context reentrance is not allowed"  # nosec: B101
-        self._token = JobsRuntime._context.set(self)
+    @contextmanager
+    def binding(self) -> Generator[None]:
+        # a token of its own for each use, so one runtime binds concurrent request scopes
+        token: Token[JobsRuntime] = JobsRuntime._context.set(self)
+        try:
+            yield
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        assert self._token is not None, "Unbalanced context enter/exit"  # nosec: B101
-        JobsRuntime._context.reset(self._token)
-        self._token = None
+        finally:
+            JobsRuntime._context.reset(token)
 
 
 @final

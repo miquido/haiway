@@ -8,61 +8,54 @@ import haiway.context
 import haiway.context.jobs
 
 INTERFACE_NAMES = (
-    "InMemoryJobStore",
     "Job",
     "JobDecodeFailure",
     "JobError",
-    "JobInterrupted",
+    "JobFunction",
     "JobNotFound",
     "JobNotListed",
-    "JobPreparationFailed",
-    "JobRaised",
     "JobStatus",
-    "JobStore",
     "JobStoreFailure",
     "JobSummary",
-    "JobTimeLimitExceeded",
     "Jobs",
     "JobsClosed",
     "JobsError",
     "JobsMissing",
-    "RegisteredJob",
-)
-
-REMOVED_NAMES = (
-    "job",
-    "JobCancelled",
-    "JobUnsupported",
-    "JobCancelAnswer",
-    "JobCancellation",
-    "JobFilter",
-    "JobKeyset",
-    "JobOutcomeKind",
-    "JobUnfinishedStatus",
-    "JobUnrecognized",
-    "JobUnsupportedPolicy",
-    "ManagedTasks",
-    "ManagedTasksMissing",
-    "StoredJob",
+    "JobsStore",
 )
 
 STORE_NAMES = (
-    "MAXIMUM_PAGE_LIMIT",
-    "MINIMUM_PAGE_LIMIT",
     "JobAttempt",
     "JobClaiming",
-    "JobFailure",
-    "JobFailureReason",
+    "JobFetching",
     "JobQuerying",
     "JobRecording",
     "JobReleasing",
     "JobRequest",
     "JobResult",
-    "JobResultFetching",
+    "JobRetry",
+    "JobsStoreOpening",
+    "JobsStoreSession",
+)
+
+REMOVED_NAMES = (
+    "InMemoryJobStore",
+    "JobFailure",
+    "JobFailureReason",
+    "JobInterrupted",
+    "JobPreparationFailed",
+    "JobRaised",
+    "JobStore",
     "JobStoreOpening",
     "JobStoreSession",
-    "check_interruption_limit",
-    "check_page_limit",
+    "JobTimeLimitExceeded",
+    "RegisteredJob",
+    "job",
+    "JobCancelled",
+    "JobUnsupported",
+    "ManagedTasks",
+    "ManagedTasksMissing",
+    "StoredJob",
 )
 
 
@@ -75,6 +68,12 @@ def test_interface_name_is_exported_from_every_level(name: str) -> None:
     assert getattr(haiway, name) is getattr(haiway.context.jobs, name)
 
 
+@mark.parametrize("name", STORE_NAMES)
+def test_store_name_is_exported_from_jobs_only(name: str) -> None:
+    assert name in haiway.context.jobs.__all__
+    assert name not in haiway.__all__
+
+
 @mark.parametrize("name", REMOVED_NAMES)
 def test_removed_name_is_not_exported(name: str) -> None:
     assert name not in haiway.__all__
@@ -83,10 +82,8 @@ def test_removed_name_is_not_exported(name: str) -> None:
     assert name not in haiway.context.jobs.__all__
 
 
-@mark.parametrize("name", STORE_NAMES)
-def test_store_name_is_exported_from_jobs_only(name: str) -> None:
-    assert name in haiway.context.jobs.__all__
-    assert name not in haiway.__all__
+def test_jobs_exports_exactly_the_interface_and_the_store_names() -> None:
+    assert set(haiway.context.jobs.__all__) == {*INTERFACE_NAMES, *STORE_NAMES}
 
 
 @mark.parametrize("name", haiway.context.jobs.__all__)
@@ -96,16 +93,27 @@ def test_everything_exported_from_jobs_exists(name: str) -> None:
 
 @mark.parametrize(
     "module",
-    ("attempt", "coordinator", "listing", "outcomes", "root", "state", "stored"),
+    (
+        "attempt",
+        "binding",
+        "coordinator",
+        "errors",
+        "listing",
+        "memory",
+        "outcomes",
+        "root",
+        "state",
+        "stored",
+    ),
 )
-def test_modules_of_the_previous_design_are_gone(module: str) -> None:
+def test_modules_of_the_previous_designs_are_gone(module: str) -> None:
     assert find_spec(f"haiway.context.jobs.{module}") is None
-
-
-def test_postgres_job_store_is_exported_from_postgres() -> None:
-    assert hasattr(import_module("haiway.postgres"), "PostgresJobStore")
 
 
 def test_registration_is_a_class_method_of_jobs() -> None:
     assert callable(haiway.Jobs.register)
     assert "job" not in haiway.context.jobs.__all__
+
+
+def test_postgres_job_store_is_exported_from_postgres() -> None:
+    assert hasattr(import_module("haiway.postgres"), "PostgresJobStore")

@@ -1,12 +1,21 @@
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Collection, Mapping, Set
+from contextlib import asynccontextmanager
 from typing import Any, final
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from haiway import Observability, ObservabilityLevel, State
-from haiway.context import ContextIdentifier
-from haiway.context.jobs import JobRequest, JobStore, JobStoreSession, registration
+from haiway import State
+from haiway.context.jobs import (
+    JobError,
+    JobRequest,
+    JobResult,
+    JobRetry,
+    JobsStoreSession,
+    JobStatus,
+    JobSummary,
+)
+from haiway.types import Missing
+from haiway.utils.pagination import Paginated, Pagination
 
 
 class Request(State):
@@ -18,109 +27,128 @@ class Output(State):
 
 
 @final
-class Record:
+class Claim:
     def __init__(
         self,
-        scope: ContextIdentifier,
-        level: ObservabilityLevel,
-        message: str,
-        exception: BaseException | None,
+        runner: UUID,
+        limit: float,
     ) -> None:
-        self.scope: ContextIdentifier = scope
-        self.level: ObservabilityLevel = level
-        self.message: str = message
-        self.exception: BaseException | None = exception
+        self.runner: UUID = runner
+        self.limit: float = limit
+        self.retry: float | None = None  # loop time of the retry once given back
 
 
 @final
-class Entered:
+class Stored:
     def __init__(
-        self,
-        scope: ContextIdentifier,
-        trace: UUID,
-    ) -> None:
-        self.scope: ContextIdentifier = scope
-        self.trace: UUID = trace
-
-
-@final
-class Recording:
-    """A backend recording every scope entered and every log made through it."""
-
-    def __init__(self) -> None:
-        self.records: list[Record] = []
-        self.entered: list[Entered] = []
-        self._traces: dict[UUID, UUID] = {}
-        self.observability: Observability = Observability(
-            trace_identifying=self._trace_identifying,
-            log_recording=self._log_recording,
-            event_recording=self._ignore,
-            metric_recording=self._ignore,
-            attributes_recording=self._ignore,
-            scope_entering=self._scope_entering,
-            scope_exiting=self._scope_exiting,
-            trace_context_encoding=self._trace_context_encoding,
-        )
-
-    def _trace_identifying(self, scope: ContextIdentifier, /) -> UUID:
-        return self._traces[scope.scope_id]
-
-    def _log_recording(
-        self,
-        scope: ContextIdentifier,
-        /,
-        level: ObservabilityLevel,
-        message: str,
-        *args: Any,
-        exception: BaseException | None,
-    ) -> None:
-        self.records.append(Record(scope, level, message % args if args else message, exception))
-
-    def _ignore(self, scope: ContextIdentifier, /, level: ObservabilityLevel, *_: Any, **__: Any):
-        pass
-
-    def _scope_entering(
-        self,
-        scope: ContextIdentifier,
-        /,
-    ) -> str:
-        trace: UUID = UUID(int=scope.scope_id.int ^ 0xFFFF)
-        self._traces[scope.scope_id] = trace
-        self.entered.append(Entered(scope, trace))
-        return trace.hex
-
-    def _scope_exiting(
-        self,
-        scope: ContextIdentifier,
-        /,
-        *,
-        exception: BaseException | None,
-    ) -> None:
-        pass
-
-    def _trace_context_encoding(self, scope: ContextIdentifier, /) -> Mapping[str, str]:
-        return {}
-
-    def messages(
-        self,
-        *,
-        level: ObservabilityLevel | None = None,
-        scope: str | None = None,
-        containing: str | None = None,
-    ) -> list[str]:
-        return [
-            record.message
-            for record in self.records
-            if (level is None or record.level == level)
-            and (scope is None or record.scope.name == scope)
-            and (containing is None or containing in record.message)
-        ]
-
-    def scopes(
         self,
         name: str,
-    ) -> list[Entered]:
-        return [entered for entered in self.entered if entered.scope.name == name]
+        argument: str,
+    ) -> None:
+        self.name: str = name
+        self.argument: str = argument
+        self.claims: list[Claim] = []
+        self.retries: list[JobRetry] = []
+        self.outcome: JobResult | JobError | None = None
+
+
+@final
+class MemoryStore:
+    """A store of the test, claimable after a give back once its delay passed."""
+
+    def __init__(self) -> None:
+        self.jobs: dict[UUID, Stored] = {}
+
+    async def record(
+        self,
+        name: str,
+        argument: str,
+    ) -> UUID:
+        identifier: UUID = uuid4()
+        self.jobs[identifier] = Stored(name, argument)
+        return identifier
+
+    async def claim(
+        self,
+        runner: UUID,
+        limits: Mapping[str, float],
+    ) -> JobRequest | None:
+        now: float = asyncio.get_running_loop().time()
+        for identifier, job in self.jobs.items():
+            if job.outcome is not None or job.name not in limits:
+                continue
+
+            if job.claims and (job.claims[-1].retry is None or job.claims[-1].retry > now):
+                continue  # running, the tests never let a deadline pass
+
+            job.claims.append(Claim(runner, limits[job.name]))
+            return JobRequest(
+                name=job.name,
+                identifier=identifier,
+                content=job.argument,
+                attempt=len(job.claims),
+            )
+
+        return None
+
+    async def release(
+        self,
+        runner: UUID,
+        result: JobResult | JobError | JobRetry,
+    ) -> None:
+        job: Stored = self.jobs[result.identifier]
+        assert job.outcome is None
+        assert job.claims[-1].runner == runner
+        assert job.claims[-1].retry is None
+        match result:
+            case JobRetry():
+                job.retries.append(result)
+                job.claims[-1].retry = asyncio.get_running_loop().time() + result.delay
+
+            case outcome:
+                job.outcome = outcome
+
+    async def fetch(
+        self,
+        identifier: UUID,
+    ) -> JobResult | JobError | Missing:
+        job: Stored | None = self.jobs.get(identifier)
+        if job is None or job.outcome is None:
+            return Missing
+
+        return job.outcome
+
+    async def query(
+        self,
+        identifiers: Set[UUID] | None,
+        names: Collection[str] | None,
+        statuses: Collection[JobStatus] | None,
+        pagination: Pagination,
+    ) -> Paginated[JobSummary]:
+        raise NotImplementedError
+
+    @asynccontextmanager
+    async def open(self) -> AsyncGenerator[JobsStoreSession]:
+        yield JobsStoreSession(
+            recording=self.record,
+            claiming=self.claim,
+            releasing=self.release,
+            fetching=self.fetch,
+            querying=self.query,
+        )
+
+
+async def settled(
+    store: MemoryStore,
+    identifier: UUID,
+) -> JobResult | JobError:
+    async with asyncio.timeout(5):
+        while True:
+            outcome: Any = store.jobs[identifier].outcome
+            if outcome is not None:
+                return outcome
+
+            await asyncio.sleep(0.001)
 
 
 async def wait_for(
@@ -129,65 +157,3 @@ async def wait_for(
 ) -> Any:
     async with asyncio.timeout(timeout):
         return await awaitable
-
-
-async def eventually(
-    condition: Callable[[], bool],
-    *,
-    timeout: float = 2.0,
-) -> None:
-    deadline: float = asyncio.get_running_loop().time() + timeout
-    while not condition():
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError("condition did not hold in time")
-
-        await asyncio.sleep(0.005)
-
-
-@contextmanager
-def forgetting(*names: str) -> Generator[None]:
-    """Hide jobs from the registry, so runtimes entered meanwhile do not know them."""
-    with registration._REGISTRY.lock:  # pyright: ignore[reportPrivateUsage]
-        hidden = {name: registration._REGISTRY.jobs.pop(name) for name in names}  # pyright: ignore[reportPrivateUsage]
-
-    try:
-        yield
-
-    finally:
-        with registration._REGISTRY.lock:  # pyright: ignore[reportPrivateUsage]
-            registration._REGISTRY.jobs.update(hidden)  # pyright: ignore[reportPrivateUsage]
-
-
-def expiring(store: JobStore, *claim_limits: float) -> JobStore:
-    """
-    A store which holds the claims for the given seconds, whatever the runtime asks.
-
-    The first claim is held for the first limit, the second for the second and so on, every
-    claim after the last limit is held for the last one.
-    """
-    claims: list[None] = []
-
-    @asynccontextmanager
-    async def opening() -> AsyncGenerator[JobStoreSession]:
-        async with store.open() as session:
-
-            async def claiming(runner: UUID, name: str, time_limit: float) -> JobRequest | None:
-                request: JobRequest | None = await session.claiming(
-                    runner=runner,
-                    name=name,
-                    time_limit=claim_limits[min(len(claims), len(claim_limits) - 1)],
-                )
-                if request is not None:
-                    claims.append(None)
-
-                return request
-
-            yield JobStoreSession(
-                recording=session.recording,
-                claiming=claiming,
-                releasing=session.releasing,
-                querying=session.querying,
-                result_fetching=session.result_fetching,
-            )
-
-    return JobStore(opening=opening)

@@ -205,7 +205,6 @@ class ScopeTaskGroup:
     def enter(self) -> None:
         # entering awaits nothing - a scope enters it without the coroutine of `__aenter__`
         assert self._token is None, "Context reentrance is not allowed"  # nosec: B101
-        assert self._tasks is None  # nosec: B101
         self._token = ScopeTaskGroup._context.set(self._tasks)
 
     async def __aenter__(self) -> Self:

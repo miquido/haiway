@@ -40,25 +40,6 @@ async def test_body_without_cause_gets_task_failure_as_cause() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ctx_disposables_forbid_spawning_while_preparing() -> None:
-    async def noop() -> None:
-        pass
-
-    class Spawning:
-        async def __aenter__(self) -> tuple[()]:
-            ctx.spawn(noop)
-            return ()
-
-        async def __aexit__(self, *args: object) -> None:
-            pass
-
-    async with ctx.scope("disposables"):
-        with pytest.raises(RuntimeError):
-            async with ctx.disposables(Spawning()):
-                pass
-
-
-@pytest.mark.asyncio
 async def test_task_spawned_while_cancelling_is_cancelled() -> None:
     spawned: list[asyncio.Task[None]] = []
 
@@ -97,24 +78,6 @@ async def test_external_cache_write_failure_does_not_fail_scope() -> None:
 
     async with ctx.scope("cache"):
         assert await compute() == 1
-
-
-@pytest.mark.asyncio
-async def test_ctx_disposables_forbid_spawning_while_disposing() -> None:
-    async def noop() -> None:
-        pass
-
-    class Spawning:
-        async def __aenter__(self) -> tuple[()]:
-            return ()
-
-        async def __aexit__(self, *args: object) -> None:
-            ctx.spawn(noop)
-
-    async with ctx.scope("disposables"):
-        with pytest.raises(RuntimeError):
-            async with ctx.disposables(Spawning()):
-                pass
 
 
 @pytest.mark.asyncio

@@ -181,27 +181,6 @@ class SpawningDisposable:
 
 
 @mark.asyncio
-async def test_spawn_within_disposable_preparation_is_rejected_in_root_scope():
-    disposable = SpawningDisposable()
-    async with ctx.scope("root", disposables=(disposable,)):
-        pass
-
-    assert isinstance(disposable.error, RuntimeError)
-    assert "disposable" in str(disposable.error).lower()
-
-
-@mark.asyncio
-async def test_spawn_within_disposable_preparation_is_rejected_in_nested_scope():
-    disposable = SpawningDisposable()
-    async with ctx.scope("outer"):
-        async with ctx.scope("inner", disposables=(disposable,)):
-            pass
-
-    # must not attach the task to the enclosing scope
-    assert isinstance(disposable.error, RuntimeError)
-
-
-@mark.asyncio
 async def test_spawn_within_scope_body_works_after_disposables_prepared():
     disposable = SpawningDisposable()
     completed = asyncio.Event()

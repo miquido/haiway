@@ -1,7 +1,9 @@
 from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
+    AbstractContextManager,
     asynccontextmanager,
+    nullcontext,
 )
 from logging import Logger, getLogger
 from typing import Final, final
@@ -84,24 +86,15 @@ class ServerContext:
         Defaults to logging through the root logger, which is where a logging
         setup always applies - a named one of ours would be silenced by a
         ``setup_logging`` call made after this module was imported.
-    jobs : AbstractAsyncContextManager[None] | None
-        Runtime of jobs returned by ``Jobs.scope(...)``, which the
-        lifespan opens after the disposables are prepared and closes before they are
-        released, and which is bound around every request scope, so it is available to
-        the handler and to what it spawns, without being part of the state. Jobs run in a
-        context built from the
-        state of the disposables and the declared state, and from the presets, and record
-        through the observability of the runtime, else through the one declared
-        here, which for a ``Logger`` is a logging backend shared by every job.
-        Entering the block starts executing the due jobs stored by the store of
-        the runtime, so a job can start before the first request is served.
-        Requires ``lifespan`` to be installed as the application lifespan.
-        Without it, no jobs are available in requests.
-
-    Raises
-    ------
-    TypeError
-        When ``jobs`` is not what ``Jobs.scope(...)`` returned.
+    jobs_store : JobsStore | None
+        Store of the jobs runtime which the lifespan opens with ``Jobs.scope`` after the
+        disposables are prepared and closes before they are released. The runtime is bound
+        around every request scope, so ``Jobs.spawn`` is available to the handler and to what
+        it spawns, without being part of the state. Jobs run in a context built from the
+        state of the disposables and the declared state. Entering the lifespan starts
+        claiming the pending jobs of the store, so a job can start before the first request
+        is served. Requires ``lifespan`` to be installed as the application lifespan. Without
+        it, no jobs are available in requests.
 
     Examples
     --------
@@ -144,7 +137,7 @@ class ServerContext:
         self.presets: Collection[ContextPresets] = tuple(presets)
         self._observability: Observability | Logger | ObservabilityPreparing = observability
         self._jobs_store: JobsStore | None = jobs_store
-        self.jobs_runtime: JobsRuntime
+        self.jobs_runtime: JobsRuntime | None = None
 
     def lifespan(
         self,
@@ -202,8 +195,12 @@ class ServerContext:
                         with ctx.updating(*self.state):
                             async with Jobs.scope(store=jobs_store) as jobs_runtime:
                                 self.jobs_runtime = jobs_runtime
-                                DEFAULT_LOGGER.info("...server state initialized...")
-                                yield  # suspend until shutdown
+                                try:
+                                    DEFAULT_LOGGER.info("...server state initialized...")
+                                    yield  # suspend until shutdown
+
+                                finally:
+                                    self.jobs_runtime = None
                     else:
                         DEFAULT_LOGGER.info("...server state initialized...")
                         yield  # suspend until shutdown
@@ -250,8 +247,19 @@ class ServerContext:
             ) from None
 
     @property
-    def request_jobs_runtime(self) -> JobsRuntime:
-        return self.jobs_runtime
+    def request_jobs_runtime(self) -> AbstractContextManager[None]:
+        """Bind the jobs runtime of the lifespan around a request scope.
+
+        Returns
+        -------
+        AbstractContextManager[None]
+            Context manager binding the runtime for as long as it is entered, or doing
+            nothing when the context was declared without a ``jobs_store``.
+        """
+        if self.jobs_runtime is None:
+            return nullcontext()
+
+        return self.jobs_runtime.binding()
 
     def request_observability(
         self,
