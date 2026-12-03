@@ -204,7 +204,7 @@ prod = ContextPresets.of(
 )
 
 async with ctx.scope(prod):                      # or ctx.scope("app", blobs(), disposables=(...))
-    async with ctx.scope("job", JobState(...)):  # nested scopes inherit the parent's state
+    async with ctx.scope("task", TaskState(...)):  # nested scopes inherit the parent's state
         await Reports.publish("q1")
 ```
 
@@ -222,7 +222,7 @@ results = await execute_concurrently(handler, items, concurrent_tasks=8)  # orde
 ```
 
 A task a scope waits on must be able to finish by itself. Work which must outlive the scope belongs
-to managed tasks. See `recipes.md` for choosing among the helpers.
+to jobs (`Jobs`). See `recipes.md` for choosing among the helpers.
 
 ## Errors
 

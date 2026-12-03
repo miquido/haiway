@@ -10,12 +10,7 @@ from haiway.context.closing import ContextClosing
 from haiway.context.disposables import Disposables
 from haiway.context.events import ContextEvents
 from haiway.context.identifier import ContextIdentifier, ScopeKind
-from haiway.context.observability import (
-    ContextObservability,
-    Observability,
-    ObservabilityLevel,
-    ObservabilityLink,
-)
+from haiway.context.observability import ContextObservability, Observability, ObservabilityLevel
 
 # Import after other imports to avoid circular dependencies
 from haiway.context.presets import ContextPresets, ContextPresetsRegistry
@@ -34,7 +29,6 @@ class ContextScope:
         "_identifier",
         "_isolated",
         "_kind",
-        "_links",
         "_name",
         "_observability",
         "_presets",
@@ -51,7 +45,6 @@ class ContextScope:
         observability: Observability | Logger | None,
         kind: ScopeKind,
         isolated: bool,
-        links: Sequence[ObservabilityLink] = (),
     ) -> None:
         self._identifier: ContextIdentifier | None = None
         self._name: str = name
@@ -61,7 +54,6 @@ class ContextScope:
         self._state: Sequence[State] = state
         self._disposables: Disposables = disposables
         self._isolated: bool = isolated
-        self._links: Sequence[ObservabilityLink] = links
         self._unwinds: MutableSequence[_Unwind] | None = None
 
     async def __aenter__(self) -> str:
@@ -85,7 +77,6 @@ class ContextScope:
             observability: ContextObservability = ContextObservability.scope(
                 identifier,
                 observability=self._observability,
-                links=self._links,
             )
             trace_id: str = observability.__enter__()
             unwinds.append(observability.__exit__)
@@ -196,19 +187,14 @@ class ContextScope:
         unwinds: MutableSequence[_Unwind],
         /,
     ) -> Iterator[State]:
-        # scoped tasks can't be spawned while disposables are prepared or disposed -
-        # the task group of the scope is not available yet and is already joined, so
-        # they would end up attached to an enclosing scope or detached entirely
-        with ScopeTaskGroup.forbidding():
-            prepared: Iterator[State] = await disposables.__aenter__()
+        prepared: Iterator[State] = await disposables.__aenter__()
 
         async def dispose(
             exc_type: type[BaseException] | None,
             exc_val: BaseException | None,
             exc_tb: TracebackType | None,
         ) -> None:
-            with ScopeTaskGroup.forbidding():
-                await disposables.__aexit__(exc_type, exc_val, exc_tb)
+            await disposables.__aexit__(exc_type, exc_val, exc_tb)
 
         unwinds.append(dispose)
         return prepared

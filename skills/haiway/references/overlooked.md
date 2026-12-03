@@ -19,7 +19,7 @@ use.
 | `Optional` sentinels, `None` meaning "unset" | `Missing` (`is Missing`), `without_missing(mapping)` to drop unset values |
 | `list(x)`, `dict(x)`, `set(x)`, `tuple(x)` of unknown input | `as_tuple`, `as_list`, `as_set`, `as_dict`, `as_map` |
 | immutable dict / metadata container | `Map`, `Meta` |
-| `asyncio.create_task`, `asyncio.TaskGroup` | `ctx.spawn(...)` (scoped), managed tasks to outlive the scope |
+| `asyncio.create_task`, `asyncio.TaskGroup` | `ctx.spawn(...)` (scoped), jobs (`Jobs`) to outlive the scope |
 | `asyncio.gather` | `gather(*coros)` (cancels the rest on failure) |
 | semaphore + gather for N at a time | `concurrently(coros, concurrent_tasks=...)`, `execute_concurrently(handler, items, concurrent_tasks=...)`, `process_concurrently(source, handler, ...)` |
 | merging async generators | `stream_concurrently(*sources)`, `stream2/3/4_concurrently` (keeps types); close early-left generators with `ctx.closing(gen)` |

@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping, MutableSet, Sequence
 from functools import update_wrapper
 from inspect import Parameter as InspectParameter
-from inspect import signature
+from inspect import Signature, isfunction, ismethod, signature
 from typing import Any, cast, get_type_hints
 
 from haiway.attributes import native
@@ -54,6 +54,7 @@ class Function[**Args, Result]:
         /,
     ) -> None:
         assert not isinstance(function, Function)  # nosec: B101
+        assert isfunction(function) or ismethod(function)  # nosec: B101
 
         self._call: Callable[Args, Result] = function
         self._positional_arguments: Sequence[Attribute] = []
@@ -67,11 +68,14 @@ class Function[**Args, Result]:
         # to python, which already binds the intended value and never validates
         # it, so resolving one here would coerce a value the caller never passed
         self._deferred_defaults: MutableSet[str] = set()
+        shape: Signature = signature(function)
+        self._return_annotation: Any = shape.return_annotation
+
         type_hints: Mapping[str, Any] = get_type_hints(
             function,
             include_extras=True,
         )
-        for parameter in signature(function).parameters.values():
+        for parameter in shape.parameters.values():
             if isinstance(parameter.default, DefaultValue):
                 self._deferred_defaults.add(parameter.name)
 
@@ -128,7 +132,7 @@ class Function[**Args, Result]:
         self,
         *args: Args.args,
         **kwargs: Args.kwargs,
-    ) -> tuple[list[Any], dict[str, Any]]:
+    ) -> tuple[Sequence[Any], Mapping[str, Any]]:
         validated_args: list[Any] = []
         validated_kwargs: dict[str, Any] = {}
         consumed_args: set[str] = set()

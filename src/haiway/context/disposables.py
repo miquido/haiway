@@ -316,9 +316,7 @@ class ContextDisposables:
 
     async def __aenter__(self) -> None:
         assert self._context_state is None  # nosec: B101
-        # tasks spawned while preparing would be joined only after disposal
-        with ScopeTaskGroup.forbidding():
-            prepared = await self._disposables.__aenter__()
+        prepared = await self._disposables.__aenter__()
 
         self._context_state = ContextState.updating(prepared)
         self._context_state.__enter__()
@@ -349,21 +347,19 @@ class ContextDisposables:
             except BaseException as exc:
                 # a failed task or a cancelled join ends the body as its own error - the
                 # disposables are released against it, as a scope releases them
-                with ScopeTaskGroup.forbidding():
-                    await self._disposables.__aexit__(
-                        type(exc),
-                        exc,
-                        exc.__traceback__,
-                    )
+                await self._disposables.__aexit__(
+                    type(exc),
+                    exc,
+                    exc.__traceback__,
+                )
 
                 raise
 
-            with ScopeTaskGroup.forbidding():
-                await self._disposables.__aexit__(
-                    exc_type,
-                    exc_val,
-                    exc_tb,
-                )
+            await self._disposables.__aexit__(
+                exc_type,
+                exc_val,
+                exc_tb,
+            )
 
         finally:
             self._context_state.__exit__(

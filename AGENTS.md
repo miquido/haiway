@@ -67,7 +67,7 @@ Apply to every design decision, new or changed code, and review:
 ### Concurrency & Async
 
 - All I/O is async, keep boundaries async and use `ctx.spawn` for scoped tasks.
-  `ctx.spawn` outside of any scope raises `ContextMissing`. Use managed tasks (`ManagedTasks`)
+  `ctx.spawn` outside of any scope raises `ContextMissing`. Use jobs (`Jobs`)
   when work must outlive the current scope.
 - Ensure structured concurrency concepts and valid coroutine usage
 - Rely on haiway and asyncio packages with coroutines, avoid custom threading
@@ -85,6 +85,7 @@ Apply to every design decision, new or changed code, and review:
 - Use observability hooks from `ctx` helper (`ctx.log_debug/info/warning/error` and `ctx.record_debug/info/warning/error`) instead of `print`/`logging`.
 - Record metrics, events, and attributes through the level-specific `ctx.record_*` helpers; there is no generic `ctx.record(...)` helper.
 - Surface user-facing errors via structured events before raising typed exceptions.
+- Jobs: the scopes of a job (its job scope and the scope of each try) log their exception like any `ctx.scope`, message and traceback through the backend. The records of the jobs runtime itself carry only the exception type and never job arguments, results or exception messages.
 
 ## Testing & CI
 

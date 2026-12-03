@@ -1,4 +1,4 @@
-from haiway.context import LoggerObservability
+from haiway.context.observability import LoggerObservability
 from haiway.helpers.asynchrony import asynchronous
 from haiway.helpers.caching import (
     CacheClear,

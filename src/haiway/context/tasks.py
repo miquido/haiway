@@ -9,11 +9,9 @@ from asyncio import (
 from collections.abc import (
     Callable,
     Coroutine,
-    Generator,
     MutableSet,
     Sequence,
 )
-from contextlib import contextmanager
 from contextvars import Context, ContextVar, Token, copy_context
 from inspect import iscoroutine
 from types import CoroutineType, FunctionType, MethodType, TracebackType
@@ -167,33 +165,18 @@ class ScopeTaskGroup:
         *args: Arguments.args,
         **kwargs: Arguments.kwargs,
     ) -> Task[Result]:
-        tasks: _ScopeTasks | None
-        try:
-            tasks = cls._context.get()
-
-        except LookupError:
+        current: _ScopeTasks | None = cls._context.get(None)
+        if current is None:
             if iscoroutine(coro):
                 coro.close()  # never started
 
             raise ContextMissing(
                 "Tasks can't be spawned outside of a context scope - "
-                "use ManagedTasks.spawn for work which has to outlive it"
+                "use Jobs.spawn for work which has to outlive it"
             ) from None
 
-        if tasks is None:
-            if iscoroutine(coro):
-                coro.close()  # never started
-
-            raise RuntimeError(
-                "Tasks can't be spawned while disposables are being prepared or disposed, "
-                "they would outlive the scope owning them - "
-                "use ManagedTasks.spawn for work which has to outlive it"
-            )
-
-        coroutine: Coroutine[None, None, Result] = _coroutine(coro, *args, **kwargs)
-
-        return tasks.create_task(
-            coroutine,
+        return current.create_task(
+            _coroutine(coro, *args, **kwargs),
             context=copy_context(),
         )
 
@@ -202,20 +185,7 @@ class ScopeTaskGroup:
         # `False` within a region refusing scoped tasks and outside of any scope
         return cls._context.get(None) is not None
 
-    # `None` marks a region where spawning scoped tasks is not allowed
-    _context: ClassVar[ContextVar[_ScopeTasks | None]] = ContextVar[_ScopeTasks | None](
-        "ContextTaskGroup"
-    )
-
-    @classmethod
-    @contextmanager
-    def forbidding(cls) -> Generator[None]:
-        token: Token[_ScopeTasks | None] = cls._context.set(None)
-        try:
-            yield
-
-        finally:
-            cls._context.reset(token)
+    _context: ClassVar[ContextVar[_ScopeTasks]] = ContextVar[_ScopeTasks]("ContextTaskGroup")
 
     __slots__ = (
         "_isolated",
@@ -229,14 +199,13 @@ class ScopeTaskGroup:
         isolated: bool = False,
     ) -> None:
         self._isolated: bool = isolated
-        self._tasks: _ScopeTasks | None = None
-        self._token: Token[_ScopeTasks | None] | None = None
+        self._tasks: _ScopeTasks = _ScopeTasks()
+        self._token: Token[_ScopeTasks] | None = None
 
     def enter(self) -> None:
         # entering awaits nothing - a scope enters it without the coroutine of `__aenter__`
         assert self._token is None, "Context reentrance is not allowed"  # nosec: B101
         assert self._tasks is None  # nosec: B101
-        self._tasks = _ScopeTasks()
         self._token = ScopeTaskGroup._context.set(self._tasks)
 
     async def __aenter__(self) -> Self:
@@ -250,7 +219,6 @@ class ScopeTaskGroup:
         exc_tb: TracebackType | None,
     ) -> None:
         assert self._token is not None, "Unbalanced context enter/exit"  # nosec: B101
-        assert self._tasks is not None  # nosec: B101
 
         errors: Sequence[BaseException]
         dropped: int
@@ -267,7 +235,6 @@ class ScopeTaskGroup:
         finally:
             ScopeTaskGroup._context.reset(self._token)
             self._token = None
-            self._tasks = None
 
         # not logged again - each of the errors was logged when its task failed
         failure: BaseException | None = self._failure(errors, dropped) if errors else None
@@ -344,11 +311,8 @@ class ContextTaskGroup:
         *args: Arguments.args,
         **kwargs: Arguments.kwargs,
     ) -> Task[Result]:
-        task_group: TaskGroup
-        try:
-            task_group = cls._context.get()
-
-        except LookupError:
+        current: TaskGroup | None = cls._context.get(None)
+        if current is None:
             if iscoroutine(coro):
                 coro.close()  # never started
 
@@ -356,7 +320,7 @@ class ContextTaskGroup:
 
         coroutine: Coroutine[None, None, Result] = _coroutine(coro, *args, **kwargs)
 
-        return task_group.create_task(
+        return current.create_task(
             coroutine,
             context=copy_context(),
         )

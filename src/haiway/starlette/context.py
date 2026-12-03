@@ -1,7 +1,6 @@
 from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
-    AbstractContextManager,
     asynccontextmanager,
 )
 from logging import Logger, getLogger
@@ -17,15 +16,14 @@ from haiway.context import (
     Disposable,
     Disposables,
     Observability,
-    ctx,
 )
-from haiway.context.managed.binding import SessionBinding
-from haiway.context.managed.runtime import TaskRuntime
-from haiway.context.managed.session import RuntimeSession
+from haiway.context.access import ctx
+from haiway.context.jobs.access import Jobs
+from haiway.context.jobs.runtime import JobsRuntime
+from haiway.context.jobs.store import JobsStore
 from haiway.context.observability import LoggerObservability
 from haiway.starlette.trace import request_trace_context
 from haiway.starlette.types import ObservabilityPreparing
-from haiway.utils.context import NoopContext
 
 __all__ = ("ServerContext",)
 
@@ -36,58 +34,6 @@ __all__ = ("ServerContext",)
 # logger created on import, which `setup_logging` disables along with every other
 # logger predating it - silently dropping everything recorded through it
 DEFAULT_LOGGER: Final[Logger] = getLogger()
-
-
-@final
-class _SharedBackend:
-    __slots__ = ("backend",)
-
-    def __init__(
-        self,
-        backend: Observability,
-        /,
-    ) -> None:
-        self.backend: Observability = backend
-
-
-@final
-class _LoggedBackend:
-    __slots__ = ("logger",)
-
-    def __init__(
-        self,
-        logger: Logger,
-        /,
-    ) -> None:
-        self.logger: Logger = logger
-
-
-@final
-class _PreparedBackend:
-    __slots__ = ("preparing",)
-
-    def __init__(
-        self,
-        preparing: ObservabilityPreparing,
-        /,
-    ) -> None:
-        self.preparing: ObservabilityPreparing = preparing
-
-
-type _ServerObservability = _SharedBackend | _LoggedBackend | _PreparedBackend
-
-
-def _server_observability(
-    observability: Observability | Logger | ObservabilityPreparing,
-    /,
-) -> _ServerObservability:
-    if isinstance(observability, Observability):
-        return _SharedBackend(observability)
-
-    if isinstance(observability, Logger):
-        return _LoggedBackend(observability)
-
-    return _PreparedBackend(observability)
 
 
 @final
@@ -138,24 +84,24 @@ class ServerContext:
         Defaults to logging through the root logger, which is where a logging
         setup always applies - a named one of ours would be silenced by a
         ``setup_logging`` call made after this module was imported.
-    tasks : AbstractAsyncContextManager[None] | None
-        Runtime of managed tasks returned by ``ManagedTasks.scope(...)``, which the
+    jobs : AbstractAsyncContextManager[None] | None
+        Runtime of jobs returned by ``Jobs.scope(...)``, which the
         lifespan opens after the disposables are prepared and closes before they are
         released, and which is bound around every request scope, so it is available to
-        the handler and to what it spawns, without being part of the state. Tasks run in a
+        the handler and to what it spawns, without being part of the state. Jobs run in a
         context built from the
         state of the disposables and the declared state, and from the presets, and record
         through the observability of the runtime, else through the one declared
-        here, which for a ``Logger`` is a logging backend shared by every task.
-        Entering the block starts executing the due tasks stored by the store of
-        the runtime, so a task can start before the first request is served.
+        here, which for a ``Logger`` is a logging backend shared by every job.
+        Entering the block starts executing the due jobs stored by the store of
+        the runtime, so a job can start before the first request is served.
         Requires ``lifespan`` to be installed as the application lifespan.
-        Without it, no managed tasks are available in requests.
+        Without it, no jobs are available in requests.
 
     Raises
     ------
     TypeError
-        When ``tasks`` is not what ``ManagedTasks.scope(...)`` returned.
+        When ``jobs`` is not what ``Jobs.scope(...)`` returned.
 
     Examples
     --------
@@ -176,10 +122,10 @@ class ServerContext:
 
     __slots__ = (
         "_disposables",
-        "_managed",
+        "_jobs_store",
         "_observability",
         "_state",
-        "_tasks",
+        "jobs_runtime",
         "presets",
         "state",
     )
@@ -190,21 +136,15 @@ class ServerContext:
         disposables: Iterable[Disposable | None] = (),
         presets: Iterable[ContextPresets] = (),
         observability: Observability | Logger | ObservabilityPreparing = DEFAULT_LOGGER,
-        tasks: AbstractAsyncContextManager[None] | None = None,
+        jobs_store: JobsStore | None = None,
     ) -> None:
         self._state: Sequence[State] = tuple(element for element in state if element is not None)
         self.state: Sequence[State]
-        self._managed: RuntimeSession | None
         self._disposables: Disposables = Disposables.of(*disposables)
         self.presets: Collection[ContextPresets] = tuple(presets)
-        self._tasks: TaskRuntime | None
-        match tasks:
-            case None | TaskRuntime():
-                self._tasks = tasks
-
-            case _:
-                raise TypeError("ServerContext tasks has to be returned by ManagedTasks.scope")
-        self._observability: _ServerObservability = _server_observability(observability)
+        self._observability: Observability | Logger | ObservabilityPreparing = observability
+        self._jobs_store: JobsStore | None = jobs_store
+        self.jobs_runtime: JobsRuntime
 
     def lifespan(
         self,
@@ -256,44 +196,23 @@ class ServerContext:
             async with self._disposables as disposable_state:
                 # explicitly declared state goes last to take precedence
                 # over the state prepared by the disposables
-                declared: Sequence[State] = (*disposable_state, *self._state)
+                self.state = (*disposable_state, *self._state)
                 try:
-                    # startup work sees the declared state and the presets with or without
-                    # tasks, and the managed tasks block takes its root snapshot of them, so
-                    # they are current when it is entered and it is exited before them
-                    with ctx.updating(*declared), ctx.presets(*self.presets):
-                        if self._tasks is None:
-                            self.state = declared
-                            self._managed = None
-                            DEFAULT_LOGGER.info("...server state initialized...")
-                            yield  # suspend until shutdown
-
-                        else:
-                            async with self._tasks.opening(self._tasks_observability()) as managed:
-                                with SessionBinding(managed):
-                                    self.state = declared
-                                    self._managed = managed
-                                    DEFAULT_LOGGER.info("...server state initialized...")
-                                    yield  # suspend until shutdown
+                    if jobs_store := self._jobs_store:
+                        with ctx.updating(*self.state):
+                            async with Jobs.scope(store=jobs_store) as jobs_runtime:
+                                self.jobs_runtime = jobs_runtime
+                                DEFAULT_LOGGER.info("...server state initialized...")
+                                yield  # suspend until shutdown
+                    else:
+                        DEFAULT_LOGGER.info("...server state initialized...")
+                        yield  # suspend until shutdown
 
                 finally:
                     DEFAULT_LOGGER.info("...closing server...")
 
         finally:
             DEFAULT_LOGGER.info("...server closed!")
-
-    def _tasks_observability(self) -> Observability:
-        # what records the tasks of a runtime which was given no backend: the one declared
-        # for requests, a logger becoming a backend which is not meant for a single request
-        match self._observability:
-            case _SharedBackend(backend=backend):
-                return backend
-
-            case _LoggedBackend(logger=logger):
-                return LoggerObservability(logger, debug_context=False)
-
-            case _PreparedBackend(preparing=preparing):
-                return preparing(traceparent=None, tracestate=None)
 
     @property
     def request_state(self) -> Sequence[State]:
@@ -331,37 +250,8 @@ class ServerContext:
             ) from None
 
     @property
-    def request_tasks(self) -> AbstractContextManager[None]:
-        """Resolve the binding of the managed tasks around a request scope.
-
-        Returns
-        -------
-        AbstractContextManager[None]
-            A context manager binding the ``ManagedTasks`` of the runtime of the
-            context for the code it wraps, which one request enters while others
-            do the same. Does nothing when the context was given no runtime.
-
-        Raises
-        ------
-        ContextMissing
-            When the lifespan of the context did not prepare the state, see
-            ``request_state``.
-        """
-        try:
-            tasks: RuntimeSession | None = self._managed
-
-        except AttributeError:
-            raise ContextMissing(
-                "Server context state requested but not prepared -"
-                " `ServerContext.lifespan` has to be installed as the application"
-                " lifespan and its startup has to complete before requests"
-                " are served"
-            ) from None
-
-        if tasks is None:
-            return NoopContext.instance
-
-        return SessionBinding(tasks)
+    def request_jobs_runtime(self) -> JobsRuntime:
+        return self.jobs_runtime
 
     def request_observability(
         self,
@@ -388,15 +278,15 @@ class ServerContext:
         # the trace context of every request is resolved here, so a backend which
         # continues the trace of its caller needs no wiring of its own
         trace_context: Mapping[str, str] = request_trace_context(request_scope)
-        match self._observability:
-            case _SharedBackend(backend=backend):
-                return backend
+        if isinstance(self._observability, Observability):
+            return self._observability
 
-            case _LoggedBackend(logger=logger):
-                return LoggerObservability(logger)
+        elif isinstance(self._observability, Logger):
+            return LoggerObservability(self._observability)
 
-            case _PreparedBackend(preparing=preparing):
-                return preparing(
-                    traceparent=trace_context.get("traceparent"),
-                    tracestate=trace_context.get("tracestate"),
-                )
+        else:
+            assert callable(self._observability)  # nosec: B101
+            return self._observability(
+                traceparent=trace_context.get("traceparent"),
+                tracestate=trace_context.get("tracestate"),
+            )

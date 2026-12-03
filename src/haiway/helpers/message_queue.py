@@ -4,7 +4,8 @@ from types import TracebackType
 from typing import Any, Final, Protocol, final, overload, runtime_checkable
 
 from haiway.attributes import State
-from haiway.context import ObservabilityAttribute, ctx
+from haiway.context import ctx
+from haiway.context.observability import ObservabilityAttribute
 from haiway.helpers.statemethods import statemethod
 from haiway.types import FlatObject, Map, Meta
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy

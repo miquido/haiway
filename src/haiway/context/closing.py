@@ -24,19 +24,17 @@ class ContextClosing:
         cls,
         /,
     ) -> Future[UUID]:
-        try:
-            closing: ContextClosing = cls._context.get()
-
-        except LookupError:
+        current: ContextClosing | None = cls._context.get(None)
+        if current is None:
             raise ContextMissing("Context scope closing requested out of context scope!") from None
 
         # made when it is first waited for - most scopes end with nothing waiting
-        future: Future[UUID] | None = closing._future
+        future: Future[UUID] | None = current._future
         if future is None:
-            future = closing._loop.create_future()
-            closing._future = future
-            if closing._token is None:  # already closed - nothing is left to wait for
-                future.set_result(closing._identifier)
+            future = current._loop.create_future()
+            current._future = future
+            if current._token is None:  # already closed - nothing is left to wait for
+                future.set_result(current._identifier)
 
         return future
 

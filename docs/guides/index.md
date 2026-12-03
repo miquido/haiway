@@ -70,14 +70,16 @@ Master concurrent and parallel processing patterns:
 - Streaming multiple sources
 - Performance optimization strategies
 
-### [Managed Tasks](managed-tasks.md)
+### [Jobs](jobs.md)
 
 Work which outlives the scope that started it:
 
-- Registering tasks with `@managed_task` and running them in a `ManagedTasks.scope` block
-- Outcomes, cancellation, retries and time limits
-- Listing stored tasks
-- In-memory and PostgreSQL task stores
+- Registering jobs with `@Jobs.register` and running them in a `Jobs.scope` block
+- Outcomes, failures, retries and time limits
+- Web processes which spawn and worker processes which run
+- Listing stored jobs
+- Changing argument and result classes while older jobs are stored
+- In-memory and PostgreSQL job stores, and custom stores
 
 ## Learning Path
 

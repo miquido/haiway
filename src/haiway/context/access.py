@@ -364,8 +364,8 @@ class ctx:
         spawned in when that scope exits - never by an enclosing one. This keeps the
         scope, its state and its observability records alive for as long as the task
         runs. Tasks are not automatically cancelled on a healthy scope exit; use
-        ``task.cancel()`` when different lifetime semantics are required, or managed
-        tasks for work which has to outlive the scope.
+        ``task.cancel()`` when different lifetime semantics are required, or jobs
+        for work which has to outlive the scope.
 
         A failed task does not cancel the scope body or its sibling tasks - the
         errors of all failed tasks are raised when the scope exits, even when the
@@ -373,7 +373,7 @@ class ctx:
         tasks are cancelled and its error takes precedence.
 
         Tasks can't be spawned while the disposables of a scope are being prepared
-        or disposed, ``RuntimeError`` is raised - use managed tasks for work which
+        or disposed, ``RuntimeError`` is raised - use jobs for work which
         has to outlive the scope.
 
         A task consuming ``ctx.subscribe(...)`` ends together with the scope the

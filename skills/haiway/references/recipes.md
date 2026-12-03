@@ -34,9 +34,9 @@ web app use `ServerContext` + `application(...)` instead (`integrations.md`).
 Open a nested scope per unit of work and add what is specific to it; it inherits the rest.
 
 ```python
-async def handle(job: Job) -> None:
-    async with ctx.scope("job", JobContext(job_id=job.id)):
-        await process(job)
+async def handle(task: Task) -> None:
+    async with ctx.scope("task", TaskContext(task_id=task.id)):
+        await process(task)
 ```
 
 Use `with ctx.updating(SomeState(...)):` to override state for a block without a new scope.
@@ -70,21 +70,32 @@ async def store(content: str, **extra: Any) -> None:
 | many coroutines, bounded, keep failures | `await concurrently(coros, concurrent_tasks=8, return_exceptions=True)` |
 | consume a source, no results | `await process_concurrently(source, handler, concurrent_tasks=8)` |
 | work alongside the current task | `task = ctx.spawn(fn, arg)`; `await task` or let the scope join it |
-| work that must survive the scope | managed tasks (`ManagedTasks`), not `ctx.spawn` |
+| work that must survive the scope | jobs (`Jobs`), not `ctx.spawn` |
 
 `concurrent_tasks` defaults to 2. Never leave tasks unreferenced or reach for `asyncio.create_task`.
 
-Work which must survive the scope is a managed task (guide: `docs/guides/managed-tasks.md`):
+Work which must survive the scope is a job (guide: `docs/guides/jobs.md`):
 
 ```python
-@managed_task()
+@Jobs.register
 async def build_report(request: ReportRequest) -> Report: ...
 
 
-async with ctx.managed_tasks(TaskRuntime(tasks=(build_report,))):
-    handle = await ManagedTasks.spawn(build_report(ReportRequest(month="2026-11")))
-    outcome = await handle.outcome()  # TaskCompleted, TaskFailed or TaskCancelled
+async with ctx.scope("app"), Jobs.scope(store=InMemoryJobStore()):
+    job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
+    try:
+        report = await job.outcome()  # the Report, or a JobError is raised
+
+    except JobRaised as error: ...  # error.exception_type is the type name, never the message
+    except JobError: ...  # JobTimeLimitExceeded, JobInterrupted, JobPreparationFailed
 ```
+
+Import the modules defining jobs before entering any `Jobs.scope` (registering inside one raises),
+and write job bodies to be idempotent: execution is at-least-once. Find stored jobs with
+`Jobs.lookup(identifier)` and `Jobs.listing(Pagination.of(limit=50))`; `job.status()` is `"pending"`,
+`"failed"` or `"finished"`. With a shared `PostgresJobStore`, web processes use
+`Jobs.scope(..., concurrency_limit=0)` to only spawn while workers run the jobs, and
+`ServerContext(jobs=Jobs.scope(...))` serves them from Starlette or FastAPI.
 
 ## Resilient adapter around an unreliable call
 

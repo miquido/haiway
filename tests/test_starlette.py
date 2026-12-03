@@ -28,9 +28,9 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from haiway import (
     ContextMissing,
     ContextPresets,
-    InMemoryTaskStore,
+    InMemoryJobStore,
+    Jobs,
     LoggerObservability,
-    ManagedTasks,
     Observability,
     State,
     ctx,
@@ -226,7 +226,7 @@ async def test_unhandled_exception_is_recorded_as_the_failure_of_its_request() -
             metric_recording=lambda scope, /, level, **kwargs: None,
             event_recording=lambda scope, /, level, **kwargs: None,
             attributes_recording=attributes_recording,
-            scope_entering=lambda scope, /, *, links: _TRACE_ID.hex,
+            scope_entering=lambda scope, /: _TRACE_ID.hex,
             scope_exiting=scope_exiting,
             trace_context_encoding=lambda scope, /: {"traceparent": f"00-{_TRACE_ID.hex}-1-01"},
         )
@@ -330,18 +330,18 @@ async def test_lifespan_can_not_be_entered_twice() -> None:
 
 @mark.asyncio
 @mark.parametrize(
-    "tasks",
-    [None, ManagedTasks.scope(store=InMemoryTaskStore())],
-    ids=["without_tasks", "with_tasks"],
+    "jobs",
+    [None, Jobs.scope(store=InMemoryJobStore())],
+    ids=["without_jobs", "with_jobs"],
 )
 async def test_startup_work_sees_the_state_and_the_presets_of_the_context(
-    tasks: AbstractAsyncContextManager[None] | None,
+    jobs: AbstractAsyncContextManager[None] | None,
 ) -> None:
     context = ServerContext(
         ExampleState(value="declared"),
         disposables=(ExampleDisposable([]),),
         presets=(ContextPresets.of("preset", PresetState(value="from preset")),),
-        tasks=tasks,
+        jobs=jobs,
     )
 
     async with context.lifespan():
@@ -775,7 +775,7 @@ async def test_http_exception_is_not_recorded_as_a_failure() -> None:
                 metric_recording=lambda scope, /, level, **kwargs: None,
                 event_recording=lambda scope, /, level, **kwargs: None,
                 attributes_recording=lambda scope, /, level, attributes: None,
-                scope_entering=lambda scope, /, *, links: _TRACE_ID.hex,
+                scope_entering=lambda scope, /: _TRACE_ID.hex,
                 scope_exiting=scope_exiting,
                 trace_context_encoding=lambda scope, /: {},
             )
@@ -818,7 +818,7 @@ async def test_client_disconnect_is_not_recorded_as_a_failure() -> None:
             metric_recording=lambda scope, /, level, **kwargs: None,
             event_recording=lambda scope, /, level, **kwargs: None,
             attributes_recording=lambda scope, /, level, attributes: None,
-            scope_entering=lambda scope, /, *, links: _TRACE_ID.hex,
+            scope_entering=lambda scope, /: _TRACE_ID.hex,
             scope_exiting=scope_exiting,
             trace_context_encoding=lambda scope, /: {},
         )
@@ -1267,7 +1267,7 @@ async def request_telemetry(
             attributes_recording=lambda scope, /, level, attributes: recorded.append(
                 dict(attributes)
             ),
-            scope_entering=lambda scope, /, *, links: _TRACE_ID.hex,
+            scope_entering=lambda scope, /: _TRACE_ID.hex,
             scope_exiting=lambda scope, /, *, exception: None,
             trace_context_encoding=lambda scope, /: {},
         )
@@ -1678,7 +1678,7 @@ async def test_websocket_disconnect_is_not_recorded_as_a_failure() -> None:
             metric_recording=lambda scope, /, level, **kwargs: None,
             event_recording=lambda scope, /, level, **kwargs: None,
             attributes_recording=lambda scope, /, level, attributes: None,
-            scope_entering=lambda scope, /, *, links: _TRACE_ID.hex,
+            scope_entering=lambda scope, /: _TRACE_ID.hex,
             scope_exiting=scope_exiting,
             trace_context_encoding=lambda scope, /: {},
         )

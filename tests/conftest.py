@@ -3,6 +3,7 @@ from collections.abc import Generator
 import pytest
 
 from haiway.context.identifier import ContextIdentifier
+from haiway.context.jobs import registration
 from haiway.context.state import ContextState
 from haiway.context.types import ContextMissing
 
@@ -27,3 +28,21 @@ def verify_context_not_leaked() -> Generator[None]:
         return
 
     raise AssertionError(f"test leaked a context scope: {leaked.name}")
+
+
+@pytest.fixture(autouse=True)
+def restore_job_registry() -> Generator[None]:
+    """
+    Give every test the jobs registered at import and none of what other tests registered.
+
+    The registry of jobs is global and refuses a name registered twice, so a job a test
+    registers locally has to be gone when the test ends.
+    """
+    with registration._REGISTRY.lock:  # pyright: ignore[reportPrivateUsage]
+        registered = dict(registration._REGISTRY.jobs)  # pyright: ignore[reportPrivateUsage]
+
+    yield
+    with registration._REGISTRY.lock:  # pyright: ignore[reportPrivateUsage]
+        registration._REGISTRY.jobs.clear()  # pyright: ignore[reportPrivateUsage]
+        registration._REGISTRY.jobs.update(registered)  # pyright: ignore[reportPrivateUsage]
+        assert registration._REGISTRY.open_scopes == 0, "test left a jobs scope open"  # pyright: ignore[reportPrivateUsage]  # nosec: B101

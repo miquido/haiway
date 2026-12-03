@@ -6,59 +6,70 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 ### Added
 
-- Managed tasks: work registered by name that runs detached from the scope which spawned it, with
-  its state kept in a store. `managed_task` registers a function taking a `State` argument and
-  returning a `State` or `None`, with an optional `name` and `retry` (`TaskRetryPolicy`).
-  `async with TaskRuntime(store=..., ...)` opens the runtime with the settings given as keyword
-  arguments, and yields `ManagedTasks`, whose `spawn` returns a `ManagedTask` handle to
-  await the `outcome` (`TaskCompleted`, `TaskFailed` or `TaskCancelled`) or to `cancel`;
-  `ManagedTasks` also offers `available`, `task` (look a task up) and `tasks` (list them); it is
-  not part of the context state, the runtime binds it separately, and these raise
-  `ManagedTasksMissing` where no runtime is open. Each
-  task runs as a separate task tree with its own scope; an optional time limit per spawn, a
-  concurrency limit and a grace period on close apply.
-- `InMemoryTaskStore` and `PostgresTaskStore` (in `haiway.postgres`) hold the tasks, with retry,
-  leases and cancel requests, and list the registered tasks their runtimes serve (`tasks=...`). A
-  store is a `TaskStore` protocol, with a `tasks` property and `open`, so a custom one can be
-  written.
-- Listing of stored tasks through `ManagedTasks.tasks`, filtered with `TaskFilter` and paged with
-  `Pagination`, returning `Paginated[TaskSummary]`; page tokens are opaque.
-- `TaskRuntime(unsupported="fail")` fails the due stored tasks of a name the runtime has no
-  registration for, with `TaskUnsupported`; the default, `"leave"`, leaves them waiting.
-- `ServerContext(tasks=...)` of `haiway.starlette` enters a `TaskRuntime` in the lifespan, after
-  the disposables.
-- Managed task retries: a runtime without its own `retry` gives a task 3 attempts - `TaskRetryPolicy`
-  of delays `(1.0, 5.0)`; `TaskRetryPolicy()` means no retry. Every failed attempt is counted and
-  retried, including crashes, lost leases and deterministic errors, except a task failed as
-  unsupported and, with `PostgresTaskStore`, a stored row it cannot decode. Only an explicit cancel
-  ends a task as `TaskCancelled`: a `CancelledError` out of a body nobody asked to cancel is a failed
-  attempt with `TaskInterrupted`. With a store which has leases, an attempt released when the runtime
-  closes is not counted, so a task can be restarted across deploys without limit; a release which
-  fails is not retried, and the task is reclaimed as interrupted, which is counted. With
-  `InMemoryTaskStore`, close finishes released tasks as `TaskCancelled`. A string holding `U+0000`
-  or a lone surrogate is rejected: calling the registered task with it as the argument raises
-  `ValueError`, and in a result the attempt fails.
-- Managed task leases: the runtime gives up a lease locally before it can expire in the store -
-  attempts under a lease past its deadline are cancelled and discarded - and bounds its lease-bound
-  store calls by a call timeout (`min((lease - renewal) / 2, renewal)`), so that a worker cut off
-  from the database stops its tasks before another one runs them. The stored outcome of a task is
-  exactly-once; execution of the body is at-least-once, and a body which blocks the event loop or
-  swallows cancellation can overlap with a re-run, so task bodies should be idempotent. Renewals run
-  at a fixed rate.
-- `PostgresTaskStore`: `lease_renewal` is at most half of `lease`; a lease survives a failed renewal only
-  when `2 * lease_renewal` plus the next renewal's round trip stays under the local deadline. The pool needs at least 2 connections, one reserved for renewals; 3 or
-  4 are recommended. A claim takes at most 100 expired leases per round, and so does failing
-  unsupported tasks. Rows which cannot be decoded do not stop the others: an undecodable origin is
-  dropped, and any other claimed row is rejected - ending cancelled when a cancel is pending, and
-  otherwise as a preparation failure, or left to expire when it cannot be identified or the
-  rejection fails. A read leaves such a task out, so its handle raises `LookupError` and
-  `ManagedTasks.task` returns `None`, while a listing shows it. Partial indexes serve the claim,
-  the unfinished tasks and the finished ones.
+- Jobs: work registered by name that runs detached from the scope which spawned it, with its state
+  kept in a store. `@Jobs.register` (or `RegisteredJob(function, ...)`) registers a coroutine
+  function taking one `State` argument and returning a `State` or `None`, with an optional `name`
+  (the `__name__` of the function by default), a `time_limit` of one claim (3600 seconds) and the
+  in-process retry settings `retry_limit`, `retry_delay` and `retry_catching`. Calling a registered
+  job runs the function directly, in the current context, with nothing stored. Registration goes to
+  a registry of the process: a duplicate name raises `ValueError`, registering while any
+  `Jobs.scope` is open raises `RuntimeError`, and each runtime runs exactly the jobs registered when
+  it was entered. There is no public reset of the registry, tests use unique names.
+- `async with Jobs.scope(store=..., grace_period=30.0, concurrency_limit=16, observability=None)`
+  opens the runtime for its body and yields nothing; jobs run in a context built from the state and
+  presets current when it is entered. `concurrency_limit=0` makes the runtime spawn-only, which
+  never claims: web processes spawn while worker processes run. Inside the block
+  `await Jobs.spawn(job, argument)` stores the validated argument as JSON and returns a `Job`,
+  `Jobs.lookup(identifier)` returns a `Job[State | None]` or `None`, and
+  `Jobs.listing(pagination, names=..., statuses=...)` returns a `Paginated[JobSummary]`, oldest
+  first, with a limit of 1 to 1000. `Jobs` is not part of the context state, the runtime binds it
+  separately.
+- A `Job` has an `identifier`, a `name`, `await status()` (`"pending"`, `"failed"` or `"finished"`)
+  and `await outcome()`, which returns the result or raises the failure as a `JobError`:
+  `JobRaised` (`exception_type` holds the type name, never the message), `JobPreparationFailed` (the
+  stored argument does not decode), `JobTimeLimitExceeded` or `JobInterrupted` (claims expired
+  `interruption_limit` times: a crash, a body cut off at shutdown, a failed release, or a body which
+  blocks the loop or ignores cancellation past the deadline). A `JobSummary` holds `name`,
+  `identifier`, `status`, `attempts` (`runner`, `started`, `deadline`), `created` and `updated`.
+- Execution is at-least-once: a body which runs past its claim deadline, or a crash, leads to a
+  reclaim, so job bodies should be idempotent. A release is accepted only from the claim which is
+  current. `time_limit` covers the whole claim, every in-process retry and delay included, and the
+  claim expires in the store a few seconds after it. Retries are not stored. Closing stops claiming,
+  gives the running jobs `grace_period` to finish, and cancels the rest without a release, so
+  another runtime reclaims them after the claim deadline, which is `time_limit` plus about 5 seconds
+  from the claim, so with the default `time_limit` a cut off job can wait up to about an hour, each
+  expiry counting toward `interruption_limit`; spawning works during the grace period.
+- `InMemoryJobStore(interruption_limit=3)` works within one process.
+  `PostgresJobStore(pool, interruption_limit=3)` and `migrate_postgres_jobs(pool, timeout=300.0)`
+  (in `haiway.postgres`) keep jobs in the `haiway_jobs` and `haiway_job_attempts` tables, shared by
+  every runtime on the database; `JSONB` cannot hold `\u0000`. Stores keep arguments and results as
+  JSON text and never decode them. A custom store is a `JobStore(opening=...)` yielding a
+  `JobStoreSession(recording=, claiming=, releasing=, querying=, result_fetching=)`, which the
+  runtime calls through `record`, `claim`, `release`, `query` and `fetch_result`; these types, with
+  their protocols, `JobRequest`, `JobResult`, `JobFailure`, `JobAttempt`, `JobFailureReason`,
+  `JobSummary`, `JobStatus` and the page-limit helpers, are imported from `haiway.context.jobs`, are
+  for store authors and may change in minor versions.
+- Caller-facing exceptions, all subclasses of `JobsError` and none of them a `RuntimeError`:
+  `JobsMissing` (no runtime in the context), `JobsClosed` (the runtime is closed), `JobNotFound` (the
+  store no longer holds the job, also a `LookupError`), `JobNotListed` (the name was not registered
+  when the runtime was entered, or another job is registered under it, also a `ValueError`),
+  `JobStoreFailure` (a store failure, the backend error is its `__cause__`) and `JobDecodeFailure`
+  (a stored result this version cannot decode). A wrong event loop and a block entered twice stay
+  `RuntimeError`; an argument which does not validate raises `ValidationError`; settings,
+  pagination and filters raise `ValueError`, as does a string holding `U+0000` or a lone surrogate
+  in an argument.
+- Stored arguments and results are decoded with the classes of the running code: keys the class does
+  not define are skipped, while a required field added without a default breaks decoding of older
+  data - an argument ends the job with `JobPreparationFailed`, a result makes `outcome()` raise
+  `JobDecodeFailure`.
+- The runtime logs failures of its own operations with the exception type only, never arguments,
+  results or exception messages; the scopes of a job log what the job raised like any `ctx.scope`.
+- `ServerContext(jobs=Jobs.scope(...))` of `haiway.starlette` and `haiway.fastapi` enters the
+  runtime in the lifespan, after the disposables.
+- `Jobs`, `Job`, `RegisteredJob`, `JobSummary`, `JobStatus`, `JobStore`, `InMemoryJobStore`, the
+  `Job*` errors and the `Jobs*` exceptions are exported from `haiway`.
 - `PostgresConnectionPool` takes `connection_reset` (`"full"` by default, `"minimal"` skips the
-  reset query on release; recommended for the pool of a task store) and exposes `connection_limit`.
-- `ObservabilityLink` links a scope to the scope that spawned the work, and
-  `ObservabilityScopeEntering` receives the links. `LoggerObservability` and the OpenTelemetry
-  backend record them.
+  reset query on release; recommended for the pool of a job store) and exposes `connection_limit`.
 
 ### Known issues
 
@@ -70,15 +81,13 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 ### Removed
 
 - **Breaking:** `ctx.spawn_background`, `BackgroundTaskGroup`, `ContextTaskGroup.background_run` and
-  `ctx.shutdown_background_tasks`. Work which has to outlive the scope that starts it is a managed
-  task now. Nothing of haiway itself used them; code depending on them has to move.
+  `ctx.shutdown_background_tasks`. Work which has to outlive the scope that starts it is a
+  job now. Nothing of haiway itself used them; code depending on them has to move.
 
 ### Changed
 
 - **Breaking:** `ctx.spawn` and `ContextTaskGroup.run` called outside of any scope raise
   `ContextMissing` and close the coroutine they were given, instead of starting it.
-- **Breaking:** `ObservabilityScopeEntering` takes the keyword `links: Sequence[ObservabilityLink]`.
-  A custom `Observability` backend has to accept it in its scope-entering function.
 - `ServerContext.lifespan` yields inside the declared and prepared state and the presets of the
   context, so code running within it sees them through `ctx.state` and `ctx.scope` presets. It used
   to run outside of every context scope.
@@ -92,15 +101,22 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 ### Migration
 
-Detached work started with `ctx.spawn_background` becomes a registered task: declare it with
-`@managed_task` (the argument and the result are `State`s), open the runtime around the application
-with `async with TaskRuntime(store=InMemoryTaskStore(tasks=(...,)))` - or pass `tasks=TaskRuntime(...)` to
-`ServerContext` - and start the work with `ManagedTasks.spawn` inside it. Work that has no `State`
-argument, or that is started from another thread, can stay a plain `asyncio` task owned by the
-module that starts it, since a managed task can be spawned from the runtime's event loop only.
+Detached work started with `ctx.spawn_background`, and anything which used `BackgroundTaskGroup`,
+`ContextTaskGroup.background_run` or `ctx.shutdown_background_tasks`, becomes a registered job:
+declare it with `@Jobs.register` (the argument and the result are `State`s), import the modules
+defining jobs before any scope is entered, open the runtime around the application with
+`async with Jobs.scope(store=InMemoryJobStore())` - or pass `jobs=Jobs.scope(...)` to
+`ServerContext` - and start the work with `Jobs.spawn` inside it. Work that has no `State` argument,
+or that is started from another thread, can stay a plain `asyncio` task owned by the module that
+starts it, since a job can be spawned from the runtime's event loop only. Code which called
+`ctx.spawn` outside of any scope has to enter one first, or it gets `ContextMissing`.
 
-Work which ran once as a background task now runs up to 3 attempts by default and at least once, so
-write the task to be idempotent, or give it `TaskRetryPolicy()` to run it once.
+A job is not retried by default: it runs once per claim. It still runs at least once, and a crash or
+a close can run it again, so write the job to be idempotent; give it `retry_limit` to retry failures
+within a claim. The jobs API raises `JobsError` subclasses (`JobsClosed`, `JobNotFound`,
+`JobNotListed`, `JobStoreFailure`, `JobsMissing`, `JobDecodeFailure`), which are not a
+`RuntimeError`. The defaults of `Jobs.scope` are a `grace_period` of 30 seconds and a
+`concurrency_limit` of 16. A custom `JobStore` imports its interface from `haiway.context.jobs`.
 
 ## 0.67.0
 

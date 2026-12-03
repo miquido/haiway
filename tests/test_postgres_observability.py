@@ -16,7 +16,6 @@ from haiway.context import (
     Observability,
     ObservabilityAttribute,
     ObservabilityLevel,
-    ObservabilityLink,
     ObservabilityMetricKind,
 )
 from haiway.postgres import Postgres, PostgresConnection, PostgresErrorCode, PostgresException
@@ -103,8 +102,6 @@ class _Recorder:
         def scope_entering(
             scope: ContextIdentifier,
             /,
-            *,
-            links: Sequence[ObservabilityLink],
         ) -> str:
             return ""
 

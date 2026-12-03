@@ -1,8 +1,7 @@
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, MutableMapping
 from contextvars import Context, ContextVar, Token
-from threading import Lock
 from types import TracebackType
-from typing import ClassVar, Protocol, Self, cast, final
+from typing import ClassVar, Self, final
 
 from haiway.attributes import State
 from haiway.context.types import ContextMissing, ContextStateMissing
@@ -10,31 +9,15 @@ from haiway.context.types import ContextMissing, ContextStateMissing
 __all__ = ("ContextState",)
 
 
-class _States(Protocol):
-    # each state under its own type - what an annotation of a `dict` can not say, so the
-    # reads are typed here, and the one cast is where the mapping is made
-    def __getitem__[StateType: State](self, key: type[StateType], /) -> StateType: ...
-
-    def __setitem__[StateType: State](self, key: type[StateType], value: StateType, /) -> None: ...
-
-    def __contains__(self, key: object, /) -> bool: ...
-
-    def values(self) -> Iterable[State]: ...
-
-    def copy(self) -> Self: ...
-
-    def update(self, other: Mapping[type[State], State], /) -> None: ...
-
-
 @final
 class ContextState:
     @classmethod
     def snapshot(cls) -> Collection[State]:
-        try:
-            return tuple(cls._context.get()._state.values())
-
-        except LookupError:
+        current: Self | None = cls._context.get(None)
+        if current is None:
             return ()  # return empty as default
+
+        return tuple(current._state.values())
 
     @classmethod
     def installing(
@@ -53,11 +36,11 @@ class ContextState:
         state: type[StateType],
         /,
     ) -> bool:
-        try:
-            return state in cls._context.get()._state
-
-        except LookupError:
+        current: Self | None = cls._context.get(None)
+        if current is None:
             return False  # no context no state
+
+        return state in current._state
 
     @classmethod
     def state[StateType: State](
@@ -66,50 +49,32 @@ class ContextState:
         /,
         default: StateType | None = None,
     ) -> StateType:
-        try:
-            # what nearly every call ends with - the state is in the scope. Both a missing
-            # scope (LookupError) and a missing state (KeyError) leave it to the full path
-            return cls._context.get()._state[state]
-
-        except LookupError:
-            return cls._state_missing(state, default)
-
-    @classmethod
-    def _state_missing[StateType: State](
-        cls,
-        state: type[StateType],
-        default: StateType | None,
-    ) -> StateType:
-        try:
-            current: Self = cls._context.get()
-            if state in current._state:
-                return current._state[state]
-
+        current: Self | None = cls._context.get(None)
+        if current is None:
             if default is not None:
                 return default  # do not store default
 
-            initialized: StateType
-            try:
-                initialized = state()  # initialize out of lock to prevent recursion
+            else:
+                raise ContextMissing("ContextState requested but not defined!") from None
 
-            except Exception as exc:
-                raise ContextStateMissing(
-                    f"{state.__qualname__} is not defined in current scope"
-                    " and failed to provide a default value"
-                ) from exc
+        if state in current._state:
+            return current._state[state]  # pyright: ignore[reportReturnType]
 
-            with _DEFAULTS_LOCK:
-                if state in current._state:  # check again under lock
-                    return current._state[state]
+        if default is not None:
+            return default  # do not store default
 
-                current._state[state] = initialized
-                return initialized
+        initialized: StateType
+        try:
+            initialized = state()  # initialize out of lock to prevent recursion
 
-        except LookupError:
-            if default is not None:
-                return default
+        except Exception as exc:
+            raise ContextStateMissing(
+                f"{state.__qualname__} is not defined in current scope"
+                " and failed to provide a default value"
+            ) from exc
 
-            raise ContextMissing("ContextState requested but not defined!") from None
+        current._state[state] = initialized
+        return initialized
 
     @classmethod
     def updating(
@@ -149,8 +114,8 @@ class ContextState:
             type(element): element for element in state if element is not None
         }
         updated: Self = object.__new__(cls)  # always provide a copy
-        updated._state = current._state.copy()
-        updated._state.update(resolved)
+        updated._state = current._state.copy()  # pyright: ignore[reportUnknownMemberType,  reportAttributeAccessIssue]
+        updated._state.update(resolved)  # pyright: ignore[reportUnknownMemberType]
         updated._token = None
         return updated
 
@@ -193,10 +158,9 @@ class ContextState:
         self,
         state: Iterable[State | None],
     ) -> None:
-        self._state: _States = cast(
-            _States,
-            {type(element): element for element in state if element is not None},
-        )
+        self._state: MutableMapping[type, State] = {
+            type(element): element for element in state if element is not None
+        }
         self._token: Token[ContextState] | None = None
 
     def __enter__(self) -> None:
@@ -212,8 +176,3 @@ class ContextState:
         assert self._token is not None, "Unbalanced context enter/exit"  # nosec: B101
         ContextState._context.reset(self._token)
         self._token = None
-
-
-# guards the defaults a scope creates on demand - rarely taken, and briefly, so one lock
-# serves every scope rather than each scope and update allocating its own
-_DEFAULTS_LOCK: Lock = Lock()

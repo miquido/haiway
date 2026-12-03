@@ -62,7 +62,7 @@ the docs at https://miquido.github.io/haiway/ rather than guessing - names chang
   `@asynchronous`, never with custom threads.
 - Start tasks with `ctx.spawn(...)` (scoped, joined by the scope on exit).
   `ctx.spawn(...)` outside of any scope raises `ContextMissing`. Work which must outlive the scope
-  goes to managed tasks (`ManagedTasks`; shape and guide in `references/recipes.md`).
+  goes to jobs (`Jobs`; shape and guide in `references/recipes.md`).
 - Use `gather(...)`, `concurrently(...)`, `execute_concurrently(...)` instead of raw
   `asyncio.gather`/`create_task`. Wrap async generators left early in `ctx.closing(...)`.
 

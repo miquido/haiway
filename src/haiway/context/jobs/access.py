@@ -1,0 +1,310 @@
+from asyncio import shield
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine
+from contextlib import asynccontextmanager
+from contextvars import Token
+from typing import final, overload
+from uuid import UUID
+
+from haiway.attributes import State
+from haiway.context.jobs.executor import JobsExecutor
+from haiway.context.jobs.registration import JobFunction, JobsRegistry
+from haiway.context.jobs.runtime import Job, JobsRuntime
+from haiway.context.jobs.store import JobsStore
+from haiway.context.jobs.types import JobStatus, JobSummary
+from haiway.types import Missing
+from haiway.utils.pagination import Paginated, Pagination
+
+__all__ = ("Jobs",)
+
+
+@final
+class Jobs:
+    """
+    Durable jobs: registered functions run by a runtime claiming them from a job store.
+    """
+
+    @classmethod
+    @asynccontextmanager
+    async def scope(
+        cls,
+        *,
+        store: JobsStore,
+        grace_period: float = 5.0,
+        concurrency_limit: int = 2,
+    ) -> AsyncGenerator[JobsRuntime]:
+        """
+        Open the store and run the registered jobs for the duration of the scope.
+
+        The runtime is bound to the context for the scope, making ``Jobs.spawn``,
+        ``Jobs.handle`` and ``Jobs.query`` available. While the scope lasts it claims pending
+        jobs of the registered names from the store and runs them, each in a context copied
+        when the scope was entered. On exit it stops claiming and cancels the running jobs,
+        which are released as failed - a ``JobError`` with the detail ``"CancelledError"`` -
+        and closes the store.
+
+        Parameters
+        ----------
+        store : JobsStore
+            The job store to open for the scope.
+        grace_period : float, default=5.0
+            Accepted but not used yet.
+        concurrency_limit : int, default=2
+            Maximum number of jobs run at once, above 0.
+
+        Yields
+        ------
+        JobsRuntime
+            The runtime bound to the context.
+        """
+        async with store.open() as store_session:
+            runtime: JobsRuntime = JobsRuntime(
+                store=store_session,
+                executor=JobsExecutor(
+                    store=store_session,
+                    concurrency_limit=concurrency_limit,
+                ),
+            )
+            # keeping separate token for root
+            token: Token[JobsRuntime] = JobsRuntime._context.set(runtime)  # pyright: ignore[reportPrivateUsage]
+            try:
+                await runtime._startup()  # pyright: ignore[reportPrivateUsage]
+                yield runtime
+
+            finally:
+                JobsRuntime._context.reset(token)  # pyright: ignore[reportPrivateUsage]
+                await shield(runtime._shutdown())  # pyright: ignore[reportPrivateUsage]
+
+    @overload
+    @classmethod
+    def register[Argument: State, Result: State](
+        cls,
+        function: Callable[[Argument], Coroutine[None, None, Result]],
+        /,
+    ) -> JobFunction[Argument, Result]: ...
+
+    @overload
+    @classmethod
+    def register[Argument: State, Result: State](
+        cls,
+        /,
+        *,
+        name: str | None = None,
+        time_limit: float = 3600.0,
+        retry_limit: int = 0,
+        retry_delay: Callable[[int, Exception], float] | float | int | None = None,
+        retry_catching: Callable[[Exception], bool] | type[Exception] = Exception,
+    ) -> Callable[
+        [Callable[[Argument], Coroutine[None, None, Result]]],
+        JobFunction[Argument, Result],
+    ]: ...
+
+    @classmethod
+    def register[Argument: State, Result: State](
+        cls,
+        function: Callable[[Argument], Coroutine[None, None, Result]] | None = None,
+        /,
+        *,
+        name: str | None = None,
+        time_limit: float = 3600.0,
+        retry_limit: int = 0,
+        retry_delay: Callable[[int, Exception], float] | float | int | None = None,
+        retry_catching: Callable[[Exception], bool] | type[Exception] = Exception,
+    ) -> (
+        Callable[
+            [Callable[[Argument], Coroutine[None, None, Result]]],
+            JobFunction[Argument, Result],
+        ]
+        | JobFunction[Argument, Result]
+    ):
+        """
+        Register a coroutine function as a job.
+
+        Used bare (``@Jobs.register``) it registers the function with the defaults, or
+        configured with keyword arguments (``@Jobs.register(name=..., retry_limit=...)``).
+
+        The function takes exactly one positional parameter, annotated with a ``State``
+        class, and returns an instance of a ``State`` class. Its argument and result are
+        stored as JSON.
+
+        The registered name is ``name``, or else the ``__name__`` of the function, read once
+        when the decorator is applied - never its qualified name or a module path. Renaming
+        the function therefore changes its registered name, so stored jobs of the old name
+        are claimed by no runtime of the new code and wait for one which registers them. An
+        explicit ``name`` keeps the identity stable across renames and moves.
+
+        Every registered job is kept in a registry of the process, by its name. Registering
+        a name again replaces the job registered under it.
+
+        Parameters
+        ----------
+        function : Callable[[Argument], Coroutine[None, None, Result]] | None, default=None
+            The function to register, given when the decorator is used bare.
+        name : str | None, default=None
+            The registered name. When absent, the ``__name__`` of the function.
+        time_limit : float, default=3600.0
+            Seconds a claim of the job may take. Kept on the ``JobFunction``, not applied by
+            the runtime yet.
+        retry_limit : int, default=0
+            Number of retries after the first try. Kept on the ``JobFunction``, not applied
+            by the runtime yet.
+        retry_delay : Callable[[int, Exception], float] | float | int | None, default=None
+            Seconds before a retry, as the ``delay`` of ``retry``. Kept on the
+            ``JobFunction``, not applied by the runtime yet.
+        retry_catching : Callable[[Exception], bool] | type[Exception], default=Exception
+            Predicate or exception type deciding whether an exception is retried, as the
+            ``catching`` of ``retry``. Kept on the ``JobFunction``, not applied by the runtime
+            yet.
+
+        Returns
+        -------
+        Callable[[Callable[[Argument], Coroutine[None, None, Result]]], JobFunction]
+        | JobFunction
+            ``@Jobs.register`` returns the ``JobFunction``. ``@Jobs.register(...)`` returns
+            the decorator returning it.
+        """
+
+        def register(
+            function: Callable[[Argument], Coroutine[None, None, Result]],
+            /,
+        ) -> JobFunction[Argument, Result]:
+            return JobsRegistry._registering(  # pyright: ignore[reportPrivateUsage]
+                JobFunction(
+                    function,
+                    name=name,
+                    time_limit=time_limit,
+                    retry_limit=retry_limit,
+                    retry_delay=retry_delay,
+                    retry_catching=retry_catching,
+                )
+            )
+
+        if function is None:
+            return register
+
+        else:
+            return register(function)
+
+    @staticmethod
+    async def spawn[Argument: State, Result: State](
+        job: JobFunction[Argument, Result],
+        /,
+        argument: Argument,
+    ) -> Job[Result]:
+        """
+        Spawn a registered job out of the current scope.
+
+        The job is stored before this returns, and it is tied to no scope: the exit of the
+        spawning scope neither waits for it, cancels it, nor fails it. It runs in a context
+        copied when the runtime was entered, so nothing of the spawning scope reaches the job
+        but its argument. Any runtime sharing the store which registered the job may run it.
+
+        The store records the job through its own connections: a job spawned inside an
+        application transaction is stored at once, can start before that transaction
+        commits and survives its rollback. Applications spawn after commit.
+
+        Parameters
+        ----------
+        job : JobFunction[Argument, Result]
+            The job registered with ``Jobs.register``.
+        argument : Argument
+            The argument of the job, stored as its ``to_json`` text.
+
+        Returns
+        -------
+        Job[Result]
+            The handle of the stored job.
+
+        Raises
+        ------
+        RuntimeError
+            When the context holds no jobs runtime, also outside any ``Jobs.scope``.
+        """
+        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+        if runtime is None:
+            raise RuntimeError("JobsRuntime is not available in current context")
+
+        return await runtime.spawn(job, argument)
+
+    @staticmethod
+    async def handle(
+        identifier: UUID,
+        /,
+    ) -> Job[State] | Missing:
+        """
+        Look up the handle of a stored job.
+
+        Parameters
+        ----------
+        identifier : UUID
+            The identifier of the job.
+
+        Returns
+        -------
+        Job[State] | Missing
+            The handle of the job once the store holds its outcome, ``Missing`` while it is
+            pending or when the store does not hold it. ``Job.typed`` narrows its result type.
+
+        Raises
+        ------
+        RuntimeError
+            When the context holds no jobs runtime, also outside any ``Jobs.scope``.
+        """
+        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+        if runtime is None:
+            raise RuntimeError("JobsRuntime is not available in current context")
+
+        return await runtime.handle(identifier)
+
+    @staticmethod
+    async def query(
+        *,
+        names: Collection[str] | None = None,
+        statuses: Collection[JobStatus] | None = None,
+        pagination: Pagination,
+    ) -> Paginated[JobSummary]:
+        """
+        List the stored jobs, oldest first, a page at a time.
+
+        Jobs are listed whether or not their names are registered in this process. Each is
+        described by a ``JobSummary``: its identifier, registered name, attempts and times,
+        never its argument or outcome. The times are the clock of the store.
+
+        Every given condition has to be met at once. An empty ``names`` or ``statuses``
+        collection matches no job.
+
+        Parameters
+        ----------
+        names : Collection[str] | None, default=None
+            Registered names, any of. Every name by default. Not a ``str``.
+        statuses : Collection[JobStatus] | None, default=None
+            Statuses, any of. Every status by default. Not a ``str``.
+        pagination : Pagination
+            The page requested. Tokens are made by the store and only passed back to it.
+
+        Returns
+        -------
+        Paginated[JobSummary]
+            The page, as returned by the store.
+
+        Raises
+        ------
+        RuntimeError
+            When the context holds no jobs runtime, also outside any ``Jobs.scope``.
+        ValueError
+            When the store rejects the pagination, passed on unchanged.
+        """
+        assert not isinstance(names, str)  # nosec: B101
+        assert not isinstance(statuses, str)  # nosec: B101
+
+        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+        if runtime is None:
+            raise RuntimeError("JobsRuntime is not available in current context")
+
+        return await runtime.query(
+            names=None if names is None else frozenset(names),
+            statuses=None if statuses is None else frozenset(statuses),
+            pagination=pagination,
+        )
+
+    def __init__(self) -> None:
+        raise TypeError("Jobs instantiation is forbidden")

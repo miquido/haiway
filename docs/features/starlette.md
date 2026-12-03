@@ -571,57 +571,106 @@ filter by. Two things the default deliberately avoids: a logger named after the 
 `ctx.scope` would request and which allocates one per distinct request path, and a logger of our own
 created on import, which `setup_logging` disables along with every other logger predating it.
 
-## Managed Tasks
+## Jobs
 
-`ServerContext(tasks=...)` takes a `ManagedTasks.scope(...)` of
-[managed tasks](../guides/managed-tasks.md), for work which has to outlive the request which started
-it:
+`ServerContext(jobs=...)` takes a `Jobs.scope(...)` of [jobs](../guides/jobs.md), for work which has
+to outlive the request which started it:
 
 ```python
-from haiway import InMemoryTaskStore, ManagedTasks, State, managed_task
-from haiway.postgres import PostgresConnectionPool
+from uuid import UUID
+
+from haiway import InMemoryJobStore, JobError, Jobs, State
+from haiway.starlette import ServerContext, application
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 
 class ReportRequest(State):
     month: str
 
 
-@managed_task
-async def build_report(request: ReportRequest) -> None: ...
+class Report(State):
+    url: str
+
+
+@Jobs.register
+async def build_report(request: ReportRequest) -> Report: ...
 
 
 context = ServerContext(
     ServiceConfig(),
-    disposables=(PostgresConnectionPool(),),
-    tasks=ManagedTasks.scope(store=InMemoryTaskStore(tasks=(build_report,)), concurrency_limit=8),
+    jobs=Jobs.scope(store=InMemoryJobStore(), concurrency_limit=8),
 )
 
 
 async def start_report(request: Request) -> Response:
-    task = await ManagedTasks.spawn(build_report, ReportRequest(month="2026-11"))
-    return JSONResponse({"task": str(task.identifier)}, status_code=202)
+    job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
+    # the identifier goes to trusted callers only, see the note below
+    return JSONResponse({"job": str(job.identifier)}, status_code=202)
+
+
+async def report_status(request: Request) -> Response:
+    identifier: UUID = request.path_params["job"]
+    job = await Jobs.lookup(identifier)
+    if job is None:
+        return JSONResponse({"error": "unknown job"}, status_code=404)
+
+    match await job.status():
+        case "pending":
+            return JSONResponse({"status": "pending"}, status_code=202)
+
+        case "finished":
+            match await job.outcome():
+                case Report(url=url):
+                    return JSONResponse({"status": "finished", "url": url})
+
+                case _:
+                    return JSONResponse({"status": "finished"})
+
+        case "failed":
+            try:
+                await job.outcome()
+
+            except JobError as error:
+                return JSONResponse(
+                    {"status": "failed", "error": type(error).__name__},
+                    status_code=500,
+                )
+
+            return JSONResponse({"status": "failed"}, status_code=500)
+
+
+app = application(
+    context,
+    routes=[
+        Route("/reports", start_report, methods=["POST"]),
+        Route("/reports/{job:uuid}", report_status),
+    ],
+)
 ```
+
+A job identifier is an identifier, not a credential, so the example hands it to trusted callers
+only. Anything exposed beyond them maps jobs to identifiers of the application's own, see
+[Jobs](../guides/jobs.md#the-job-handle).
 
 The lifespan opens the runtime after the disposables are prepared and closes it before they are
 released. The runtime takes its root snapshot of the state of the disposables and the declared
 state, and of the presets. The runtime is bound around every request scope, not added to its state,
-so routes spawn with `ManagedTasks.spawn(...)`. Without `tasks`, no managed tasks are available in
-requests, and `ManagedTasks.spawn(...)` raises `ManagedTasksMissing`.
+so routes spawn with `Jobs.spawn(...)`. Without `jobs`, no jobs are available in requests, and
+`Jobs.spawn(...)` raises `JobsMissing`.
 
-- **Entering starts executing stored tasks.** With a store which keeps tasks - `PostgresTaskStore`
-  with a database holding due tasks - tasks start as the lifespan is entered, before the first
-  request is served.
-- **One shared connection.** Every task shares the instances of the snapshot, so a single connection
-  among the disposables, such as a `PostgresConnection`, would be handed to every task at once. Keep
-  a single connection out of the disposables and the declared state.
-- **Observability.** A runtime given no `observability` records tasks through the observability of
+- **Entering starts executing stored jobs.** Pending jobs of a store which keeps them start as the
+  lifespan is entered, before the first request is served, see
+  [The Runtime](../guides/jobs.md#the-runtime). A process which only serves requests passes
+  `concurrency_limit=0` to `Jobs.scope(...)` and never claims, see
+  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
+- **Observability.** A runtime given no `observability` records jobs through the observability of
   the context: the backend itself for an `Observability`, a logging backend for a `Logger`, and for
-  a preparing function the backend it returns for a request without trace headers. Each task is a
-  new trace linked to the request which spawned it.
-- **Migrating the task store.** Opening `PostgresTaskStore` checks its schema and fails when it is
-  missing, so run `await store.migrate()` before the lifespan is entered - before
+  a preparing function the backend it returns for a request without trace headers. A job is not part
+  of the trace of the request which spawned it.
+- **Migrating the job store.** Opening `PostgresJobStore` checks its schema and fails when it is
+  missing, so run `await migrate_postgres_jobs(pool)` before the lifespan is entered - before
   `async with context.lifespan(app)` in a hand-built lifespan, or as a deploy step - see
   [Postgres](postgres.md#schema).
 - The lifespan has to be installed as the application lifespan, as for every request context.
@@ -683,12 +732,11 @@ state into the context the server creates its request tasks in - preparing state
 what the server context is for.
 
 The lifespan of the context yields inside its state and its presets, whether or not it was given
-`tasks=`: the state declared and the state the disposables prepared resolve through `ctx.state(...)`
+`jobs=`: the state declared and the state the disposables prepared resolve through `ctx.state(...)`
 there, and a preset is entered by name through `ctx.scope(...)`, so startup work needs no scope of
 its own to read them. Work which needs more than the context carries, a resource of its own as
-above, enters a scope for it. With `ServerContext(tasks=...)` the lifespan yields inside the managed
-tasks block as well, so code running while the application is served also sees `ManagedTasks` - see
-[Managed Tasks](#managed-tasks).
+above, enters a scope for it. With `ServerContext(jobs=...)` the lifespan yields inside the jobs
+block as well, so code running while the application is served also sees `Jobs` - see [Jobs](#jobs).
 
 ## Testing
 

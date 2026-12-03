@@ -11,7 +11,7 @@ framework's functional style while handling connection pooling and transactions 
   and primitive types
 - **Protocol Driven**: Backends plug in via protocols, enabling custom clients in tests
 - **Migrations Included**: Built-in runner discovers and executes ordered migration modules
-- **Task Store**: `PostgresTaskStore` keeps managed tasks in the database
+- **Job Store**: `PostgresJobStore` keeps jobs in the database
 - **Configuration Storage**: Optional `ConfigurationRepository` backed by versioned Postgres rows
 - **Immutable State**: Connections are exposed as `State`; rows are immutable `Mapping` wrappers
   with strict typing helpers
@@ -173,7 +173,7 @@ broken path to the server, so handle it where re-running the work is safe.
 reset query runs, which unlocks advisory locks, closes cursors, removes `LISTEN` registrations and
 restores session settings. `"minimal"` keeps the first two steps and skips the reset query, which
 saves one round trip per use. Choose it only for a pool whose users leave no session state behind,
-such as the pool of the [task store](#the-pool). The pool exposes the resolved `connection_limit` as
+such as the pool of the [job store](#the-pool). The pool exposes the resolved `connection_limit` as
 a read-only property.
 
 ### Connection pooling proxies
@@ -384,188 +384,111 @@ my_app/db/migrations/
 
 Each module should export an async `migration(connection: PostgresConnection) -> None` callable.
 
-## Task Store
+## Job Store
 
-`PostgresTaskStore` keeps [managed tasks](../guides/managed-tasks.md) in PostgreSQL. Tasks survive a
-restart of the process, and any runtime opening the same database can run them. PostgreSQL 16 is the
-minimum verified version.
+`PostgresJobStore` keeps [jobs](../guides/jobs.md) in PostgreSQL. Jobs survive a restart of the
+process, and any runtime opening the same database can run them. PostgreSQL 16 is the minimum
+verified version.
 
 ```python
-from haiway import ManagedTasks, ctx
-from haiway.postgres import PostgresConnectionPool, PostgresTaskStore
+from haiway import Jobs, ctx
+from haiway.postgres import PostgresConnectionPool, PostgresJobStore, migrate_postgres_jobs
 
-store = PostgresTaskStore(
-    PostgresConnectionPool(
-        connection_limit=4,
-        connection_reset="minimal",
-        acquire_timeout=5.0,
-        command_timeout=5.0,
-    ),
-    tasks=(build_report,),
-    lease=30.0,
-    lease_renewal=5.0,
-    polling=1.0,
+# once per deployment, before any runtime opens the store, through a pool of its own
+async with ctx.scope("migrate"):
+    await migrate_postgres_jobs(PostgresConnectionPool())
+
+store = PostgresJobStore(
+    PostgresConnectionPool(connection_limit=10, connection_reset="minimal"),
+    interruption_limit=3,
 )
 
-# once per deployment, before any runtime opens the store
-await store.migrate()
-
-async with ctx.scope("app"):
-    async with ManagedTasks.scope(store=store, concurrency_limit=8):
-        task = await ManagedTasks.spawn(build_report, ReportRequest(month="2026-11"))
-        outcome = await task.outcome()
+async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
+    job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
+    report = await job.outcome()
 ```
 
-The three timings have no defaults, the values above are the example's own:
+`interruption_limit` is how many times a job is handed out at most: a claimable job which was
+claimed that many times already, each claim expired, is failed with the reason `"interrupted"`
+instead. It is an integer of at least 1, `3` by default.
 
-- `lease` - seconds a claim or renewal holds a task for a runtime. A task whose lease expires is
-  recovered by another runtime as interrupted, and the retry settings of the task decide what
-  follows.
-- `lease_renewal` - seconds between renewals, above 0 and at most `lease / 2`; any other value
-  raises `ValueError`.
-- `polling` - seconds between claim rounds and outcome polls.
+Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
+since each running job releases through the pool and the dispatcher and the `outcome()` pollers
+share it. A web process needs enough for its concurrent spawns and polls.
 
-**Renewal.** Renewals tick at a fixed rate of one per `lease_renewal`, whether the previous one
-succeeded or failed, and a failed renewal is retried by the next tick. At most one renewal is in
-flight: a tick which arrives while one is running makes one more renewal follow when that one
-returns or times out. A lease survives one failed renewal only when the next renewal, issued
-`lease_renewal` later, returns before the deadline below, that is when `2 * lease_renewal` plus its
-round trip stays under the deadline: with `lease=30` that holds for `lease_renewal=5` (13.75 s of
-slack), but not reliably for `lease_renewal=10` (5 s of slack).
-
-**Derived timings.** With `S = lease - lease_renewal`, the runtime derives:
-
-| timing         | formula                     | example (30, 5) |
-| -------------- | --------------------------- | --------------- |
-| call timeout   | `min(S / 2, lease_renewal)` | 5 seconds       |
-| margin         | `S / 4`                     | 6.25 seconds    |
-| local deadline | `lease - margin`            | 23.75 seconds   |
-
-Every claim and renewal starts a local deadline timer at the moment it is issued. When the deadline
-of a lease passes without a later successful grant, the runtime cancels the attempts being entered
-or running under it and discards them. An attempt which already finished and is being recorded, and
-the record of an interruption, are kept and retried: the store fences records by owner and attempt.
-Cancellation is therefore delivered at least `margin` before the lease can expire in the database. A
-body which blocks the event loop or swallows `CancelledError` can still overlap with a re-run on
-another runtime, so write task bodies to be idempotent, see
-[Execution guarantees](../guides/managed-tasks.md#execution-guarantees).
-
-**Call timeout.** The calls the lease depends on - claim, renewal, record, record of an
-interruption, release, polling reads and failing unsupported tasks - are bounded by the call
-timeout. A call exceeding it is answered as a store failure (`TimeoutError`), logged and retried. A
-claim answered after its deadline is ignored and its leases are left to expire. A claim which
-commits in the database after its call timed out leaves tasks leased: they expire and are reclaimed
-as interrupted, which costs one attempt each. A release which fails or times out is not retried: its
-lease is left to expire, and the task is then reclaimed as interrupted, which is a counted attempt.
-The calls of callers - spawn, cancel, `status()`, `ManagedTasks.task()` reads and listing - are not
-bounded by the runtime, only by the timeouts of the pool. `outcome()` waits through the polling read
-of the runtime, which is bounded by the call timeout.
+A web process which only spawns uses the same store with `Jobs.scope(..., concurrency_limit=0)`, and
+worker processes run the jobs, see
+[Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
 
 ### Schema
 
-Under a server, `migrate()` runs before the lifespan of the application is entered, or as a deploy
-step: opening the store checks the schema and fails otherwise, see
-[Starlette](starlette.md#managed-tasks).
+Under a server, `migrate_postgres_jobs` runs as a deploy step, or before the lifespan of the
+application is entered: opening the store checks the schema and fails otherwise, see
+[Starlette](starlette.md#jobs).
 
-`await store.migrate()` installs or upgrades the schema: the `haiway_managed_tasks` and
-`haiway_managed_task_attempts` tables and their indexes, tracked in
-`haiway_managed_tasks_migrations`. It runs every migration not recorded yet under an advisory lock,
-each in its own transaction, and needs no `Postgres` in the context. It enters and exits the store's
-own pool, and accepts `timeout` - the seconds any statement may wait for a lock, `300` by default,
-`0` to disable the bound. It does not use the `migrations` table of `Postgres.execute_migrations`.
+`await migrate_postgres_jobs(pool, timeout=300.0)` installs or upgrades the schema: the
+`haiway_jobs` and `haiway_job_attempts` tables and their indexes, tracked in
+`haiway_jobs_migrations`. It runs every migration not recorded yet under an advisory lock, each in
+its own transaction, and needs no `Postgres` in the context. It enters and exits the pool it is
+given, which must not be entered already, nor be the pool of an open store. `timeout` is the seconds
+any statement may wait for a lock, `300` by default, `0` to disable the bound. It does not use the
+`migrations` table of `Postgres.execute_migrations`.
 
 A runtime opening a store whose schema is missing or older than the store's raises
-`PostgresException` naming both versions - run `migrate()` first. A schema of a higher version
-opens: every later migration of these tables is additive and compatible with stores of earlier
+`PostgresException` naming both versions - run `migrate_postgres_jobs` first. A schema of a higher
+version opens: later migrations of these tables are additive and compatible with stores of earlier
 versions, so during a rolling deploy a newer replica can migrate first.
 
 ### The Pool
 
 The store owns its pool: opening the store enters it and closing the session exits it. Rules:
 
-- the pool needs at least 2 connections, and opening the store raises `PostgresException` with
-  fewer. One connection is reserved for renewals, so that nothing delays them; the other operations
-  of the runtime - claims, records, polls - share the remaining `connection_limit - 1`. The inserts,
-  cancels and listings of callers are further limited to `max(1, connection_limit - 2)` at once, so
-  that they cannot starve those. `status()` and `ManagedTasks.task()` reads share the first limit
-  with the runtime's own operations and can occupy it. Use 3 or 4 connections or more.
-- the pool has to be used by nothing else - neither entered by the caller, nor shared with task
-  bodies, which could hold every connection while a lease needs renewing
+- the pool has to be used by nothing else - neither entered by the caller, nor shared with job
+  bodies, which could hold every connection the store needs. Give the job bodies a pool of their
+  own.
 - create it with `connection_reset="minimal"`: the store leaves no session state behind, so the
   reset query of every release is a round trip spent for nothing
-- set `acquire_timeout` and `command_timeout` of the pool to no more than the call timeout, see the
-  derived timings above. The runtime bounds its lease calls by the call timeout, so a longer wait
-  for a connection or a statement only outlives the call that was given up. The defaults are 30
-  seconds for the first and no limit for the second. For `lease=30` and `lease_renewal=5` the call
-  timeout is 5 seconds, as in the example above. `migrate()` runs its statements on the pool of the
-  store it is called on, and `command_timeout` bounds each of them, so run it through a separate
-  `PostgresTaskStore` built on a pool without a short `command_timeout`.
+- use one store, with its own pool, for each runtime
 
 The store never uses a connection found in the context, so it works whatever connection the calling
-task holds. Use one store object for each runtime.
+job holds.
 
 ### Shared Queue and Registered Names
 
-Every runtime on one database is a worker of one shared queue: any open runtime claims any due task
-whose registered name its store lists (`PostgresTaskStore(..., tasks=...)`). Registered names are
-unique per database. Runtimes of different applications sharing a database run each other's tasks of
-one name, each under its own root snapshot of state.
+Every runtime on one database is a worker of one shared queue: any open runtime claims any pending
+job of a name it runs, so registered names are unique per database. A claim is one transaction which
+locks the oldest claimable job with `FOR UPDATE SKIP LOCKED`, so concurrent claims, of one runtime
+or of many, never hand out one job twice. There is no `LISTEN` or `NOTIFY`: a runtime sees a job
+spawned by another one at its next polling round. A job whose name no runtime registers waits as it
+is, until one does. Runtimes of different applications sharing a database run each other's jobs of
+one name, each under its own snapshot of state.
 
-A row whose name no runtime lists stays as it is while no runtime with `unsupported="fail"` is open.
-A runtime with `unsupported="fail"` fails such rows once they are due, and also the rows another
-runtime on the database would run - see the warnings of
-[Managed Tasks](../guides/managed-tasks.md#unsupported-tasks). To find unfinished rows whose name a
-set of registered names does not hold, bind the names as the parameter:
+Every time the store stores or compares - creation, update, claim and deadline - is read from the
+clock of the database server, which can differ from the clock of the caller. Arguments and results
+are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded. `JSONB`
+cannot hold `\u0000`: a spawn with such a string raises `ValueError`.
 
-```sql
-SELECT id, name, status, created_at
-FROM haiway_managed_tasks
-WHERE status <> 'finished' AND NOT (name = ANY($1::text[]))
-ORDER BY created_at;
-```
-
-### Claiming and Decoding
-
-- A claim takes at most 100 expired leases per round, and failing unsupported tasks takes at most
-  100 per round. A larger backlog drains one batch per polling round.
-- The claim scans the open rows of each listed name through the index of that name, and may lock up
-  to the number of listed names times the claim limit of rows for a moment; other runtimes skip the
-  locked rows for that round.
-- Without a `concurrency_limit` the claim takes every due row in one statement, which is slow on a
-  large backlog. Set a limit.
-- With `unsupported="fail"` every round still scans all due rows of unlisted names, so the cost
-  grows with the backlog of such rows.
-- Claimed rows are decoded one by one. An origin which cannot be decoded is dropped - the task runs
-  without a link to its spawning scope - and a warning is logged. Any other undecodable row is
-  rejected in one fenced statement for the batch, while the rest of the batch runs:
-  - a task with a pending cancel ends cancelled
-  - an undecodable expired row ends as a failure of kind `"preparation"`, with no interrupted record
-    and no retry
-  - a row whose identifier or attempt cannot be read is left to expire
-  - when the statement fails, every rejected row is left to expire
-- A read leaves out a task whose row cannot be decoded, as if the store did not know it, and logs an
-  error. `outcome()` and `status()` of its handle then raise `LookupError`, and
-  `ManagedTasks.task(...)` returns `None`, while a listing shows it as finished and failed.
+A row holding a status or a failure reason which a newer version wrote and this one does not know
+raises `PostgresException` naming the value when it is read.
 
 ### Listing
 
-`ManagedTasks.tasks(...)` lists every row until the application deletes it, whether or not the
-runtime lists its name. Creation and finish times are the clock of the database server, which can
-differ from the clock of the caller. A page with several names in the filter reads and sorts the
-matching rows past the keyset, so it costs more than a page with one name, which follows the index
-of names.
+`Jobs.listing(...)` lists every row until the application deletes it, whether or not the runtime
+registers its name. Creation and update times are the clock of the database server. A page with
+several names in the filter reads and sorts the matching rows past the keyset, so it costs more than
+a page with one name, which follows the index of names.
 
 ### Retention
 
-The store never deletes rows. Delete finished tasks which are not needed anymore, for example the
-ones older than a given time:
+The store never deletes rows. Delete finished jobs which are not needed anymore, for example the
+ones not updated since a given time:
 
 ```sql
-DELETE FROM haiway_managed_tasks WHERE status = 'finished' AND finished_at < $1;
+DELETE FROM haiway_jobs WHERE status = 'finished' AND updated < $1;
 ```
 
-The attempt rows of a deleted task follow it (`ON DELETE CASCADE`). A deleted task is no longer
-found by `ManagedTasks.task(...)`, and its handles raise `LookupError`.
+The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found
+by `Jobs.lookup(...)`, and its handles raise `JobNotFound`.
 
 ## Configuration Repository
 

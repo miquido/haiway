@@ -58,7 +58,7 @@ disposed - the task group of the scope does not exist yet, respectively is alrea
 task would end up attached to an enclosing scope or detached entirely. Such a call raises
 `RuntimeError`. A helper loop of a disposable is an `asyncio` task the disposable owns: create it on
 enter, cancel and await it on exit. Work which has to outlive the scope or the process is a
-[managed task](managed-tasks.md) instead.
+[job](jobs.md) instead.
 
 Calling `ctx.spawn(...)` outside of any scope raises `ContextMissing` - there is no task group to
 own the task. A coroutine given to the call is closed, so it is never reported as not awaited.
@@ -71,11 +71,11 @@ exiting - even repeatedly - lets every one of them finish first, and is raised a
 failures are then logged instead of raised). The closing future of a scope, `ContextClosing`, always
 completes with the scope identifier - the error of the scope body is not a result of waiting for it.
 
-## Managed tasks
+## Jobs
 
-Work which has to outlive the current scope is not started with `ctx.spawn(...)`: use managed tasks
-(`ManagedTasks`), which keep their own lifetime, status and outcome, can be retried, time-limited
-and cancelled, and with a database store survive a restart. See [Managed Tasks](managed-tasks.md).
+Work which has to outlive the current scope is not started with `ctx.spawn(...)`: use jobs (`Jobs`),
+which keep their own lifetime, status and outcome, can be retried and time-limited, and with a
+database store survive a restart. See [Jobs](jobs.md).
 
 ## `process_concurrently`
 
