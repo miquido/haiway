@@ -445,7 +445,7 @@ async def test_query_accepts_the_limits_of_its_range(
     await session.query(pagination=Pagination.of(limit=limit))
 
 
-@pytest.mark.parametrize("token", ["not a token", str(uuid4()), 5])
+@pytest.mark.parametrize("token", ["not a token", 5])
 async def test_query_refuses_a_foreign_token(
     session: JobsStoreSession,
     token: Any,
@@ -561,3 +561,164 @@ async def test_a_job_recorded_without_origin_is_handed_out_without_it(
     await session.record(name="a", argument="1")
 
     assert (await claimed(session)).origin is Missing
+
+
+async def test_cancel_of_a_pending_job_cancels_it_without_an_attempt(
+    session: JobsStoreSession,
+) -> None:
+    identifier: UUID = await session.record(name="a", argument="1")
+
+    assert await session.cancel(identifier) is True
+
+    (listed,) = await summaries(session)
+    assert listed.status == "cancelled"
+    assert listed.cancelled is not Missing
+    assert listed.attempts == ()
+    assert await session.fetch(identifier) == JobError(
+        name="a", identifier=identifier, detail="CancelledError"
+    )
+    assert await session.claim(runner=RUNNER, limits=LIMITS) is None
+
+
+async def test_cancel_of_an_unknown_job_returns_false(session: JobsStoreSession) -> None:
+    assert await session.cancel(uuid4()) is False
+
+
+async def test_cancel_of_a_settled_job_changes_nothing(session: JobsStoreSession) -> None:
+    finished: UUID = await session.record(name="a", argument="1")
+    await session.release(runner=RUNNER, result=result(await claimed(session)))
+    failed: UUID = await session.record(name="a", argument="1")
+    await session.release(runner=RUNNER, result=error((await claimed(session)).identifier))
+
+    assert await session.cancel(finished) is True
+    assert await session.cancel(failed) is True
+
+    assert [(item.status, item.cancelled) for item in await summaries(session)] == [
+        ("finished", Missing),
+        ("failed", Missing),
+    ]
+    assert isinstance(await session.fetch(finished), JobResult)
+    assert (await session.fetch(failed)) == error(failed)
+
+
+async def test_second_cancel_keeps_the_time_of_the_first(session: JobsStoreSession) -> None:
+    identifier: UUID = await session.record(name="a", argument="1")
+    await session.cancel(identifier)
+    (first,) = await summaries(session)
+
+    await session.cancel(identifier)
+
+    (second,) = await summaries(session)
+    assert first.cancelled == second.cancelled
+
+
+async def test_cancel_of_a_claimed_job_ignores_its_release_and_keeps_the_attempt_open(
+    session: JobsStoreSession,
+) -> None:
+    request: JobRequest = await _claim_after_record(session)
+
+    await session.cancel(request.identifier)
+    await session.release(runner=RUNNER, result=result(request))
+    await session.release(
+        runner=RUNNER,
+        result=JobRetry(identifier=request.identifier, delay=0),
+    )
+    await session.release(runner=OTHER, result=error(request.identifier))
+
+    (listed,) = await summaries(session)
+    assert listed.status == "cancelled"
+    assert listed.attempts[-1].end is Missing
+    assert await session.fetch(request.identifier) == JobError(
+        name="a", identifier=request.identifier, detail="CancelledError"
+    )
+
+
+async def test_cancelled_job_given_back_is_never_claimed_again(session: JobsStoreSession) -> None:
+    request: JobRequest = await _claim_after_record(session)
+    await session.release(runner=RUNNER, result=JobRetry(identifier=request.identifier, delay=0))
+
+    await session.cancel(request.identifier)
+
+    assert await session.claim(runner=OTHER, limits=LIMITS) is None
+
+
+async def test_query_filters_cancelled_jobs_by_status(session: JobsStoreSession) -> None:
+    kept: UUID = await session.record(name="a", argument="1")
+    cancelled: UUID = await session.record(name="a", argument="1")
+    await session.cancel(cancelled)
+
+    assert [item.identifier for item in await summaries(session, statuses={"cancelled"})] == [
+        cancelled
+    ]
+    assert [item.identifier for item in await summaries(session, statuses={"pending"})] == [kept]
+
+
+async def _claim_after_record(session: JobsStoreSession) -> JobRequest:
+    await session.record(name="a", argument="1")
+    return await claimed(session)
+
+
+async def test_release_of_an_error_ends_the_open_attempt_of_a_cancelled_job(
+    session: JobsStoreSession,
+) -> None:
+    request: JobRequest = await _claim_after_record(session)
+    await session.cancel(request.identifier)
+
+    await session.release(
+        runner=RUNNER,
+        result=JobError(name="a", identifier=request.identifier, detail="ValueError"),
+    )
+
+    (listed,) = await summaries(session)
+    assert listed.status == "cancelled"
+    end = listed.attempts[-1].end
+    assert isinstance(end, JobAttemptFailed)
+    assert end.detail == "CancelledError"
+    assert end.ended >= listed.attempts[-1].started
+    # nothing else changes, and the attempt does not end twice
+    await session.release(runner=RUNNER, result=result(request))
+    (again,) = await summaries(session)
+    assert again.attempts[-1].end == end
+
+
+async def test_cancelled_job_with_an_open_attempt_is_kept_until_it_released_or_expired(
+    session: JobsStoreSession,
+) -> None:
+    await session.record(name="a", argument="1")
+    request: JobRequest = await claimed(session, limits={"a": SHORT})
+    await session.cancel(request.identifier)
+    session.forget(request.identifier)  # the retention of the recording
+
+    assert len(await summaries(session)) == 1  # its runner may still release it
+
+    await asyncio.sleep(PASSED)
+    assert await session.claim(runner=OTHER, limits=LIMITS) is None  # sweeps it
+
+    assert await summaries(session) == []
+
+
+async def test_cancelled_job_is_pruned_once_its_attempt_released(
+    session: JobsStoreSession,
+) -> None:
+    request: JobRequest = await _claim_after_record(session)
+    await session.cancel(request.identifier)
+    session.forget(request.identifier)
+    assert len(await summaries(session)) == 1
+
+    await session.release(runner=RUNNER, result=error(request.identifier))
+
+    assert await summaries(session) == []
+
+
+async def test_query_pagination_survives_the_removal_of_the_last_job_listed(
+    session: JobsStoreSession,
+) -> None:
+    identifiers: list[UUID] = [await session.record(name="a", argument="1") for _ in range(5)]
+    first = await session.query(pagination=Pagination.of(limit=2))
+    assert [item.identifier for item in first.items] == identifiers[:2]
+
+    await session.cancel(identifiers[1])
+    session.forget(identifiers[1])  # pruned: the job of the token is gone
+    second = await session.query(pagination=Pagination.of(limit=2, token=first.token))
+
+    assert [item.identifier for item in second.items] == identifiers[2:4]

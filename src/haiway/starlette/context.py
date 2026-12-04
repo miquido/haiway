@@ -72,7 +72,8 @@ class ServerContext:
         application lifespan.
     presets : Iterable[ContextPresets]
         Context presets made available within request scopes, allowing a request
-        handler to enter a nested scope by preset name.
+        handler to enter a nested scope by preset name, and to the jobs: a preset named
+        after a job prepares the scope of each of its tries.
     observability : Observability | Logger | ObservabilityPreparing
         Observability backend recording request scopes. A callable is invoked
         per request with the W3C trace context the request carries, which is
@@ -100,6 +101,10 @@ class ServerContext:
         it, no jobs are available in requests. Pass a persistent store, such as
         ``PostgresJobStore``, for jobs which have to survive a restart or run in other
         processes.
+    jobs_concurrency_limit : int
+        Maximum number of jobs the runtime of the lifespan runs at once, 2 by default.
+        ``0`` makes it spawn only, leaving the jobs to worker processes sharing a persistent
+        store. Below 0 the lifespan raises ``ValueError``.
 
     Examples
     --------
@@ -120,6 +125,7 @@ class ServerContext:
 
     __slots__ = (
         "_disposables",
+        "_jobs_concurrency_limit",
         "_jobs_store",
         "_observability",
         "_state",
@@ -135,6 +141,7 @@ class ServerContext:
         presets: Iterable[ContextPresets] = (),
         observability: Observability | Logger | ObservabilityPreparing = DEFAULT_LOGGER,
         jobs_store: JobsStore | None = None,
+        jobs_concurrency_limit: int = 2,
     ) -> None:
         self._state: Sequence[State] = tuple(element for element in state if element is not None)
         self.state: Sequence[State]
@@ -142,6 +149,7 @@ class ServerContext:
         self.presets: Collection[ContextPresets] = tuple(presets)
         self._observability: Observability | Logger | ObservabilityPreparing = observability
         self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
+        self._jobs_concurrency_limit: int = jobs_concurrency_limit
         self.jobs_runtime: JobsRuntime | None = None
 
     def lifespan(
@@ -196,8 +204,13 @@ class ServerContext:
                 # over the state prepared by the disposables
                 self.state = (*disposable_state, *self._state)
                 try:
-                    with ctx.updating(*self.state):
-                        async with Jobs.scope(store=self._jobs_store) as jobs_runtime:
+                    # the presets reach the jobs as they reach the requests - a preset named
+                    # after a job prepares the scope of each of its tries
+                    with ctx.updating(*self.state), ctx.presets(*self.presets):
+                        async with Jobs.scope(
+                            store=self._jobs_store,
+                            concurrency_limit=self._jobs_concurrency_limit,
+                        ) as jobs_runtime:
                             self.jobs_runtime = jobs_runtime
                             try:
                                 DEFAULT_LOGGER.info("...server state initialized...")

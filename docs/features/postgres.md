@@ -412,15 +412,22 @@ registration gives. Every attempt records how it ended, in `ended`, `outcome` (`
 or `retried`) and `detail` (the qualified exception type name of a failure, never its message). A
 failed try which is retried gives the job back: the attempt ends as `retried` with a `retry` time,
 and the job is claimable again, by any runtime, once that time came. The status of a job is derived
-from its last attempt only; the `status` column of `haiway_jobs` is just the filter of the claim
-index, `pending` until a release finishes or fails the job.
+from its cancellation and its last attempt only. The `status` column of `haiway_jobs` is just the
+filter of the claim index: `pending` until a release finishes or fails the job, or it is cancelled
+(`'cancelled'`, with the `cancelled` time set - both are checked together). Cancelling a job which
+is not settled records that time in one statement, and the job is never claimed again. A release of
+a cancelled job only ends its running attempt, as failed with `CancelledError`, when it is an error
+of the runner of that attempt. The schema is still version 1: it was edited in place while the jobs
+are unreleased, so a database migrated by an earlier build has to be recreated.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool, and claims and the polls of `Job.result()` share
 it. A process which only spawns and reads needs enough for its concurrent spawns and polls.
 
-Every runtime opened on the store runs the jobs registered in its process, see
-[Several Processes](../guides/jobs.md#several-processes).
+Every runtime opened on the store runs the jobs registered in its process, except one with
+`concurrency_limit=0`, which only spawns, see
+[Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). Each running try checks the
+store once a second for a cancellation made elsewhere, one `fetch` per try, through the same pool.
 
 ### Schema
 
@@ -487,18 +494,21 @@ a page with one name, which follows the index of names.
 
 ### Retention
 
-The store never deletes rows. Delete finished jobs which are not needed anymore, for example the
-ones whose last attempt ended before a given time:
+The store never deletes rows, and retaining or forgetting a handle does nothing here. Delete settled
+jobs which are not needed anymore, for example the finished and failed ones whose last attempt ended
+before a given time, and the cancelled ones cancelled before it:
 
 ```sql
 DELETE FROM haiway_jobs AS j
-WHERE j.status = 'finished'
+WHERE j.status IN ('finished', 'failed')
   AND (
       SELECT a.ended FROM haiway_job_attempts AS a
       WHERE a.job = j.identifier
       ORDER BY a.number DESC
       LIMIT 1
   ) < $1;
+
+DELETE FROM haiway_jobs WHERE status = 'cancelled' AND cancelled < $1;
 ```
 
 The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found

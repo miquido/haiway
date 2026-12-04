@@ -575,13 +575,16 @@ created on import, which `setup_logging` disables along with every other logger 
 
 `ServerContext` runs a [jobs](../guides/jobs.md) runtime for work which has to outlive the request
 which started it. `jobs_store=` takes its `JobsStore`; without it the context uses an
-`InMemoryJobsStore`, so jobs live only as long as the process:
+`InMemoryJobsStore`, so jobs live only as long as the process, and a settled job is removed once no
+handle to it is kept: a later request which looks it up by its identifier may find nothing. The
+example reports jobs across requests, so it uses `PostgresJobStore`:
 
 ```python
 import asyncio
 from uuid import UUID
 
 from haiway import Job, JobException, Jobs, Missing, State
+from haiway.postgres import PostgresConnectionPool, PostgresJobStore
 from haiway.starlette import ServerContext, application
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -600,7 +603,12 @@ class Report(State):
 async def build_report(request: ReportRequest) -> Report: ...
 
 
-context = ServerContext(ServiceConfig())
+context = ServerContext(
+    ServiceConfig(),
+    jobs_store=PostgresJobStore(
+        PostgresConnectionPool(connection_limit=4, connection_reset="minimal"),
+    ),
+)
 
 
 async def start_report(request: Request) -> Response:
@@ -649,11 +657,18 @@ raise `JobsMissing`.
 
 - **Entering starts executing stored jobs.** Pending jobs of a store which keeps them start as the
   lifespan is entered, before the first request is served, see
-  [The Runtime](../guides/jobs.md#the-runtime). `ServerContext` opens the runtime with the default
-  `concurrency_limit` of `Jobs.scope(...)`, which is 2.
-- **Durability and several processes.** The in-memory store is private to its process and never
-  deletes jobs. Pass `jobs_store=PostgresJobStore(...)` for jobs which have to survive a restart or
-  run in other processes, see [Several Processes](../guides/jobs.md#several-processes).
+  [The Runtime](../guides/jobs.md#the-runtime). `jobs_concurrency_limit` is how many jobs run at
+  once, 2 by default. `ServerContext(jobs_concurrency_limit=0)` makes the process spawn only: it
+  never claims, and the jobs it spawns run in worker processes sharing the store, see
+  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). A value below 0 raises
+  `ValueError` when the lifespan is entered.
+- **Presets.** The lifespan applies the presets of the context around the runtime, as it does around
+  requests. A preset named after a job prepares the scope of each try of that job, which runs in
+  `ctx.scope(...)` named after the job.
+- **Durability and several processes.** The in-memory store is private to its process, and removes
+  settled jobs once no handle is kept. Pass `jobs_store=PostgresJobStore(...)` for jobs which have
+  to survive a restart or run in other processes, see
+  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
 - **Closing.** Leaving the lifespan cancels the running jobs and fails them, see
   [Closing](../guides/jobs.md#closing).
 - **Migrating the job store.** Opening `PostgresJobStore` checks its schema and fails when it is

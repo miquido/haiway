@@ -93,3 +93,15 @@ def test_summary_round_trips_through_json_ignoring_extra() -> None:
     restored: JobSummary = JobSummary.from_json(original.to_json(), ignore_extra=True)
 
     assert restored == original
+
+
+def test_status_of_a_cancelled_job_is_cancelled_whatever_its_attempts() -> None:
+    now: datetime = datetime.now(UTC)
+    running: JobAttempt = attempt(deadline=now + timedelta(hours=1))
+
+    assert summary().updating(cancelled=NOW).status == "cancelled"
+    assert summary(running).updating(cancelled=NOW).status == "cancelled"
+    assert (
+        summary(attempt(JobAttemptRetried(ended=NOW, retry=NOW))).updating(cancelled=NOW).status
+        == "cancelled"
+    )

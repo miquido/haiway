@@ -169,8 +169,8 @@ async def test_result_of_a_job_the_store_does_not_hold_raises_lookup_error() -> 
 
 
 @mark.asyncio
-async def test_concurrency_limit_below_one_raises_before_opening_the_store() -> None:
-    for limit in (0, -1, True):
+async def test_concurrency_limit_below_zero_raises_before_opening_the_store() -> None:
+    for limit in (-1, True):
         with raises(ValueError, match="concurrency_limit"):
             async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=limit):
                 pass
@@ -192,3 +192,18 @@ async def test_every_claim_of_a_runtime_has_a_runner_of_its_own() -> None:
     runners = [attempt.runner for attempt in listed.items[0].attempts]
     assert len(runners) == 3
     assert len(set(runners)) == 3
+
+
+@mark.asyncio
+async def test_spawn_only_runtime_never_claims_and_another_runtime_runs_its_jobs() -> None:
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store, concurrency_limit=0):
+        job: Job[Output] = await Jobs.spawn(double, Request(n=2))
+        await asyncio.sleep(0.1)
+        listed = await Jobs.query(pagination=Pagination.of(limit=1))
+        assert listed.items[0].attempts == ()  # nothing claimed it
+
+        async with Jobs.scope(store=store):
+            result: Output = await asyncio.wait_for(job.result(), 5)
+
+    assert result == Output(n=4)

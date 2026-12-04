@@ -379,7 +379,7 @@ async def test_query_filters_are_bound_not_interpolated(monkeypatch: MonkeyPatch
 @pytest.mark.parametrize(
     ("columns", "named"),
     [
-        ({"status": "cancelled"}, "'cancelled'"),
+        ({"status": "archived"}, "'archived'"),
         ({"status": "finished", "result": None}, None),
     ],
 )
@@ -419,6 +419,11 @@ async def test_fetch_maps_every_outcome(monkeypatch: MonkeyPatch) -> None:
 
         pool.connection.rows = [{"name": "job", "status": "failed"}]
         assert await session.fetch(IDENTIFIER) == JobError(name="job", identifier=IDENTIFIER)
+
+        pool.connection.rows = [{"name": "job", "status": "cancelled", "detail": "ValueError"}]
+        assert await session.fetch(IDENTIFIER) == JobError(
+            name="job", identifier=IDENTIFIER, detail="CancelledError"
+        )
 
 
 @pytest.mark.asyncio
@@ -642,3 +647,25 @@ async def test_driver_errors_name_the_operation_and_keep_the_sqlstate(
     assert "record" in str(caught.value)
     assert "secret" not in str(caught.value)
     assert caught.value.sqlstate == "23505"
+
+
+@pytest.mark.asyncio
+async def test_cancel_reports_whether_the_store_holds_the_job(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        pool.connection.rows = [{"held": True}]
+        assert await session.cancel(IDENTIFIER) is True
+
+        pool.connection.rows = [{"held": False}]
+        assert await session.cancel(IDENTIFIER) is False
+
+
+@pytest.mark.asyncio
+async def test_retain_and_forget_touch_no_connection(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        session.retain(IDENTIFIER)
+        session.forget(IDENTIFIER)
+
+        assert len(pool.connection.calls) == before

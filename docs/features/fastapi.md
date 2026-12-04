@@ -87,8 +87,9 @@ the application factory differs:
 
 `ServerContext(jobs_store=...)` works here as it does for Starlette, see [Jobs](starlette.md#jobs):
 the lifespan runs the jobs runtime, with an `InMemoryJobsStore` unless a store is given, and
-requests use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. Start the job from a
-`POST` endpoint and report it from a `GET` one:
+requests use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. The in-memory store
+removes a settled job once no handle to it is kept, so reporting jobs across requests takes a
+persistent store. Start the job from a `POST` endpoint and report it from a `GET` one:
 
 ```python
 import asyncio
@@ -97,6 +98,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException
 from haiway import Job, JobException, Jobs, Missing, State
 from haiway.fastapi import ServerContext, application
+from haiway.postgres import PostgresConnectionPool, PostgresJobStore
 
 
 class ReportRequest(State):
@@ -142,13 +144,19 @@ async def report_status(identifier: UUID) -> dict[str, str]:
 
 
 app = application(
-    ServerContext(),
+    ServerContext(
+        jobs_store=PostgresJobStore(
+            PostgresConnectionPool(connection_limit=4, connection_reset="minimal"),
+        ),
+    ),
     routers=(router,),
 )
 ```
 
-Pass `jobs_store=PostgresJobStore(...)` for jobs which survive a restart or run in other processes,
-see [Several Processes](../guides/jobs.md#several-processes).
+A `PostgresJobStore` also lets jobs survive a restart and run in other processes, see
+[Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). `jobs_concurrency_limit=0`
+makes the process spawn only, and `jobs_concurrency_limit` otherwise sets how many jobs run at once
+(2 by default).
 
 In a test, `TestClient` runs the lifespan: entering it with `with TestClient(app) as client:` starts
 the runtime, and leaving the client closes it, cancelling the running jobs and failing them, see

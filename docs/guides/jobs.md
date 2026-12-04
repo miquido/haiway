@@ -117,11 +117,11 @@ share the registered names: a job is run by any runtime which registers its name
 Jobs.scope(
     *,
     store,                 # where jobs are recorded and claimed from
-    concurrency_limit=2,   # how many jobs run at once, above 0
+    concurrency_limit=2,   # how many jobs run at once, 0 to only spawn
 )
 ```
 
-A `concurrency_limit` below 1 raises `ValueError` on entry, before the store is opened.
+A `concurrency_limit` below 0 raises `ValueError` on entry, before the store is opened.
 
 Entering the block opens the store and starts claiming and running its pending jobs of the
 registered names, oldest first, up to `concurrency_limit` at once. An idle runtime polls the store
@@ -132,9 +132,13 @@ Jobs run in a context copied when the block is entered, and from nothing else. E
 `ctx.scope(...)` with the state and disposables the jobs need around `Jobs.scope(...)`: state merged
 later in its body never reaches a job.
 
-Every runtime runs the jobs registered in its process. There is no spawn-only mode: spawning takes
-the registered job, so a process which spawns a job on a shared store may run it as well, see
-[Several Processes](#several-processes).
+`concurrency_limit=0` makes the runtime spawn only: it never claims. `Jobs.spawn`, `Jobs.handle`,
+`Jobs.query`, `Job.cancel()` and `Job.result()` work as usual, and the jobs it spawns run in other
+runtimes sharing the store - a web process spawning for worker processes, see
+[Web and Worker Processes](#web-and-worker-processes). A spawn-only runtime on the in-memory store
+runs nothing, since no other runtime shares that store.
+
+Every other runtime runs the jobs registered in its process.
 
 ## Spawning
 
@@ -156,12 +160,13 @@ never affects the job.
 - `identifier` - the `UUID` of the job
 - `name` - its registered name
 - `await result()` - waits for the job to settle and returns its result, or raises the failure
+- `await cancel()` - cancels the job, see [Cancelling](#cancelling)
 - `typed(job)` - the same handle, with the result type of the registered job given
 
-`result()` returns the `State` the job returned. A failed job raises a `JobException` instead: it
-carries the `name` and `identifier` of the job and a `detail`, the qualified name of the exception
-type which failed it, such as `"ValueError"`, never its message. The `detail` is `Missing` when
-there is none.
+`result()` returns the `State` the job returned. A failed or cancelled job raises a `JobException`
+instead: it carries the `name` and `identifier` of the job and a `detail`, the qualified name of the
+exception type which failed it, such as `"ValueError"`, never its message, and `"CancelledError"`
+for a cancelled job. The `detail` is `Missing` when there is none.
 
 The wait ends when the store holds an outcome. Releases made by this runtime wake it at once; those
 of other runtimes are noticed by polling the store, at most a second apart. The wait has no time
@@ -208,13 +213,15 @@ the caller itself.
 
 ## Statuses and Queries
 
-A job has one of four statuses, derived from its last attempt - one attempt is one claim of the job:
+A job has one of five statuses, derived from its cancellation and its last attempt - one attempt is
+one claim of the job:
 
 - `"pending"` - recorded and not claimed yet, given back to be retried, or claimed with a deadline
   which passed without an end
 - `"claimed"` - the last attempt has no end and its deadline has not passed
 - `"finished"` - the last attempt finished the job
 - `"failed"` - the last attempt failed the job
+- `"cancelled"` - the job was cancelled, see [Cancelling](#cancelling); it wins over the attempts
 
 `Jobs.query(*, names=None, statuses=None, pagination)` lists stored jobs, oldest first, a page at a
 time. It lists every job of the store, whether or not this process registers its name.
@@ -232,11 +239,12 @@ async def log_pending() -> None:
         page = await Jobs.query(statuses=("pending",), pagination=page.pagination)
 ```
 
-- A `JobSummary` holds `name`, `identifier`, `attempts`, `created` and the derived `status`, never
-  the argument or the result. Each `JobAttempt` is a claim, identified by its `runner`, with its
-  `started`, `deadline` and `end`: `Missing` while it runs and after it expired without a release,
-  otherwise a `JobAttemptFinished`, `JobAttemptFailed` or `JobAttemptRetried` (with its `retry`
-  time), the last two with the `detail` of the failure. The times are the clock of the store.
+- A `JobSummary` holds `name`, `identifier`, `attempts`, `created`, `cancelled` (when it was
+  cancelled, `Missing` otherwise) and the derived `status`, never the argument or the result. Each
+  `JobAttempt` is a claim, identified by its `runner`, with its `started`, `deadline` and `end`:
+  `Missing` while it runs and after it expired without a release, otherwise a `JobAttemptFinished`,
+  `JobAttemptFailed` or `JobAttemptRetried` (with its `retry` time), the last two with the `detail`
+  of the failure. The times are the clock of the store.
 - `names` and `statuses` keep the jobs matching any of the given values; both given, both have to
   match. `None` does not filter and an empty collection matches nothing. A single `str` instead of a
   collection raises `TypeError`.
@@ -269,14 +277,46 @@ which logs its exception like any scope and joins the tasks the job spawned when
   used up fails with `TimeoutError` at once, without running. With the default `retry_limit=0` a job
   whose claim was lost is therefore failed, not run again.
 
-Execution is at-least-once for a job with retries left: a claim lost to a crash, or a body which
-blocks the event loop past its deadline, lets another claim start while the first try may still run.
+The store never hands one job to two claims at once. Execution is still at-least-once: a job can run
+more than once when
+
+- a try ignores its cancellation, or blocks the event loop, past its deadline while another runtime
+  claims the job - the only case in which two tries run at the same time
+- a runtime crashes in the middle of a try and the job is claimed again after the deadline, so the
+  side effects of the first try repeat
+- a result reaches the store after the deadline and the job was claimed again meanwhile
+
+Each of them needs a try left: with the default `retry_limit=0` a lost claim fails the job instead.
 Write job bodies to be idempotent.
 
 A release fixes the outcome once. Every claim gets a runner identifier of its own, and only that
 claim may release the job: a release is ignored when the job is no longer pending, was claimed again
 since, or was given back already. A late try of an expired claim therefore never settles a later
 claim.
+
+## Cancelling
+
+`await job.cancel()` cancels a job which is not settled yet, whether or not it was claimed. A job
+which finished, failed or was cancelled already is left as it is. It raises `LookupError` when the
+store does not hold the job.
+
+- The job is never claimed or retried again, and its status is `"cancelled"` from then on.
+  `JobSummary.cancelled` holds the time, by the clock of the store.
+- `result()` raises `JobException` with the detail `"CancelledError"`, also for waits which started
+  before.
+- A try running in the same runtime is interrupted at once. A try running in another runtime sharing
+  the store is noticed within about a second: each running try checks the store once a second, which
+  costs one `fetch` per running try per second.
+- The interrupted try is released as a `JobError` which only ends its attempt, as failed with
+  `"CancelledError"`. A job which swallows the interruption has its outcome discarded.
+
+Cancelling is not the shutdown of the runtime, see [Closing](#closing), which fails the running jobs
+with the same detail and leaves the others pending.
+
+```python
+job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
+await job.cancel()
+```
 
 ## Closing
 
@@ -303,14 +343,15 @@ field added without a default breaks decoding of older data: an argument ends th
 result makes `result()` raise `JobDecodeFailure`. Give added fields a default while older jobs are
 stored.
 
-## Several Processes
+## Web and Worker Processes
 
 With a database store the work is shared by every process using the database: a runtime claims any
-job of a name it registers, whoever spawned it. Every process which imports the modules defining the
-jobs, and opens a runtime on the store, may run them - spawning takes the registered job, so a
-process which spawns one registers it. Registered names are shared by every runtime on one store,
-also across applications. Use `PostgresJobStore`, see [Postgres](../features/postgres.md#job-store),
-and install the schema first, once per deployment, with `migrate_postgres_jobs`.
+job of a name it registers, whoever spawned it. A common split is web processes which only spawn,
+with `concurrency_limit=0`, and worker processes which run. Both import the modules defining the
+jobs, since spawning takes the registered job, and both use `PostgresJobStore`, see
+[Postgres](../features/postgres.md#job-store). Registered names are shared by every runtime on one
+store, also across applications. Install the schema first, once per deployment, with
+`migrate_postgres_jobs`.
 
 ```python
 # jobs.py
@@ -327,6 +368,23 @@ class Report(State):
 
 @Jobs.register(time_limit=900.0)
 async def build_report(request: ReportRequest) -> Report: ...
+```
+
+The web process passes its store and `jobs_concurrency_limit=0` to its server context:
+
+```python
+from haiway.postgres import PostgresConnectionPool, PostgresJobStore
+from haiway.starlette import ServerContext, application
+
+from jobs import ReportRequest, build_report  # noqa: F401 - registers the jobs
+
+context = ServerContext(
+    jobs_store=PostgresJobStore(
+        PostgresConnectionPool(connection_limit=8, connection_reset="minimal"),
+    ),
+    jobs_concurrency_limit=0,
+)
+app = application(context, routes=[...])  # routes call Jobs.spawn(build_report, ...)
 ```
 
 A worker process runs the jobs and stays up until it is stopped:
@@ -379,18 +437,22 @@ run(migrate())
 ```
 
 The pool needs connections for the processes using it. A worker needs about `concurrency_limit` plus
-a couple of connections: each running job releases through the pool, and claims and the polls of
-`result()` share it.
+a couple of connections: each running job releases through the pool, and claims, the polls of
+`result()` and the cancellation checks of running tries share it. A web process needs enough for its
+concurrent spawns and polls.
 
 Leaving `Jobs.scope(...)` on a signal cancels the running jobs at once and fails them, see
 [Closing](#closing).
 
 ## Starlette and FastAPI
 
-`ServerContext(jobs_store=...)` of `haiway.starlette` and `haiway.fastapi` runs the runtime in the
-lifespan, after the disposables are prepared, and closes it before they are released. Routes call
-`Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`, see
-[Starlette](../features/starlette.md#jobs) and [FastAPI](../features/fastapi.md).
+`ServerContext(jobs_store=..., jobs_concurrency_limit=2)` of `haiway.starlette` and `haiway.fastapi`
+runs the runtime in the lifespan, after the disposables are prepared, and closes it before they are
+released; `jobs_concurrency_limit=0` makes it spawn only. The presets of the context are applied
+around the runtime, so a preset named after a job prepares the scope of each of its tries - a try
+runs in `ctx.scope(...)` named after the job. Routes call `Jobs.spawn(...)`, `Jobs.handle(...)` and
+`Jobs.query(...)`, see [Starlette](../features/starlette.md#jobs) and
+[FastAPI](../features/fastapi.md).
 
 ## Stores
 
@@ -405,12 +467,19 @@ every runtime opening it within one process, and nothing is persisted. Every tim
 clock of the process. Use it for tests, development and applications which can lose their jobs on a
 restart.
 
-The store never removes a job, so it grows with every spawn for as long as it lives.
+A settled job - finished, failed or cancelled - is removed once no handle to it is kept: the handle
+`Jobs.spawn` returned and the ones `Jobs.handle` returned, with their copies made by `updating`,
+count until they are garbage collected, and a `result()` which is waiting keeps its handle. Until
+then the job can be listed, fetched and waited for; afterwards the store does not hold it, so
+`Jobs.handle` returns `Missing`. A cancelled job is removed only after its running attempt released
+or passed its deadline, and a claim sweeps the ones whose runtime abandoned them. Pagination tokens
+survive the removal of the job they name. Handles to one job compare equal, whichever call made
+them.
 
 ### PostgreSQL Store
 
 `PostgresJobStore(pool)` keeps jobs in PostgreSQL, see
-[Postgres](../features/postgres.md#job-store). Install its schema with
+[Postgres](../features/postgres.md#job-store). It never removes a job. Install its schema with
 `await migrate_postgres_jobs(pool, timeout=300.0)`. Both come from `haiway.postgres`.
 
 ### Custom Stores
@@ -419,11 +488,11 @@ A custom store is a `JobsStore(opening=...)`, typed by `JobsStoreOpening`: `open
 async context manager yielding a `JobsStoreSession`, opened by `Jobs.scope(...)` for as long as the
 scope lasts. The types of this interface are for store authors and are imported from
 `haiway.context.jobs`: `JobsStore`, `JobsStoreOpening`, `JobsStoreSession`, `JobRecording`,
-`JobClaiming`, `JobReleasing`, `JobQuerying`, `JobFetching`, `JobRequest`, `JobResult`, `JobError`,
-`JobRetry`, `JobAttempt`, `JobAttemptFinished`, `JobAttemptFailed`, `JobAttemptRetried`,
-`JobSummary` and `JobStatus`.
+`JobClaiming`, `JobReleasing`, `JobQuerying`, `JobFetching`, `JobCancelling`, `JobRetaining`,
+`JobForgetting`, `JobRequest`, `JobResult`, `JobError`, `JobRetry`, `JobAttempt`,
+`JobAttemptFinished`, `JobAttemptFailed`, `JobAttemptRetried`, `JobSummary` and `JobStatus`.
 
-An author constructs the session from five functions, each typed by a protocol. Every time a store
+An author constructs the session from seven functions, each typed by a protocol. Every time a store
 records or compares is its own clock:
 
 - `recording=` (`JobRecording`) takes the `name`, the `argument` and the `origin` of a new job, an
@@ -432,26 +501,40 @@ records or compares is its own clock:
 - `claiming=` (`JobClaiming`) takes the `runner` identifier and `limits`, a mapping of the names the
   runtime runs to their time limit in seconds. It returns the oldest claimable pending job of any of
   those names as a `JobRequest`, or `None` when there is none, without waiting. An empty mapping
-  matches nothing. A job is claimable when it has no claim yet, its last claim passed its deadline,
-  or its last claim gave it back and the time of its retry passed. The claim is appended to the
-  attempts of the job with the deadline of its name's limit added to the time of the claim, and the
-  request carries the number of the claim, `1` for the first.
+  matches nothing. A cancelled job is never claimable. A job is claimable when it has no claim yet,
+  its last claim passed its deadline, or its last claim gave it back and the time of its retry
+  passed. The claim is appended to the attempts of the job with the deadline of its name's limit
+  added to the time of the claim, and the request carries the number of the claim, `1` for the
+  first.
 - `releasing=` (`JobReleasing`) settles a pending job whose last claim was made by the runner, also
   after its deadline. A `JobResult` or a `JobError` fixes its outcome. A `JobRetry` gives it back:
   it sets the retry of the last attempt to its delay added to the time of the release, and the job
   stays pending. It is ignored when the job is no longer pending, a later claim replaced it, or the
   claim already gave it back. Every claim has a runner of its own, so only its own runner releases
-  it.
+  it. The one exception is a cancelled job: a `JobError` of the runner of its open last attempt ends
+  that attempt as failed with the detail `"CancelledError"`, whatever its own detail, and changes
+  nothing else.
 - `querying=` (`JobQuerying`) lists the jobs matching every given filter - `identifiers`, `names`,
   `statuses` - as `JobSummary` values, oldest first. `None` does not filter, an empty set matches
   nothing. Tokens are made by the store and opaque to callers. It raises `ValueError` for a token it
   did not make or a limit it does not accept, and the runtime passes that on to the caller.
 - `fetching=` (`JobFetching`) returns the `JobResult` or `JobError` of a job, `Missing` while it is
-  pending or when the store does not hold it.
+  pending or when the store does not hold it. For a cancelled job it returns a `JobError` with the
+  detail `"CancelledError"`.
+- `cancelling=` (`JobCancelling`, async) cancels a job which is not settled yet, whether or not it
+  was claimed: it records the time of the cancellation, by the clock of the store, and the job is
+  `"cancelled"` from then on. A running attempt keeps no end until its runner releases a `JobError`.
+  It returns `True` when the store holds the job, also when it was settled or cancelled already and
+  nothing changed, `False` when it does not.
+- `retaining=` (`JobRetaining`) and `forgetting=` (`JobForgetting`), both synchronous, count one
+  handle more or less kept to a job. The `recording` counts as one retention, the handle it returns.
+  A store which removes settled jobs does so only when no handle is kept; one which keeps its jobs
+  regardless does nothing, as does either for a job the store does not hold.
 
 The runtime calls them through the methods of `JobsStoreSession`:
 `record(name=, argument=, origin=)`, `claim(runner=, limits=)`, `release(runner=, result=)`,
-`query(identifiers=, names=, statuses=, pagination=)` and `fetch(identifier)`.
+`query(identifiers=, names=, statuses=, pagination=)`, `fetch(identifier)`, `cancel(identifier)`,
+`retain(identifier)` and `forget(identifier)`.
 
 ```python
 from collections.abc import AsyncGenerator
@@ -464,11 +547,14 @@ from haiway.context.jobs import JobsStore, JobsStoreSession
 async def opening() -> AsyncGenerator[JobsStoreSession]:
     # open connections here, close them after the yield
     yield JobsStoreSession(
-        recording=record,  # each of the five is an async function of the matching protocol
+        recording=record,  # each is a function of the matching protocol, all async but the last two
         claiming=claim,
         releasing=release,
         querying=query,
         fetching=fetch,
+        cancelling=cancel,
+        retaining=retain,
+        forgetting=forget,
     )
 
 
@@ -502,8 +588,9 @@ custom `ObservabilityScopeEntering` has to accept the keyword `links`.
 
 ## Known Limitations
 
-- A claim which passes its deadline while its body still runs - one blocking the event loop - lets
-  another runtime claim the job and run it while the first try goes on, when the job has retries
-  left. Idempotent bodies make this harmless.
-- The in-memory store never deletes jobs, and neither does the PostgreSQL store, see
-  [Postgres](../features/postgres.md#retention).
+- A job can run more than once, see [Execution](#execution). Two tries run at the same time only
+  when one ignores its cancellation, or blocks the event loop, past its deadline while another
+  runtime claims the job.
+- Cancelling a try which runs in another runtime takes up to a second to reach it.
+- The PostgreSQL store never deletes jobs, see [Postgres](../features/postgres.md#retention). The
+  in-memory store removes settled jobs, and loses all of them with the process.

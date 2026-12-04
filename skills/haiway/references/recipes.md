@@ -90,12 +90,14 @@ async with ctx.scope("app"), Jobs.scope(store=InMemoryJobsStore()):
     except JobException as error: ...  # error.detail is the exception type name, never the message
 ```
 
-Write job bodies to be idempotent: a job with retries left can run again after a lost claim. Find
-stored jobs with `Jobs.handle(identifier)` (a `Job` or `Missing`) and
+Write job bodies to be idempotent: a job can run again after a crash or a claim lost past its
+deadline. Find stored jobs with `Jobs.handle(identifier)` (a `Job` or `Missing`) and
 `Jobs.query(pagination=Pagination.of(limit=50))`; the status of a `JobSummary` is `"pending"`,
-`"claimed"`, `"failed"` or `"finished"`. With a shared `PostgresJobStore`, every process which
-registers a job may run it, and `ServerContext(jobs_store=...)` serves jobs from Starlette or
-FastAPI.
+`"claimed"`, `"failed"`, `"finished"` or `"cancelled"`, and `await job.cancel()` stops a job. With a
+shared `PostgresJobStore`, every process which registers a job runs it, unless its runtime only
+spawns (`concurrency_limit=0`, `ServerContext(jobs_concurrency_limit=0)`). `InMemoryJobsStore`
+removes settled jobs once no handle to them is kept. `ServerContext(jobs_store=...)` serves jobs from
+Starlette or FastAPI.
 
 ## Resilient adapter around an unreliable call
 

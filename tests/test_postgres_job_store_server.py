@@ -1182,6 +1182,9 @@ async def test_fetch_is_missing_for_pending_and_unknown_jobs(
         "status = 'failed', result = '1'",
         "result = '1'",
         "status = 'running'",
+        "status = 'cancelled'",  # a cancellation without its time
+        "cancelled = statement_timestamp()",  # a time without the cancellation
+        "status = 'cancelled', cancelled = statement_timestamp(), result = '1'",
     ],
 )
 async def test_outcome_columns_are_kept_consistent_by_checks(
@@ -1209,6 +1212,19 @@ async def test_outcome_checks_accept_the_consistent_outcomes(
     )
     await database.admin.execute(
         "UPDATE haiway_jobs SET status = 'failed' WHERE identifier = $1", failed
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancellation_checks_accept_the_consistent_cancellation(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    (identifier,) = await recorded(session, 1)
+    await database.admin.execute(
+        "UPDATE haiway_jobs SET status = 'cancelled', cancelled = statement_timestamp()"
+        " WHERE identifier = $1",
+        identifier,
     )
 
 
@@ -1319,3 +1335,198 @@ async def test_unknown_outcome_raises_naming_the_value(
     )
     with pytest.raises(PostgresException, match="paused"):
         await session.query(pagination=Pagination.of(limit=10))
+
+
+# cancellation
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_pending_job_cancels_it_by_the_clock_of_the_database(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    (identifier,) = await recorded(session, 1)
+
+    assert await session.cancel(identifier) is True
+
+    row = await database.job(identifier)
+    assert row["status"] == "cancelled"
+    assert row["cancelled"] >= row["created"]
+    (listed,) = await session.query(pagination=Pagination.of(limit=10))
+    assert listed.status == "cancelled"
+    assert listed.cancelled == row["cancelled"]
+    assert listed.attempts == ()
+    assert await session.fetch(identifier) == JobError(
+        name="job", identifier=identifier, detail="CancelledError"
+    )
+    assert await claim(session) is None
+    page = await session.query(statuses={"cancelled"}, pagination=Pagination.of(limit=10))
+    assert [summary.identifier for summary in page] == [identifier]
+    page = await session.query(statuses={"pending"}, pagination=Pagination.of(limit=10))
+    assert list(page) == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_running_job_fences_its_release_and_keeps_the_attempt_open(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    identifier = await claimed(database, session)
+
+    assert await session.cancel(identifier) is True
+    await session.release(
+        runner=RUNNER, result=JobResult(name="job", identifier=identifier, content="1")
+    )
+    await session.release(runner=RUNNER, result=JobRetry(identifier=identifier, delay=0))
+    await session.release(runner=OTHER, result=JobError(name="job", identifier=identifier))
+
+    row = await database.job(identifier)
+    assert row["status"] == "cancelled"
+    assert row["result"] is None
+    (attempt,) = await database.attempts(identifier)
+    assert attempt["ended"] is None
+    (listed,) = await session.query(pagination=Pagination.of(limit=10))
+    assert listed.status == "cancelled"
+    assert listed.attempts[-1].end is Missing
+
+
+@pytest.mark.asyncio
+async def test_release_of_an_error_ends_the_open_attempt_of_a_cancelled_job_only(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    identifier = await claimed(database, session)
+    await session.cancel(identifier)
+
+    await session.release(
+        runner=RUNNER, result=JobError(name="job", identifier=identifier, detail="ValueError")
+    )
+
+    row = await database.job(identifier)
+    assert row["status"] == "cancelled"
+    assert row["result"] is None
+    (attempt,) = await database.attempts(identifier)
+    assert attempt["outcome"] == "failed"
+    assert attempt["detail"] == "CancelledError"
+    assert attempt["ended"] is not None
+    (listed,) = await session.query(pagination=Pagination.of(limit=10))
+    assert listed.status == "cancelled"
+    assert isinstance(listed.attempts[-1].end, JobAttemptFailed)
+    assert await session.fetch(identifier) == JobError(
+        name="job", identifier=identifier, detail="CancelledError"
+    )
+    # not twice
+    await session.release(runner=RUNNER, result=JobError(name="job", identifier=identifier))
+    assert (await database.attempts(identifier))[0]["detail"] == "CancelledError"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_job_is_not_claimed_again_after_its_deadline_or_a_give_back(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    expired = await claimed(database, session)
+    await session.cancel(expired)
+    await database.expire(expired)
+    given_back = await claimed(database, session)
+    await session.release(runner=RUNNER, result=JobRetry(identifier=given_back, delay=0))
+    await session.cancel(given_back)
+    await database.give_back(given_back)
+
+    assert await claim(session, OTHER) is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_settled_job_changes_nothing(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    done = await claimed(database, session)
+    await session.release(runner=RUNNER, result=JobResult(name="job", identifier=done, content="1"))
+    failed = await claimed(database, session)
+    await session.release(runner=RUNNER, result=JobError(name="job", identifier=failed))
+
+    assert await session.cancel(done) is True
+    assert await session.cancel(failed) is True
+
+    assert (await database.job(done))["status"] == "finished"
+    assert (await database.job(failed))["status"] == "failed"
+    assert (await database.job(done))["cancelled"] is None
+    assert isinstance(await session.fetch(done), JobResult)
+    assert await session.fetch(failed) == JobError(name="job", identifier=failed)
+
+
+@pytest.mark.asyncio
+async def test_second_cancel_keeps_the_time_of_the_first(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    (identifier,) = await recorded(session, 1)
+    await session.cancel(identifier)
+    first = (await database.job(identifier))["cancelled"]
+
+    assert await session.cancel(identifier) is True
+
+    assert (await database.job(identifier))["cancelled"] == first
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_an_unknown_job_returns_false(session: JobsStoreSession) -> None:
+    assert await session.cancel(uuid4()) is False
+
+
+@pytest.mark.asyncio
+async def test_cancelled_job_reports_the_cancellation_not_the_detail_of_an_earlier_attempt(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    identifier = await claimed(database, session)
+    await session.release(
+        runner=RUNNER, result=JobRetry(identifier=identifier, delay=0, detail="ValueError")
+    )
+
+    await session.cancel(identifier)
+
+    assert await session.fetch(identifier) == JobError(
+        name="job", identifier=identifier, detail="CancelledError"
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cancels_and_claims_leave_every_job_cancelled(
+    database: Database,
+) -> None:
+    async with database.store().open() as session:
+        identifiers = await recorded(session, 20)
+        results = await gather(
+            *(session.cancel(identifier) for identifier in identifiers),
+            *(claim(session, uuid4()) for _ in identifiers),
+        )
+
+    assert results[: len(identifiers)] == [True] * len(identifiers)
+    for identifier in identifiers:
+        row = await database.job(identifier)
+        # either claimed before the cancellation or never, and cancelled in the end
+        assert row["status"] == "cancelled"
+        assert row["result"] is None
+
+
+# retention
+
+
+@pytest.mark.asyncio
+async def test_retaining_and_forgetting_are_harmless(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    done = await claimed(database, session)
+    await session.release(runner=RUNNER, result=JobResult(name="job", identifier=done, content="1"))
+
+    session.retain(done)
+    session.forget(done)
+    session.forget(done)
+    session.retain(uuid4())
+    session.forget(uuid4())
+
+    assert (await database.job(done))["status"] == "finished"
+    assert isinstance(await session.fetch(done), JobResult)

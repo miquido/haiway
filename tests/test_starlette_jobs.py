@@ -14,7 +14,7 @@ from starlette.requests import Request as HTTPRequest
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
-from haiway import JobsMissing, State, ctx
+from haiway import ContextPresets, JobsMissing, State, ctx
 from haiway.context.jobs import (
     Job,
     JobError,
@@ -303,3 +303,49 @@ async def test_a_request_spawns_a_job_which_runs_to_a_result_in_memory() -> None
         async with asyncio.timeout(3):
             while (await send_request(app, path="/settled", query=query)).body != b"True":
                 await asyncio.sleep(0.005)
+
+
+class Flavor(State):
+    value: str = "plain"
+
+
+@Jobs.register(name="sl_flavored")
+async def flavored(request: Request) -> Output:
+    return Output(n=len(ctx.state(Flavor).value))
+
+
+@mark.asyncio
+async def test_a_preset_named_after_a_job_prepares_its_tries() -> None:
+    context = ServerContext(
+        presets=(ContextPresets.of("sl_flavored", Flavor(value="seasoned")),),
+    )
+    async with context.lifespan():
+        with context.request_jobs_runtime:
+            job: Job[Output] = await Jobs.spawn(flavored, Request())
+            result: Output = await asyncio.wait_for(job.result(), 5)
+
+    assert result == Output(n=len("seasoned"))
+
+
+@mark.asyncio
+async def test_a_spawn_only_server_context_never_runs_jobs() -> None:
+    store: MemoryStore = MemoryStore()
+    context = ServerContext(
+        jobs_store=JobsStore(opening=store.open),
+        jobs_concurrency_limit=0,
+    )
+    async with context.lifespan():
+        with context.request_jobs_runtime:
+            job: Job[Output] = await Jobs.spawn(flavored, Request())
+
+        await asyncio.sleep(0.1)
+
+    assert store.jobs[job.identifier].claims == []
+
+
+@mark.asyncio
+async def test_a_negative_jobs_concurrency_limit_fails_the_lifespan() -> None:
+    context = ServerContext(jobs_concurrency_limit=-1)
+    with pytest.raises(ValueError, match="concurrency_limit"):
+        async with context.lifespan():
+            pass

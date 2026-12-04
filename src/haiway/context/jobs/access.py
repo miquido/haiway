@@ -52,7 +52,9 @@ class Jobs:
         store : JobsStore
             The job store to open for the scope.
         concurrency_limit : int, default=2
-            Maximum number of jobs run at once, above 0.
+            Maximum number of jobs run at once. ``0`` makes the runtime spawn only: it never
+            claims, so the jobs it spawns run in other runtimes sharing the store - a web
+            process spawning for worker processes.
 
         Yields
         ------
@@ -62,10 +64,10 @@ class Jobs:
         Raises
         ------
         ValueError
-            When ``concurrency_limit`` is not above 0, before the store is opened.
+            When ``concurrency_limit`` is below 0, before the store is opened.
         """
-        if isinstance(concurrency_limit, bool) or concurrency_limit < 1:
-            raise ValueError(f"Jobs concurrency_limit has to be above 0: {concurrency_limit!r}")
+        if isinstance(concurrency_limit, bool) or concurrency_limit < 0:
+            raise ValueError(f"Jobs concurrency_limit has to be at least 0: {concurrency_limit!r}")
 
         async with store.open() as store_session:
             runtime: JobsRuntime = JobsRuntime(

@@ -1,6 +1,7 @@
+from asyncio import CancelledError
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Literal, final
+from typing import Final, Literal, final
 from uuid import UUID
 
 from haiway.attributes import State
@@ -23,7 +24,10 @@ __all__ = (
 )
 
 
-type JobStatus = Literal["pending", "claimed", "failed", "finished"]
+type JobStatus = Literal["pending", "claimed", "failed", "finished", "cancelled"]
+
+# the detail of the outcome of a cancelled job, the same as of a job cancelled by the shutdown
+JOB_CANCELLED_DETAIL: Final[str] = CancelledError.__qualname__
 
 
 @final
@@ -267,20 +271,30 @@ class JobSummary(State):
         The claims of the job, oldest first.
     created : datetime
         When the job was recorded, by the clock of the store.
+    cancelled : datetime | Missing
+        When the job was cancelled, by the clock of the store, whether or not any attempt
+        started, ``Missing`` for a job which was not. Only a job which was neither finished nor
+        failed can be cancelled. The attempt running at that time ends only when its runner
+        releases it, as failed with ``"CancelledError"``.
     status : JobStatus
-        Derived from the last attempt: ``"pending"`` without attempts, ``"claimed"`` while
-        the last attempt has no end and its deadline has not passed by the local clock, and
-        ``"pending"`` once it has, ``"finished"`` when it ended finished, ``"failed"`` when it
-        ended failed and ``"pending"`` when it ended retried.
+        Derived: ``"cancelled"`` when ``cancelled`` is set. Otherwise from the last attempt:
+        ``"pending"`` without attempts, ``"claimed"`` while the last attempt has no end and its
+        deadline has not passed by the local clock, and ``"pending"`` once it has,
+        ``"finished"`` when it ended finished, ``"failed"`` when it ended failed and
+        ``"pending"`` when it ended retried.
     """
 
     name: str
     identifier: UUID
     attempts: Sequence[JobAttempt]
     created: datetime
+    cancelled: datetime | Missing = Missing
 
     @property
     def status(self) -> JobStatus:
+        if self.cancelled is not Missing:
+            return "cancelled"
+
         if not self.attempts:
             return "pending"
 
@@ -292,11 +306,8 @@ class JobSummary(State):
             case JobAttemptFailed():
                 return "failed"
 
-            case JobAttemptRetried():
-                return "pending"
-
-            case _:
-                if attempt.deadline > datetime.now(UTC):
+            case _:  # retried, or still running
+                if attempt.end is Missing and attempt.deadline > datetime.now(UTC):
                     return "claimed"
 
                 return "pending"

@@ -147,6 +147,24 @@ class MemoryStore:
             pagination=pagination.with_token(None),
         )
 
+    async def cancel(
+        self,
+        identifier: UUID,
+    ) -> bool:
+        return identifier in self.jobs
+
+    def retain(
+        self,
+        identifier: UUID,
+    ) -> None:
+        pass
+
+    def forget(
+        self,
+        identifier: UUID,
+    ) -> None:
+        pass
+
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
         yield JobsStoreSession(
@@ -155,6 +173,9 @@ class MemoryStore:
             releasing=self.release,
             fetching=self.fetch,
             querying=self.query,
+            cancelling=self.cancel,
+            retaining=self.retain,
+            forgetting=self.forget,
         )
 
 

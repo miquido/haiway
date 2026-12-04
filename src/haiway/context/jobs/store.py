@@ -18,11 +18,14 @@ from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
 
 __all__ = (
+    "JobCancelling",
     "JobClaiming",
     "JobFetching",
+    "JobForgetting",
     "JobQuerying",
     "JobRecording",
     "JobReleasing",
+    "JobRetaining",
     "JobsStore",
     "JobsStoreOpening",
     "JobsStoreSession",
@@ -81,6 +84,33 @@ class JobFetching(Protocol):
     ) -> JobResult | JobError | Missing: ...
 
 
+class JobCancelling(Protocol):
+    """Cancels a job unless it settled, returns whether the store holds the job."""
+
+    async def __call__(
+        self,
+        identifier: UUID,
+    ) -> bool: ...
+
+
+class JobRetaining(Protocol):
+    """Counts one more handle kept to a job, without waiting."""
+
+    def __call__(
+        self,
+        identifier: UUID,
+    ) -> None: ...
+
+
+class JobForgetting(Protocol):
+    """Counts one handle less kept to a job, without waiting."""
+
+    def __call__(
+        self,
+        identifier: UUID,
+    ) -> None: ...
+
+
 @final
 class JobsStoreSession(State):
     """
@@ -88,7 +118,7 @@ class JobsStoreSession(State):
 
     Stores hold arguments and results as the JSON text the runtime gives them and never
     decode them. The origin of a job is kept with it and handed out with its request. A job is
-    ``"pending"`` from its recording until a release fixes its outcome.
+    ``"pending"`` from its recording until a release fixes its outcome or it is cancelled.
 
     Attributes
     ----------
@@ -97,26 +127,43 @@ class JobsStoreSession(State):
         returns its identifier.
     claiming : JobClaiming
         Hands out the oldest claimable pending job of any of the names given, or ``None`` when
-        there is none, without waiting. An empty mapping matches nothing. A job is claimable
-        when it has no claim yet, its last claim passed its deadline, or its last claim gave
-        it back and the time of its retry passed. The claim is appended to its attempts with
-        the deadline its time limit gives: the seconds mapped to its name added to the time of
-        the claim, by the clock of the store. The request carries the number of the claim.
+        there is none, without waiting. An empty mapping matches nothing. A cancelled job is
+        never claimable. A job is claimable when it has no claim yet, its last claim passed its
+        deadline, or its last claim gave it back and the time of its retry passed. The claim is
+        appended to its attempts with the deadline its time limit gives: the seconds mapped to
+        its name added to the time of the claim, by the clock of the store. The request carries
+        the number of the claim.
     releasing : JobReleasing
         Settles a pending job whose last claim was made by the runner, also after its
         deadline. A ``JobResult`` or ``JobError`` fixes its outcome. A ``JobRetry`` gives it
         back: it sets the retry of the last attempt to its delay added to the time of the
         release, by the clock of the store, and the job stays pending. It is ignored when the
-        job is no longer pending, another runner claimed it since or the claim already gave
-        it back.
+        job is no longer pending - settled or cancelled - another runner claimed it since or
+        the claim already gave it back. The one exception is a cancelled job: a ``JobError`` of
+        the runner of its open last attempt ends that attempt as failed with the detail
+        ``"CancelledError"``, whatever its own detail, and changes nothing else.
     fetching : JobFetching
         Returns the outcome of a job, ``Missing`` while it is pending or when the store does not
-        hold it.
+        hold it. A cancelled job has the ``JobError`` with the detail ``"CancelledError"``.
     querying : JobQuerying
         Lists jobs matching every given filter, oldest first. ``None`` does not filter, an empty
         set matches nothing. Pagination tokens are made by the store and opaque to callers. It
         raises ``ValueError`` for a token it did not make or a limit it does not accept: the
         runtime passes it on to the caller.
+    cancelling : JobCancelling
+        Cancels a job which is not settled yet, whether or not it was claimed: it records the
+        time of the cancellation, by the clock of the store, and the job is ``"cancelled"``
+        from then on. A running attempt keeps no end until its runner releases a ``JobError``.
+        Returns ``True`` when the store holds the job, also when it was settled or cancelled
+        already and nothing changed, ``False`` when it does not.
+    retaining : JobRetaining
+        Counts one more handle kept to a job: a store which removes settled jobs does so only
+        once no handle is kept. Does nothing for a job the store does not hold, and for stores
+        keeping jobs regardless.
+    forgetting : JobForgetting
+        Counts one handle less, undoing a ``retaining`` or the retention of ``recording``: the
+        recording counts as the retention of the handle it returns. Called by the runtime once
+        the handle is gone, from the event loop it created the handle in.
     """
 
     recording: JobRecording
@@ -124,6 +171,9 @@ class JobsStoreSession(State):
     releasing: JobReleasing
     fetching: JobFetching
     querying: JobQuerying
+    cancelling: JobCancelling
+    retaining: JobRetaining
+    forgetting: JobForgetting
 
     @statemethod
     async def record(
@@ -174,6 +224,33 @@ class JobsStoreSession(State):
     ) -> JobResult | JobError | Missing:
         """Return the outcome of the job, ``Missing`` while it is pending or unknown."""
         return await self.fetching(identifier)
+
+    @statemethod
+    async def cancel(
+        self,
+        identifier: UUID,
+        /,
+    ) -> bool:
+        """Cancel the job unless settled, return whether the store holds it."""
+        return await self.cancelling(identifier)
+
+    @statemethod
+    def retain(
+        self,
+        identifier: UUID,
+        /,
+    ) -> None:
+        """Count one more handle kept to the job."""
+        self.retaining(identifier)
+
+    @statemethod
+    def forget(
+        self,
+        identifier: UUID,
+        /,
+    ) -> None:
+        """Count one handle less kept to the job."""
+        self.forgetting(identifier)
 
     @statemethod
     async def query(

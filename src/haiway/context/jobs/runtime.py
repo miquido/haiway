@@ -1,9 +1,10 @@
-from asyncio import Event, timeout
+from asyncio import AbstractEventLoop, Event, get_running_loop, timeout
 from collections.abc import Generator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import Any, ClassVar, Final, Self, final
 from uuid import UUID
+from weakref import finalize
 
 from haiway.attributes import State
 from haiway.context.jobs.executor import JobsExecutor
@@ -23,6 +24,35 @@ __all__ = (
 # seconds between polls of a waited result, doubled after every poll
 _WAIT_DELAY_MIN: Final[float] = 0.05
 _WAIT_DELAY_MAX: Final[float] = 1.0
+
+
+@final
+class _Retention:
+    # held by every copy of a handle: the job is kept by the store for as long as one is alive,
+    # which a native State can not tell by itself since it can not be weak referenced
+    __slots__ = ("__weakref__",)
+
+    # all alike, so handles of one job compare equal whichever call made them
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Retention)
+
+    def __hash__(self) -> int:
+        return 0
+
+
+def _forgetting(
+    loop: AbstractEventLoop,
+    store: JobsStoreSession,
+    identifier: UUID,
+    /,
+) -> None:
+    # runs in the thread which dropped the last reference, during a garbage collection
+    # maybe, so it only hands the work over to the loop of the handle
+    try:
+        loop.call_soon_threadsafe(store.forget, identifier)
+
+    except RuntimeError:
+        pass  # the loop is closed, nothing is left to be told
 
 
 @final
@@ -57,11 +87,42 @@ class JobsRuntime:
             origin=origin,
         )
         self._executor.notify()
-        return Job[Result](
-            identifier=identifier,
-            name=job.name,
-            _runtime=self,
+        # the recording counted the retention of the handle
+        return self._handle(identifier, job.name).typed(job)
+
+    def _handle(
+        self,
+        identifier: UUID,
+        name: str,
+        /,
+    ) -> Job[State]:
+        retention: _Retention = _Retention()
+        # the last reference to a handle and its copies is the retention they share
+        forgetting = finalize(
+            retention,
+            _forgetting,
+            get_running_loop(),
+            self._store_session,
+            identifier,
         )
+        forgetting.atexit = False
+        return Job(
+            identifier=identifier,
+            name=name,
+            _runtime=self,
+            _retention=retention,
+        )
+
+    async def cancel(
+        self,
+        identifier: UUID,
+        /,
+    ) -> None:
+        # the store first, so a release made meanwhile is ignored
+        if not await self._store_session.cancel(identifier):
+            raise LookupError(f"Job {identifier} is not stored")
+
+        self._executor.cancelled(identifier)
 
     async def fetch(
         self,
@@ -104,19 +165,24 @@ class JobsRuntime:
         identifier: UUID,
         /,
     ) -> Job[State] | Missing:
-        # listed by its identifier, the store knows the job whatever its status
-        listed: Paginated[JobSummary] = await self._store_session.query(
-            identifiers={identifier},
-            pagination=Pagination.of(limit=1),
-        )
+        # retained before it is looked up, so it can not be removed in between
+        self._store_session.retain(identifier)
+        try:
+            # listed by its identifier, the store knows the job whatever its status
+            listed: Paginated[JobSummary] = await self._store_session.query(
+                identifiers={identifier},
+                pagination=Pagination.of(limit=1),
+            )
+
+        except BaseException:
+            self._store_session.forget(identifier)
+            raise
+
         if not listed.items:
+            self._store_session.forget(identifier)
             return Missing
 
-        return Job(
-            identifier=listed.items[0].identifier,
-            name=listed.items[0].name,
-            _runtime=self,
-        )
+        return self._handle(listed.items[0].identifier, listed.items[0].name)
 
     async def query(
         self,
@@ -154,7 +220,9 @@ class Job[Result: State = State](State, serializable=False):
     Handle of a job, returned by ``Jobs.spawn`` or ``Jobs.handle``.
 
     The handle owns nothing: the job lives in the job store of the runtime which created the
-    handle, and abandoning the handle never affects it.
+    handle, and abandoning the handle never affects it. A store which removes settled jobs, such
+    as ``InMemoryJobsStore``, does so once the handle, its copies and every other handle to the
+    job are gone.
 
     Attributes
     ----------
@@ -167,6 +235,26 @@ class Job[Result: State = State](State, serializable=False):
     identifier: UUID
     name: str
     _runtime: JobsRuntime
+    _retention: _Retention
+
+    async def cancel(self) -> None:
+        """
+        Cancel the job.
+
+        A job which was not settled yet is cancelled whether or not it was claimed: it is never
+        claimed or retried again and its status is ``"cancelled"`` from then on. A try running
+        in the runtime which created the handle ends at once. One running in another runtime
+        sharing the store is noticed by polling the store, at most a second later: the job is
+        cancelled with ``asyncio.CancelledError``, and what it returns after is discarded.
+        ``result`` raises ``JobException`` with the detail ``"CancelledError"`` for a cancelled
+        job. Nothing changes for a job which finished, failed or was cancelled already.
+
+        Raises
+        ------
+        LookupError
+            When the store does not hold the job.
+        """
+        await self._runtime.cancel(self.identifier)
 
     async def result(self) -> Result:
         """
@@ -187,8 +275,8 @@ class Job[Result: State = State](State, serializable=False):
         Raises
         ------
         JobException
-            When the job failed, with the qualified name of the exception type which failed
-            it as its ``detail``.
+            When the job failed or was cancelled, with the qualified name of the exception type
+            which failed it as its ``detail``, ``"CancelledError"`` for a cancelled one.
         LookupError
             When the store does not hold the job, also once it was deleted while waiting.
         JobDecodeFailure
@@ -197,6 +285,7 @@ class Job[Result: State = State](State, serializable=False):
         RuntimeError
             When no job is registered under its name in this process.
         """
+        # self is kept while waiting, and so is the retention: the job is not removed meanwhile
         outcome: JobResult | JobError | Missing = await self._runtime.settled(self.identifier)
         if outcome is Missing:
             raise LookupError(f"Job {self.identifier} is not stored")
