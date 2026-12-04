@@ -1,23 +1,22 @@
 import asyncio
-from collections.abc import Collection, Mapping, Set
 from uuid import UUID, uuid4
 
 from pytest import mark, raises
 
-from haiway import ObservabilityLink
 from haiway.context.jobs import (
     Job,
+    JobClaim,
     JobError,
+    JobFetch,
+    JobPending,
+    JobRelease,
     JobRequest,
     JobResult,
-    JobRetry,
     Jobs,
+    JobSpawn,
     JobsStore,
-    JobStatus,
-    JobSummary,
 )
 from haiway.types import Missing
-from haiway.utils.pagination import Paginated, Pagination
 from tests.job_helpers import MemoryStore, Output, Request, settled, wait_for
 
 
@@ -27,19 +26,13 @@ async def double(request: Request) -> Output:
 
 
 class FailingRecord(MemoryStore):
-    async def record(self, name: str, argument: str, origin: ObservabilityLink | Missing) -> UUID:
+    async def record(self, spawn: JobSpawn) -> UUID:
         raise ConnectionError("record")
 
 
-class FailingQuery(MemoryStore):
-    async def query(
-        self,
-        identifiers: Set[UUID] | None,
-        names: Collection[str] | None,
-        statuses: Collection[JobStatus] | None,
-        pagination: Pagination,
-    ) -> Paginated[JobSummary]:
-        raise ConnectionError("query")
+class FailingFetch(MemoryStore):
+    async def fetch(self, fetch: JobFetch) -> JobResult | JobError | JobPending | Missing:
+        raise ConnectionError("fetch")
 
 
 class FailingOnce(MemoryStore):
@@ -48,19 +41,19 @@ class FailingOnce(MemoryStore):
         self.operation: str = operation
         self.failures: int = 0
 
-    async def claim(self, runner: UUID, limits: Mapping[str, float]) -> JobRequest | None:
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
         if self.operation == "claim" and self.failures == 0:
             self.failures += 1
             raise ConnectionError("claim")
 
-        return await super().claim(runner, limits)
+        return await super().claim(claim)
 
-    async def release(self, runner: UUID, result: JobResult | JobError | JobRetry) -> None:
+    async def release(self, release: JobRelease) -> None:
         if self.operation == "release" and self.failures == 0:
             self.failures += 1
             raise ConnectionError("release")
 
-        await super().release(runner, result)
+        await super().release(release)
 
 
 @mark.asyncio
@@ -71,9 +64,9 @@ async def test_a_store_failing_to_record_fails_the_spawn() -> None:
 
 
 @mark.asyncio
-async def test_a_store_failing_to_query_fails_the_handle() -> None:
-    async with Jobs.scope(store=JobsStore(opening=FailingQuery().open)):
-        with raises(ConnectionError, match="query"):
+async def test_a_store_failing_to_fetch_fails_the_handle() -> None:
+    async with Jobs.scope(store=JobsStore(opening=FailingFetch().open)):
+        with raises(ConnectionError, match="fetch"):
             await Jobs.handle(uuid4())
 
 

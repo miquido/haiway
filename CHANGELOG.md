@@ -13,40 +13,41 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   `retry_catching`. Calling a registered job runs the function directly, in the current context,
   with nothing stored. Registration goes to a registry of the process: a duplicate name raises
   `ValueError`, and a runtime runs the jobs registered in the process whenever it claims.
-- `async with Jobs.scope(store=..., concurrency_limit=2)` opens the runtime for its body; jobs run
-  in a context copied when it is entered. Inside the block `await Jobs.spawn(job, argument)` stores
-  the argument as JSON and returns a `Job`, `await Jobs.handle(identifier)` returns the `Job` of a
-  stored job whatever its status or `Missing`, and
-  `Jobs.query(names=..., statuses=..., pagination=...)` returns a `Paginated[JobSummary]`, oldest
-  first, with a limit of 1 to 1000, and raises `TypeError` for a single `str` as `names` or
-  `statuses`. The three raise `JobsMissing` outside a block, and a `concurrency_limit` below 0
-  raises `ValueError` on entry. `concurrency_limit=0` makes the runtime spawn only: it never claims,
-  and the jobs it spawns run in other runtimes sharing the store, for example worker processes.
-  `Jobs` is not part of the context state, the runtime binds it separately.
-- A `Job` has an `identifier`, a `name` and `await result()`, which waits for the job and returns
-  its result. A failed job raises `JobException` with the `detail` of the failure, the qualified
-  name of the exception type, never its message. A stored result which does not decode raises
-  `JobDecodeFailure`, a job the store does not hold `LookupError`, a name which is not registered in
-  the process `RuntimeError`. `typed(job)` narrows the result type. The status of a job,
-  `"pending"`, `"claimed"`, `"failed"`, `"finished"` or `"cancelled"`, is derived from its
-  cancellation and its last attempt in `JobSummary.status`, next to `name`, `identifier`,
-  `attempts`, `created` and `cancelled`.
-- `await job.cancel()` cancels a job which is not settled: it is never claimed or retried again, its
-  status is `"cancelled"` and `result()` raises `JobException` with the detail `CancelledError`. It
-  does nothing to a settled job and raises `LookupError` when the store does not hold it. A try
-  running in the same runtime is interrupted at once, one in another runtime within about a second -
-  each running try checks the store once a second, one `fetch` per try - and a job which swallows
-  the interruption has its outcome discarded.
+- `async with Jobs.scope(store=..., concurrency_limit=2)` opens the runtime for its body and yields
+  `None`; jobs run in a context copied when it is entered. Inside the block
+  `await Jobs.spawn(job, argument)` stores the argument as JSON and returns a `Job`,
+  `await Jobs.handle(identifier)` returns the `Job` of a stored job whatever its status or
+  `Missing`, and `Jobs.query(names=..., statuses=..., pagination=...)` returns a
+  `Paginated[JobSummary]`, oldest first, with a limit of 1 to 1000, and raises `TypeError` for a
+  single `str` as `names` or `statuses`. The three raise `JobsMissing` outside a block, and a
+  `concurrency_limit` below 0 raises `ValueError` on entry. `concurrency_limit=0` makes the runtime
+  spawn only: it never claims, and the jobs it spawns run in other runtimes sharing the store, for
+  example worker processes. `Jobs` is not part of the context state, the runtime binds it
+  separately. Closing the scope runs its shutdown to the end even when the task is cancelled again
+  meanwhile, and raises the cancellation after it.
+- A `Job` has an `identifier`, a `name` and `await result()`, which does not wait: it returns the
+  result as the store holds it now, or `Missing` while the job is pending or when the store does not
+  hold it - poll it to wait. A failed job raises `JobException` with the `detail` of the failure,
+  the qualified name of the exception type, never its message. A stored result which does not
+  decode raises `JobDecodeFailure`, a name which is not registered in the process `RuntimeError`.
+  `typed(job)` narrows the result type and raises `TypeError` for a job of another name. The status
+  of a job, `"pending"`, `"claimed"`, `"failed"` or `"finished"`, is derived from its last attempt
+  in `JobSummary.status`, next to `name`, `identifier`, `attempts` and `created`. There is no
+  cancellation of a job.
 - Each try runs in a `ctx.scope` of its own, named after the job, with a deadline of `time_limit`
-  after the claim. A failed try which is retried is given back to the store and claimed again by any
-  runtime once its delay passed; a claim which expired without a release counts as a try, and a job
-  claimed once its tries are used up fails with `TimeoutError` without running. A cancellation and
-  an argument which does not decode are never retried. Closing cancels the running jobs at once and
-  releases them as failed with the detail `CancelledError`. The store never hands one job to two
-  claims at once, but a job can run more than once - after a crash, or a result which reached the
-  store past the deadline, and concurrently only when a try ignores its cancellation or blocks the
-  event loop past its deadline - so job bodies should be idempotent. Every claim has a runner
-  identifier of its own, `JobAttempt.runner`, and only that claim may release the job.
+  after the claim. `time_limit` and a retry delay are at most `MAXIMUM_TIME_LIMIT` (365 days), a
+  `time_limit` or a numeric `retry_delay` out of range raises `ValueError` at registration and a
+  delay a callable returns out of range fails the job with `ValueError`. A failed try which is
+  retried is given back to the store and claimed again by any runtime once its delay passed; a
+  claim which expired without a release counts as a try, and a job claimed once its tries are used
+  up fails with `TimeoutError` without running. An argument which does not decode is never retried.
+  Closing stops claiming and gives the running tries back to the store (`JobAttemptReturned`): they
+  are not counted as tries and another runtime can claim the jobs at once; a claim in flight is
+  given back as well. The store never hands one job to two claims at once, but a job can run more
+  than once - after a crash, or a result which reached the store past the deadline, and
+  concurrently only when a try ignores its cancellation or blocks the event loop past its deadline
+  - so job bodies should be idempotent. Every claim has a runner identifier of its own,
+  `JobAttempt.runner`, and only that claim may release the job.
 - `ctx.scope(..., links=...)` takes `ObservabilityLink` values (exported from `haiway`): a scope
   entered with links starts a new trace of its own and refers to the linked scopes. The logging
   backend writes one INFO record for each link, OpenTelemetry starts a new root span with span
@@ -54,21 +55,24 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   `ContextMissing` outside one. `Jobs.spawn` inside a scope records a link to it as the origin of
   the job, and each try runs in a new trace linked to the spawner; no argument or result goes into a
   link or a log record.
-- `InMemoryJobsStore()` works within one process and removes a settled job once no handle to it is
-  kept (the handle of `Jobs.spawn`, the ones of `Jobs.handle`, their copies, a waiting `result()`);
-  a cancelled job only after its running attempt released or passed its deadline. Handles to one job
-  compare equal. `PostgresJobStore(pool)` never removes jobs, and
-  `migrate_postgres_jobs(pool, timeout=300.0)` (in `haiway.postgres`) keep jobs in the `haiway_jobs`
-  and `haiway_job_attempts` tables, shared by every runtime on the database. Stores keep arguments
-  and results as JSON text and never decode them. A custom store is a `JobsStore(opening=...)`
-  yielding a
-  `JobsStoreSession(recording=, claiming=, releasing=, querying=, fetching=, cancelling=, retaining=, forgetting=)`,
-  which has to keep the `origin` it records and return it as `JobRequest.origin`, never claim a
-  cancelled job, return a `JobError` with the detail `CancelledError` when fetching one, and end the
-  running attempt of a cancelled job when its runner releases a `JobError`; `retaining` and
-  `forgetting` are synchronous and count the handles kept to a job, `recording` counting as one;
-  these types, with their protocols, `JobRequest`, `JobResult`, `JobError`, `JobRetry`, `JobAttempt`
-  and the attempt ends, are imported from `haiway.context.jobs`.
+- `InMemoryJobsStore()` works within one process and keeps every pending job but only the 256
+  settled ones which settled last. `PostgresJobStore(pool)` never removes jobs, and
+  `migrate_postgres_jobs(pool, timeout=300.0)` (in `haiway.postgres`) keep jobs in the
+  `haiway_jobs` and `haiway_job_attempts` tables, shared by every runtime on the database. Stores
+  keep arguments and results as JSON text and never decode them. A store which cannot hold the
+  content of an argument or a result raises `JobContentRejected` from recording or releasing:
+  `Jobs.spawn` passes it on, and a job whose result is rejected fails with the detail
+  `JobContentRejected` without running again. `PostgresJobStore` raises it for JSON text which
+  `JSONB` cannot hold (such as `\u0000`) and for values over its size limits.
+- A custom store is a `JobsStore(opening=...)` yielding a
+  `JobsStoreSession(recording=, claiming=, releasing=, fetching=, querying=)`. Each operation takes
+  one record and returns one type: `JobSpawn`, `JobClaim`, `JobRelease` (with the outcome
+  `JobFinish`, `JobFail`, `JobRetry` or `JobReturn`), `JobFetch` (returning `JobResult`, `JobError`,
+  `JobPending` or `Missing`) and `JobQuery`. The store has to keep the `origin` it records and
+  return it as `JobRequest.origin`, count in `JobRequest.attempt` the tries but not the claims
+  given back with `JobReturn`, which are claimable at once. These types, with their protocols,
+  `JobRequest`, `JobAttempt`, the attempt ends and `MAXIMUM_TIME_LIMIT`, are imported from
+  `haiway.context.jobs`.
 - Stored arguments and results are decoded with the classes of the running code: keys the class does
   not define are skipped, while a required field added without a default breaks decoding of older
   data.
@@ -79,8 +83,9 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   `jobs_concurrency_limit` (2) sets how many jobs run at once, `0` for a process which only spawns.
   The lifespan applies the presets of the context around the runtime, so a preset named after a job
   prepares the scope of each of its tries.
-- `Jobs`, `Job`, `JobFunction`, `JobException`, `JobSummary`, `JobStatus`, `JobsStore`,
-  `InMemoryJobsStore`, `JobsMissing` and `JobDecodeFailure` are exported from `haiway`.
+- `Jobs`, `Job`, `JobFunction`, `JobException`, `JobSummary`, `JobStatus`, `JobAttempt` with the
+  attempt ends, `JobsStore`, `InMemoryJobsStore`, `JobsMissing`, `JobDecodeFailure` and
+  `JobContentRejected` are exported from `haiway`.
 - `PostgresConnectionPool` takes `connection_reset` (`"full"` by default, `"minimal"` skips the
   reset query on release; recommended for the pool of a job store) and exposes `connection_limit`.
 

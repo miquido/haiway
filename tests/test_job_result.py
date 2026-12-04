@@ -6,6 +6,10 @@ from pytest import mark, raises
 from haiway import JobDecodeFailure, JobException, Jobs, JobsStore, State
 from haiway.context.jobs import InMemoryJobsStore, Job
 from haiway.context.jobs.registration import JobsRegistry
+from haiway.context.jobs.types import (
+    JobQuery,
+    JobSpawn,
+)
 from haiway.types import Missing
 from haiway.utils.pagination import Pagination
 from tests.job_helpers import Output, Request, settled_result
@@ -74,21 +78,22 @@ async def test_result_released_by_another_runtime_is_polled() -> None:
     gate: asyncio.Event = asyncio.Event()
     gates.append(gate)
     store: JobsStore = InMemoryJobsStore()
-    async with Jobs.scope(store=store, concurrency_limit=1) as waiting_runtime:
+    async with Jobs.scope(store=store, concurrency_limit=1):
         # the only worker of the waiting runtime is held, the other runtime runs the job
         await Jobs.spawn(gated, Request())
         async with store.open() as session:
             while not (
-                await session.query(statuses={"claimed"}, pagination=Pagination.of(limit=1))
+                await session.query(
+                    JobQuery(statuses={"claimed"}, pagination=Pagination.of(limit=1))
+                )
             ).items:
                 await asyncio.sleep(0.01)
 
             identifier: UUID = await session.record(
-                name="result_double",
-                argument=Request(n=5).to_json(),
+                JobSpawn(name="result_double", argument=Request(n=5).to_json())
             )
 
-        handle = await waiting_runtime.handle(identifier)
+        handle = await Jobs.handle(identifier)
         assert isinstance(handle, Job)
         async with Jobs.scope(store=store):
             result: Output = await settled_result(handle.typed(double), timeout=5)
@@ -100,14 +105,13 @@ async def test_result_released_by_another_runtime_is_polled() -> None:
 @mark.asyncio
 async def test_result_of_a_job_not_registered_here_raises() -> None:
     store: JobsStore = InMemoryJobsStore()
-    async with Jobs.scope(store=store) as runtime:
+    async with Jobs.scope(store=store):
         async with store.open() as session:
             identifier: UUID = await session.record(
-                name="result_double",
-                argument=Request(n=1).to_json(),
+                JobSpawn(name="result_double", argument=Request(n=1).to_json())
             )
 
-        handle = await runtime.handle(identifier)
+        handle = await Jobs.handle(identifier)
         assert isinstance(handle, Job)
         await settled_result(handle, timeout=5)  # registered: decoded
 

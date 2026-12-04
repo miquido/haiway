@@ -5,17 +5,26 @@ from logging import getLogger
 from typing import Any
 from uuid import UUID, uuid4
 
-from pytest import mark
+from pytest import mark, raises
 
 from haiway import LoggerObservability, Observability, ObservabilityLink, State, ctx
 from haiway.context import ContextIdentifier, ScopeKind
 from haiway.context.jobs import (
+    MAXIMUM_TIME_LIMIT,
     JobError,
+    JobRequest,
     JobResult,
-    JobRetry,
     Jobs,
     JobsStore,
     JobsStoreSession,
+)
+from haiway.context.jobs.executor import JobsExecutor
+from haiway.context.jobs.types import (
+    JobClaim,
+    JobContentRejected,
+    JobFinish,
+    JobRelease,
+    JobSpawn,
 )
 from haiway.types import Missing
 from tests.job_helpers import Claim, MemoryStore, Output, Request, Stored, settled
@@ -169,7 +178,9 @@ async def test_undecodable_argument_is_never_retried() -> None:
 
     store: MemoryStore = MemoryStore()
     async with Jobs.scope(store=JobsStore(opening=store.open)):
-        identifier: UUID = await store.record(name="executor_undecodable", argument='{"n":"x"}')
+        identifier: UUID = await store.record(
+            JobSpawn(name="executor_undecodable", argument='{"n":"x"}')
+        )
         outcome: JobResult | JobError = await settled(store, identifier)
 
     assert isinstance(outcome, JobError)
@@ -177,7 +188,7 @@ async def test_undecodable_argument_is_never_retried() -> None:
 
 
 @mark.asyncio
-async def test_job_running_at_shutdown_fails_as_cancelled() -> None:
+async def test_job_running_at_shutdown_is_given_back_not_counted() -> None:
     started: asyncio.Event = asyncio.Event()
 
     @Jobs.register(name="executor_shutdown", retry_limit=3)
@@ -196,10 +207,10 @@ async def test_job_running_at_shutdown_fails_as_cancelled() -> None:
         spawned = await Jobs.spawn(blocking, Request())
         await asyncio.wait_for(started.wait(), 5)
 
-    outcome: JobResult | JobError | None = store.jobs[spawned.identifier].outcome
-    assert isinstance(outcome, JobError)
-    assert outcome.detail == "CancelledError"
-    assert len(store.jobs[spawned.identifier].claims) == 1
+    stored: Stored = store.jobs[spawned.identifier]
+    assert stored.outcome is None  # the job is not settled
+    assert stored.returns == 1
+    assert [claim.returned for claim in stored.claims] == [True]
 
 
 @mark.asyncio
@@ -249,7 +260,7 @@ async def run_interrupted(
     interrupted: int,
 ) -> tuple[Stored, JobResult | JobError]:
     store: MemoryStore = MemoryStore()
-    identifier: UUID = await store.record(name=job.name, argument=Request().to_json())
+    identifier: UUID = await store.record(JobSpawn(name=job.name, argument=Request().to_json()))
     for _ in range(interrupted):  # claims of a crashed runtime, claimable again
         claim: Claim = Claim(uuid4(), 1.0)
         claim.retry = 0.0
@@ -322,7 +333,7 @@ async def test_job_raising_a_base_exception_fails_and_keeps_the_runtime_running(
 
 
 @mark.asyncio
-async def test_job_returning_after_the_cancellation_of_the_shutdown_fails_as_cancelled() -> None:
+async def test_job_returning_after_the_cancellation_of_the_shutdown_is_given_back() -> None:
     started: asyncio.Event = asyncio.Event()
 
     @Jobs.register(name="executor_swallows_shutdown")
@@ -341,9 +352,9 @@ async def test_job_returning_after_the_cancellation_of_the_shutdown_fails_as_can
         spawned = await Jobs.spawn(swallowing, Request())
         await asyncio.wait_for(started.wait(), 5)
 
-    outcome: JobResult | JobError | None = store.jobs[spawned.identifier].outcome
-    assert isinstance(outcome, JobError)
-    assert outcome.detail == "CancelledError"
+    stored: Stored = store.jobs[spawned.identifier]
+    assert stored.outcome is None  # its result is not taken
+    assert stored.returns == 1
 
 
 class SlowRelease(MemoryStore):
@@ -352,11 +363,11 @@ class SlowRelease(MemoryStore):
         self.releasing: asyncio.Event = asyncio.Event()
         self.closed: bool = False
 
-    async def release(self, runner: UUID, result: JobResult | JobError | JobRetry) -> None:
+    async def release(self, release: JobRelease) -> None:
         self.releasing.set()
         await asyncio.sleep(0.1)
         assert not self.closed
-        await super().release(runner, result)
+        await super().release(release)
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
@@ -504,9 +515,7 @@ async def test_job_recorded_without_origin_runs_its_try_without_links() -> None:
     async with ctx.scope("app", observability=linked_scopes(entered)):
         async with Jobs.scope(store=JobsStore(opening=store.open)):
             identifier: UUID = await store.record(
-                name=unlinked.name,
-                argument=Request().to_json(),
-                origin=Missing,
+                JobSpawn(name=unlinked.name, argument=Request().to_json(), origin=Missing)
             )
             outcome = await settled(store, identifier)
 
@@ -527,3 +536,100 @@ async def test_job_spawned_outside_of_any_scope_is_recorded_without_origin() -> 
 
     assert isinstance(outcome, JobResult)
     assert store.jobs[spawned.identifier].origin is Missing
+
+
+class RejectingFinish(MemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rejected: list[JobRelease] = []
+
+    async def release(self, release: JobRelease) -> None:
+        if isinstance(release.outcome, JobFinish):
+            self.rejected.append(release)
+            raise JobContentRejected("Store cannot hold the content")
+
+        await super().release(release)
+
+
+@mark.asyncio
+async def test_result_the_store_rejects_fails_the_job_without_running_it_again() -> None:
+    runs: list[int] = []
+
+    @Jobs.register(name="executor_rejected_result", retry_limit=3)
+    async def finishes(request: Request) -> Output:
+        runs.append(request.n)
+        return Output(n=request.n)
+
+    store: RejectingFinish = RejectingFinish()
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(finishes, Request(n=1))
+        outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobError)
+    assert outcome.detail == "JobContentRejected"
+    assert runs == [1]
+    assert len(store.rejected) == 1
+    assert len(store.jobs[spawned.identifier].claims) == 1
+
+
+@mark.asyncio
+async def test_retry_delay_above_the_maximum_fails_the_job_with_value_error() -> None:
+    def beyond(attempt: int, exc: Exception) -> float:
+        return MAXIMUM_TIME_LIMIT + 1.0
+
+    @Jobs.register(name="executor_delay_above_maximum", retry_limit=3, retry_delay=beyond)
+    async def failing(request: Request) -> Output:
+        raise KeyError("retried")
+
+    _, stored, outcome = await run_job(failing, Request())
+
+    assert isinstance(outcome, JobError)
+    assert outcome.detail == "ValueError"
+    assert stored.retries == []
+    assert len(stored.claims) == 1
+
+
+class SlowClaim(MemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.claimed: asyncio.Event = asyncio.Event()
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        request: JobRequest | None = await super().claim(claim)
+        self.claimed.set()
+        await asyncio.sleep(0.2)  # the response is on its way
+        return request
+
+
+@mark.asyncio
+async def test_worker_cancelled_twice_during_a_claim_still_gives_the_request_back() -> None:
+    @Jobs.register(name="executor_cancelled_during_claim")
+    async def job(request: Request) -> Output:
+        return Output()
+
+    store: SlowClaim = SlowClaim()
+    identifier: UUID = await store.record(
+        JobSpawn(name="executor_cancelled_during_claim", argument=Request().to_json())
+    )
+    async with store.open() as session:
+        executor: JobsExecutor = JobsExecutor(store=session, concurrency_limit=1)
+        worker: asyncio.Task[Any] = asyncio.create_task(
+            executor._claim(uuid4())  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.wait_for(store.claimed.wait(), 5)
+
+        worker.cancel()
+        await asyncio.sleep(0.02)  # the claim is still in flight
+        worker.cancel()
+        with raises(asyncio.CancelledError):
+            await worker
+
+        await asyncio.wait_for(
+            asyncio.gather(*executor._releases),  # pyright: ignore[reportPrivateUsage]
+            5,
+        )
+
+    stored: Stored = store.jobs[identifier]
+    assert stored.outcome is None
+    assert stored.returns == 1
+    assert [claim.returned for claim in stored.claims] == [True]

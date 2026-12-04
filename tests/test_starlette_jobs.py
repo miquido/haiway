@@ -138,7 +138,7 @@ async def test_a_request_spawns_a_job_which_runs_in_the_state_of_the_server() ->
 
 
 @mark.asyncio
-async def test_a_job_still_running_at_shutdown_is_cut_off_before_the_disposables_exit() -> None:
+async def test_a_job_still_running_at_shutdown_is_given_back_before_the_disposables_exit() -> None:
     handles.clear()
     store: MemoryStore = MemoryStore()
     log: MutableSequence[str] = []
@@ -156,10 +156,10 @@ async def test_a_job_still_running_at_shutdown_is_cut_off_before_the_disposables
         await wait_for(seen.started.wait())
         seen.log = log
 
-    outcome: JobResult | JobError | None = store.jobs[handles[0].identifier].outcome
+    stored = store.jobs[handles[0].identifier]
     assert log == ["pool enter", "job ended", "pool exit"]
-    assert isinstance(outcome, JobError)
-    assert outcome.detail == "CancelledError"
+    assert stored.outcome is None  # given back, not failed
+    assert stored.returns == 1
 
 
 @mark.asyncio
@@ -219,12 +219,12 @@ async def test_the_request_state_does_not_carry_the_jobs() -> None:
 @mark.asyncio
 async def test_the_jobs_runtime_is_available_only_while_the_lifespan_lasts() -> None:
     context = ServerContext(jobs_store=JobsStore(opening=MemoryStore().open))
-    assert context.jobs_runtime is None
+    assert context._jobs_runtime is None  # pyright: ignore[reportPrivateUsage]
 
     async with context.lifespan():
-        assert context.jobs_runtime is not None
+        assert context._jobs_runtime is not None  # pyright: ignore[reportPrivateUsage]
 
-    assert context.jobs_runtime is None
+    assert context._jobs_runtime is None  # pyright: ignore[reportPrivateUsage]
 
 
 @mark.asyncio

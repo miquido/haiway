@@ -1,23 +1,30 @@
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Collection, Mapping, Set
+from collections.abc import AsyncGenerator, Awaitable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from typing import Any, final
 from uuid import UUID, uuid4
 
 from haiway import ObservabilityLink, State
 from haiway.context.jobs import (
     Job,
+    JobClaim,
     JobError,
+    JobFail,
+    JobFetch,
+    JobFinish,
+    JobPending,
+    JobQuery,
+    JobRelease,
     JobRequest,
     JobResult,
     JobRetry,
+    JobReturn,
+    JobSpawn,
     JobsStoreSession,
-    JobStatus,
     JobSummary,
 )
 from haiway.types import Missing
-from haiway.utils.pagination import Paginated, Pagination
+from haiway.utils.pagination import Paginated
 
 
 class Request(State):
@@ -38,6 +45,7 @@ class Claim:
         self.runner: UUID = runner
         self.limit: float = limit
         self.retry: float | None = None  # loop time of the retry once given back
+        self.returned: bool = False  # given back without a failure, not counted as a try
 
 
 @final
@@ -53,6 +61,7 @@ class Stored:
         self.origin: ObservabilityLink | Missing = origin
         self.claims: list[Claim] = []
         self.retries: list[JobRetry] = []
+        self.returns: int = 0
         self.outcome: JobResult | JobError | None = None
 
 
@@ -65,33 +74,31 @@ class MemoryStore:
 
     async def record(
         self,
-        name: str,
-        argument: str,
-        origin: ObservabilityLink | Missing = Missing,
+        spawn: JobSpawn,
     ) -> UUID:
         identifier: UUID = uuid4()
-        self.jobs[identifier] = Stored(name, argument, origin)
+        self.jobs[identifier] = Stored(spawn.name, spawn.argument, spawn.origin)
         return identifier
 
     async def claim(
         self,
-        runner: UUID,
-        limits: Mapping[str, float],
+        claim: JobClaim,
     ) -> JobRequest | None:
         now: float = asyncio.get_running_loop().time()
         for identifier, job in self.jobs.items():
-            if job.outcome is not None or job.name not in limits:
+            if job.outcome is not None or job.name not in claim.limits:
                 continue
 
             if job.claims and (job.claims[-1].retry is None or job.claims[-1].retry > now):
                 continue  # running, the tests never let a deadline pass
 
-            job.claims.append(Claim(runner, limits[job.name]))
+            job.claims.append(Claim(claim.runner, claim.limits[job.name]))
             return JobRequest(
                 name=job.name,
                 identifier=identifier,
                 content=job.argument,
-                attempt=len(job.claims),
+                # the claims given back without a failure are not counted
+                attempt=sum(1 for claimed in job.claims if not claimed.returned),
                 origin=job.origin,
             )
 
@@ -99,60 +106,54 @@ class MemoryStore:
 
     async def release(
         self,
-        runner: UUID,
-        result: JobResult | JobError | JobRetry,
+        release: JobRelease,
     ) -> None:
-        job: Stored = self.jobs[result.identifier]
+        job: Stored = self.jobs[release.identifier]
         assert job.outcome is None
-        assert job.claims[-1].runner == runner
+        assert job.claims[-1].runner == release.runner
         assert job.claims[-1].retry is None
-        match result:
-            case JobRetry():
-                job.retries.append(result)
-                job.claims[-1].retry = asyncio.get_running_loop().time() + result.delay
+        match release.outcome:
+            case JobRetry() as retry:
+                job.retries.append(retry)
+                job.claims[-1].retry = asyncio.get_running_loop().time() + retry.delay
 
-            case outcome:
-                job.outcome = outcome
+            case JobReturn():
+                job.returns += 1
+                job.claims[-1].returned = True
+                job.claims[-1].retry = asyncio.get_running_loop().time()
+
+            case JobFinish(content=content):
+                job.outcome = JobResult(
+                    name=job.name,
+                    identifier=release.identifier,
+                    content=content,
+                )
+
+            case JobFail(detail=detail):
+                job.outcome = JobError(
+                    name=job.name,
+                    identifier=release.identifier,
+                    detail=detail,
+                )
 
     async def fetch(
         self,
-        identifier: UUID,
-    ) -> JobResult | JobError | Missing:
-        job: Stored | None = self.jobs.get(identifier)
-        if job is None or job.outcome is None:
+        fetch: JobFetch,
+    ) -> JobResult | JobError | JobPending | Missing:
+        job: Stored | None = self.jobs.get(fetch.identifier)
+        if job is None:
             return Missing
+
+        if job.outcome is None:
+            return JobPending(name=job.name, identifier=fetch.identifier)
 
         return job.outcome
 
     async def query(
         self,
-        identifiers: Set[UUID] | None,
-        names: Collection[str] | None,
-        statuses: Collection[JobStatus] | None,
-        pagination: Pagination,
+        query: JobQuery,
     ) -> Paginated[JobSummary]:
-        # only what the runtime asks for: a job listed by its identifier
-        assert identifiers is not None and names is None and statuses is None
-        now: datetime = datetime.now(UTC)
-        return Paginated(
-            tuple(
-                JobSummary(
-                    name=self.jobs[identifier].name,
-                    identifier=identifier,
-                    attempts=(),
-                    created=now,
-                )
-                for identifier in identifiers
-                if identifier in self.jobs
-            ),
-            pagination=pagination.with_token(None),
-        )
-
-    async def cancel(
-        self,
-        identifier: UUID,
-    ) -> bool:
-        return identifier in self.jobs
+        raise NotImplementedError("the tests do not list the jobs of this store")
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
@@ -162,7 +163,6 @@ class MemoryStore:
             releasing=self.release,
             fetching=self.fetch,
             querying=self.query,
-            cancelling=self.cancel,
         )
 
 

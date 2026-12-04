@@ -8,7 +8,17 @@ from haiway.attributes import State
 from haiway.context.jobs.executor import JobsExecutor
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
-from haiway.context.jobs.types import JobError, JobResult, JobStatus, JobSummary
+from haiway.context.jobs.types import (
+    JobError,
+    JobFetch,
+    JobFetchOutcome,
+    JobPending,
+    JobQuery,
+    JobResult,
+    JobSpawn,
+    JobStatus,
+    JobSummary,
+)
 from haiway.context.observability import ObservabilityLink
 from haiway.context.types import ContextMissing, JobDecodeFailure
 from haiway.types import Missing
@@ -33,6 +43,10 @@ class JobsRuntime:
         self._store_session: JobsStoreSession = store
         self._executor: JobsExecutor = executor
 
+    @classmethod
+    def current(cls) -> JobsRuntime | None:
+        return cls._context.get(None)
+
     async def spawn[Argument: State, Result: State](
         self,
         job: JobFunction[Argument, Result],
@@ -48,51 +62,38 @@ class JobsRuntime:
 
         return Job(
             identifier=await self._store_session.record(
-                name=job.name,
-                argument=argument.to_json(),
-                origin=origin,
+                JobSpawn(
+                    name=job.name,
+                    argument=argument.to_json(),
+                    origin=origin,
+                )
             ),
             name=job.name,
             _runtime=self,
         )
 
-    async def cancel(
-        self,
-        identifier: UUID,
-        /,
-    ) -> None:
-        # the store first, so a release made meanwhile is ignored
-        if not await self._store_session.cancel(identifier):
-            raise LookupError(f"Job {identifier} is not stored")
-
-        self._executor.cancelled(identifier)
-
     async def fetch(
         self,
         identifier: UUID,
         /,
-    ) -> JobResult | JobError | Missing:
-        return await self._store_session.fetch(identifier)
+    ) -> JobFetchOutcome:
+        return await self._store_session.fetch(JobFetch(identifier=identifier))
 
     async def handle(
         self,
         identifier: UUID,
         /,
     ) -> Job[State] | Missing:
-        # listed by its identifier, the store knows the job whatever its status
-        listed: Paginated[JobSummary] = await self._store_session.query(
-            identifiers={identifier},
-            pagination=Pagination.of(limit=1),
-        )
+        match await self._store_session.fetch(JobFetch(identifier=identifier)):
+            case JobResult(name=name) | JobError(name=name) | JobPending(name=name):
+                return Job(
+                    identifier=identifier,
+                    name=name,
+                    _runtime=self,
+                )
 
-        if not listed.items:
-            return Missing
-
-        return Job(
-            identifier=listed.items[0].identifier,
-            name=listed.items[0].name,
-            _runtime=self,
-        )
+            case _:  # the store does not hold the job
+                return Missing
 
     async def query(
         self,
@@ -102,9 +103,11 @@ class JobsRuntime:
         pagination: Pagination,
     ) -> Paginated[JobSummary]:
         return await self._store_session.query(
-            names=names,
-            statuses=statuses,
-            pagination=pagination,
+            JobQuery(
+                names=names,
+                statuses=statuses,
+                pagination=pagination,
+            )
         )
 
     async def _startup(self) -> None:
@@ -145,25 +148,6 @@ class Job[Result: State = State](State, serializable=False):
     name: str
     _runtime: JobsRuntime
 
-    async def cancel(self) -> None:
-        """
-        Cancel the job.
-
-        A job which was not settled yet is cancelled whether or not it was claimed: it is never
-        claimed or retried again and its status is ``"cancelled"`` from then on. A try running
-        in the runtime which created the handle ends at once. One running in another runtime
-        sharing the store is noticed by polling the store, at most a second later: the job is
-        cancelled with ``asyncio.CancelledError``, and what it returns after is discarded.
-        ``result`` raises ``JobException`` with the detail ``"CancelledError"`` for a cancelled
-        job. Nothing changes for a job which finished, failed or was cancelled already.
-
-        Raises
-        ------
-        LookupError
-            When the store does not hold the job.
-        """
-        await self._runtime.cancel(self.identifier)
-
     async def result(self) -> Result | Missing:
         """
         Return the result of the job as the store holds it now, without waiting.
@@ -181,8 +165,8 @@ class Job[Result: State = State](State, serializable=False):
         Raises
         ------
         JobException
-            When the job failed or was cancelled, with the qualified name of the exception type
-            which failed it as its ``detail``, ``"CancelledError"`` for a cancelled one.
+            When the job failed, with the qualified name of the exception type which failed it
+            as its ``detail``.
         JobDecodeFailure
             When the stored result does not decode as the result type, for example after
             the result type changed.
@@ -225,6 +209,13 @@ class Job[Result: State = State](State, serializable=False):
         -------
         Job[R]
             The same handle, typed with the result of ``job``.
+
+        Raises
+        ------
+        TypeError
+            When the name of the handle differs from the one of ``job``.
         """
-        assert self.name == job.name  # nosec: B101
+        if self.name != job.name:
+            raise TypeError(f"Job {self.identifier} is {self.name!r}, not {job.name!r}")
+
         return self  # pyright: ignore[reportReturnType]

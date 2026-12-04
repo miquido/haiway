@@ -1,20 +1,29 @@
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from math import nan
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
 from haiway import JobException, State, ctx
 from haiway.context.jobs import (
+    MAXIMUM_TIME_LIMIT,
     InMemoryJobsStore,
     Job,
     JobRequest,
     Jobs,
     JobsStore,
     JobsStoreSession,
+)
+from haiway.context.jobs.types import (
+    JobAttemptReturned,
+    JobClaim,
+    JobQuery,
+    JobRelease,
+    JobReturn,
+    JobSpawn,
 )
 from haiway.types import Missing
 from haiway.utils.pagination import Pagination
@@ -125,8 +134,12 @@ async def test_claim_past_the_tries_fails_with_timeout_without_running_the_body(
 
     store: JobsStore = InMemoryJobsStore()
     async with store.open() as session:
-        identifier: UUID = await session.record(name="scenario_tries_used_up", argument="{}")
-        claimed = await session.claim(runner=UUID(int=1), limits={"scenario_tries_used_up": 0.1})
+        identifier: UUID = await session.record(
+            JobSpawn(name="scenario_tries_used_up", argument="{}")
+        )
+        claimed = await session.claim(
+            JobClaim(runner=UUID(int=1), limits={"scenario_tries_used_up": 0.1})
+        )
         assert claimed is not None
         assert claimed.attempt == 1
 
@@ -231,103 +244,72 @@ async def has(
     session: JobsStoreSession
     async with store.open() as session:
         page = await session.query(
-            identifiers={identifier},
-            pagination=Pagination.of(limit=1),
+            JobQuery(identifiers={identifier}, pagination=Pagination.of(limit=1))
         )
 
     return bool(page.items)
 
 
-# known defects of the in-memory store, strict so they flip once fixed
+# regressions of defects found in the first version of the jobs
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    raises=TimeoutError,
-    reason=(
-        "a job registered with time_limit=1e12 makes every claim of the in-memory store raise"
-        " OverflowError (timedelta overflow in _InMemoryJobs._claim), so a normal job spawned"
-        " after it never runs"
-    ),
-)
-async def test_a_huge_time_limit_of_one_job_does_not_stop_the_others() -> None:
+async def test_a_huge_time_limit_is_refused_at_registration_and_spares_the_other_jobs() -> None:
     @Jobs.register(name="scenario_normal")
     async def normal(request: Request) -> Output:
         return Output(n=request.n)
 
-    huge: Any = None
-    try:
+    async def registered(request: Request) -> Output:
+        return Output()
 
-        @Jobs.register(name="scenario_huge_time_limit", time_limit=1e12)
-        async def registered(request: Request) -> Output:
-            return Output()
+    with pytest.raises(ValueError):
+        Jobs.register(name="scenario_huge_time_limit", time_limit=1e12)(registered)
 
-        huge = registered
+    with pytest.raises(ValueError):
+        Jobs.register(name="scenario_maximum_time_limit_plus", time_limit=MAXIMUM_TIME_LIMIT + 1)(
+            registered
+        )
 
-    except ValueError:
-        pass  # rejecting the value at registration is a fix as well
+    Jobs.register(name="scenario_maximum_time_limit", time_limit=MAXIMUM_TIME_LIMIT)(registered)
 
     async with Jobs.scope(store=InMemoryJobsStore()):
-        if huge is not None:
-            await Jobs.spawn(huge, Request())  # the oldest, claimed first
-
         job: Job[Output] = await Jobs.spawn(normal, Request(n=3))
 
         assert await settled_result(job, timeout=2) == Output(n=3)
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    raises=TimeoutError,
-    reason=(
-        "retry_delay=1e12 makes the release of the retry raise OverflowError inside the"
-        " in-memory store (timedelta overflow in _InMemoryJobs._release): it is only logged and"
-        " the job stays claimed until its deadline instead of settling"
-    ),
-)
-async def test_a_huge_retry_delay_settles_the_job_promptly() -> None:
-    failed_at: list[float] = []
+async def test_a_huge_retry_delay_is_refused_at_registration_and_spares_the_other_jobs() -> None:
+    @Jobs.register(name="scenario_normal_after_delay")
+    async def normal(request: Request) -> Output:
+        return Output(n=request.n)
 
     async def failing(request: Request) -> Output:
-        failed_at.append(asyncio.get_running_loop().time())
         raise ValueError("failing")
 
-    try:
-        job_function: Any = Jobs.register(
-            name="scenario_huge_retry_delay",
-            time_limit=1.0,
-            retry_limit=1,
-            retry_delay=1e12,
-        )(failing)
+    with pytest.raises(ValueError):
+        Jobs.register(name="scenario_huge_retry_delay", retry_limit=1, retry_delay=1e12)(failing)
 
-    except ValueError:
-        return  # rejecting the value at registration is a fix as well
+    with pytest.raises(ValueError):
+        Jobs.register(name="scenario_huge_retry_delay_int", retry_limit=1, retry_delay=10**12)(
+            failing
+        )
+
+    Jobs.register(
+        name="scenario_maximum_retry_delay", retry_limit=1, retry_delay=MAXIMUM_TIME_LIMIT
+    )(failing)
 
     async with Jobs.scope(store=InMemoryJobsStore()):
-        job: Job[Output] = await Jobs.spawn(job_function, Request())
-        while not failed_at:
-            await asyncio.sleep(0.01)
+        job: Job[Output] = await Jobs.spawn(normal, Request(n=3))
 
-        elapsed: float = asyncio.get_running_loop().time() - failed_at[0]
-        with pytest.raises(JobException):
-            await settled_result(job, timeout=max(0.5 - elapsed, 0.05))
+        assert await settled_result(job, timeout=2) == Output(n=3)
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "a second cancellation of the task inside Jobs.scope raises out of the finally at"
-        " `await shield(runtime._shutdown())` (access.py), so the scope exits before the"
-        " shutdown finished: the cleanup of the job ends after the scope exited"
-    ),
-)
 async def test_a_second_cancellation_does_not_end_the_scope_before_its_shutdown() -> None:
     order: list[str] = []
     started: asyncio.Event = asyncio.Event()
+    cleaning_up: asyncio.Event = asyncio.Event()
 
     @Jobs.register(name="scenario_slow_cleanup")
     async def cleaning(request: Request) -> Output:
@@ -336,6 +318,7 @@ async def test_a_second_cancellation_does_not_end_the_scope_before_its_shutdown(
             await asyncio.sleep(10)
 
         finally:
+            cleaning_up.set()  # the shutdown is running
             await asyncio.shield(asyncio.sleep(0.3))
             order.append("job cleanup finished")
 
@@ -354,26 +337,17 @@ async def test_a_second_cancellation_does_not_end_the_scope_before_its_shutdown(
     task: asyncio.Task[None] = asyncio.create_task(outer())
     await wait_for(started.wait(), 5)
     task.cancel()
-    await asyncio.sleep(0.05)  # inside the shutdown, waiting for the cleanup
+    await wait_for(cleaning_up.wait(), 5)  # inside the shutdown, waiting for the cleanup
+    assert order == []
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-
-    await asyncio.sleep(0.6)  # lets the shutdown finish whatever the scope did
 
     assert order == ["job cleanup finished", "scope exited"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "shutdown while a claim is in flight orphans it: the store committed the claim but the"
-        " runtime got CancelledError, so the attempt is never run nor released and stays open"
-    ),
-)
-async def test_shutdown_during_a_claim_leaves_no_open_attempt() -> None:
+async def test_shutdown_during_a_claim_gives_the_claimed_job_back() -> None:
     inner: JobsStore = InMemoryJobsStore()
     committed: asyncio.Event = asyncio.Event()
 
@@ -381,14 +355,11 @@ async def test_shutdown_during_a_claim_leaves_no_open_attempt() -> None:
     async def opening() -> AsyncGenerator[JobsStoreSession]:
         async with inner.open() as session:
 
-            async def claiming(
-                runner: Any,
-                limits: Mapping[str, float],
-            ) -> JobRequest | None:
-                request: JobRequest | None = await session.claim(runner=runner, limits=limits)
+            async def claiming(claim: JobClaim) -> JobRequest | None:
+                request: JobRequest | None = await session.claim(claim)
                 if request is not None:
                     committed.set()
-                    await asyncio.sleep(10)  # the response is on its way when the shutdown comes
+                    await asyncio.sleep(0.3)  # the response is on its way when the shutdown comes
 
                 return request
 
@@ -405,12 +376,66 @@ async def test_shutdown_during_a_claim_leaves_no_open_attempt() -> None:
         spawned: Job[Output] = await Jobs.spawn(job, Request())
         await wait_for(committed.wait(), 5)
 
+    assert runs == []
     async with inner.open() as session:
         page = await session.query(
-            identifiers={spawned.identifier},
-            pagination=Pagination.of(limit=1),
+            JobQuery(identifiers={spawned.identifier}, pagination=Pagination.of(limit=1))
+        )
+
+        (found,) = page.items
+        assert found.status == "pending"
+        assert isinstance(found.attempts[-1].end, JobAttemptReturned)
+
+        # claimable again at once, the given back try is not counted
+        runner: UUID = uuid4()
+        again: JobRequest | None = await session.claim(
+            JobClaim(runner=runner, limits={"scenario_orphaned_claim": 60.0})
+        )
+        assert again is not None
+        assert again.identifier == spawned.identifier
+        assert again.attempt == 1
+        await session.release(
+            JobRelease(runner=runner, identifier=again.identifier, outcome=JobReturn())
+        )
+
+    # and its body runs, with no try used up, in a runtime of the same store
+    async with Jobs.scope(store=inner):
+        await settled_result(spawned.typed(job), timeout=5)
+
+    assert runs == [1]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_gives_the_running_try_back_for_another_runtime_to_run() -> None:
+    started: asyncio.Event = asyncio.Event()
+    gate: asyncio.Event = asyncio.Event()
+    runs: list[int] = []
+
+    @Jobs.register(name="scenario_restarted", retry_limit=0)
+    async def restarted(request: Request) -> Output:
+        runs.append(len(runs) + 1)
+        started.set()
+        await gate.wait()
+        return Output(n=request.n)
+
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store):
+        spawned: Job[Output] = await Jobs.spawn(restarted, Request(n=4))
+        await wait_for(started.wait(), 5)
+
+    async with store.open() as session:
+        page = await session.query(
+            JobQuery(identifiers={spawned.identifier}, pagination=Pagination.of(limit=1))
         )
 
     (found,) = page.items
-    assert runs == []
-    assert not found.attempts or found.attempts[-1].end is not Missing
+    assert found.status == "pending"
+    assert isinstance(found.attempts[-1].end, JobAttemptReturned)
+
+    # another runtime on the same store runs it, though retry_limit=0 allows no second try
+    started.clear()
+    gate.set()
+    async with Jobs.scope(store=store):
+        assert await settled_result(spawned, timeout=5) == Output(n=4)
+
+    assert runs == [1, 2]

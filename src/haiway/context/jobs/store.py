@@ -1,24 +1,22 @@
-from collections.abc import Collection, Mapping, Set
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol, final
 from uuid import UUID
 
 from haiway.attributes import State
 from haiway.context.jobs.types import (
-    JobError,
+    JobClaim,
+    JobFetch,
+    JobFetchOutcome,
+    JobQuery,
+    JobRelease,
     JobRequest,
-    JobResult,
-    JobRetry,
-    JobStatus,
+    JobSpawn,
     JobSummary,
 )
-from haiway.context.observability import ObservabilityLink
 from haiway.helpers.statemethods import statemethod
-from haiway.types import Missing
-from haiway.utils.pagination import Paginated, Pagination
+from haiway.utils.pagination import Paginated
 
 __all__ = (
-    "JobCancelling",
     "JobClaiming",
     "JobFetching",
     "JobQuerying",
@@ -35,9 +33,8 @@ class JobRecording(Protocol):
 
     async def __call__(
         self,
-        name: str,
-        argument: str,
-        origin: ObservabilityLink | Missing,
+        spawn: JobSpawn,
+        /,
     ) -> UUID: ...
 
 
@@ -46,18 +43,18 @@ class JobClaiming(Protocol):
 
     async def __call__(
         self,
-        runner: UUID,
-        limits: Mapping[str, float],
+        claim: JobClaim,
+        /,
     ) -> JobRequest | None: ...
 
 
 class JobReleasing(Protocol):
-    """Settles a pending job whose last claim was made by the runner."""
+    """Ends the last claim of a pending job made by the runner, as its outcome tells."""
 
     async def __call__(
         self,
-        runner: UUID,
-        result: JobResult | JobError | JobRetry,
+        release: JobRelease,
+        /,
     ) -> None: ...
 
 
@@ -66,29 +63,19 @@ class JobQuerying(Protocol):
 
     async def __call__(
         self,
-        identifiers: Set[UUID] | None,
-        names: Collection[str] | None,
-        statuses: Collection[JobStatus] | None,
-        pagination: Pagination,
+        query: JobQuery,
+        /,
     ) -> Paginated[JobSummary]: ...
 
 
 class JobFetching(Protocol):
-    """Returns the outcome of a job, ``Missing`` while it is pending or unknown."""
+    """Returns the outcome of a job, ``JobPending`` while not settled, ``Missing`` if unknown."""
 
     async def __call__(
         self,
-        identifier: UUID,
-    ) -> JobResult | JobError | Missing: ...
-
-
-class JobCancelling(Protocol):
-    """Cancels a job unless it settled, returns whether the store holds the job."""
-
-    async def __call__(
-        self,
-        identifier: UUID,
-    ) -> bool: ...
+        fetch: JobFetch,
+        /,
+    ) -> JobFetchOutcome: ...
 
 
 @final
@@ -99,44 +86,47 @@ class JobsStoreSession(State):
     Stores hold arguments and results as JSON text and never decode them: the text read back is
     equivalent to the one given, a store may normalize it. The origin of a job is kept with it
     and handed out with its request. A job is ``"pending"`` from its recording until a release
-    fixes its outcome or it is cancelled.
+    fixes its outcome. Every operation takes one record, so a field with a default can
+    be added to a record later without breaking a store. A time limit and a retry delay are at
+    most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days.
 
     Attributes
     ----------
     recording : JobRecording
         Stores a new pending job with the origin it was spawned from, ``Missing`` for none, and
-        returns its identifier.
+        returns its identifier. It raises ``JobContentRejected`` when the store cannot hold the
+        argument.
     claiming : JobClaiming
         Hands out the oldest claimable pending job of any of the names given, or ``None`` when
-        there is none, without waiting. An empty mapping matches nothing. A cancelled job is
-        never claimable. A job is claimable when it has no claim yet, its last claim passed its
-        deadline, or its last claim gave it back and the time of its retry passed. The claim is
+        there is none, without waiting. An empty mapping matches nothing. A job is claimable
+        when it has no claim yet, its last claim passed its deadline, its last claim gave it
+        back and the time of its retry passed, or its last claim was returned. The claim is
         appended to its attempts with the deadline its time limit gives: the seconds mapped to
         its name added to the time of the claim, by the clock of the store. The request carries
-        the number of the claim.
+        the number of tries of the job, this claim included: claims
+        which ended returned are not counted. It raises ``ValueError`` for a time limit which is
+        not finite, above 0 and at most ``MAXIMUM_TIME_LIMIT``.
     releasing : JobReleasing
-        Settles a pending job whose last claim was made by the runner, also after its
-        deadline. A ``JobResult`` or ``JobError`` fixes its outcome. A ``JobRetry`` gives it
-        back: it sets the retry of the last attempt to its delay added to the time of the
-        release, by the clock of the store, and the job stays pending. It is ignored when the
-        job is no longer pending - settled or cancelled - another runner claimed it since or
-        the claim already gave it back. The one exception is a cancelled job: a ``JobError`` of
-        the runner of its open last attempt ends that attempt as failed with the detail
-        ``"CancelledError"``, whatever its own detail, and changes nothing else.
+        Ends the last claim of a pending job, made by the runner, also after its deadline. A
+        ``JobFinish`` fixes its outcome as finished with its content, a ``JobFail`` as failed. A
+        ``JobRetry`` gives it back: it sets the retry of the last attempt to its delay added to
+        the time of the release, by the clock of the store, and the job stays pending. A
+        ``JobReturn`` gives it back without a failure: the attempt ends as returned, the job
+        stays pending, is claimable at once and the attempt is not counted as a try. It is
+        ignored when the job is no longer pending - settled - another runner claimed it since
+        or the claim already ended. It raises ``JobContentRejected`` when the store cannot hold
+        the content of a ``JobFinish``, and ``ValueError`` for a retry delay which is not
+        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT``.
     fetching : JobFetching
-        Returns the outcome of a job, ``Missing`` while it is pending or when the store does not
-        hold it. A cancelled job has the ``JobError`` with the detail ``"CancelledError"``.
+        Returns the outcome of a job: a ``JobResult`` when it finished, a ``JobError`` when it
+        failed, and a ``JobPending`` while the store holds it and it is not settled. ``Missing``
+        when the store does not hold it.
     querying : JobQuerying
         Lists jobs matching every given filter, oldest first. ``None`` does not filter, an empty
         set matches nothing. Pagination tokens are made by the store and opaque to callers. It
         raises ``ValueError`` for a malformed token or a limit it does not accept: the
-        runtime passes it on to the caller.
-    cancelling : JobCancelling
-        Cancels a job which is not settled yet, whether or not it was claimed: it records the
-        time of the cancellation, by the clock of the store, and the job is ``"cancelled"``
-        from then on. A running attempt keeps no end until its runner releases a ``JobError``.
-        Returns ``True`` when the store holds the job, also when it was settled or cancelled
-        already and nothing changed, ``False`` when it does not.
+        runtime passes it on to the caller. An attempt which ended returned makes the status
+        ``"pending"``.
     """
 
     recording: JobRecording
@@ -144,83 +134,51 @@ class JobsStoreSession(State):
     releasing: JobReleasing
     fetching: JobFetching
     querying: JobQuerying
-    cancelling: JobCancelling
 
     @statemethod
     async def record(
         self,
-        *,
-        name: str,
-        argument: str,
-        origin: ObservabilityLink | Missing = Missing,
+        spawn: JobSpawn,
+        /,
     ) -> UUID:
         """Store a new pending job and return its identifier."""
-        return await self.recording(
-            name=name,
-            argument=argument,
-            origin=origin,
-        )
+        return await self.recording(spawn)
 
     @statemethod
     async def claim(
         self,
-        *,
-        runner: UUID,
-        limits: Mapping[str, float],
+        claim: JobClaim,
+        /,
     ) -> JobRequest | None:
         """Hand out the oldest claimable pending job of any of the names to the runner."""
-        return await self.claiming(
-            runner=runner,
-            limits=limits,
-        )
+        return await self.claiming(claim)
 
     @statemethod
     async def release(
         self,
-        *,
-        runner: UUID,
-        result: JobResult | JobError | JobRetry,
+        release: JobRelease,
+        /,
     ) -> None:
-        """Fix the outcome of, or give back, the pending job claimed last by the runner."""
-        return await self.releasing(
-            runner=runner,
-            result=result,
-        )
+        """End the last claim of the pending job made by the runner."""
+        return await self.releasing(release)
 
     @statemethod
     async def fetch(
         self,
-        identifier: UUID,
+        fetch: JobFetch,
         /,
-    ) -> JobResult | JobError | Missing:
-        """Return the outcome of the job, ``Missing`` while it is pending or unknown."""
-        return await self.fetching(identifier)
-
-    @statemethod
-    async def cancel(
-        self,
-        identifier: UUID,
-        /,
-    ) -> bool:
-        """Cancel the job unless settled, return whether the store holds it."""
-        return await self.cancelling(identifier)
+    ) -> JobFetchOutcome:
+        """Return the outcome of the job, ``JobPending`` while not settled, ``Missing`` if none."""
+        return await self.fetching(fetch)
 
     @statemethod
     async def query(
         self,
-        *,
-        identifiers: Set[UUID] | None = None,
-        names: Set[str] | None = None,
-        statuses: Set[JobStatus] | None = None,
-        pagination: Pagination,
+        query: JobQuery,
+        /,
     ) -> Paginated[JobSummary]:
         """List the jobs matching every given filter, oldest first."""
-        return await self.querying(
-            identifiers=identifiers,
-            names=names,
-            statuses=statuses,
-            pagination=pagination,
-        )
+        return await self.querying(query)
 
 
 class JobsStoreOpening(Protocol):

@@ -60,6 +60,9 @@ class PostgresErrorCode(StrEnum):
     # class 08 - connection exception
     connection_failure = "08006"
     connection_does_not_exist = "08003"
+    # class 22 - data exception
+    untranslatable_character = "22P05"
+    invalid_text_representation = "22P02"
     # class 23 - integrity constraint violation
     not_null_violation = "23502"
     foreign_key_violation = "23503"
@@ -78,6 +81,8 @@ class PostgresErrorCode(StrEnum):
     duplicate_prepared_statement = "42P05"
     # class 53 - insufficient resources
     too_many_connections = "53300"
+    # class 54 - program limit exceeded
+    program_limit_exceeded = "54000"
     # class 55 - object not in prerequisite state
     lock_not_available = "55P03"
     # class 57 - operator intervention

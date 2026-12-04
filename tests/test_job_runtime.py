@@ -12,16 +12,22 @@ from haiway import State, ctx
 from haiway.context.jobs import (
     Job,
     JobAttemptRetried,
+    JobAttemptReturned,
     JobError,
     JobResult,
     Jobs,
     JobsStore,
     JobsStoreSession,
-    JobStatus,
     JobSummary,
 )
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.runtime import JobsRuntime
+from haiway.context.jobs.types import (
+    JobFetch,
+    JobPending,
+    JobQuery,
+    JobSpawn,
+)
 from haiway.context.types import JobsMissing
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
@@ -38,14 +44,8 @@ class QueryingStore(MemoryStore):
         self.queries: list[tuple[Set[UUID] | None, Collection[str] | None, Any, Pagination]] = []
         self.failing: Exception | None = failing
 
-    async def query(
-        self,
-        identifiers: Set[UUID] | None,
-        names: Collection[str] | None,
-        statuses: Collection[JobStatus] | None,
-        pagination: Pagination,
-    ) -> Paginated[JobSummary]:
-        self.queries.append((identifiers, names, statuses, pagination))
+    async def query(self, query: JobQuery) -> Paginated[JobSummary]:
+        self.queries.append((query.identifiers, query.names, query.statuses, query.pagination))
         if self.failing is not None:
             raise self.failing
 
@@ -59,9 +59,9 @@ class QueryingStore(MemoryStore):
                     created=now,
                 )
                 for identifier, job in self.jobs.items()
-                if names is None or job.name in names
+                if query.names is None or job.name in query.names
             ),
-            pagination=pagination,
+            pagination=query.pagination,
         )
 
 
@@ -140,7 +140,9 @@ async def test_jobs_of_different_names_all_run() -> None:
 async def test_a_job_of_an_unregistered_name_is_never_claimed() -> None:
     store: MemoryStore = MemoryStore()
     async with Jobs.scope(store=opening(store)):
-        identifier: UUID = await store.record(name="rt_unregistered", argument=Request().to_json())
+        identifier: UUID = await store.record(
+            JobSpawn(name="rt_unregistered", argument=Request().to_json())
+        )
         known: Job[Output] = await Jobs.spawn(double, Request(n=1))
         await settled(store, known.identifier)
 
@@ -192,7 +194,9 @@ async def test_a_job_runs_in_the_context_of_the_runtime_not_of_the_spawner() -> 
 async def test_handle_of_a_pending_job_names_it() -> None:
     store: MemoryStore = MemoryStore()
     async with Jobs.scope(store=opening(store)):
-        identifier: UUID = await store.record(name="rt_unregistered", argument=Request().to_json())
+        identifier: UUID = await store.record(
+            JobSpawn(name="rt_unregistered", argument=Request().to_json())
+        )
         handle: Job[State] | Missing = await Jobs.handle(identifier)
 
     assert isinstance(handle, Job)
@@ -240,7 +244,7 @@ async def test_typed_handle_of_another_job_is_refused() -> None:
     async with Jobs.scope(store=opening(store)):
         spawned: Job[Output] = await Jobs.spawn(double, Request())
 
-        with raises(AssertionError):
+        with raises(TypeError):
             spawned.typed(failing)
 
 
@@ -289,7 +293,9 @@ async def test_query_with_empty_collections_passes_them_on() -> None:
 async def test_query_returns_the_page_of_the_store() -> None:
     store: QueryingStore = QueryingStore()
     async with Jobs.scope(store=opening(store)):
-        recorded: UUID = await store.record(name="rt_double", argument=Request().to_json())
+        recorded: UUID = await store.record(
+            JobSpawn(name="rt_double", argument=Request().to_json())
+        )
         page: Paginated[JobSummary] = await Jobs.query(
             names=["rt_double"],
             pagination=Pagination.of(limit=10),
@@ -328,10 +334,10 @@ async def test_operations_outside_a_scope_raise_jobs_missing() -> None:
 
 
 @mark.asyncio
-async def test_scope_yields_the_runtime_bound_to_the_context() -> None:
-    async with Jobs.scope(store=opening(MemoryStore())) as runtime:
-        assert isinstance(runtime, JobsRuntime)
-        assert JobsRuntime._context.get() is runtime  # pyright: ignore[reportPrivateUsage]
+async def test_scope_yields_none_and_binds_the_runtime_to_the_context() -> None:
+    async with Jobs.scope(store=opening(MemoryStore())) as yielded:
+        assert yielded is None
+        assert isinstance(JobsRuntime._context.get(), JobsRuntime)  # pyright: ignore[reportPrivateUsage]
 
     assert JobsRuntime._context.get(None) is None  # pyright: ignore[reportPrivateUsage]
 
@@ -339,7 +345,9 @@ async def test_scope_yields_the_runtime_bound_to_the_context() -> None:
 @mark.asyncio
 async def test_runtime_binding_makes_jobs_available_where_the_scope_is_not_entered() -> None:
     store: MemoryStore = MemoryStore()
-    async with Jobs.scope(store=opening(store)) as runtime:
+    async with Jobs.scope(store=opening(store)):
+        runtime: JobsRuntime = JobsRuntime._context.get()  # pyright: ignore[reportPrivateUsage]
+
         # as a request scope of a server runs, in a context the scope is not bound in
         async def requesting() -> Job[Output]:
             with raises(JobsMissing):
@@ -359,7 +367,8 @@ async def test_runtime_binding_makes_jobs_available_where_the_scope_is_not_enter
 
 @mark.asyncio
 async def test_nested_bindings_of_one_runtime_restore_each_other() -> None:
-    async with Jobs.scope(store=opening(MemoryStore())) as runtime:
+    async with Jobs.scope(store=opening(MemoryStore())):
+        runtime: JobsRuntime = JobsRuntime._context.get()  # pyright: ignore[reportPrivateUsage]
         with runtime.binding():
             with runtime.binding():
                 assert JobsRuntime._context.get() is runtime  # pyright: ignore[reportPrivateUsage]
@@ -460,7 +469,7 @@ async def test_nothing_is_claimed_once_the_scope_exited() -> None:
         job: Job[Output] = await Jobs.spawn(double, Request(n=1))
         await settled(store, job.identifier)
 
-    later: UUID = await store.record(name="rt_double", argument=Request().to_json())
+    later: UUID = await store.record(JobSpawn(name="rt_double", argument=Request().to_json()))
     await asyncio.sleep(0.05)
 
     assert store.jobs[later].claims == []
@@ -473,8 +482,10 @@ async def outcome_of(
     # a session of its own sees the jobs of the store the scope runs on
     async with store.open() as session, asyncio.timeout(3):
         while True:
-            fetched: JobResult | JobError | Missing = await session.fetch(identifier)
-            if fetched is not Missing:
+            fetched: JobResult | JobError | JobPending | Missing = await session.fetch(
+                JobFetch(identifier=identifier)
+            )
+            if isinstance(fetched, JobResult | JobError):
                 return fetched
 
             await asyncio.sleep(0.005)
@@ -514,7 +525,9 @@ async def test_a_failing_job_is_retried_on_the_in_memory_store() -> None:
     assert isinstance(outcome, JobResult)
     assert tries == [1, 2, 3]
     async with store.open() as session:
-        page: Paginated[JobSummary] = await session.query(pagination=Pagination.of(limit=10))
+        page: Paginated[JobSummary] = await session.query(
+            JobQuery(pagination=Pagination.of(limit=10))
+        )
 
     (summary,) = page.items
     assert [
@@ -539,3 +552,28 @@ async def test_a_job_past_its_time_limit_fails_on_the_in_memory_store() -> None:
 
     assert isinstance(outcome, JobError)
     assert outcome.detail == "TimeoutError"
+
+
+@mark.asyncio
+async def test_shutdown_gives_a_running_job_back_instead_of_failing_it() -> None:
+    started: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name="rt_given_back_at_shutdown")
+    async def blocking(request: Request) -> Output:
+        started.set()
+        await asyncio.sleep(10)
+        return Output()
+
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store):
+        job: Job[Output] = await Jobs.spawn(blocking, Request())
+        await wait_for(started.wait())
+
+    async with store.open() as session:
+        page: Paginated[JobSummary] = await session.query(
+            JobQuery(identifiers={job.identifier}, pagination=Pagination.of(limit=1))
+        )
+
+    (found,) = page.items
+    assert found.status == "pending"
+    assert isinstance(found.attempts[-1].end, JobAttemptReturned)

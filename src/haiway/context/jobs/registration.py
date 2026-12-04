@@ -3,7 +3,7 @@ from typing import Any, ClassVar, NoReturn, final
 
 from haiway.attributes import Function, State
 from haiway.attributes.annotations import AttributeAnnotation, ObjectAttribute
-from haiway.context.jobs.checks import check_time_limit
+from haiway.context.jobs.checks import check_retry_delay, check_time_limit
 from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
 
 __all__ = (
@@ -66,6 +66,9 @@ class JobFunction[Argument: State, Result: State](
         self._time_limit: float = float(time_limit)
         self._retry_limit: int = retry_limit
         self._retry_delay: Callable[[int, Exception], float] = retry_delay_function(retry_delay)
+        if isinstance(retry_delay, float | int):
+            check_retry_delay(retry_delay)  # the delay of a callable is checked when it is used
+
         self._retry_catching: Callable[[Exception], bool] = retry_catching_predicate(retry_catching)
         argument: AttributeAnnotation = self._positional_arguments[0].annotation
         assert isinstance(argument, ObjectAttribute)  # nosec: B101
