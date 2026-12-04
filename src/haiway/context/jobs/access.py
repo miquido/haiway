@@ -66,8 +66,7 @@ class Jobs:
         ValueError
             When ``concurrency_limit`` is below 0, before the store is opened.
         """
-        if isinstance(concurrency_limit, bool) or concurrency_limit < 0:
-            raise ValueError(f"Jobs concurrency_limit has to be at least 0: {concurrency_limit!r}")
+        assert not isinstance(concurrency_limit, bool) and concurrency_limit >= 0  # nosec: B101
 
         async with store.open() as store_session:
             runtime: JobsRuntime = JobsRuntime(

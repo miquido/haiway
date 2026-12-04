@@ -479,11 +479,6 @@ def _origin(
         return Missing
 
 
-def _keep(identifier: UUID) -> None:
-    # rows are never deleted by the store, so no handle has anything to keep
-    pass
-
-
 @contextmanager
 def _operation(name: str) -> Generator[None]:
     # names the operation only, never an argument or a result: a driver error keeps its
@@ -630,8 +625,6 @@ class _PostgresJobs:
                 querying=self._query,
                 fetching=self._fetch,
                 cancelling=self._cancel,
-                retaining=_keep,
-                forgetting=_keep,
             )
 
     async def _check_schema(self) -> None:

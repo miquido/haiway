@@ -36,7 +36,6 @@ class _Job:
         "created",
         "name",
         "origin",
-        "retained",
     )
 
     def __init__(
@@ -54,8 +53,6 @@ class _Job:
         # the result of a finished job
         self.content: str | None = None
         self.cancelled: datetime | Missing = Missing
-        # handles kept to the job, the one of its recording included
-        self.retained: int = 1
 
     def settled(
         self,
@@ -139,8 +136,6 @@ class _InMemoryJobs:
             fetching=self._fetch,
             querying=self._query,
             cancelling=self._cancel,
-            retaining=self._retain,
-            forgetting=self._forget,
         )
 
     async def _record(
@@ -169,23 +164,6 @@ class _InMemoryJobs:
 
         return True
 
-    def _retain(
-        self,
-        identifier: UUID,
-    ) -> None:
-        job: _Job | None = self._jobs.get(identifier)
-        if job is not None:
-            job.retained += 1
-
-    def _forget(
-        self,
-        identifier: UUID,
-    ) -> None:
-        job: _Job | None = self._jobs.get(identifier)
-        if job is not None:
-            job.retained -= 1
-            self._prune(identifier, job, datetime.now(UTC))
-
     def _prune(
         self,
         identifier: UUID,
@@ -193,7 +171,7 @@ class _InMemoryJobs:
         now: datetime,
     ) -> None:
         # a settled job nobody keeps a handle to cannot be asked for any more
-        if job.retained <= 0 and job.settled(now):
+        if job.settled(now):
             del self._jobs[identifier]
 
     async def _claim(
@@ -209,7 +187,7 @@ class _InMemoryJobs:
         # cancelled jobs nobody keeps a handle to, whose runtime stopped before it released
         abandoned: list[UUID] = []
         for identifier, job in self._jobs.items():
-            if job.cancelled is not Missing and job.retained <= 0 and job.settled(now):
+            if job.cancelled is not Missing and job.settled(now):
                 abandoned.append(identifier)
                 continue
 

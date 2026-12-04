@@ -21,11 +21,9 @@ __all__ = (
     "JobCancelling",
     "JobClaiming",
     "JobFetching",
-    "JobForgetting",
     "JobQuerying",
     "JobRecording",
     "JobReleasing",
-    "JobRetaining",
     "JobsStore",
     "JobsStoreOpening",
     "JobsStoreSession",
@@ -93,24 +91,6 @@ class JobCancelling(Protocol):
     ) -> bool: ...
 
 
-class JobRetaining(Protocol):
-    """Counts one more handle kept to a job, without waiting."""
-
-    def __call__(
-        self,
-        identifier: UUID,
-    ) -> None: ...
-
-
-class JobForgetting(Protocol):
-    """Counts one handle less kept to a job, without waiting."""
-
-    def __call__(
-        self,
-        identifier: UUID,
-    ) -> None: ...
-
-
 @final
 class JobsStoreSession(State):
     """
@@ -157,14 +137,6 @@ class JobsStoreSession(State):
         from then on. A running attempt keeps no end until its runner releases a ``JobError``.
         Returns ``True`` when the store holds the job, also when it was settled or cancelled
         already and nothing changed, ``False`` when it does not.
-    retaining : JobRetaining
-        Counts one more handle kept to a job: a store which removes settled jobs does so only
-        once no handle is kept. Does nothing for a job the store does not hold, and for stores
-        keeping jobs regardless.
-    forgetting : JobForgetting
-        Counts one handle less, undoing a ``retaining`` or the retention of ``recording``: the
-        recording counts as the retention of the handle it returns. Called by the runtime once
-        the handle is gone, from the event loop it created the handle in.
     """
 
     recording: JobRecording
@@ -173,8 +145,6 @@ class JobsStoreSession(State):
     fetching: JobFetching
     querying: JobQuerying
     cancelling: JobCancelling
-    retaining: JobRetaining
-    forgetting: JobForgetting
 
     @statemethod
     async def record(
@@ -234,24 +204,6 @@ class JobsStoreSession(State):
     ) -> bool:
         """Cancel the job unless settled, return whether the store holds it."""
         return await self.cancelling(identifier)
-
-    @statemethod
-    def retain(
-        self,
-        identifier: UUID,
-        /,
-    ) -> None:
-        """Count one more handle kept to the job."""
-        self.retaining(identifier)
-
-    @statemethod
-    def forget(
-        self,
-        identifier: UUID,
-        /,
-    ) -> None:
-        """Count one handle less kept to the job."""
-        self.forgetting(identifier)
 
     @statemethod
     async def query(

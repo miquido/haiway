@@ -52,25 +52,11 @@ class JobsExecutor:
         self._store_session: JobsStoreSession = store
         self._concurrency_limit: int = concurrency_limit
         self._executor: Task[None] | None = None
-        # set and replaced on every spawn of this process, waking the idle workers
-        self._spawned: Event = Event()
         self._idle_delay: float = _IDLE_DELAY_MIN
-        # set and replaced on every release of this runtime, waking the waiting results
-        self._released: Event = Event()
         # releases in flight, awaited by the shutdown before the session closes
         self._releases: set[Task[None]] = set()
         # the interruption of the running try of each job, until it is fired or the try ends
         self._running: dict[UUID, Timeout] = {}
-
-    def notify(self) -> None:
-        # a job was spawned, idle workers claim at once
-        self._spawned.set()
-        self._spawned = Event()
-
-    @property
-    def released(self) -> Event:
-        # set by the next release of this runtime
-        return self._released
 
     def cancelled(
         self,

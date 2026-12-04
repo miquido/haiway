@@ -1,10 +1,8 @@
-from asyncio import AbstractEventLoop, Event, get_running_loop, timeout
 from collections.abc import Generator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from typing import Any, ClassVar, Final, Self, final
+from typing import Any, ClassVar, Self, final
 from uuid import UUID
-from weakref import finalize
 
 from haiway.attributes import State
 from haiway.context.jobs.executor import JobsExecutor
@@ -20,39 +18,6 @@ __all__ = (
     "Job",
     "JobsRuntime",
 )
-
-# seconds between polls of a waited result, doubled after every poll
-_WAIT_DELAY_MIN: Final[float] = 0.05
-_WAIT_DELAY_MAX: Final[float] = 1.0
-
-
-@final
-class _Retention:
-    # held by every copy of a handle: the job is kept by the store for as long as one is alive,
-    # which a native State can not tell by itself since it can not be weak referenced
-    __slots__ = ("__weakref__",)
-
-    # all alike, so handles of one job compare equal whichever call made them
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _Retention)
-
-    def __hash__(self) -> int:
-        return 0
-
-
-def _forgetting(
-    loop: AbstractEventLoop,
-    store: JobsStoreSession,
-    identifier: UUID,
-    /,
-) -> None:
-    # runs in the thread which dropped the last reference, during a garbage collection
-    # maybe, so it only hands the work over to the loop of the handle
-    try:
-        loop.call_soon_threadsafe(store.forget, identifier)
-
-    except RuntimeError:
-        pass  # the loop is closed, nothing is left to be told
 
 
 @final
@@ -81,36 +46,14 @@ class JobsRuntime:
         except ContextMissing:
             origin = Missing  # spawned outside of any scope
 
-        identifier: UUID = await self._store_session.record(
-            name=job.name,
-            argument=argument.to_json(),
-            origin=origin,
-        )
-        self._executor.notify()
-        # the recording counted the retention of the handle
-        return self._handle(identifier, job.name).typed(job)
-
-    def _handle(
-        self,
-        identifier: UUID,
-        name: str,
-        /,
-    ) -> Job[State]:
-        retention: _Retention = _Retention()
-        # the last reference to a handle and its copies is the retention they share
-        forgetting = finalize(
-            retention,
-            _forgetting,
-            get_running_loop(),
-            self._store_session,
-            identifier,
-        )
-        forgetting.atexit = False
         return Job(
-            identifier=identifier,
-            name=name,
+            identifier=await self._store_session.record(
+                name=job.name,
+                argument=argument.to_json(),
+                origin=origin,
+            ),
+            name=job.name,
             _runtime=self,
-            _retention=retention,
         )
 
     async def cancel(
@@ -131,58 +74,30 @@ class JobsRuntime:
     ) -> JobResult | JobError | Missing:
         return await self._store_session.fetch(identifier)
 
-    async def settled(
-        self,
-        identifier: UUID,
-        /,
-    ) -> JobResult | JobError | Missing:
-        delay: float = _WAIT_DELAY_MIN
-        while True:
-            # taken before the fetch, so a release made while fetching is not missed
-            released: Event = self._executor.released
-            outcome: JobResult | JobError | Missing = await self._store_session.fetch(identifier)
-            if outcome is not Missing:
-                return outcome
-
-            # the fetch tells a pending job apart from one the store does not hold only by
-            # listing it - a job deleted from the store, or never stored, ends the wait
-            listed: Paginated[JobSummary] = await self._store_session.query(
-                identifiers={identifier},
-                pagination=Pagination.of(limit=1),
-            )
-            if not listed.items:
-                return Missing
-
-            try:  # a release of this runtime wakes it, a release of another one is polled
-                async with timeout(delay):
-                    await released.wait()
-
-            except TimeoutError:
-                delay = min(delay * 2, _WAIT_DELAY_MAX)
-
     async def handle(
         self,
         identifier: UUID,
         /,
     ) -> Job[State] | Missing:
-        # retained before it is looked up, so it can not be removed in between
-        self._store_session.retain(identifier)
+        listed: Paginated[JobSummary]
         try:
             # listed by its identifier, the store knows the job whatever its status
-            listed: Paginated[JobSummary] = await self._store_session.query(
+            listed = await self._store_session.query(
                 identifiers={identifier},
                 pagination=Pagination.of(limit=1),
             )
 
         except BaseException:
-            self._store_session.forget(identifier)
             raise
 
         if not listed.items:
-            self._store_session.forget(identifier)
             return Missing
 
-        return self._handle(listed.items[0].identifier, listed.items[0].name)
+        return Job(
+            identifier=listed.items[0].identifier,
+            name=listed.items[0].name,
+            _runtime=self,
+        )
 
     async def query(
         self,
@@ -235,7 +150,6 @@ class Job[Result: State = State](State, serializable=False):
     identifier: UUID
     name: str
     _runtime: JobsRuntime
-    _retention: _Retention
 
     async def cancel(self) -> None:
         """
@@ -285,12 +199,7 @@ class Job[Result: State = State](State, serializable=False):
         RuntimeError
             When no job is registered under its name in this process.
         """
-        # self is kept while waiting, and so is the retention: the job is not removed meanwhile
-        outcome: JobResult | JobError | Missing = await self._runtime.settled(self.identifier)
-        if outcome is Missing:
-            raise LookupError(f"Job {self.identifier} is not stored")
-
-        match outcome:
+        match await self._runtime.fetch(self.identifier):
             case JobResult(content=content):
                 job: JobFunction[Any, Result] = JobsRegistry.job(self.name)
                 try:
@@ -306,6 +215,9 @@ class Job[Result: State = State](State, serializable=False):
 
             case JobError() as error:
                 raise error.exception()
+
+            case _:
+                raise LookupError(f"Job {self.identifier} is not stored")
 
     def typed[R: State](
         self,
