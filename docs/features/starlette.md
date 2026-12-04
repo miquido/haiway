@@ -575,9 +575,9 @@ created on import, which `setup_logging` disables along with every other logger 
 
 `ServerContext` runs a [jobs](../guides/jobs.md) runtime for work which has to outlive the request
 which started it. `jobs_store=` takes its `JobsStore`; without it the context uses an
-`InMemoryJobsStore`, so jobs live only as long as the process, and it keeps every pending job but only the 256
-which settled last: a later request which looks up an older job by its identifier may find nothing. The
-example reports jobs across requests, so it uses `PostgresJobStore`:
+`InMemoryJobsStore`, so jobs live only as long as the process, and it keeps every pending job but
+only the 256 which settled last: a later request which looks up an older job by its identifier may
+find nothing. The example reports jobs across requests, so it uses `PostgresJobStore`:
 
 ```python
 from uuid import UUID
@@ -663,8 +663,8 @@ lifespan is not running, they raise `JobsMissing`.
   requests. A preset named after a job prepares the scope of each try of that job, which runs in
   `ctx.scope(...)` named after the job.
 - **Durability and several processes.** The in-memory store is private to its process, and keeps
-  every pending job but only the 256 which settled last. Pass `jobs_store=PostgresJobStore(...)` for jobs which have
-  to survive a restart or run in other processes, see
+  every pending job but only the 256 which settled last. Pass `jobs_store=PostgresJobStore(...)` for
+  jobs which have to survive a restart or run in other processes, see
   [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
 - **Closing.** Leaving the lifespan cancels the running jobs and gives them back to the store, so
   another process claims them at once, see [Closing](../guides/jobs.md#closing).

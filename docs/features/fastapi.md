@@ -89,8 +89,8 @@ the application factory differs:
 the lifespan runs the jobs runtime, with an `InMemoryJobsStore` unless a store is given, and
 requests use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. The in-memory store keeps
 every pending job and the 256 which settled last: a persistent store is needed to keep settled jobs
-beyond that limit, across restarts, or across processes.
-Start the job from a `POST` endpoint and report it from a `GET` one:
+beyond that limit, across restarts, or across processes. Start the job from a `POST` endpoint and
+report it from a `GET` one:
 
 ```python
 from uuid import UUID
