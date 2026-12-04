@@ -12,6 +12,10 @@ from haiway import Pagination
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
+    JobAttemptEnd,
+    JobAttemptFailed,
+    JobAttemptFinished,
+    JobAttemptRetried,
     JobError,
     JobRequest,
     JobResult,
@@ -85,8 +89,6 @@ async def test_a_recorded_job_is_pending_without_outcome(session: JobsStoreSessi
     assert summary.name == "a"
     assert summary.status == "pending"
     assert summary.attempts == ()
-    assert summary.finished is Missing
-    assert summary.created == summary.updated
     assert await session.fetch(identifier) is Missing
 
 
@@ -140,8 +142,7 @@ async def test_deadline_is_the_start_plus_the_limit_of_the_claimed_name(
         assert attempt.runner == RUNNER
         assert before <= attempt.started <= after
         assert (attempt.deadline - attempt.started).total_seconds() == limit
-        assert attempt.retry is Missing
-        assert summary.updated == attempt.started
+        assert attempt.end is Missing
         assert summary.status == "claimed"
 
 
@@ -191,7 +192,8 @@ async def test_release_fixes_the_outcome_and_fetch_returns_it(
     assert await session.fetch(request.identifier) == settled
     (summary,) = await summaries(session)
     assert summary.status == ("finished" if outcome == "result" else "failed")
-    assert (summary.finished is not Missing) == (outcome == "result")
+    end: JobAttemptEnd | Missing = summary.attempts[-1].end
+    assert isinstance(end, JobAttemptFinished if outcome == "result" else JobAttemptFailed)
     assert await session.claim(runner=RUNNER, limits=LIMITS) is None
 
 
@@ -260,7 +262,7 @@ async def test_release_after_a_reclaim_is_ignored(session: JobsStoreSession) -> 
     assert await session.fetch(request.identifier) is Missing
     (summary,) = await summaries(session)
     assert len(summary.attempts) == 2
-    assert summary.attempts[-1].retry is Missing
+    assert summary.attempts[-1].end is Missing
     assert summary.status == "claimed"
 
 
@@ -293,10 +295,11 @@ async def test_retry_keeps_the_job_pending_until_the_retry_comes(
     after: datetime = datetime.now(UTC)
     (summary,) = await summaries(session)
     (attempt,) = summary.attempts
-    assert attempt.retry is not Missing
-    assert before.timestamp() + SHORT <= attempt.retry.timestamp() <= after.timestamp() + SHORT
+    assert isinstance(attempt.end, JobAttemptRetried)
+    retry: datetime = attempt.end.retry
+    assert before <= attempt.end.ended <= after
+    assert before.timestamp() + SHORT <= retry.timestamp() <= after.timestamp() + SHORT
     assert summary.status == "pending"
-    assert summary.finished is Missing
     assert await session.fetch(request.identifier) is Missing
 
     await asyncio.sleep(PASSED)
@@ -495,3 +498,45 @@ async def test_sessions_of_one_store_share_jobs_and_stores_do_not() -> None:
         assert (await claimed(two)).identifier == identifier
         assert await summaries(other) == []
         assert await other.claim(runner=RUNNER, limits=LIMITS) is None
+
+
+async def test_failed_attempt_carries_the_detail_of_the_error(session: JobsStoreSession) -> None:
+    await session.record(name="a", argument="1")
+    request: JobRequest = await claimed(session)
+
+    await session.release(runner=RUNNER, result=error(request.identifier))
+
+    (summary,) = await summaries(session)
+    assert summary.status == "failed"
+    end: JobAttemptEnd | Missing = summary.attempts[-1].end
+    assert isinstance(end, JobAttemptFailed)
+    assert end.detail == "ValueError"
+    assert await session.fetch(request.identifier) == error(request.identifier)
+
+
+async def test_retried_attempt_carries_the_detail_and_the_retry_time(
+    session: JobsStoreSession,
+) -> None:
+    await session.record(name="a", argument="1")
+    request: JobRequest = await claimed(session)
+
+    await session.release(
+        runner=RUNNER,
+        result=JobRetry(identifier=request.identifier, delay=60, detail="ValueError"),
+    )
+
+    (summary,) = await summaries(session)
+    end: JobAttemptEnd | Missing = summary.attempts[-1].end
+    assert isinstance(end, JobAttemptRetried)
+    assert end.detail == "ValueError"
+    assert (end.retry - end.ended).total_seconds() == 60
+    assert summary.status == "pending"
+
+
+async def test_release_names_the_job_by_the_store(session: JobsStoreSession) -> None:
+    await session.record(name="a", argument="1")
+    request: JobRequest = await claimed(session)
+
+    await session.release(runner=RUNNER, result=result(request, name="other"))
+
+    assert await session.fetch(request.identifier) == result(request)

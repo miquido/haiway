@@ -311,9 +311,12 @@ async def log_pending() -> None:
         page = await Jobs.listing(page.pagination, statuses=("pending",))
 ```
 
-- A `JobSummary` holds `name`, `identifier`, `status`, `attempts`, `created` and `updated`, never
-  the argument or the outcome. Each attempt is a claim with its `runner`, `started` and `deadline`.
-  The times are the clock of the store.
+- A `JobSummary` holds `name`, `identifier`, `status`, `attempts` and `created`, never the argument
+  or the outcome. Each attempt is a claim with its `runner`, `started`, `deadline` and `end`:
+  `Missing` while it runs or after it expired without a release, otherwise a `JobAttemptFinished`,
+  `JobAttemptFailed` or `JobAttemptRetried` (with its `retry` time), the last two with the `detail`
+  of the failure. The `status` is derived from the last attempt only. The times are the clock of the
+  store.
 - `names` and `statuses` keep the jobs matching any of the given values; both given, both have to
   match. `None` does not filter, an empty collection matches nothing, a bare `str` raises
   `ValueError`.

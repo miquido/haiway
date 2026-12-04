@@ -408,8 +408,12 @@ async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
 ```
 
 Each claim of a job is a row in `haiway_job_attempts`, with the deadline the `time_limit` of its
-registration gives. A failed try which is retried gives the job back: the store sets the `retry`
-time of the last attempt, and the job is claimable again, by any runtime, once that time came.
+registration gives. Every attempt records how it ended, in `ended`, `outcome` (`finished`, `failed`
+or `retried`) and `detail` (the qualified exception type name of a failure, never its message). A
+failed try which is retried gives the job back: the attempt ends as `retried` with a `retry` time,
+and the job is claimable again, by any runtime, once that time came. The status of a job is derived
+from its last attempt only; the `status` column of `haiway_jobs` is just the filter of the claim
+index, `pending` until a release finishes or fails the job.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool and the dispatcher and the `outcome()` pollers
@@ -463,28 +467,35 @@ polling round. A job whose name no runtime registers waits as it is, until one d
 different applications sharing a database run each other's jobs of one name, each under its own
 snapshot of state.
 
-Every time the store stores or compares - creation, update, claim, deadline and retry - is read from
+Every time the store stores or compares - creation, claim, deadline, end and retry - is read from
 the clock of the database server, which can differ from the clock of the caller. Arguments and
 results are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded.
 `JSONB` cannot hold `\u0000`: a spawn with such a string raises `ValueError`.
 
-A row holding a status which a newer version wrote and this one does not know raises
-`PostgresException` naming the value when it is read.
+A row holding a status or an attempt outcome which a newer version wrote and this one does not know
+raises `PostgresException` naming the value when it is read.
 
 ### Listing
 
 `Jobs.listing(...)` lists every row until the application deletes it, whether or not the runtime
-registers its name. Creation and update times are the clock of the database server. A page with
+registers its name. Creation and attempt times are the clock of the database server. A page with
 several names in the filter reads and sorts the matching rows past the keyset, so it costs more than
 a page with one name, which follows the index of names.
 
 ### Retention
 
 The store never deletes rows. Delete finished jobs which are not needed anymore, for example the
-ones not updated since a given time:
+ones whose last attempt ended before a given time:
 
 ```sql
-DELETE FROM haiway_jobs WHERE status = 'finished' AND updated < $1;
+DELETE FROM haiway_jobs AS j
+WHERE j.status = 'finished'
+  AND (
+      SELECT a.ended FROM haiway_job_attempts AS a
+      WHERE a.job = j.identifier
+      ORDER BY a.number DESC
+      LIMIT 1
+  ) < $1;
 ```
 
 The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found

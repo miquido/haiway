@@ -26,7 +26,16 @@ import asyncpg
 
 from haiway import Pagination
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
-from haiway.context.jobs.types import JobError, JobRequest, JobResult, JobRetry, JobStatus
+from haiway.context.jobs.types import (
+    JobAttemptFailed,
+    JobAttemptFinished,
+    JobAttemptRetried,
+    JobError,
+    JobRequest,
+    JobResult,
+    JobRetry,
+    JobStatus,
+)
 from haiway.postgres import (
     PostgresConnectionPool,
     PostgresException,
@@ -108,16 +117,11 @@ class Database:
             " WHERE job = $1)",
             identifier,
         )
-        # the claim was the last change of the job, as it was when it was made
-        await self.admin.execute(
-            "UPDATE haiway_jobs SET updated = updated - interval '1 hour' WHERE identifier = $1",
-            identifier,
-        )
 
     async def give_back(self, identifier: UUID) -> None:
         # the retry of the last attempt came
         await self.admin.execute(
-            "UPDATE haiway_job_attempts SET retry = started"
+            "UPDATE haiway_job_attempts SET retry = ended"
             " WHERE job = $1 AND number = (SELECT max(number) FROM haiway_job_attempts"
             " WHERE job = $1)",
             identifier,
@@ -263,8 +267,8 @@ async def test_record_stores_a_pending_job_with_the_argument_as_json(
     assert row["status"] == "pending"
     assert json.loads(row["argument"]) == {"a": None, "b": [1, 2]}
     assert row["result"] is None
-    assert row["failure_detail"] is None
-    assert row["created"] == row["updated"]
+    assert "updated" not in row
+    assert "failure_detail" not in row
     assert await database.attempts(identifier) == []
     assert await session.record(name="job", argument=ARGUMENT) != identifier
 
@@ -338,9 +342,11 @@ async def test_claim_appends_an_attempt_by_the_clock_of_the_database(
     assert attempt["runner"] == RUNNER
     assert attempt["deadline"] - attempt["started"] == timedelta(seconds=12.5)
     assert attempt["started"] >= created
+    assert attempt["ended"] is None
+    assert attempt["outcome"] is None
+    assert attempt["retry"] is None
     row = await database.job(identifier)
     assert row["status"] == "pending"
-    assert row["updated"] == attempt["started"]
 
 
 @pytest.mark.asyncio
@@ -508,7 +514,6 @@ async def test_release_with_a_result_finishes_the_job(
     session: JobsStoreSession,
 ) -> None:
     identifier = await claimed(database, session)
-    before = (await database.job(identifier))["updated"]
     await session.release(
         runner=RUNNER,
         result=JobResult(name="job", identifier=identifier, content='{"ok": true}'),
@@ -516,8 +521,11 @@ async def test_release_with_a_result_finishes_the_job(
     row = await database.job(identifier)
     assert row["status"] == "finished"
     assert json.loads(row["result"]) == {"ok": True}
-    assert row["failure_detail"] is None
-    assert row["updated"] > before
+    (attempt,) = await database.attempts(identifier)
+    assert attempt["outcome"] == "finished"
+    assert attempt["ended"] >= attempt["started"]
+    assert attempt["detail"] is None
+    assert attempt["retry"] is None
     assert await session.fetch(identifier) == JobResult(
         name="job", identifier=identifier, content='{"ok": true}'
     )
@@ -550,8 +558,12 @@ async def test_release_with_a_failure_fails_the_job(
     await session.release(runner=RUNNER, result=failure)
     row = await database.job(identifier)
     assert row["status"] == "failed"
-    assert row["failure_detail"] == detail
     assert row["result"] is None
+    (attempt,) = await database.attempts(identifier)
+    assert attempt["outcome"] == "failed"
+    assert attempt["detail"] == detail
+    assert attempt["ended"] >= attempt["started"]
+    assert attempt["retry"] is None
     assert await session.fetch(identifier) == failure
 
 
@@ -704,21 +716,24 @@ async def test_retry_gives_the_job_back_and_keeps_it_pending(
     session: JobsStoreSession,
 ) -> None:
     identifier = await claimed(database, session)
-    before = await database.job(identifier)
-    await session.release(runner=RUNNER, result=JobRetry(identifier=identifier, delay=3600))
+    await session.release(
+        runner=RUNNER,
+        result=JobRetry(identifier=identifier, delay=3600, detail="ValueError"),
+    )
     row = await database.job(identifier)
     assert row["status"] == "pending"
     assert row["result"] is None
-    assert row["failure_detail"] is None
-    assert row["updated"] > before["updated"]
     (attempt,) = await database.attempts(identifier)
-    # both are the time of one statement
-    assert attempt["retry"] - row["updated"] == timedelta(seconds=3600)
+    assert attempt["outcome"] == "retried"
+    assert attempt["detail"] == "ValueError"
+    # the end and the retry are the time of one statement
+    assert attempt["retry"] - attempt["ended"] == timedelta(seconds=3600)
     assert await session.fetch(identifier) is Missing
     (summary,) = await session.query(pagination=Pagination.of(limit=10))
     assert summary.status == "pending"
-    assert summary.finished is Missing
-    assert summary.attempts[0].retry == attempt["retry"]
+    assert summary.attempts[0].end == JobAttemptRetried(
+        ended=attempt["ended"], detail="ValueError", retry=attempt["retry"]
+    )
 
 
 @pytest.mark.asyncio
@@ -902,7 +917,6 @@ async def test_query_lists_oldest_first_with_attempts_ordered_by_number(
     assert [attempt.runner for attempt in summary.attempts] == [RUNNER, OTHER]
     stored = await database.job(first)
     assert summary.created == stored["created"]
-    assert summary.updated == stored["updated"]
     assert page[1].attempts == ()
 
 
@@ -975,7 +989,7 @@ async def test_query_separates_claimed_from_given_back_expired_and_unclaimed(
 
 
 @pytest.mark.asyncio
-async def test_query_sets_finished_on_finished_summaries_only(
+async def test_query_derives_the_status_from_the_end_of_the_last_attempt(
     database: Database,
     session: JobsStoreSession,
 ) -> None:
@@ -988,16 +1002,33 @@ async def test_query_sets_finished_on_finished_summaries_only(
 
     page = await session.query(pagination=Pagination.of(limit=10))
     by_identifier = {summary.identifier: summary for summary in page}
-    assert by_identifier[done].finished == (await database.job(done))["updated"]
     assert by_identifier[done].status == "finished"
-    for identifier in (failed, pending, held):
-        assert by_identifier[identifier].finished is Missing
-
+    assert isinstance(by_identifier[done].attempts[-1].end, JobAttemptFinished)
     assert by_identifier[failed].status == "failed"
+    assert by_identifier[failed].attempts[-1].end == JobAttemptFailed(
+        ended=(await database.attempts(failed))[-1]["ended"]
+    )
     assert by_identifier[pending].status == "pending"
     assert by_identifier[held].status == "claimed"
     page = await session.query(statuses={"failed"}, pagination=Pagination.of(limit=10))
     assert [summary.identifier for summary in page] == [failed]
+
+
+@pytest.mark.asyncio
+async def test_query_lists_a_failed_job_as_failed_whatever_its_timestamps(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    identifier = await claimed(database, session)
+    await session.release(runner=RUNNER, result=JobError(name="job", identifier=identifier))
+    await database.admin.execute(
+        "UPDATE haiway_job_attempts SET ended = started WHERE job = $1", identifier
+    )
+
+    page = await session.query(statuses={"failed"}, pagination=Pagination.of(limit=10))
+
+    assert [summary.identifier for summary in page] == [identifier]
+    assert page[0].status == "failed"
 
 
 @pytest.mark.asyncio
@@ -1102,9 +1133,7 @@ async def test_fetch_is_missing_for_pending_and_unknown_jobs(
     [
         "status = 'finished'",
         "status = 'failed', result = '1'",
-        "status = 'finished', result = '1', failure_detail = 'ValueError'",
         "result = '1'",
-        "failure_detail = 'ValueError'",
         "status = 'running'",
     ],
 )
@@ -1127,16 +1156,12 @@ async def test_outcome_checks_accept_the_consistent_outcomes(
     database: Database,
     session: JobsStoreSession,
 ) -> None:
-    done, failed, bare = await recorded(session, 3)
+    done, failed = await recorded(session, 2)
     await database.admin.execute(
         "UPDATE haiway_jobs SET status = 'finished', result = 'null' WHERE identifier = $1", done
     )
     await database.admin.execute(
-        "UPDATE haiway_jobs SET status = 'failed', failure_detail = 'X' WHERE identifier = $1",
-        failed,
-    )
-    await database.admin.execute(
-        "UPDATE haiway_jobs SET status = 'failed' WHERE identifier = $1", bare
+        "UPDATE haiway_jobs SET status = 'failed' WHERE identifier = $1", failed
     )
 
 
@@ -1150,15 +1175,6 @@ async def test_attempts_are_checked(database: Database, session: JobsStoreSessio
             identifier,
         )
 
-    with pytest.raises(asyncpg.CheckViolationError):
-        await database.admin.execute(
-            "UPDATE haiway_job_attempts SET retry = started - interval '1 second' WHERE job = $1",
-            identifier,
-        )
-
-    await database.admin.execute(
-        "UPDATE haiway_job_attempts SET retry = deadline WHERE job = $1", identifier
-    )
     with pytest.raises(asyncpg.UniqueViolationError):
         await database.admin.execute(
             "INSERT INTO haiway_job_attempts (job, number, runner, started, deadline)"
@@ -1166,6 +1182,62 @@ async def test_attempts_are_checked(database: Database, session: JobsStoreSessio
             identifier,
             RUNNER,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "ended = started",  # an end without an outcome
+        "outcome = 'finished'",  # an outcome without an end
+        "outcome = 'paused', ended = started",
+        "ended = started - interval '1 second', outcome = 'finished'",
+        "ended = started, outcome = 'finished', retry = started",
+        "ended = started, outcome = 'failed', retry = started",
+        "ended = started, outcome = 'retried'",  # a retry without its time
+        "ended = started, outcome = 'finished', detail = 'ValueError'",
+        "ended = started + interval '1 minute', outcome = 'retried',"
+        " retry = started + interval '1 second'",
+        "detail = 'ValueError'",
+        "retry = started",
+    ],
+)
+async def test_attempt_end_columns_are_kept_consistent_by_checks(
+    database: Database,
+    session: JobsStoreSession,
+    assignment: str,
+) -> None:
+    identifier = await claimed(database, session)
+    with pytest.raises(asyncpg.CheckViolationError):
+        await database.admin.execute(
+            f"UPDATE haiway_job_attempts SET {assignment} WHERE job = $1", identifier
+        )
+
+    (attempt,) = await database.attempts(identifier)
+    assert attempt["ended"] is None
+    assert attempt["outcome"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "ended = started, outcome = 'finished'",
+        "ended = started, outcome = 'failed'",
+        "ended = started, outcome = 'failed', detail = 'ValueError'",
+        "ended = started, outcome = 'retried', retry = started",
+        "ended = started, outcome = 'retried', detail = 'ValueError', retry = started",
+    ],
+)
+async def test_attempt_end_checks_accept_the_consistent_ends(
+    database: Database,
+    session: JobsStoreSession,
+    assignment: str,
+) -> None:
+    identifier = await claimed(database, session)
+    await database.admin.execute(
+        f"UPDATE haiway_job_attempts SET {assignment} WHERE job = $1", identifier
+    )
 
 
 # values of a newer version
@@ -1184,5 +1256,19 @@ async def test_unknown_status_raises_naming_the_value(
     with pytest.raises(PostgresException, match="paused"):
         await session.fetch(paused)
 
+
+@pytest.mark.asyncio
+async def test_unknown_outcome_raises_naming_the_value(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    identifier = await claimed(database, session)
+    await database.admin.execute(
+        "ALTER TABLE haiway_job_attempts DROP CONSTRAINT haiway_job_attempts_outcome_check"
+    )
+    await database.admin.execute(
+        "UPDATE haiway_job_attempts SET ended = started, outcome = 'paused' WHERE job = $1",
+        identifier,
+    )
     with pytest.raises(PostgresException, match="paused"):
         await session.query(pagination=Pagination.of(limit=10))

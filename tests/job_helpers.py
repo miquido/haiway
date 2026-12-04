@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Collection, Mapping, Set
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any, final
 from uuid import UUID, uuid4
 
@@ -125,7 +126,22 @@ class MemoryStore:
         statuses: Collection[JobStatus] | None,
         pagination: Pagination,
     ) -> Paginated[JobSummary]:
-        raise NotImplementedError
+        # only what the runtime asks for: a job listed by its identifier
+        assert identifiers is not None and names is None and statuses is None
+        now: datetime = datetime.now(UTC)
+        return Paginated(
+            tuple(
+                JobSummary(
+                    name=self.jobs[identifier].name,
+                    identifier=identifier,
+                    attempts=(),
+                    created=now,
+                )
+                for identifier in identifiers
+                if identifier in self.jobs
+            ),
+            pagination=pagination.with_token(None),
+        )
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:

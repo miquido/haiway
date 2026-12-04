@@ -12,6 +12,7 @@ INTERFACE_NAMES = (
     "Job",
     "JobDecodeFailure",
     "JobError",
+    "JobException",
     "JobFunction",
     "JobNotFound",
     "JobNotListed",
@@ -27,6 +28,10 @@ INTERFACE_NAMES = (
 
 STORE_NAMES = (
     "JobAttempt",
+    "JobAttemptEnd",
+    "JobAttemptFailed",
+    "JobAttemptFinished",
+    "JobAttemptRetried",
     "JobClaiming",
     "JobFetching",
     "JobQuerying",

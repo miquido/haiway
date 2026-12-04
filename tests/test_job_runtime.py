@@ -11,6 +11,7 @@ from pytest import MonkeyPatch, mark, raises
 from haiway import State, ctx
 from haiway.context.jobs import (
     Job,
+    JobAttemptRetried,
     JobError,
     JobResult,
     Jobs,
@@ -55,7 +56,6 @@ class QueryingStore(MemoryStore):
                     identifier=identifier,
                     attempts=(),
                     created=now,
-                    updated=now,
                 )
                 for identifier, job in self.jobs.items()
                 if names is None or job.name in names
@@ -188,12 +188,15 @@ async def test_a_job_runs_in_the_context_of_the_runtime_not_of_the_spawner() -> 
 
 
 @mark.asyncio
-async def test_handle_is_missing_while_the_job_is_pending() -> None:
+async def test_handle_of_a_pending_job_names_it() -> None:
     store: MemoryStore = MemoryStore()
     async with Jobs.scope(store=opening(store)):
         identifier: UUID = await store.record(name="rt_unregistered", argument=Request().to_json())
+        handle: Job[State] | Missing = await Jobs.handle(identifier)
 
-        assert await Jobs.handle(identifier) is Missing
+    assert isinstance(handle, Job)
+    assert handle.identifier == identifier
+    assert handle.name == "rt_unregistered"
 
 
 @mark.asyncio
@@ -533,7 +536,11 @@ async def test_a_failing_job_is_retried_on_the_in_memory_store() -> None:
         page: Paginated[JobSummary] = await session.query(pagination=Pagination.of(limit=10))
 
     (summary,) = page.items
-    assert [attempt.retry is not Missing for attempt in summary.attempts] == [True, True, False]
+    assert [
+        (end.kind, end.detail) if isinstance(end, JobAttemptRetried) else end.kind
+        for end in (attempt.end for attempt in summary.attempts)
+        if end is not Missing
+    ] == [("retried", "ValueError"), ("retried", "ValueError"), "finished"]
     assert summary.status == "finished"
 
 

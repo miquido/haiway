@@ -1,7 +1,7 @@
 import asyncio
 from base64 import urlsafe_b64encode
 from collections.abc import Generator, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from json import dumps
 from types import TracebackType
 from typing import Any
@@ -16,7 +16,14 @@ from asyncpg.exceptions import UndefinedTableError, UniqueViolationError
 
 from haiway import Pagination
 from haiway.context.jobs.store import JobsStore
-from haiway.context.jobs.types import JobError, JobResult, JobRetry
+from haiway.context.jobs.types import (
+    JobAttemptFailed,
+    JobAttemptFinished,
+    JobAttemptRetried,
+    JobError,
+    JobResult,
+    JobRetry,
+)
 from haiway.postgres import (
     PostgresConnectionPool,
     PostgresException,
@@ -200,9 +207,7 @@ async def test_token_of_a_full_page_is_read_back_as_its_keyset(monkeypatch: Monk
         {
             "identifier": IDENTIFIER,
             "name": "job",
-            "status": "pending",
             "created": NOW,
-            "updated": NOW,
         }
     ]
     async with store.open() as session:
@@ -384,7 +389,7 @@ async def test_fetch_refuses_values_it_does_not_know(
     named: str | None,
 ) -> None:
     store, pool = _store(monkeypatch)
-    pool.connection.rows = [{"name": "job", "result": None, "failure_detail": None, **columns}]
+    pool.connection.rows = [{"name": "job", "result": None, "detail": None, **columns}]
     async with store.open() as session:
         with raises(PostgresException) as caught:
             await session.fetch(IDENTIFIER)
@@ -407,7 +412,7 @@ async def test_fetch_maps_every_outcome(monkeypatch: MonkeyPatch) -> None:
             name="job", identifier=IDENTIFIER, content="null"
         )
 
-        pool.connection.rows = [{"name": "job", "status": "failed", "failure_detail": "ValueError"}]
+        pool.connection.rows = [{"name": "job", "status": "failed", "detail": "ValueError"}]
         assert await session.fetch(IDENTIFIER) == JobError(
             name="job", identifier=IDENTIFIER, detail="ValueError"
         )
@@ -417,20 +422,69 @@ async def test_fetch_maps_every_outcome(monkeypatch: MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_query_refuses_an_unknown_status_naming_it(monkeypatch: MonkeyPatch) -> None:
+async def test_query_refuses_an_unknown_outcome_naming_it(monkeypatch: MonkeyPatch) -> None:
     store, pool = _store(monkeypatch)
     pool.connection.rows = [
         {
             "identifier": IDENTIFIER,
             "name": "job",
-            "status": "paused",
             "created": NOW,
-            "updated": NOW,
+            "attempt_runner": RUNNER,
+            "attempt_started": NOW,
+            "attempt_deadline": NOW,
+            "attempt_ended": NOW,
+            "attempt_outcome": "paused",
         }
     ]
     async with store.open() as session:
         with raises(PostgresException, match="paused"):
             await session.query(pagination=Pagination.of(limit=10))
+
+
+@pytest.mark.asyncio
+async def test_query_builds_the_end_of_every_attempt(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch)
+    later = NOW + timedelta(seconds=5)
+    attempt = {"attempt_runner": RUNNER, "attempt_started": NOW, "attempt_deadline": NOW}
+    pool.connection.rows = [
+        {"identifier": IDENTIFIER, "name": "job", "created": NOW, **attempt},
+        {
+            "identifier": IDENTIFIER,
+            "name": "job",
+            "created": NOW,
+            **attempt,
+            "attempt_ended": NOW,
+            "attempt_outcome": "retried",
+            "attempt_detail": "ValueError",
+            "attempt_retry": later,
+        },
+        {
+            "identifier": IDENTIFIER,
+            "name": "job",
+            "created": NOW,
+            **attempt,
+            "attempt_ended": NOW,
+            "attempt_outcome": "failed",
+        },
+        {
+            "identifier": IDENTIFIER,
+            "name": "job",
+            "created": NOW,
+            **attempt,
+            "attempt_ended": NOW,
+            "attempt_outcome": "finished",
+        },
+    ]
+    async with store.open() as session:
+        page = await session.query(pagination=Pagination.of(limit=10))
+
+    (summary,) = page.items
+    assert [attempt.end for attempt in summary.attempts] == [
+        Missing,
+        JobAttemptRetried(ended=NOW, detail="ValueError", retry=later),
+        JobAttemptFailed(ended=NOW),
+        JobAttemptFinished(ended=NOW),
+    ]
 
 
 @pytest.mark.asyncio
@@ -448,20 +502,16 @@ async def test_query_groups_attempts_and_hands_a_token_for_a_full_page_only(
         {
             "identifier": IDENTIFIER,
             "name": "job",
-            "status": "pending",
             "created": NOW,
-            "updated": NOW,
             **attempt,
         },
         {
             "identifier": IDENTIFIER,
             "name": "job",
-            "status": "pending",
             "created": NOW,
-            "updated": NOW,
             **attempt,
         },
-        {"identifier": other, "name": "job", "status": "pending", "created": NOW, "updated": NOW},
+        {"identifier": other, "name": "job", "created": NOW},
     ]
     async with store.open() as session:
         page = await session.query(pagination=Pagination.of(limit=2))
@@ -573,7 +623,10 @@ def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
     for index in ("haiway_jobs_claim", "haiway_jobs_created", "haiway_jobs_names"):
         assert index in jobs_module.JOBS_SCHEMA_VERSION_1
     assert "failure_reason" not in jobs_module.JOBS_SCHEMA_VERSION_1
-    assert "retry TIMESTAMPTZ CHECK (retry >= started)" in jobs_module.JOBS_SCHEMA_VERSION_1
+    for dropped in ("failure_detail", "updated"):
+        assert dropped not in jobs_module.JOBS_SCHEMA_VERSION_1
+    for column in ("ended TIMESTAMPTZ", "outcome TEXT", "detail TEXT", "retry TIMESTAMPTZ"):
+        assert column in jobs_module.JOBS_SCHEMA_VERSION_1
 
 
 @pytest.mark.asyncio

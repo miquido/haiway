@@ -24,7 +24,7 @@ from haiway.context.jobs import (
     JobsStoreSession,
 )
 from haiway.starlette import ServerContext, application
-from haiway.types import Missing
+from haiway.utils.pagination import Pagination
 from tests.asgi import Result, running, send_request
 from tests.job_helpers import MemoryStore, Output, Request, settled, wait_for
 
@@ -280,8 +280,9 @@ async def test_without_a_store_jobs_run_in_memory() -> None:
 
 
 async def settledness(request: HTTPRequest) -> Response:
-    handle = await Jobs.handle(UUID(request.query_params["id"]))
-    return PlainTextResponse(str(handle is not Missing))
+    finished = await Jobs.query(statuses={"finished"}, pagination=Pagination.of(limit=10))
+    identifier: UUID = UUID(request.query_params["id"])
+    return PlainTextResponse(str(any(job.identifier == identifier for job in finished.items)))
 
 
 @mark.asyncio

@@ -8,6 +8,9 @@ from haiway.context.jobs.checks import check_page_limit, check_retry_delay, chec
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttempt,
+    JobAttemptFailed,
+    JobAttemptFinished,
+    JobAttemptRetried,
     JobError,
     JobRequest,
     JobResult,
@@ -26,10 +29,9 @@ class _Job:
     __slots__ = (
         "argument",
         "attempts",
+        "content",
         "created",
         "name",
-        "outcome",
-        "updated",
     )
 
     def __init__(
@@ -42,35 +44,37 @@ class _Job:
         self.argument: str = argument
         self.attempts: list[JobAttempt] = []
         self.created: datetime = now
-        self.updated: datetime = now
-        self.outcome: JobResult | JobError | None = None
+        # the result of a finished job
+        self.content: str | None = None
 
     def claimable(
         self,
         now: datetime,
     ) -> bool:
-        if self.outcome is not None:
-            return False
-
         if not self.attempts:
             return True
 
         attempt: JobAttempt = self.attempts[-1]
-        if attempt.retry is not Missing:
-            return attempt.retry <= now
+        match attempt.end:
+            case JobAttemptRetried(retry=retry):
+                return retry <= now
 
-        return attempt.deadline <= now
+            case JobAttemptFinished() | JobAttemptFailed():
+                return False
+
+            case _:  # not ended
+                return attempt.deadline <= now
 
     def held_by(
         self,
         runner: UUID,
     ) -> bool:
-        # pending, claimed last by the runner, and not given back by that claim
+        # claimed last by the runner, not ended by that claim
         return (
-            self.outcome is None
-            and bool(self.attempts)
+            bool(self.attempts)
             and self.attempts[-1].runner == runner
-            and self.attempts[-1].retry is Missing
+            and self.attempts[-1].end is Missing
+            and self.content is None
         )
 
     def summary(
@@ -82,9 +86,6 @@ class _Job:
             identifier=identifier,
             attempts=tuple(self.attempts),
             created=self.created,
-            updated=self.updated,
-            # nothing changes a finished job, its last update is its finish
-            finished=self.updated if isinstance(self.outcome, JobResult) else Missing,
         )
 
 
@@ -135,7 +136,6 @@ class _InMemoryJobs:
                     deadline=now + timedelta(seconds=limits[job.name]),
                 )
             )
-            job.updated = now
             return JobRequest(
                 name=job.name,
                 identifier=identifier,
@@ -158,26 +158,42 @@ class _InMemoryJobs:
             return  # settled, reclaimed, given back or unknown
 
         now: datetime = datetime.now(UTC)
+        attempt: JobAttempt = job.attempts[-1]
         match result:
-            case JobRetry(delay=delay):
-                job.attempts[-1] = job.attempts[-1].updating(
-                    retry=now + timedelta(seconds=delay),
+            case JobResult(content=content):
+                job.content = content
+                job.attempts[-1] = attempt.updating(end=JobAttemptFinished(ended=now))
+
+            case JobError(detail=detail):
+                job.attempts[-1] = attempt.updating(end=JobAttemptFailed(ended=now, detail=detail))
+
+            case JobRetry(delay=delay, detail=detail):
+                job.attempts[-1] = attempt.updating(
+                    end=JobAttemptRetried(
+                        ended=now,
+                        detail=detail,
+                        retry=now + timedelta(seconds=delay),
+                    )
                 )
-
-            case outcome:
-                job.outcome = outcome
-
-        job.updated = now
 
     async def _fetch(
         self,
         identifier: UUID,
     ) -> JobResult | JobError | Missing:
         job: _Job | None = self._jobs.get(identifier)
-        if job is None or job.outcome is None:
+        if job is None or not job.attempts:
             return Missing
 
-        return job.outcome
+        match job.attempts[-1].end:
+            case JobAttemptFinished():
+                assert job.content is not None  # nosec: B101
+                return JobResult(name=job.name, identifier=identifier, content=job.content)
+
+            case JobAttemptFailed(detail=detail):
+                return JobError(name=job.name, identifier=identifier, detail=detail)
+
+            case _:
+                return Missing
 
     async def _query(
         self,

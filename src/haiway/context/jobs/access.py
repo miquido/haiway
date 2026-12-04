@@ -29,7 +29,6 @@ class Jobs:
         cls,
         *,
         store: JobsStore,
-        grace_period: float = 5.0,
         concurrency_limit: int = 2,
     ) -> AsyncGenerator[JobsRuntime]:
         """
@@ -38,17 +37,19 @@ class Jobs:
         The runtime is bound to the context for the scope, making ``Jobs.spawn``,
         ``Jobs.handle`` and ``Jobs.query`` available. While the scope lasts it claims pending
         jobs of the registered names from the store and runs them, each in a context copied
-        when the scope was entered. On exit it stops claiming and cancels the running jobs,
-        which are released as failed - a ``JobError`` with the detail ``"CancelledError"`` -
-        and closes the store. A claim or release the store fails is logged with the type of
-        the exception and does not stop the runtime: claiming goes on after a while.
+        when the scope was entered. Each try runs in a ``ctx.scope`` of its own, named after
+        the job, which logs its failure and holds the tasks the job spawns. On exit it stops
+        claiming and cancels the running jobs at once, which are released as failed - a
+        ``JobError`` with the detail ``"CancelledError"``, also when a job ignores the
+        cancellation and returns - waits for the outcomes still being stored and closes the
+        store. No failure stops the runtime: an exception of any type raised by a job fails
+        its try, and a claim or release the store fails is logged with the type of the
+        exception, claiming goes on after a while.
 
         Parameters
         ----------
         store : JobsStore
             The job store to open for the scope.
-        grace_period : float, default=5.0
-            Accepted but not used yet.
         concurrency_limit : int, default=2
             Maximum number of jobs run at once, above 0.
 
@@ -251,8 +252,8 @@ class Jobs:
         Returns
         -------
         Job[State] | Missing
-            The handle of the job once the store holds its outcome, ``Missing`` while it is
-            pending or when the store does not hold it. ``Job.typed`` narrows its result type.
+            The handle of the job whatever its status, ``Missing`` when the store does not
+            hold it. ``Job.typed`` narrows its result type.
 
         Raises
         ------

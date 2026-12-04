@@ -11,6 +11,10 @@ from haiway.context.jobs.checks import check_page_limit, check_retry_delay, chec
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttempt,
+    JobAttemptEnd,
+    JobAttemptFailed,
+    JobAttemptFinished,
+    JobAttemptRetried,
     JobError,
     JobRequest,
     JobResult,
@@ -64,13 +68,12 @@ CREATE TABLE haiway_jobs (
     identifier UUID PRIMARY KEY,
     name TEXT NOT NULL CHECK (name <> ''),
     argument JSONB NOT NULL,
+    -- only the filter of the claim index: 'pending' until a release finishes or fails the job,
+    -- the status listed is derived from the last attempt
     status TEXT NOT NULL CHECK (status IN ('pending', 'failed', 'finished')),
     result JSONB,
-    failure_detail TEXT,
     created TIMESTAMPTZ NOT NULL,
-    updated TIMESTAMPTZ NOT NULL,
-    CHECK ((status = 'finished') = (result IS NOT NULL)),
-    CHECK (failure_detail IS NULL OR status = 'failed')
+    CHECK ((status = 'finished') = (result IS NOT NULL))
 );
 
 CREATE INDEX haiway_jobs_claim ON haiway_jobs (name, created, identifier)
@@ -86,8 +89,15 @@ CREATE TABLE haiway_job_attempts (
     runner UUID NOT NULL,
     started TIMESTAMPTZ NOT NULL,
     deadline TIMESTAMPTZ NOT NULL CHECK (deadline >= started),
-    retry TIMESTAMPTZ CHECK (retry >= started),
-    PRIMARY KEY (job, number)
+    ended TIMESTAMPTZ CHECK (ended >= started),
+    outcome TEXT CHECK (outcome IN ('finished', 'failed', 'retried')),
+    detail TEXT,
+    retry TIMESTAMPTZ,
+    PRIMARY KEY (job, number),
+    CHECK ((ended IS NULL) = (outcome IS NULL)),
+    CHECK ((retry IS NOT NULL) = (outcome IS NOT DISTINCT FROM 'retried')),
+    CHECK (detail IS NULL OR COALESCE(outcome IN ('failed', 'retried'), FALSE)),
+    CHECK (retry >= ended)
 );\
 """
 
@@ -98,17 +108,15 @@ JOBS_LATEST_VERSION: Final[int] = max(JOBS_MIGRATIONS)
 # the database clock is the only clock: every time is a statement time of the server
 # $1 identifier, $2 name, $3 argument
 JOB_INSERT_STATEMENT: Final[str] = """\
-INSERT INTO haiway_jobs (identifier, name, argument, status, created, updated)
-VALUES (
-    $1::UUID, $2::TEXT, $3::JSONB, 'pending', statement_timestamp(), statement_timestamp()
-);\
+INSERT INTO haiway_jobs (identifier, name, argument, status, created)
+VALUES ($1::UUID, $2::TEXT, $3::JSONB, 'pending', statement_timestamp());\
 """
 
 # the oldest claimable pending job of any of the names after the keyset: one with no attempt,
-# whose last attempt expired, or whose last attempt gave it back and its retry came. The oldest
-# of each name is looked up on its own, each by an ordered scan of the claim index. Nothing is
-# locked yet. $1 names, $2 created and $3 identifier of the last candidate looked at, NULL for
-# none
+# whose last attempt is open and expired, or whose last attempt gave it back and its retry came.
+# The oldest of each name is looked up on its own, each by an ordered scan of the claim index.
+# Nothing is locked yet. $1 names, $2 created and $3 identifier of the last candidate looked at,
+# NULL for none
 JOB_CLAIM_CANDIDATE_STATEMENT: Final[str] = """\
 SELECT c.identifier, c.name, c.created
 FROM unnest($1::TEXT[]) AS n (name)
@@ -123,11 +131,16 @@ CROSS JOIN LATERAL (
       )
       AND COALESCE(
           (
-              SELECT COALESCE(a.retry, a.deadline) FROM haiway_job_attempts AS a
+              SELECT CASE
+                  WHEN a.outcome = 'retried' THEN a.retry <= statement_timestamp()
+                  WHEN a.ended IS NULL THEN a.deadline <= statement_timestamp()
+                  ELSE FALSE
+              END
+              FROM haiway_job_attempts AS a
               WHERE a.job = j.identifier
               ORDER BY a.number DESC
               LIMIT 1
-          ) <= statement_timestamp(),
+          ),
           TRUE
       )
     ORDER BY j.created, j.identifier
@@ -151,11 +164,16 @@ SELECT j.status, j.argument::TEXT AS argument,
     (SELECT count(*) FROM haiway_job_attempts AS a WHERE a.job = j.identifier) AS attempts,
     COALESCE(
         (
-            SELECT COALESCE(a.retry, a.deadline) FROM haiway_job_attempts AS a
+            SELECT CASE
+                WHEN a.outcome = 'retried' THEN a.retry <= statement_timestamp()
+                WHEN a.ended IS NULL THEN a.deadline <= statement_timestamp()
+                ELSE FALSE
+            END
+            FROM haiway_job_attempts AS a
             WHERE a.job = j.identifier
             ORDER BY a.number DESC
             LIMIT 1
-        ) <= statement_timestamp(),
+        ),
         TRUE
     ) AS claimable
 FROM haiway_jobs AS j
@@ -164,19 +182,14 @@ WHERE j.identifier = $1::UUID;\
 
 # $1 identifier, $2 attempt number, $3 runner, $4 time limit seconds
 JOB_CLAIM_ATTEMPT_STATEMENT: Final[str] = """\
-WITH attempt AS (
-    INSERT INTO haiway_job_attempts (job, number, runner, started, deadline)
-    VALUES (
-        $1::UUID,
-        $2::INTEGER,
-        $3::UUID,
-        statement_timestamp(),
-        statement_timestamp() + make_interval(secs => $4::DOUBLE PRECISION)
-    )
-)
-UPDATE haiway_jobs
-SET updated = statement_timestamp()
-WHERE identifier = $1::UUID;\
+INSERT INTO haiway_job_attempts (job, number, runner, started, deadline)
+VALUES (
+    $1::UUID,
+    $2::INTEGER,
+    $3::UUID,
+    statement_timestamp(),
+    statement_timestamp() + make_interval(secs => $4::DOUBLE PRECISION)
+);\
 """
 
 # $1 identifier. Takes the lock which orders a release against a claim, the fenced update
@@ -187,70 +200,64 @@ WHERE identifier = $1::UUID AND status = 'pending'
 FOR UPDATE;\
 """
 
-# $1 runner, $2 identifier, $3 status, $4 result, $5 failure detail. Applies only while the
-# last attempt is the runner's and did not give the job back
+# $1 runner, $2 identifier, $3 outcome, $4 detail, $5 delay seconds, $6 result. Ends the last
+# attempt, only while it is the runner's and has no end, and settles the job when the outcome is
+# not a retry: the retry time is the end time plus the delay
 JOB_RELEASE_STATEMENT: Final[str] = """\
-UPDATE haiway_jobs AS j
-SET status = $3::TEXT,
-    result = $4::JSONB,
-    failure_detail = $5::TEXT,
-    updated = statement_timestamp()
-WHERE j.identifier = $2::UUID
-  AND j.status = 'pending'
-  AND EXISTS (
-      SELECT 1
-      FROM (
-          SELECT a.runner, a.retry FROM haiway_job_attempts AS a
-          WHERE a.job = j.identifier
-          ORDER BY a.number DESC
-          LIMIT 1
-      ) AS last
-      WHERE last.runner = $1::UUID AND last.retry IS NULL
-  );\
-"""
-
-# $1 runner, $2 identifier, $3 delay seconds. Gives the job back from its last attempt, only
-# while that attempt is the runner's and did not give it back already
-JOB_RETRY_STATEMENT: Final[str] = """\
 WITH attempt AS (
     UPDATE haiway_job_attempts AS a
-    SET retry = statement_timestamp() + make_interval(secs => $3::DOUBLE PRECISION)
+    SET ended = statement_timestamp(),
+        outcome = $3::TEXT,
+        detail = $4::TEXT,
+        retry = CASE
+            WHEN $3::TEXT = 'retried'
+            THEN statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
+        END
     WHERE a.job = $2::UUID
       AND a.number = (SELECT max(b.number) FROM haiway_job_attempts AS b WHERE b.job = $2::UUID)
       AND a.runner = $1::UUID
-      AND a.retry IS NULL
+      AND a.ended IS NULL
     RETURNING a.job
 )
 UPDATE haiway_jobs AS j
-SET updated = statement_timestamp()
+SET status = CASE WHEN $3::TEXT = 'retried' THEN 'pending' ELSE $3::TEXT END,
+    result = $6::JSONB
 FROM attempt
-WHERE j.identifier = attempt.job;\
+WHERE j.identifier = attempt.job
+  AND j.status = 'pending';\
 """
 
 # $1 identifier
 JOB_RESULT_STATEMENT: Final[str] = """\
-SELECT name, status, result::TEXT AS result, failure_detail
-FROM haiway_jobs
-WHERE identifier = $1::UUID;\
+SELECT j.name, j.status, j.result::TEXT AS result,
+    (
+        SELECT a.detail FROM haiway_job_attempts AS a
+        WHERE a.job = j.identifier
+        ORDER BY a.number DESC
+        LIMIT 1
+    ) AS detail
+FROM haiway_jobs AS j
+WHERE j.identifier = $1::UUID;\
 """
 
 # the status of a job as JobSummary derives it, by the clock of the database
 JOB_STATUS_EXPRESSION: Final[str] = """\
 CASE
-    WHEN j.status <> 'pending' THEN j.status
-    WHEN last.started IS NULL OR last.retry IS NOT NULL THEN 'pending'
-    WHEN last.deadline > statement_timestamp() THEN 'claimed'
-    ELSE 'pending'
+    WHEN last.started IS NULL THEN 'pending'
+    WHEN last.outcome IS NULL THEN
+        CASE WHEN last.deadline > statement_timestamp() THEN 'claimed' ELSE 'pending' END
+    WHEN last.outcome = 'retried' THEN 'pending'
+    ELSE last.outcome
 END\
 """
 
 # the page is cut before its attempts are joined, one statement reads both
 JOB_QUERY_HEAD: Final[str] = """\
 WITH page AS (
-    SELECT j.identifier, j.name, j.status, j.created, j.updated
+    SELECT j.identifier, j.name, j.created
     FROM haiway_jobs AS j
     LEFT JOIN LATERAL (
-        SELECT a.started, a.deadline, a.retry FROM haiway_job_attempts AS a
+        SELECT a.started, a.deadline, a.outcome FROM haiway_job_attempts AS a
         WHERE a.job = j.identifier
         ORDER BY a.number DESC
         LIMIT 1
@@ -258,8 +265,9 @@ WITH page AS (
 """
 JOB_QUERY_TAIL: Final[str] = """\
 )
-SELECT page.identifier, page.name, page.status, page.created, page.updated,
+SELECT page.identifier, page.name, page.created,
     a.runner AS attempt_runner, a.started AS attempt_started, a.deadline AS attempt_deadline,
+    a.ended AS attempt_ended, a.outcome AS attempt_outcome, a.detail AS attempt_detail,
     a.retry AS attempt_retry
 FROM page
 LEFT JOIN haiway_job_attempts AS a ON a.job = page.identifier
@@ -338,7 +346,7 @@ def _outcome(
             )
 
         case "failed":
-            detail: str | None = row.get_str("failure_detail")
+            detail: str | None = row.get_str("detail")
             return JobError(
                 name=name,
                 identifier=identifier,
@@ -363,13 +371,12 @@ def _summaries(rows: Sequence[PostgresRow]) -> Sequence[JobSummary]:
 
         runner: UUID | None = row.get_uuid("attempt_runner")
         if runner is not None:
-            retry: datetime | None = row.get_datetime("attempt_retry")
             attempts.append(
                 JobAttempt(
                     runner=runner,
                     started=row.get_datetime("attempt_started", required=True),
                     deadline=row.get_datetime("attempt_deadline", required=True),
-                    retry=Missing if retry is None else retry,
+                    end=_attempt_end(row),
                 )
             )
 
@@ -379,19 +386,43 @@ def _summaries(rows: Sequence[PostgresRow]) -> Sequence[JobSummary]:
     return summaries
 
 
+def _attempt_end(row: PostgresRow) -> JobAttemptEnd | Missing:
+    outcome: str | None = row.get_str("attempt_outcome")
+    if outcome is None:
+        return Missing
+
+    ended: datetime = row.get_datetime("attempt_ended", required=True)
+    detail: str | None = row.get_str("attempt_detail")
+    match outcome:
+        case "finished":
+            return JobAttemptFinished(ended=ended)
+
+        case "failed":
+            return JobAttemptFailed(
+                ended=ended,
+                detail=Missing if detail is None else detail,
+            )
+
+        case "retried":
+            return JobAttemptRetried(
+                ended=ended,
+                detail=Missing if detail is None else detail,
+                retry=row.get_datetime("attempt_retry", required=True),
+            )
+
+        case _:  # an outcome a newer version stored
+            raise _unexpected("outcome", outcome)
+
+
 def _summary(
     row: PostgresRow,
     attempts: Sequence[JobAttempt],
 ) -> JobSummary:
-    updated: datetime = row.get_datetime("updated", required=True)
     return JobSummary(
         name=row.get_str("name", required=True),
         identifier=row.get_uuid("identifier", required=True),
         attempts=tuple(attempts),
         created=row.get_datetime("created", required=True),
-        updated=updated,
-        # nothing changes a finished job, its last update is its finish
-        finished=updated if _stored_status(row) == "finished" else Missing,
     )
 
 
@@ -646,21 +677,17 @@ class _PostgresJobs:
         runner: UUID,
         result: JobResult | JobError | JobRetry,
     ) -> None:
-        statement: str
         arguments: tuple[PostgresValue, ...]
         match result:
             case JobResult(content=content):
-                statement = JOB_RELEASE_STATEMENT
-                arguments = ("finished", content, None)
+                arguments = ("finished", None, None, content)
 
             case JobError(detail=detail):
-                statement = JOB_RELEASE_STATEMENT
-                arguments = ("failed", None, None if detail is Missing else detail)
+                arguments = ("failed", None if detail is Missing else detail, None, None)
 
-            case JobRetry(delay=delay):
+            case JobRetry(delay=delay, detail=detail):
                 check_retry_delay(delay)
-                statement = JOB_RETRY_STATEMENT
-                arguments = (delay,)
+                arguments = ("retried", None if detail is Missing else detail, delay, None)
 
         with _operation("release"):
             connection: PostgresConnection
@@ -670,7 +697,7 @@ class _PostgresJobs:
                         return
 
                     await connection.execute(
-                        statement,
+                        JOB_RELEASE_STATEMENT,
                         runner,
                         result.identifier,
                         *arguments,
@@ -757,7 +784,7 @@ def PostgresJobStore(
     Every runtime using one database is a worker of one shared work queue: any open runtime
     claims any pending job of a name it runs, so registered names have to be unique per
     database. Jobs survive a restart of the process. Every time stored or compared - creation,
-    update, claim, deadline and retry - is read from the clock of the database server.
+    claim, deadline, end and retry - is read from the clock of the database server.
     Arguments and results are kept as the JSON text given, in ``JSONB``, and returned as JSON
     text, never decoded. Rows are never deleted by the store.
 
@@ -772,14 +799,15 @@ def PostgresJobStore(
     A claim looks up the oldest claimable job of each name and locks the oldest of them with
     ``FOR UPDATE SKIP LOCKED``, so concurrent claims, of one runtime or of many, never hand out
     one job twice. A claim gives the attempt the deadline of the time limit of its name. A
-    release giving a job back sets the retry of its last attempt, and the job is claimable
-    again once the retry came. The status listed as ``"claimed"`` is decided by the clock of
-    the database. Later schema versions are additive and compatible with stores of earlier
-    versions: a store opens a schema of a higher version than its own. PostgreSQL 16 is the
-    minimum verified version.
+    release ends the last attempt as finished, failed or retried, with the failure detail of
+    the last two. A retried attempt sets the time of its retry, and the job is claimable
+    again once it came. The status listed is derived from the last attempt only, ``"claimed"``
+    and ``"pending"`` after a deadline included by the clock of the database. Later schema
+    versions are additive and compatible with stores of earlier versions: a store opens a
+    schema of a higher version than its own. PostgreSQL 16 is the minimum verified version.
 
-    A row holding a status which a newer version wrote and this one does not know raises
-    ``PostgresException`` naming the value when it is read.
+    A row holding a status or an attempt outcome which a newer version wrote and this one does
+    not know raises ``PostgresException`` naming the value when it is read.
 
     Parameters
     ----------

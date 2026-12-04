@@ -1,12 +1,13 @@
+from asyncio import Event, timeout
 from collections.abc import Generator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from typing import Any, ClassVar, Self, final
+from typing import Any, ClassVar, Final, Self, final
 from uuid import UUID
 
 from haiway.attributes import State
 from haiway.context.jobs.executor import JobsExecutor
-from haiway.context.jobs.registration import JobFunction
+from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
 from haiway.context.jobs.types import JobError, JobResult, JobStatus, JobSummary
 from haiway.types import Missing
@@ -16,6 +17,10 @@ __all__ = (
     "Job",
     "JobsRuntime",
 )
+
+# seconds between polls of a waited result, doubled after every poll
+_WAIT_DELAY_MIN: Final[float] = 0.05
+_WAIT_DELAY_MAX: Final[float] = 1.0
 
 
 @final
@@ -55,21 +60,44 @@ class JobsRuntime:
     ) -> JobResult | JobError | Missing:
         return await self._store_session.fetch(identifier)
 
+    async def settled(
+        self,
+        identifier: UUID,
+        /,
+    ) -> JobResult | JobError:
+        delay: float = _WAIT_DELAY_MIN
+        while True:
+            # taken before the fetch, so a release made while fetching is not missed
+            released: Event = self._executor.released
+            outcome: JobResult | JobError | Missing = await self._store_session.fetch(identifier)
+            if outcome is not Missing:
+                return outcome
+
+            try:  # a release of this runtime wakes it, a release of another one is polled
+                async with timeout(delay):
+                    await released.wait()
+
+            except TimeoutError:
+                delay = min(delay * 2, _WAIT_DELAY_MAX)
+
     async def handle(
         self,
         identifier: UUID,
         /,
     ) -> Job[State] | Missing:
-        fetched: JobResult | JobError | Missing = await self._store_session.fetch(identifier)
-        if fetched is Missing:
+        # listed by its identifier, the store knows the job whatever its status
+        listed: Paginated[JobSummary] = await self._store_session.query(
+            identifiers={identifier},
+            pagination=Pagination.of(limit=1),
+        )
+        if not listed.items:
             return Missing
 
-        else:
-            return Job(
-                identifier=fetched.identifier,
-                name=fetched.name,
-                _runtime=self,
-            )
+        return Job(
+            identifier=listed.items[0].identifier,
+            name=listed.items[0].name,
+            _runtime=self,
+        )
 
     async def query(
         self,
@@ -121,7 +149,40 @@ class Job[Result: State = State](State, serializable=False):
     name: str
     _runtime: JobsRuntime
 
-    async def result(self) -> Result: ...  # TODO: FIXME!
+    async def result(self) -> Result:
+        """
+        Wait for the job to settle and return its result.
+
+        The job is looked up in the store of the runtime which created the handle, which has
+        to stay open meanwhile: its own releases wake the wait at once, those of other
+        runtimes are noticed by polling the store, at most a second apart. Waiting has no
+        time limit of its own, use ``asyncio.timeout`` to bound it - cancelling the wait
+        never affects the job.
+
+        Returns
+        -------
+        Result
+            The result of the job, decoded with the result type of the job registered under
+            its name in this process.
+
+        Raises
+        ------
+        JobException
+            When the job failed, with the qualified name of the exception type which failed
+            it as its ``detail``.
+        RuntimeError
+            When no job is registered under its name in this process.
+        """
+        match await self._runtime.settled(self.identifier):
+            case JobResult(content=content):
+                job: JobFunction[Any, Result] = JobsRegistry.job(self.name)
+                return job._result.from_json(  # pyright: ignore[reportPrivateUsage]
+                    content,
+                    ignore_extra=True,
+                )
+
+            case JobError() as error:
+                raise error.exception()
 
     def typed[R: State](
         self,

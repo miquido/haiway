@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Set
 from uuid import UUID, uuid4
 
 from pytest import mark, raises
@@ -12,8 +12,10 @@ from haiway.context.jobs import (
     JobRetry,
     Jobs,
     JobsStore,
+    JobStatus,
+    JobSummary,
 )
-from haiway.types import Missing
+from haiway.utils.pagination import Paginated, Pagination
 from tests.job_helpers import MemoryStore, Output, Request, settled, wait_for
 
 
@@ -27,9 +29,15 @@ class FailingRecord(MemoryStore):
         raise ConnectionError("record")
 
 
-class FailingFetch(MemoryStore):
-    async def fetch(self, identifier: UUID) -> JobResult | JobError | Missing:
-        raise ConnectionError("fetch")
+class FailingQuery(MemoryStore):
+    async def query(
+        self,
+        identifiers: Set[UUID] | None,
+        names: Collection[str] | None,
+        statuses: Collection[JobStatus] | None,
+        pagination: Pagination,
+    ) -> Paginated[JobSummary]:
+        raise ConnectionError("query")
 
 
 class FailingOnce(MemoryStore):
@@ -61,9 +69,9 @@ async def test_a_store_failing_to_record_fails_the_spawn() -> None:
 
 
 @mark.asyncio
-async def test_a_store_failing_to_fetch_fails_the_handle() -> None:
-    async with Jobs.scope(store=JobsStore(opening=FailingFetch().open)):
-        with raises(ConnectionError, match="fetch"):
+async def test_a_store_failing_to_query_fails_the_handle() -> None:
+    async with Jobs.scope(store=JobsStore(opening=FailingQuery().open)):
+        with raises(ConnectionError, match="query"):
             await Jobs.handle(uuid4())
 
 

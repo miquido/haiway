@@ -1,9 +1,9 @@
 from collections.abc import Callable, Coroutine, Mapping
-from math import isfinite
 from typing import Any, ClassVar, NoReturn, final
 
 from haiway.attributes import Function, State
 from haiway.attributes.annotations import AttributeAnnotation, ObjectAttribute
+from haiway.context.jobs.checks import check_time_limit
 from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
 
 __all__ = (
@@ -58,8 +58,7 @@ class JobFunction[Argument: State, Result: State](
         assert issubclass(self._return_annotation, State)  # nosec: B101
         self.name: str = name if name is not None else function.__name__
         assert self.name  # nosec: B101
-        if isinstance(time_limit, bool) or not isfinite(time_limit) or time_limit <= 0:
-            raise ValueError(f"Job time_limit has to be finite and above 0: {time_limit!r}")
+        check_time_limit(self.name, time_limit)
 
         if isinstance(retry_limit, bool) or retry_limit < 0:
             raise ValueError(f"Job retry_limit has to be at least 0: {retry_limit!r}")

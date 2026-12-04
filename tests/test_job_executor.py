@@ -1,15 +1,19 @@
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID, uuid4
 
 from pytest import mark
 
-from haiway import State
+from haiway import State, ctx
 from haiway.context.jobs import (
     JobError,
     JobResult,
+    JobRetry,
     Jobs,
     JobsStore,
+    JobsStoreSession,
 )
 from tests.job_helpers import Claim, MemoryStore, Output, Request, Stored, settled
 
@@ -282,3 +286,145 @@ async def test_job_whose_tries_were_used_up_by_interrupted_claims_fails_without_
     assert outcome.detail == "TimeoutError"
     assert runs == []
     assert len(stored.claims) == 3
+
+
+class Interrupting(BaseException):
+    pass
+
+
+@mark.asyncio
+async def test_job_raising_a_base_exception_fails_and_keeps_the_runtime_running() -> None:
+    @Jobs.register(name="executor_base_exception", retry_limit=2)
+    async def interrupting(request: Request) -> Output:
+        raise Interrupting()
+
+    @Jobs.register(name="executor_after_base_exception")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        interrupted = await Jobs.spawn(interrupting, Request())
+        failed: JobResult | JobError = await settled(store, interrupted.identifier)
+        following = await Jobs.spawn(finishes, Request(n=5))
+        finished: JobResult | JobError = await settled(store, following.identifier)
+
+    assert isinstance(failed, JobError)
+    assert failed.detail == "Interrupting"
+    assert len(store.jobs[interrupted.identifier].claims) == 1  # never retried
+    assert isinstance(finished, JobResult)
+
+
+@mark.asyncio
+async def test_job_returning_after_the_cancellation_of_the_shutdown_fails_as_cancelled() -> None:
+    started: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name="executor_swallows_shutdown")
+    async def swallowing(request: Request) -> Output:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+
+        except asyncio.CancelledError:
+            pass
+
+        return Output(n=42)
+
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(swallowing, Request())
+        await asyncio.wait_for(started.wait(), 5)
+
+    outcome: JobResult | JobError | None = store.jobs[spawned.identifier].outcome
+    assert isinstance(outcome, JobError)
+    assert outcome.detail == "CancelledError"
+
+
+class SlowRelease(MemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.releasing: asyncio.Event = asyncio.Event()
+        self.closed: bool = False
+
+    async def release(self, runner: UUID, result: JobResult | JobError | JobRetry) -> None:
+        self.releasing.set()
+        await asyncio.sleep(0.1)
+        assert not self.closed
+        await super().release(runner, result)
+
+    @asynccontextmanager
+    async def open(self) -> AsyncGenerator[JobsStoreSession]:
+        async with super().open() as session:
+            yield session
+
+        self.closed = True
+
+
+@mark.asyncio
+async def test_outcome_being_released_at_shutdown_is_stored_before_the_store_closes() -> None:
+    @Jobs.register(name="executor_released_at_shutdown")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: SlowRelease = SlowRelease()
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(finishes, Request(n=3))
+        await asyncio.wait_for(store.releasing.wait(), 5)
+
+    outcome: JobResult | JobError | None = store.jobs[spawned.identifier].outcome
+    assert isinstance(outcome, JobResult)
+    assert Output.from_json(outcome.content) == Output(n=3)
+
+
+class Other(State):
+    text: str = "other"
+
+
+@mark.asyncio
+async def test_job_returning_another_result_type_fails_with_type_error() -> None:
+    @Jobs.register(name="executor_wrong_result")
+    async def wrong(request: Request) -> Output:
+        return Other()  # pyright: ignore[reportReturnType]
+
+    _, stored, outcome = await run_job(wrong, Request())
+
+    assert isinstance(outcome, JobError)
+    assert outcome.detail == "TypeError"
+    assert len(stored.claims) == 1
+
+
+@mark.asyncio
+async def test_tasks_spawned_by_a_job_are_joined_within_its_try() -> None:
+    finished: list[str] = []
+
+    async def child() -> None:
+        await asyncio.sleep(0.02)
+        finished.append("child")
+
+    @Jobs.register(name="executor_spawns_child")
+    async def spawning(request: Request) -> Output:
+        ctx.spawn(child)
+        return Output()
+
+    async with ctx.scope("app"):
+        _, _, outcome = await run_job(spawning, Request())
+        assert finished == ["child"]
+
+    assert isinstance(outcome, JobResult)
+
+
+@mark.asyncio
+async def test_failure_of_a_task_spawned_by_a_job_fails_the_job_not_the_application() -> None:
+    async def child() -> None:
+        raise ValueError("child")
+
+    @Jobs.register(name="executor_failing_child")
+    async def spawning(request: Request) -> Output:
+        ctx.spawn(child)
+        await asyncio.sleep(0.02)
+        return Output()
+
+    async with ctx.scope("app"):
+        _, _, outcome = await run_job(spawning, Request())
+
+    assert isinstance(outcome, JobError)

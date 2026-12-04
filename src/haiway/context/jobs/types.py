@@ -8,7 +8,12 @@ from haiway.types import Missing
 
 __all__ = (
     "JobAttempt",
+    "JobAttemptEnd",
+    "JobAttemptFailed",
+    "JobAttemptFinished",
+    "JobAttemptRetried",
     "JobError",
+    "JobException",
     "JobRequest",
     "JobResult",
     "JobRetry",
@@ -20,20 +25,39 @@ __all__ = (
 type JobStatus = Literal["pending", "claimed", "failed", "finished"]
 
 
+@final
 class JobException(Exception):
+    """
+    Raised by ``Job.result`` for a job which failed.
+
+    Attributes
+    ----------
+    name : str
+        The registered name of the job.
+    identifier : UUID
+        The identifier of the job.
+    detail : str | Missing
+        The qualified name of the exception type which failed the job, never its message,
+        or ``Missing`` when there is none.
+    """
+
     def __init__(
         self,
         name: str,
         identifier: UUID,
+        detail: str | Missing,
         /,
-        *details: str,
     ) -> None:
-        super().__init__(name, identifier, *details)
+        super().__init__(name, identifier, detail)
         self.name: str = name
         self.identifier: UUID = identifier
+        self.detail: str | Missing = detail
 
     def __str__(self) -> str:
-        return f"Job {self.name} {self.identifier} failed"
+        if self.detail is Missing:
+            return f"Job {self.name} {self.identifier} failed"
+
+        return f"Job {self.name} {self.identifier} failed with {self.detail}"
 
 
 @final
@@ -57,11 +81,15 @@ class JobError(State):
     detail: str | Missing = Missing
 
     def exception(self) -> JobException:
-        if self.detail is Missing:
-            return JobException(self.name, self.identifier)
+        """
+        Make the exception ``Job.result`` raises for this outcome.
 
-        else:
-            return JobException(self.name, self.identifier, self.detail)
+        Returns
+        -------
+        JobException
+            The exception naming the job and carrying the detail.
+        """
+        return JobException(self.name, self.identifier, self.detail)
 
 
 @final
@@ -119,10 +147,79 @@ class JobRetry(State):
         The identifier of the job.
     delay : float
         Seconds, by the clock of the store, before the job can be claimed again.
+    detail : str | Missing
+        The qualified name of the exception type of the failure being retried, never its
+        message, or ``Missing`` when there is none.
     """
 
     identifier: UUID
     delay: float
+    detail: str | Missing = Missing
+
+
+@final
+class JobAttemptFinished(State):
+    """
+    The end of an attempt which finished the job.
+
+    Attributes
+    ----------
+    kind : Literal["finished"]
+        Identifies this end among the others.
+    ended : datetime
+        When the attempt ended, by the clock of the store.
+    """
+
+    kind: Literal["finished"] = "finished"
+    ended: datetime
+
+
+@final
+class JobAttemptFailed(State):
+    """
+    The end of an attempt which failed the job.
+
+    Attributes
+    ----------
+    kind : Literal["failed"]
+        Identifies this end among the others.
+    ended : datetime
+        When the attempt ended, by the clock of the store.
+    detail : str | Missing
+        The qualified name of the exception type which failed the job, never its message,
+        or ``Missing`` when there is none.
+    """
+
+    kind: Literal["failed"] = "failed"
+    ended: datetime
+    detail: str | Missing = Missing
+
+
+@final
+class JobAttemptRetried(State):
+    """
+    The end of an attempt which gave the job back to be claimed again.
+
+    Attributes
+    ----------
+    kind : Literal["retried"]
+        Identifies this end among the others.
+    ended : datetime
+        When the attempt ended, by the clock of the store.
+    detail : str | Missing
+        The qualified name of the exception type of the failure being retried, never its
+        message, or ``Missing`` when there is none.
+    retry : datetime
+        When the job can be claimed again, by the clock of the store.
+    """
+
+    kind: Literal["retried"] = "retried"
+    ended: datetime
+    detail: str | Missing = Missing
+    retry: datetime
+
+
+type JobAttemptEnd = JobAttemptFinished | JobAttemptFailed | JobAttemptRetried
 
 
 @final
@@ -139,15 +236,14 @@ class JobAttempt(State):
     deadline : datetime
         When the claim expires, by the clock of the store. Once it passed without a release
         the job can be claimed again.
-    retry : datetime | Missing
-        When the job given back by this claim can be claimed again, by the clock of the
-        store, ``Missing`` unless the claim gave it back.
+    end : JobAttemptEnd | Missing
+        How the claim ended, ``Missing`` while it runs and after it expired without a release.
     """
 
     runner: UUID
     started: datetime
     deadline: datetime
-    retry: datetime | Missing = Missing
+    end: JobAttemptEnd | Missing = Missing
 
 
 @final
@@ -165,41 +261,36 @@ class JobSummary(State):
         The claims of the job, oldest first.
     created : datetime
         When the job was recorded, by the clock of the store.
-    updated : datetime
-        When the job was last changed, by the clock of the store.
-    finished : datetime | Missing
-        When the job finished, by the clock of the store, ``Missing`` until then.
     status : JobStatus
-        Derived from the other attributes: ``"finished"`` once ``finished`` is set,
-        ``"pending"`` without attempts or when its last attempt gave it back, ``"failed"``
-        when the job changed after its last attempt started, ``"claimed"`` while the deadline
-        of its last attempt has not passed by the local clock, and ``"pending"`` again once it
-        has.
+        Derived from the last attempt: ``"pending"`` without attempts, ``"claimed"`` while
+        the last attempt has no end and its deadline has not passed by the local clock, and
+        ``"pending"`` once it has, ``"finished"`` when it ended finished, ``"failed"`` when it
+        ended failed and ``"pending"`` when it ended retried.
     """
 
     name: str
     identifier: UUID
     attempts: Sequence[JobAttempt]
     created: datetime
-    updated: datetime
-    finished: datetime | Missing = Missing
 
     @property
     def status(self) -> JobStatus:
-        if self.finished is not Missing:
-            return "finished"
-
         if not self.attempts:
             return "pending"
 
         attempt: JobAttempt = self.attempts[-1]
-        if attempt.retry is not Missing:
-            return "pending"
+        match attempt.end:
+            case JobAttemptFinished():
+                return "finished"
 
-        if self.updated > attempt.started:
-            return "failed"
+            case JobAttemptFailed():
+                return "failed"
 
-        if attempt.deadline > datetime.now(UTC):
-            return "claimed"
+            case JobAttemptRetried():
+                return "pending"
 
-        return "pending"
+            case _:
+                if attempt.deadline > datetime.now(UTC):
+                    return "claimed"
+
+                return "pending"
