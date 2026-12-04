@@ -21,6 +21,7 @@ from haiway.context import (
 )
 from haiway.context.access import ctx
 from haiway.context.jobs.access import Jobs
+from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.runtime import JobsRuntime
 from haiway.context.jobs.store import JobsStore
 from haiway.context.observability import LoggerObservability
@@ -87,14 +88,18 @@ class ServerContext:
         setup always applies - a named one of ours would be silenced by a
         ``setup_logging`` call made after this module was imported.
     jobs_store : JobsStore | None
-        Store of the jobs runtime which the lifespan opens with ``Jobs.scope`` after the
-        disposables are prepared and closes before they are released. The runtime is bound
+        Store of the jobs runtime, an ``InMemoryJobsStore`` of the context when ``None`` -
+        jobs spawned then live only as long as the process. The lifespan opens it with
+        ``Jobs.scope`` after the disposables are prepared and closes it before they are
+        released. The runtime is bound
         around every request scope, so ``Jobs.spawn`` is available to the handler and to what
         it spawns, without being part of the state. Jobs run in a context built from the
         state of the disposables and the declared state. Entering the lifespan starts
         claiming the pending jobs of the store, so a job can start before the first request
         is served. Requires ``lifespan`` to be installed as the application lifespan. Without
-        it, no jobs are available in requests.
+        it, no jobs are available in requests. Pass a persistent store, such as
+        ``PostgresJobStore``, for jobs which have to survive a restart or run in other
+        processes.
 
     Examples
     --------
@@ -136,7 +141,7 @@ class ServerContext:
         self._disposables: Disposables = Disposables.of(*disposables)
         self.presets: Collection[ContextPresets] = tuple(presets)
         self._observability: Observability | Logger | ObservabilityPreparing = observability
-        self._jobs_store: JobsStore | None = jobs_store
+        self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
         self.jobs_runtime: JobsRuntime | None = None
 
     def lifespan(
@@ -191,19 +196,15 @@ class ServerContext:
                 # over the state prepared by the disposables
                 self.state = (*disposable_state, *self._state)
                 try:
-                    if jobs_store := self._jobs_store:
-                        with ctx.updating(*self.state):
-                            async with Jobs.scope(store=jobs_store) as jobs_runtime:
-                                self.jobs_runtime = jobs_runtime
-                                try:
-                                    DEFAULT_LOGGER.info("...server state initialized...")
-                                    yield  # suspend until shutdown
+                    with ctx.updating(*self.state):
+                        async with Jobs.scope(store=self._jobs_store) as jobs_runtime:
+                            self.jobs_runtime = jobs_runtime
+                            try:
+                                DEFAULT_LOGGER.info("...server state initialized...")
+                                yield  # suspend until shutdown
 
-                                finally:
-                                    self.jobs_runtime = None
-                    else:
-                        DEFAULT_LOGGER.info("...server state initialized...")
-                        yield  # suspend until shutdown
+                            finally:
+                                self.jobs_runtime = None
 
                 finally:
                     DEFAULT_LOGGER.info("...closing server...")
@@ -254,7 +255,7 @@ class ServerContext:
         -------
         AbstractContextManager[None]
             Context manager binding the runtime for as long as it is entered, or doing
-            nothing when the context was declared without a ``jobs_store``.
+            nothing while the lifespan is not running.
         """
         if self.jobs_runtime is None:
             return nullcontext()

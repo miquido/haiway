@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Iterable, MutableSequence
 from contextlib import asynccontextmanager
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -24,6 +24,7 @@ from haiway.context.jobs import (
     JobsStoreSession,
 )
 from haiway.starlette import ServerContext, application
+from haiway.types import Missing
 from tests.asgi import Result, running, send_request
 from tests.job_helpers import MemoryStore, Output, Request, settled, wait_for
 
@@ -266,7 +267,7 @@ async def test_the_request_jobs_runtime_binds_the_runtime_of_the_lifespan() -> N
 
 
 @mark.asyncio
-async def test_without_a_store_no_jobs_are_reachable() -> None:
+async def test_without_a_store_jobs_run_in_memory() -> None:
     app: Starlette = application(
         ServerContext(),
         routes=[Route("/reachable", reachability)],
@@ -275,4 +276,29 @@ async def test_without_a_store_no_jobs_are_reachable() -> None:
     async with running(app):
         result: Result = await send_request(app, path="/reachable")
 
-    assert result.body == b"False"
+    assert result.body == b"True"
+
+
+async def settledness(request: HTTPRequest) -> Response:
+    handle = await Jobs.handle(UUID(request.query_params["id"]))
+    return PlainTextResponse(str(handle is not Missing))
+
+
+@mark.asyncio
+async def test_a_request_spawns_a_job_which_runs_to_a_result_in_memory() -> None:
+    handles.clear()
+    app: Starlette = application(
+        ServerContext(Config()),
+        routes=[Route("/example", spawning), Route("/settled", settledness)],
+    )
+
+    async with running(app):
+        result: Result = await send_request(app)
+        assert result.status == 200 and result.body == b"spawned"
+        await wait_for(seen.started.wait())
+        query: str = f"id={handles[0].identifier}"
+        assert (await send_request(app, path="/settled", query=query)).body == b"False"
+        seen.release.set()
+        async with asyncio.timeout(3):
+            while (await send_request(app, path="/settled", query=query)).body != b"True":
+                await asyncio.sleep(0.005)

@@ -8,6 +8,7 @@ import haiway.context
 import haiway.context.jobs
 
 INTERFACE_NAMES = (
+    "InMemoryJobsStore",
     "Job",
     "JobDecodeFailure",
     "JobError",
@@ -99,7 +100,6 @@ def test_everything_exported_from_jobs_exists(name: str) -> None:
         "coordinator",
         "errors",
         "listing",
-        "memory",
         "outcomes",
         "root",
         "state",

@@ -1,4 +1,5 @@
 from haiway.context.jobs.access import Jobs
+from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.registration import JobFunction
 from haiway.context.jobs.runtime import Job
 from haiway.context.jobs.store import (
@@ -31,6 +32,7 @@ from haiway.context.types import (
 )
 
 __all__ = (
+    "InMemoryJobsStore",
     "Job",
     "JobAttempt",
     "JobClaiming",

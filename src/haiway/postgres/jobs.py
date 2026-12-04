@@ -3,11 +3,11 @@ from collections.abc import AsyncGenerator, Collection, Generator, Mapping, Sequ
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from json import dumps, loads
-from math import isfinite
 from typing import Final, Literal, final, get_args
 from uuid import UUID, uuid4
 
 from haiway.context import ctx
+from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttempt,
@@ -269,8 +269,6 @@ ORDER BY page.created, page.identifier, a.number;\
 # the stored statuses, a job claimed is a pending one by the stored status
 type _StoredStatus = Literal["pending", "failed", "finished"]
 _STORED_STATUSES: Final[tuple[_StoredStatus, ...]] = get_args(_StoredStatus.__value__)
-MINIMUM_PAGE_LIMIT: Final[int] = 1
-MAXIMUM_PAGE_LIMIT: Final[int] = 1000
 
 
 def _encode_token(
@@ -395,29 +393,6 @@ def _summary(
         # nothing changes a finished job, its last update is its finish
         finished=updated if _stored_status(row) == "finished" else Missing,
     )
-
-
-def _check_time_limit(
-    name: str,
-    time_limit: float,
-) -> None:
-    if isinstance(time_limit, bool) or not isfinite(time_limit) or time_limit <= 0:
-        raise ValueError(
-            f"Job claim time limit of {name!r} has to be finite and above 0: {time_limit!r}"
-        )
-
-
-def _check_retry_delay(delay: float) -> None:
-    if isinstance(delay, bool) or not isfinite(delay) or delay < 0:
-        raise ValueError(f"Job retry delay has to be finite and not below 0: {delay!r}")
-
-
-def _check_page_limit(limit: int) -> None:
-    if isinstance(limit, bool) or not MINIMUM_PAGE_LIMIT <= limit <= MAXIMUM_PAGE_LIMIT:
-        raise ValueError(
-            f"Job query limit has to be between {MINIMUM_PAGE_LIMIT}"
-            f" and {MAXIMUM_PAGE_LIMIT}: {limit!r}"
-        )
 
 
 @contextmanager
@@ -611,7 +586,7 @@ class _PostgresJobs:
         limits: Mapping[str, float],
     ) -> JobRequest | None:
         for name, time_limit in limits.items():
-            _check_time_limit(name, time_limit)
+            check_time_limit(name, time_limit)
 
         if not limits:
             return None  # matches nothing, no statement needed
@@ -683,7 +658,7 @@ class _PostgresJobs:
                 arguments = ("failed", None, None if detail is Missing else detail)
 
             case JobRetry(delay=delay):
-                _check_retry_delay(delay)
+                check_retry_delay(delay)
                 statement = JOB_RETRY_STATEMENT
                 arguments = (delay,)
 
@@ -709,7 +684,7 @@ class _PostgresJobs:
         pagination: Pagination,
     ) -> Paginated[JobSummary]:
         limit: int = pagination.limit
-        _check_page_limit(limit)
+        check_page_limit(limit)
         after: tuple[datetime, UUID] | None = (
             None if pagination.token is None else _decode_token(pagination.token)
         )

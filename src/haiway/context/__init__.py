@@ -3,6 +3,7 @@ from haiway.context.disposables import ContextDisposables, Disposable, Disposabl
 from haiway.context.events import ContextEvents, EventsSubscription
 from haiway.context.identifier import ContextIdentifier, ScopeKind
 from haiway.context.jobs import (
+    InMemoryJobsStore,
     Job,
     JobDecodeFailure,
     JobError,
@@ -58,6 +59,7 @@ __all__ = (
     "DisposableState",
     "Disposables",
     "EventsSubscription",
+    "InMemoryJobsStore",
     "Job",
     "JobDecodeFailure",
     "JobError",

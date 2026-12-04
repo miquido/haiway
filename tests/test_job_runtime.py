@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from pytest import mark, raises
+from pytest import MonkeyPatch, mark, raises
 
 from haiway import State, ctx
 from haiway.context.jobs import (
@@ -19,6 +19,7 @@ from haiway.context.jobs import (
     JobStatus,
     JobSummary,
 )
+from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.runtime import JobsRuntime
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
@@ -459,3 +460,94 @@ async def test_nothing_is_claimed_once_the_scope_exited() -> None:
     await asyncio.sleep(0.05)
 
     assert store.jobs[later].claims == []
+
+
+async def outcome_of(
+    store: JobsStore,
+    identifier: UUID,
+) -> JobResult | JobError:
+    # a session of its own sees the jobs of the store the scope runs on
+    async with store.open() as session, asyncio.timeout(3):
+        while True:
+            fetched: JobResult | JobError | Missing = await session.fetch(identifier)
+            if fetched is not Missing:
+                return fetched
+
+            await asyncio.sleep(0.005)
+
+
+@mark.asyncio
+async def test_a_spawn_wakes_workers_idle_at_the_longest_backoff(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # every empty claim of the workers is followed by the longest wait
+    monkeypatch.setattr("haiway.context.jobs.executor._IDLE_DELAY_MIN", 2.0)
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store):
+        await asyncio.sleep(0.2)  # the workers claimed nothing and wait
+        started: float = asyncio.get_running_loop().time()
+
+        spawned: Job[Output] = await Jobs.spawn(double, Request(n=2))
+        outcome: JobResult | JobError = await outcome_of(store, spawned.identifier)
+
+        assert asyncio.get_running_loop().time() - started < 0.5
+
+    assert isinstance(outcome, JobResult)
+    assert Output.from_json(outcome.content) == Output(n=4)
+
+
+@mark.asyncio
+async def test_jobs_run_end_to_end_on_the_in_memory_store() -> None:
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store):
+        spawned: Job[Output] = await Jobs.spawn(double, Request(n=3))
+        outcome: JobResult | JobError = await outcome_of(store, spawned.identifier)
+        handle: Job[State] | Missing = await Jobs.handle(spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert Output.from_json(outcome.content) == Output(n=6)
+    assert isinstance(handle, Job)
+    assert handle.identifier == spawned.identifier
+
+
+@mark.asyncio
+async def test_a_failing_job_is_retried_on_the_in_memory_store() -> None:
+    tries: list[int] = []
+
+    @Jobs.register(name="rt_memory_retries", retry_limit=2, retry_delay=0.01)
+    async def flaky(request: Request) -> Output:
+        tries.append(len(tries) + 1)
+        if len(tries) < 3:
+            raise ValueError("flaky")
+
+        return Output(n=request.n)
+
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store):
+        spawned: Job[Output] = await Jobs.spawn(flaky, Request(n=5))
+        outcome: JobResult | JobError = await outcome_of(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert tries == [1, 2, 3]
+    async with store.open() as session:
+        page: Paginated[JobSummary] = await session.query(pagination=Pagination.of(limit=10))
+
+    (summary,) = page.items
+    assert [attempt.retry is not Missing for attempt in summary.attempts] == [True, True, False]
+    assert summary.status == "finished"
+
+
+@mark.asyncio
+async def test_a_job_past_its_time_limit_fails_on_the_in_memory_store() -> None:
+    @Jobs.register(name="rt_memory_times_out", time_limit=0.05)
+    async def slow(request: Request) -> Output:
+        await asyncio.sleep(10)
+        return Output()
+
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store):
+        spawned: Job[Output] = await Jobs.spawn(slow, Request())
+        outcome: JobResult | JobError = await outcome_of(store, spawned.identifier)
+
+    assert isinstance(outcome, JobError)
+    assert outcome.detail == "TimeoutError"

@@ -1,25 +1,32 @@
 from asyncio import (
     CancelledError,
+    Event,
     Semaphore,
     Task,
     Timeout,
     current_task,
     get_running_loop,
     shield,
+    timeout,
     timeout_at,
 )
 from contextvars import copy_context
 from math import isfinite
-from typing import Any, final
+from typing import Any, Final, final
 from uuid import UUID, uuid7
 
 from haiway.attributes import State
+from haiway.context.access import ctx
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
 from haiway.context.jobs.types import JobError, JobRequest, JobResult, JobRetry
 from haiway.context.tasks import ContextTaskGroup
 
 __all__ = ("JobsExecutor",)
+
+# seconds an idle worker waits before claiming again, doubled after every empty claim
+_IDLE_DELAY_MIN: Final[float] = 0.05
+_IDLE_DELAY_MAX: Final[float] = 2.0
 
 
 @final
@@ -34,6 +41,14 @@ class JobsExecutor:
         self._store_session: JobsStoreSession = store
         self._concurrency_limit: int = concurrency_limit
         self._executor: Task[None] | None = None
+        # set and replaced on every spawn of this process, waking the idle workers
+        self._spawned: Event = Event()
+        self._idle_delay: float = _IDLE_DELAY_MIN
+
+    def notify(self) -> None:
+        # a job was spawned, idle workers claim at once
+        self._spawned.set()
+        self._spawned = Event()
 
     async def startup(self) -> None:
         assert self._executor is None  # nosec: B101
@@ -51,6 +66,11 @@ class JobsExecutor:
         except BaseException:
             pass  # ignore, just wait
 
+        finally:
+            # the task keeps the context it ran in, which holds the runtime holding this
+            # executor - dropping it lets the state of the context go without a collection
+            self._executor = None
+
     async def _start_execution(self) -> None:
         assert self._concurrency_limit > 0  # nosec: B101
         # local task group for more granular management
@@ -66,25 +86,37 @@ class JobsExecutor:
             ) -> None:
                 slots.release()  # free the slot for the next task
 
-            task: Task[None] | None = current_task()
-            if task is None:
-                raise RuntimeError("Running out of task")
-
-            while not task.cancelled():
-                worker: Task[None] = group.run(self._execute_job)
-                worker.add_done_callback(complete)
+            while True:  # until cancelled by the shutdown
+                # not kept in a local: the frame outlives the loop in the traceback of its
+                # cancellation, which would keep the task and the context it holds
+                group.run(self._execute_job).add_done_callback(complete)
                 await slots.acquire()
 
     async def _execute_job(self) -> None:
         # the store counts the deadline from within the claim, counting the time limit from
         # before it keeps the local limit from ending past the deadline
         claimed: float = get_running_loop().time()
-        request: JobRequest | None = await self._store_session.claim(
-            runner=self.identifier,
-            limits=JobsRegistry.limits(),  # request only registered jobs
-        )
+        # taken before the claim, so a spawn made while claiming is not missed
+        spawned: Event = self._spawned
+        request: JobRequest | None
+        try:
+            request = await self._store_session.claim(
+                runner=self.identifier,
+                limits=JobsRegistry.limits(),  # request only registered jobs
+            )
+
+        except Exception as exc:  # the store is unavailable, claim again after a while
+            ctx.log_error(
+                "Claiming jobs failed: %s",
+                exc.__class__.__qualname__,
+            )
+            request = None
+
         if request is None:
+            await self._idle(spawned)
             return  # try again - polling
+
+        self._idle_delay = _IDLE_DELAY_MIN
 
         outcome: JobResult | JobError | JobRetry
         try:
@@ -101,24 +133,52 @@ class JobsExecutor:
             )
 
         except BaseException as exc:  # cancelled or exiting, never retried
-            await shield(
-                self._store_session.release(
-                    runner=self.identifier,
-                    result=JobError(
-                        name=request.name,
-                        identifier=request.identifier,
-                        detail=exc.__class__.__qualname__,
-                    ),
+            await self._release(
+                JobError(
+                    name=request.name,
+                    identifier=request.identifier,
+                    detail=exc.__class__.__qualname__,
                 )
             )
             raise
 
-        await shield(
-            self._store_session.release(
-                runner=self.identifier,
-                result=outcome,
+        await self._release(outcome)
+
+    async def _release(
+        self,
+        result: JobResult | JobError | JobRetry,
+        /,
+    ) -> None:
+        try:
+            await shield(
+                self._store_session.release(
+                    runner=self.identifier,
+                    result=result,
+                )
             )
-        )
+
+        except Exception as exc:
+            # the job stays claimed until its deadline passes, the claim after it counts it
+            # as a try - the same as a crash of the runtime
+            ctx.log_error(
+                "Releasing job %s failed: %s",
+                result.identifier,
+                exc.__class__.__qualname__,
+            )
+
+    async def _idle(
+        self,
+        spawned: Event,
+        /,
+    ) -> None:
+        delay: float = self._idle_delay
+        self._idle_delay = min(delay * 2, _IDLE_DELAY_MAX)
+        try:
+            async with timeout(delay):
+                await spawned.wait()
+
+        except TimeoutError:
+            pass  # nothing spawned here meanwhile, poll the store again
 
     async def _run(
         self,

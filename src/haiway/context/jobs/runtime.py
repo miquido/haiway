@@ -37,11 +37,13 @@ class JobsRuntime:
         argument: Argument,
         /,
     ) -> Job[Result]:
+        identifier: UUID = await self._store_session.record(
+            name=job.name,
+            argument=argument.to_json(),
+        )
+        self._executor.notify()
         return Job[Result](
-            identifier=await self._store_session.record(
-                name=job.name,
-                argument=argument.to_json(),
-            ),
+            identifier=identifier,
             name=job.name,
             _runtime=self,
         )

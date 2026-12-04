@@ -68,13 +68,6 @@ async def test_a_store_failing_to_fetch_fails_the_handle() -> None:
 
 
 @mark.asyncio
-@mark.xfail(
-    strict=True,
-    reason=(
-        "a failing claim ends the whole claiming loop: the exception leaves the worker task"
-        " of the executor, the task group fails and no job is claimed again"
-    ),
-)
 async def test_a_failing_claim_does_not_end_the_runtime() -> None:
     store: FailingOnce = FailingOnce("claim")
     async with Jobs.scope(store=JobsStore(opening=store.open)):
@@ -86,13 +79,6 @@ async def test_a_failing_claim_does_not_end_the_runtime() -> None:
 
 
 @mark.asyncio
-@mark.xfail(
-    strict=True,
-    reason=(
-        "a failing release ends the whole claiming loop: the exception leaves the worker task"
-        " of the executor, the task group fails and no job is claimed again"
-    ),
-)
 async def test_a_failing_release_does_not_end_the_runtime() -> None:
     store: FailingOnce = FailingOnce("release")
     async with Jobs.scope(store=JobsStore(opening=store.open)):

@@ -40,7 +40,8 @@ class Jobs:
         jobs of the registered names from the store and runs them, each in a context copied
         when the scope was entered. On exit it stops claiming and cancels the running jobs,
         which are released as failed - a ``JobError`` with the detail ``"CancelledError"`` -
-        and closes the store.
+        and closes the store. A claim or release the store fails is logged with the type of
+        the exception and does not stop the runtime: claiming goes on after a while.
 
         Parameters
         ----------
@@ -151,8 +152,9 @@ class Jobs:
             Number of retries after the first try. A failed try which is retried gives the job
             back to the store, to be claimed again by any runtime - every try is a claim of
             its own. Claims which passed their deadline without a release, of a runtime which
-            stopped or crashed, count as tries as well: a job claimed once its tries are used
-            up fails with ``TimeoutError`` at once, without running.
+            stopped or crashed or whose release the store failed, count as tries as well: a
+            job claimed once its tries are used up fails with ``TimeoutError`` at once,
+            without running.
         retry_delay : Callable[[int, Exception], float] | float | int | None, default=None
             Seconds before a retry, as the ``delay`` of ``retry``: called with the number of
             the retry, ``1`` for the first, and the exception. The store counts them by its
