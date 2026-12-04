@@ -1,10 +1,11 @@
 import asyncio
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pytest import mark, raises
 
-from haiway import JobException, Jobs, JobsStore
+from haiway import JobDecodeFailure, JobException, Jobs, JobsStore, State
 from haiway.context.jobs import InMemoryJobsStore, Job
+from haiway.context.jobs.registration import JobsRegistry
 from haiway.utils.pagination import Pagination
 from tests.job_helpers import Output, Request
 
@@ -129,3 +130,65 @@ async def test_result_of_a_job_not_registered_here_raises() -> None:
         renamed = handle.updating(name="result_elsewhere")
         with raises(RuntimeError, match="unregistered"):
             await asyncio.wait_for(renamed.result(), 5)
+
+
+class Reshaped(State):
+    n: int
+    label: str
+
+
+@mark.asyncio
+async def test_result_which_does_not_decode_raises_decode_failure() -> None:
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store):
+        job: Job[Output] = await Jobs.spawn(double, Request(n=1))
+        await asyncio.wait_for(job.result(), 5)
+        # as if the result type changed since the job finished
+        job_function = JobsRegistry.job("result_double")
+        original = job_function._result  # pyright: ignore[reportPrivateUsage]
+        job_function._result = Reshaped  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+        try:
+            with raises(JobDecodeFailure, match=str(job.identifier)) as raised:
+                await asyncio.wait_for(job.result(), 5)
+
+        finally:
+            job_function._result = original  # pyright: ignore[reportPrivateUsage]
+
+    assert raised.value.__cause__ is not None
+
+
+@mark.asyncio
+async def test_result_of_a_job_the_store_does_not_hold_raises_lookup_error() -> None:
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store):
+        job: Job[Output] = await Jobs.spawn(double, Request(n=1))
+        await asyncio.wait_for(job.result(), 5)
+        unknown: Job[Output] = job.updating(identifier=uuid4())
+        with raises(LookupError, match=str(unknown.identifier)):
+            await asyncio.wait_for(unknown.result(), 5)
+
+
+@mark.asyncio
+async def test_concurrency_limit_below_one_raises_before_opening_the_store() -> None:
+    for limit in (0, -1, True):
+        with raises(ValueError, match="concurrency_limit"):
+            async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=limit):
+                pass
+
+
+@mark.asyncio
+async def test_every_claim_of_a_runtime_has_a_runner_of_its_own() -> None:
+    @Jobs.register(name="result_retried_twice", retry_limit=2, retry_delay=0.0)
+    async def retried(request: Request) -> Output:
+        raise ValueError("retried")
+
+    async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=1):
+        job: Job[Output] = await Jobs.spawn(retried, Request())
+        with raises(JobException):
+            await asyncio.wait_for(job.result(), 5)
+
+        listed = await Jobs.query(pagination=Pagination.of(limit=1))
+
+    runners = [attempt.runner for attempt in listed.items[0].attempts]
+    assert len(runners) == 3
+    assert len(set(runners)) == 3

@@ -10,6 +10,8 @@ from haiway.context.jobs.executor import JobsExecutor
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
 from haiway.context.jobs.types import JobError, JobResult, JobStatus, JobSummary
+from haiway.context.observability import ObservabilityLink
+from haiway.context.types import ContextMissing, JobDecodeFailure
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
 
@@ -42,9 +44,17 @@ class JobsRuntime:
         argument: Argument,
         /,
     ) -> Job[Result]:
+        origin: ObservabilityLink | Missing
+        try:
+            origin = ObservabilityLink.current()
+
+        except ContextMissing:
+            origin = Missing  # spawned outside of any scope
+
         identifier: UUID = await self._store_session.record(
             name=job.name,
             argument=argument.to_json(),
+            origin=origin,
         )
         self._executor.notify()
         return Job[Result](
@@ -64,7 +74,7 @@ class JobsRuntime:
         self,
         identifier: UUID,
         /,
-    ) -> JobResult | JobError:
+    ) -> JobResult | JobError | Missing:
         delay: float = _WAIT_DELAY_MIN
         while True:
             # taken before the fetch, so a release made while fetching is not missed
@@ -72,6 +82,15 @@ class JobsRuntime:
             outcome: JobResult | JobError | Missing = await self._store_session.fetch(identifier)
             if outcome is not Missing:
                 return outcome
+
+            # the fetch tells a pending job apart from one the store does not hold only by
+            # listing it - a job deleted from the store, or never stored, ends the wait
+            listed: Paginated[JobSummary] = await self._store_session.query(
+                identifiers={identifier},
+                pagination=Pagination.of(limit=1),
+            )
+            if not listed.items:
+                return Missing
 
             try:  # a release of this runtime wakes it, a release of another one is polled
                 async with timeout(delay):
@@ -170,16 +189,31 @@ class Job[Result: State = State](State, serializable=False):
         JobException
             When the job failed, with the qualified name of the exception type which failed
             it as its ``detail``.
+        LookupError
+            When the store does not hold the job, also once it was deleted while waiting.
+        JobDecodeFailure
+            When the stored result does not decode as the result type, for example after
+            the result type changed.
         RuntimeError
             When no job is registered under its name in this process.
         """
-        match await self._runtime.settled(self.identifier):
+        outcome: JobResult | JobError | Missing = await self._runtime.settled(self.identifier)
+        if outcome is Missing:
+            raise LookupError(f"Job {self.identifier} is not stored")
+
+        match outcome:
             case JobResult(content=content):
                 job: JobFunction[Any, Result] = JobsRegistry.job(self.name)
-                return job._result.from_json(  # pyright: ignore[reportPrivateUsage]
-                    content,
-                    ignore_extra=True,
-                )
+                try:
+                    return job._result.from_json(  # pyright: ignore[reportPrivateUsage]
+                        content,
+                        ignore_extra=True,
+                    )
+
+                except Exception as exc:
+                    raise JobDecodeFailure(
+                        f"Result of job {self.identifier} could not be decoded"
+                    ) from exc
 
             case JobError() as error:
                 raise error.exception()

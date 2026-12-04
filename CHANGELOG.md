@@ -7,67 +7,61 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 ### Added
 
 - Jobs: work registered by name that runs detached from the scope which spawned it, with its state
-  kept in a store. `@Jobs.register` (or `RegisteredJob(function, ...)`) registers a coroutine
-  function taking one `State` argument and returning a `State` or `None`, with an optional `name`
-  (the `__name__` of the function by default), a `time_limit` of one claim (3600 seconds) and the
-  in-process retry settings `retry_limit`, `retry_delay` and `retry_catching`. Calling a registered
-  job runs the function directly, in the current context, with nothing stored. Registration goes to
-  a registry of the process: a duplicate name raises `ValueError`, registering while any
-  `Jobs.scope` is open raises `RuntimeError`, and each runtime runs exactly the jobs registered when
-  it was entered. There is no public reset of the registry, tests use unique names.
-- `async with Jobs.scope(store=..., grace_period=30.0, concurrency_limit=16, observability=None)`
-  opens the runtime for its body and yields nothing; jobs run in a context built from the state and
-  presets current when it is entered. `concurrency_limit=0` makes the runtime spawn-only, which
-  never claims: web processes spawn while worker processes run. Inside the block
-  `await Jobs.spawn(job, argument)` stores the validated argument as JSON and returns a `Job`,
-  `Jobs.lookup(identifier)` returns a `Job[State | None]` or `None`, and
-  `Jobs.listing(pagination, names=..., statuses=...)` returns a `Paginated[JobSummary]`, oldest
-  first, with a limit of 1 to 1000. `Jobs` is not part of the context state, the runtime binds it
+  kept in a store. `@Jobs.register` registers a coroutine function taking one `State` argument and
+  returning a `State`, with an optional `name` (the `__name__` of the function by default), a
+  `time_limit` of one try (3600 seconds) and the retry settings `retry_limit`, `retry_delay` and
+  `retry_catching`. Calling a registered job runs the function directly, in the current context,
+  with nothing stored. Registration goes to a registry of the process: a duplicate name raises
+  `ValueError`, and a runtime runs the jobs registered in the process whenever it claims.
+- `async with Jobs.scope(store=..., concurrency_limit=2)` opens the runtime for its body; jobs run
+  in a context copied when it is entered. Inside the block `await Jobs.spawn(job, argument)` stores
+  the argument as JSON and returns a `Job`, `await Jobs.handle(identifier)` returns the `Job` of a
+  stored job whatever its status or `Missing`, and
+  `Jobs.query(names=..., statuses=..., pagination=...)` returns a `Paginated[JobSummary]`, oldest
+  first, with a limit of 1 to 1000, and raises `TypeError` for a single `str` as `names` or
+  `statuses`. The three raise `JobsMissing` outside a block, and a `concurrency_limit` below 1
+  raises `ValueError` on entry. `Jobs` is not part of the context state, the runtime binds it
   separately.
-- A `Job` has an `identifier`, a `name`, `await status()` (`"pending"`, `"failed"` or `"finished"`)
-  and `await outcome()`, which returns the result or raises the failure as a `JobError`:
-  `JobRaised` (`exception_type` holds the type name, never the message), `JobPreparationFailed` (the
-  stored argument does not decode), `JobTimeLimitExceeded` or `JobInterrupted` (claims expired
-  `interruption_limit` times: a crash, a body cut off at shutdown, a failed release, or a body which
-  blocks the loop or ignores cancellation past the deadline). A `JobSummary` holds `name`,
-  `identifier`, `status`, `attempts` (`runner`, `started`, `deadline`), `created` and `updated`.
-- Execution is at-least-once: a body which runs past its claim deadline, or a crash, leads to a
-  reclaim, so job bodies should be idempotent. A release is accepted only from the claim which is
-  current. `time_limit` covers the whole claim, every in-process retry and delay included, and the
-  claim expires in the store a few seconds after it. Retries are not stored. Closing stops claiming,
-  gives the running jobs `grace_period` to finish, and cancels the rest without a release, so
-  another runtime reclaims them after the claim deadline, which is `time_limit` plus about 5 seconds
-  from the claim, so with the default `time_limit` a cut off job can wait up to about an hour, each
-  expiry counting toward `interruption_limit`; spawning works during the grace period.
-- `InMemoryJobStore(interruption_limit=3)` works within one process.
-  `PostgresJobStore(pool, interruption_limit=3)` and `migrate_postgres_jobs(pool, timeout=300.0)`
-  (in `haiway.postgres`) keep jobs in the `haiway_jobs` and `haiway_job_attempts` tables, shared by
-  every runtime on the database; `JSONB` cannot hold `\u0000`. Stores keep arguments and results as
-  JSON text and never decode them. A custom store is a `JobStore(opening=...)` yielding a
-  `JobStoreSession(recording=, claiming=, releasing=, querying=, result_fetching=)`, which the
-  runtime calls through `record`, `claim`, `release`, `query` and `fetch_result`; these types, with
-  their protocols, `JobRequest`, `JobResult`, `JobFailure`, `JobAttempt`, `JobFailureReason`,
-  `JobSummary`, `JobStatus` and the page-limit helpers, are imported from `haiway.context.jobs`, are
-  for store authors and may change in minor versions.
-- Caller-facing exceptions, all subclasses of `JobsError` and none of them a `RuntimeError`:
-  `JobsMissing` (no runtime in the context), `JobsClosed` (the runtime is closed), `JobNotFound` (the
-  store no longer holds the job, also a `LookupError`), `JobNotListed` (the name was not registered
-  when the runtime was entered, or another job is registered under it, also a `ValueError`),
-  `JobStoreFailure` (a store failure, the backend error is its `__cause__`) and `JobDecodeFailure`
-  (a stored result this version cannot decode). A wrong event loop and a block entered twice stay
-  `RuntimeError`; an argument which does not validate raises `ValidationError`; settings,
-  pagination and filters raise `ValueError`, as does a string holding `U+0000` or a lone surrogate
-  in an argument.
+- A `Job` has an `identifier`, a `name` and `await result()`, which waits for the job and returns
+  its result. A failed job raises `JobException` with the `detail` of the failure, the qualified
+  name of the exception type, never its message. A stored result which does not decode raises
+  `JobDecodeFailure`, a job the store does not hold `LookupError`, a name which is not registered in
+  the process `RuntimeError`. `typed(job)` narrows the result type. The status of a job,
+  `"pending"`, `"claimed"`, `"failed"` or `"finished"`, is derived from its last attempt in
+  `JobSummary.status`, next to `name`, `identifier`, `attempts` and `created`.
+- Each try runs in a `ctx.scope` of its own, named after the job, with a deadline of `time_limit`
+  after the claim. A failed try which is retried is given back to the store and claimed again by any
+  runtime once its delay passed; a claim which expired without a release counts as a try, and a job
+  claimed once its tries are used up fails with `TimeoutError` without running. A cancellation and
+  an argument which does not decode are never retried. Closing cancels the running jobs at once and
+  releases them as failed with the detail `CancelledError`. Execution is at-least-once for a job
+  with retries left, so job bodies should be idempotent. Every claim has a runner identifier of its
+  own, `JobAttempt.runner`, and only that claim may release the job.
+- `ctx.scope(..., links=...)` takes `ObservabilityLink` values (exported from `haiway`): a scope
+  entered with links starts a new trace of its own and refers to the linked scopes. The logging
+  backend writes one INFO record for each link, OpenTelemetry starts a new root span with span
+  links. `ObservabilityLink.current()` captures the link to the current scope and raises
+  `ContextMissing` outside one. `Jobs.spawn` inside a scope records a link to it as the origin of
+  the job, and each try runs in a new trace linked to the spawner; no argument or result goes into a
+  link or a log record.
+- `InMemoryJobsStore()` works within one process and never removes jobs. `PostgresJobStore(pool)`
+  and `migrate_postgres_jobs(pool, timeout=300.0)` (in `haiway.postgres`) keep jobs in the
+  `haiway_jobs` and `haiway_job_attempts` tables, shared by every runtime on the database. Stores
+  keep arguments and results as JSON text and never decode them. A custom store is a
+  `JobsStore(opening=...)` yielding a
+  `JobsStoreSession(recording=, claiming=, releasing=, querying=, fetching=)`, which has to keep the
+  `origin` it records and return it as `JobRequest.origin`; these types, with their protocols,
+  `JobRequest`, `JobResult`, `JobError`, `JobRetry`, `JobAttempt` and the attempt ends, are imported
+  from `haiway.context.jobs`.
 - Stored arguments and results are decoded with the classes of the running code: keys the class does
   not define are skipped, while a required field added without a default breaks decoding of older
-  data - an argument ends the job with `JobPreparationFailed`, a result makes `outcome()` raise
-  `JobDecodeFailure`.
+  data.
 - The runtime logs failures of its own operations with the exception type only, never arguments,
   results or exception messages; the scopes of a job log what the job raised like any `ctx.scope`.
-- `ServerContext(jobs=Jobs.scope(...))` of `haiway.starlette` and `haiway.fastapi` enters the
-  runtime in the lifespan, after the disposables.
-- `Jobs`, `Job`, `RegisteredJob`, `JobSummary`, `JobStatus`, `JobStore`, `InMemoryJobStore`, the
-  `Job*` errors and the `Jobs*` exceptions are exported from `haiway`.
+- `ServerContext(jobs_store=...)` of `haiway.starlette` and `haiway.fastapi` runs the runtime in the
+  lifespan, after the disposables, with an `InMemoryJobsStore` by default.
+- `Jobs`, `Job`, `JobFunction`, `JobException`, `JobSummary`, `JobStatus`, `JobsStore`,
+  `InMemoryJobsStore`, `JobsMissing` and `JobDecodeFailure` are exported from `haiway`.
 - `PostgresConnectionPool` takes `connection_reset` (`"full"` by default, `"minimal"` skips the
   reset query on release; recommended for the pool of a job store) and exposes `connection_limit`.
 
@@ -86,6 +80,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 ### Changed
 
+- **Breaking:** a custom `ObservabilityScopeEntering` has to accept the keyword argument
+  `links: Sequence[ObservabilityLink]`.
 - **Breaking:** `ctx.spawn` and `ContextTaskGroup.run` called outside of any scope raise
   `ContextMissing` and close the coroutine they were given, instead of starting it.
 - `ServerContext.lifespan` yields inside the declared and prepared state and the presets of the
@@ -103,20 +99,18 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 Detached work started with `ctx.spawn_background`, and anything which used `BackgroundTaskGroup`,
 `ContextTaskGroup.background_run` or `ctx.shutdown_background_tasks`, becomes a registered job:
-declare it with `@Jobs.register` (the argument and the result are `State`s), import the modules
-defining jobs before any scope is entered, open the runtime around the application with
-`async with Jobs.scope(store=InMemoryJobStore())` - or pass `jobs=Jobs.scope(...)` to
+declare it with `@Jobs.register` (the argument and the result are `State`s), open the runtime around the application
+with `async with Jobs.scope(store=InMemoryJobsStore())` - or pass `jobs_store=` to
 `ServerContext` - and start the work with `Jobs.spawn` inside it. Work that has no `State` argument,
 or that is started from another thread, can stay a plain `asyncio` task owned by the module that
-starts it, since a job can be spawned from the runtime's event loop only. Code which called
+starts it, since `Jobs.spawn` needs the runtime bound in the context. Code which called
 `ctx.spawn` outside of any scope has to enter one first, or it gets `ContextMissing`.
 
-A job is not retried by default: it runs once per claim. It still runs at least once, and a crash or
-a close can run it again, so write the job to be idempotent; give it `retry_limit` to retry failures
-within a claim. The jobs API raises `JobsError` subclasses (`JobsClosed`, `JobNotFound`,
-`JobNotListed`, `JobStoreFailure`, `JobsMissing`, `JobDecodeFailure`), which are not a
-`RuntimeError`. The defaults of `Jobs.scope` are a `grace_period` of 30 seconds and a
-`concurrency_limit` of 16. A custom `JobStore` imports its interface from `haiway.context.jobs`.
+A job is not retried by default: it runs once per claim. A claim lost to a crash is not run again
+either: the next claim fails the job with `TimeoutError`. Write jobs with retries to be idempotent,
+since a retry can run after a try which was lost. Give a job `retry_limit` to retry failures. Using
+the jobs API outside a `Jobs.scope` raises `JobsMissing`. The default `concurrency_limit` of
+`Jobs.scope` is 2. A custom `JobsStore` imports its interface from `haiway.context.jobs`.
 
 ## 0.67.0
 

@@ -10,7 +10,7 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 
 from asyncpg.exceptions import UniqueViolationError
 
-from haiway import ctx
+from haiway import ObservabilityLink, ctx
 from haiway.context import (
     ContextIdentifier,
     Observability,
@@ -102,6 +102,8 @@ class _Recorder:
         def scope_entering(
             scope: ContextIdentifier,
             /,
+            *,
+            links: Sequence[ObservabilityLink],
         ) -> str:
             return ""
 

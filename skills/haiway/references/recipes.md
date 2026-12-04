@@ -81,21 +81,21 @@ Work which must survive the scope is a job (guide: `docs/guides/jobs.md`):
 async def build_report(request: ReportRequest) -> Report: ...
 
 
-async with ctx.scope("app"), Jobs.scope(store=InMemoryJobStore()):
+async with ctx.scope("app"), Jobs.scope(store=InMemoryJobsStore()):
     job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
     try:
-        report = await job.outcome()  # the Report, or a JobError is raised
+        async with asyncio.timeout(30):  # the wait has no limit of its own
+            report = await job.result()  # the Report, or a JobException is raised
 
-    except JobRaised as error: ...  # error.exception_type is the type name, never the message
-    except JobError: ...  # JobTimeLimitExceeded, JobInterrupted, JobPreparationFailed
+    except JobException as error: ...  # error.detail is the exception type name, never the message
 ```
 
-Import the modules defining jobs before entering any `Jobs.scope` (registering inside one raises),
-and write job bodies to be idempotent: execution is at-least-once. Find stored jobs with
-`Jobs.lookup(identifier)` and `Jobs.listing(Pagination.of(limit=50))`; `job.status()` is `"pending"`,
-`"failed"` or `"finished"`. With a shared `PostgresJobStore`, web processes use
-`Jobs.scope(..., concurrency_limit=0)` to only spawn while workers run the jobs, and
-`ServerContext(jobs=Jobs.scope(...))` serves them from Starlette or FastAPI.
+Write job bodies to be idempotent: a job with retries left can run again after a lost claim. Find
+stored jobs with `Jobs.handle(identifier)` (a `Job` or `Missing`) and
+`Jobs.query(pagination=Pagination.of(limit=50))`; the status of a `JobSummary` is `"pending"`,
+`"claimed"`, `"failed"` or `"finished"`. With a shared `PostgresJobStore`, every process which
+registers a job may run it, and `ServerContext(jobs_store=...)` serves jobs from Starlette or
+FastAPI.
 
 ## Resilient adapter around an unreliable call
 

@@ -9,6 +9,7 @@ from collections.abc import (
     Coroutine,
     Iterable,
     Mapping,
+    Sequence,
 )
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, aclosing
 from logging import Logger
@@ -23,6 +24,7 @@ from haiway.context.observability import (
     Observability,
     ObservabilityAttribute,
     ObservabilityLevel,
+    ObservabilityLink,
     ObservabilityMetricKind,
 )
 
@@ -158,6 +160,7 @@ class ctx:
         observability: Observability | Logger | None = None,
         kind: ScopeKind = "internal",
         isolated: bool = False,
+        links: Sequence[ObservabilityLink] = (),
     ) -> AbstractAsyncContextManager[str]:
         """
         Prepare scope context with given parameters.
@@ -218,6 +221,12 @@ class ctx:
             still flows from parent to child when the scope is entered, but updates remain
             local to the child scope. Root scope is always isolated.
 
+        links: Sequence[ObservabilityLink] = ()
+            positions of scopes, usually of other traces, the scope refers to. A scope entered
+            with links starts a new trace of its own, with no parent in the trace it is nested
+            in, and observability backends record the references to the linked scopes. Capture
+            a link with ``ObservabilityLink.current()``. Without links nothing changes.
+
         Returns
         -------
         AbstractAsyncContextManager[str]
@@ -250,6 +259,7 @@ class ctx:
             observability=observability,
             kind=kind,
             isolated=isolated,
+            links=tuple(links),
         )
 
     @staticmethod

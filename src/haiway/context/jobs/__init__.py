@@ -28,12 +28,7 @@ from haiway.context.jobs.types import (
 )
 from haiway.context.types import (
     JobDecodeFailure,
-    JobNotFound,
-    JobNotListed,
-    JobsClosed,
-    JobsError,
     JobsMissing,
-    JobStoreFailure,
 )
 
 __all__ = (
@@ -50,8 +45,6 @@ __all__ = (
     "JobException",
     "JobFetching",
     "JobFunction",
-    "JobNotFound",
-    "JobNotListed",
     "JobQuerying",
     "JobRecording",
     "JobReleasing",
@@ -59,11 +52,8 @@ __all__ = (
     "JobResult",
     "JobRetry",
     "JobStatus",
-    "JobStoreFailure",
     "JobSummary",
     "Jobs",
-    "JobsClosed",
-    "JobsError",
     "JobsMissing",
     "JobsStore",
     "JobsStoreOpening",

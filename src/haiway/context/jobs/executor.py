@@ -22,6 +22,7 @@ from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
 from haiway.context.jobs.types import JobError, JobRequest, JobResult, JobRetry
 from haiway.context.tasks import ContextTaskGroup
+from haiway.types import Missing
 
 __all__ = ("JobsExecutor",)
 
@@ -38,7 +39,6 @@ class JobsExecutor:
         store: JobsStoreSession,
         concurrency_limit: int,
     ) -> None:
-        self.identifier: UUID = uuid7()
         self._store_session: JobsStoreSession = store
         self._concurrency_limit: int = concurrency_limit
         self._executor: Task[None] | None = None
@@ -111,10 +111,13 @@ class JobsExecutor:
         claimed: float = get_running_loop().time()
         # taken before the claim, so a spawn made while claiming is not missed
         spawned: Event = self._spawned
+        # a runner of its own for each claim, so only this claim may release what it claimed -
+        # not a late try of an earlier claim of this runtime, which expired
+        runner: UUID = uuid7()
         request: JobRequest | None
         try:
             request = await self._store_session.claim(
-                runner=self.identifier,
+                runner=runner,
                 limits=JobsRegistry.limits(),  # request only registered jobs
             )
 
@@ -143,11 +146,12 @@ class JobsExecutor:
 
         except CancelledError as exc:  # stopping, never retried
             await self._release(
+                runner,
                 JobError(
                     name=request.name,
                     identifier=request.identifier,
                     detail=exc.__class__.__qualname__,
-                )
+                ),
             )
             raise
 
@@ -163,28 +167,30 @@ class JobsExecutor:
                 detail=exc.__class__.__qualname__,
             )
 
-        await self._release(outcome)
+        await self._release(runner, outcome)
 
     async def _release(
         self,
+        runner: UUID,
         result: JobResult | JobError | JobRetry,
         /,
     ) -> None:
         # a task of its own, which the cancellation of the worker does not stop and the
         # shutdown waits for, so an outcome is stored before the session closes
-        release: Task[None] = get_running_loop().create_task(self._releasing(result))
+        release: Task[None] = get_running_loop().create_task(self._releasing(runner, result))
         self._releases.add(release)
         release.add_done_callback(self._releases.discard)
         await shield(release)
 
     async def _releasing(
         self,
+        runner: UUID,
         result: JobResult | JobError | JobRetry,
         /,
     ) -> None:
         try:
             await self._store_session.release(
-                runner=self.identifier,
+                runner=runner,
                 result=result,
             )
             self._released.set()
@@ -248,7 +254,12 @@ class JobsExecutor:
             async with limit:
                 # a scope of its own for each try, which logs its failure and holds the tasks
                 # the job spawns
-                async with ctx.scope(request.name, kind="consumer"):
+                # which is linked to the scope which spawned the job, in a trace of its own
+                async with ctx.scope(
+                    request.name,
+                    kind="consumer",
+                    links=() if request.origin is Missing else (request.origin,),
+                ):
                     result: State = await job(argument)
 
         except CancelledError as exc:

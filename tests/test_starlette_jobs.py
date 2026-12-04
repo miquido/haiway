@@ -14,7 +14,7 @@ from starlette.requests import Request as HTTPRequest
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
-from haiway import State, ctx
+from haiway import JobsMissing, State, ctx
 from haiway.context.jobs import (
     Job,
     JobError,
@@ -99,7 +99,7 @@ async def reachable() -> bool:
     try:
         await Jobs.handle(uuid4())
 
-    except RuntimeError:
+    except JobsMissing:
         return False
 
     return True

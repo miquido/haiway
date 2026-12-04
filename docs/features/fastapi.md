@@ -85,15 +85,17 @@ the application factory differs:
   without it. Handlers of other exceptions are passed as `exception_handlers`, and also answer
   within the scope; `Exception` and `500` do not belong there
 
-`ServerContext(jobs=...)` works here as it does for Starlette, see [Jobs](starlette.md#jobs):
-requests spawn through `Jobs.spawn(...)`. Start the job from a `POST` endpoint and report it from a
-`GET` one:
+`ServerContext(jobs_store=...)` works here as it does for Starlette, see [Jobs](starlette.md#jobs):
+the lifespan runs the jobs runtime, with an `InMemoryJobsStore` unless a store is given, and
+requests use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. Start the job from a
+`POST` endpoint and report it from a `GET` one:
 
 ```python
+import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
-from haiway import InMemoryJobStore, JobError, Jobs, State
+from haiway import Job, JobException, Jobs, Missing, State
 from haiway.fastapi import ServerContext, application
 
 
@@ -120,43 +122,37 @@ async def start_report(month: str) -> dict[str, str]:
 
 @router.get("/{identifier}")
 async def report_status(identifier: UUID) -> dict[str, str]:
-    job = await Jobs.lookup(identifier)
-    if job is None:
+    job: Job[State] | Missing = await Jobs.handle(identifier)
+    if job is Missing:
         raise HTTPException(status_code=404)
 
-    match await job.status():
-        case "pending":
-            return {"status": "pending"}
-
-        case "finished":
-            match await job.outcome():
+    try:
+        async with asyncio.timeout(5):
+            match await job.typed(build_report).result():
                 case Report(url=url):
                     return {"status": "finished", "url": url}
 
-                case _:
-                    return {"status": "finished"}
+    except TimeoutError:
+        return {"status": "pending"}
 
-        case "failed":
-            try:
-                await job.outcome()
+    except JobException as exception:
+        raise HTTPException(status_code=500, detail=str(exception.detail)) from exception
 
-            except JobError as error:
-                raise HTTPException(status_code=500, detail=type(error).__name__) from error
-
-            raise HTTPException(status_code=500)
+    raise HTTPException(status_code=500)
 
 
 app = application(
-    ServerContext(
-        jobs=Jobs.scope(store=InMemoryJobStore(), concurrency_limit=8),
-    ),
+    ServerContext(),
     routers=(router,),
 )
 ```
 
+Pass `jobs_store=PostgresJobStore(...)` for jobs which survive a restart or run in other processes,
+see [Several Processes](../guides/jobs.md#several-processes).
+
 In a test, `TestClient` runs the lifespan: entering it with `with TestClient(app) as client:` starts
-the runtime, and leaving the client closes it, giving the running jobs the grace period to finish,
-see [Closing](../guides/jobs.md#closing).
+the runtime, and leaving the client closes it, cancelling the running jobs and failing them, see
+[Closing](../guides/jobs.md#closing).
 
 `middleware` and `debug` work exactly as in the Starlette factory - `debug` included its default of
 `__debug__`, see [Starlette](starlette.md#request-handling) - and `ContextMiddleware` is installed

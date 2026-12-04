@@ -2,14 +2,14 @@ import asyncio
 import gc
 import logging
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from types import TracebackType
 from uuid import UUID, uuid4
 
 from pytest import mark, raises
 
-from haiway import ContextMissing, State, ctx
+from haiway import ContextMissing, ObservabilityLink, State, ctx
 from haiway.context import (
     ContextIdentifier,
     Observability,
@@ -521,7 +521,7 @@ async def test_observability_lookup_failures_are_reported() -> None:
         metric_recording=failing,
         event_recording=failing,
         attributes_recording=failing,
-        scope_entering=lambda scope, /: "trace",
+        scope_entering=lambda scope, /, *, links: "trace",
         scope_exiting=lambda scope, /, *, exception: None,
     )
 
@@ -573,7 +573,7 @@ async def test_trace_context_encoding_failure_is_reported() -> None:
         metric_recording=lambda scope, /, level, **kwargs: None,
         event_recording=lambda scope, /, level, **kwargs: None,
         attributes_recording=lambda scope, /, level, attributes: None,
-        scope_entering=lambda scope, /: "trace",
+        scope_entering=lambda scope, /, *, links: "trace",
         scope_exiting=lambda scope, /, *, exception: None,
         trace_context_encoding=failing,
     )
@@ -692,7 +692,7 @@ async def test_observability_scope_exits_when_released_from_a_different_context(
     def trace_identifying(scope: ContextIdentifier, /) -> UUID:
         return uuid4()
 
-    def scope_entering(scope: ContextIdentifier, /) -> str:
+    def scope_entering(scope: ContextIdentifier, /, *, links: Sequence[ObservabilityLink]) -> str:
         entered.append(scope)
         return "trace"
 

@@ -404,7 +404,7 @@ store = PostgresJobStore(
 
 async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
     job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
-    report = await job.outcome()
+    report = await job.result()
 ```
 
 Each claim of a job is a row in `haiway_job_attempts`, with the deadline the `time_limit` of its
@@ -416,12 +416,11 @@ from its last attempt only; the `status` column of `haiway_jobs` is just the fil
 index, `pending` until a release finishes or fails the job.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
-since each running job releases through the pool and the dispatcher and the `outcome()` pollers
-share it. A web process needs enough for its concurrent spawns and polls.
+since each running job releases through the pool, and claims and the polls of `Job.result()` share
+it. A process which only spawns and reads needs enough for its concurrent spawns and polls.
 
-A web process which only spawns uses the same store with `Jobs.scope(..., concurrency_limit=0)`, and
-worker processes run the jobs, see
-[Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
+Every runtime opened on the store runs the jobs registered in its process, see
+[Several Processes](../guides/jobs.md#several-processes).
 
 ### Schema
 
@@ -459,7 +458,7 @@ job holds.
 ### Shared Queue and Registered Names
 
 Every runtime on one database is a worker of one shared queue: any open runtime claims any pending
-job of a name it runs, so registered names are unique per database. A claim looks up the oldest
+job of a name it runs, so registered names are shared per database. A claim looks up the oldest
 claimable job of each name the runtime registers, and locks the oldest of them with
 `FOR UPDATE SKIP LOCKED`, so concurrent claims, of one runtime or of many, never hand out one job
 twice. There is no `LISTEN` or `NOTIFY`: a runtime sees a job spawned by another one at its next
@@ -470,14 +469,18 @@ snapshot of state.
 Every time the store stores or compares - creation, claim, deadline, end and retry - is read from
 the clock of the database server, which can differ from the clock of the caller. Arguments and
 results are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded.
-`JSONB` cannot hold `\u0000`: a spawn with such a string raises `ValueError`.
+`JSONB` cannot hold `\u0000`: recording such an argument raises `PostgresException`.
+
+The `origin` column holds the link to the scope which spawned the job (an `ObservabilityLink` as
+JSON, an object or `NULL`), only to link the scopes of its tries. An origin which cannot be decoded
+is dropped with a warning naming the job identifier and the exception type, and the job still runs.
 
 A row holding a status or an attempt outcome which a newer version wrote and this one does not know
 raises `PostgresException` naming the value when it is read.
 
 ### Listing
 
-`Jobs.listing(...)` lists every row until the application deletes it, whether or not the runtime
+`Jobs.query(...)` lists every row until the application deletes it, whether or not the runtime
 registers its name. Creation and attempt times are the clock of the database server. A page with
 several names in the filter reads and sorts the matching rows past the keyset, so it costs more than
 a page with one name, which follows the index of names.
@@ -499,7 +502,7 @@ WHERE j.status = 'finished'
 ```
 
 The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found
-by `Jobs.lookup(...)`, and its handles raise `JobNotFound`.
+by `Jobs.handle(...)`, and `Job.result()` of a handle taken before raises `LookupError`.
 
 ## Configuration Repository
 

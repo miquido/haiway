@@ -573,13 +573,15 @@ created on import, which `setup_logging` disables along with every other logger 
 
 ## Jobs
 
-`ServerContext(jobs=...)` takes a `Jobs.scope(...)` of [jobs](../guides/jobs.md), for work which has
-to outlive the request which started it:
+`ServerContext` runs a [jobs](../guides/jobs.md) runtime for work which has to outlive the request
+which started it. `jobs_store=` takes its `JobsStore`; without it the context uses an
+`InMemoryJobsStore`, so jobs live only as long as the process:
 
 ```python
+import asyncio
 from uuid import UUID
 
-from haiway import InMemoryJobStore, JobError, Jobs, State
+from haiway import Job, JobException, Jobs, Missing, State
 from haiway.starlette import ServerContext, application
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -598,10 +600,7 @@ class Report(State):
 async def build_report(request: ReportRequest) -> Report: ...
 
 
-context = ServerContext(
-    ServiceConfig(),
-    jobs=Jobs.scope(store=InMemoryJobStore(), concurrency_limit=8),
-)
+context = ServerContext(ServiceConfig())
 
 
 async def start_report(request: Request) -> Response:
@@ -612,33 +611,21 @@ async def start_report(request: Request) -> Response:
 
 async def report_status(request: Request) -> Response:
     identifier: UUID = request.path_params["job"]
-    job = await Jobs.lookup(identifier)
-    if job is None:
+    job: Job[State] | Missing = await Jobs.handle(identifier)
+    if job is Missing:
         return JSONResponse({"error": "unknown job"}, status_code=404)
 
-    match await job.status():
-        case "pending":
-            return JSONResponse({"status": "pending"}, status_code=202)
-
-        case "finished":
-            match await job.outcome():
+    try:
+        async with asyncio.timeout(5):
+            match await job.typed(build_report).result():
                 case Report(url=url):
                     return JSONResponse({"status": "finished", "url": url})
 
-                case _:
-                    return JSONResponse({"status": "finished"})
+    except TimeoutError:
+        return JSONResponse({"status": "pending"}, status_code=202)
 
-        case "failed":
-            try:
-                await job.outcome()
-
-            except JobError as error:
-                return JSONResponse(
-                    {"status": "failed", "error": type(error).__name__},
-                    status_code=500,
-                )
-
-            return JSONResponse({"status": "failed"}, status_code=500)
+    except JobException as exception:
+        return JSONResponse({"status": "failed", "error": str(exception.detail)}, status_code=500)
 
 
 app = application(
@@ -655,20 +642,20 @@ only. Anything exposed beyond them maps jobs to identifiers of the application's
 [Jobs](../guides/jobs.md#the-job-handle).
 
 The lifespan opens the runtime after the disposables are prepared and closes it before they are
-released. The runtime takes its root snapshot of the state of the disposables and the declared
-state, and of the presets. The runtime is bound around every request scope, not added to its state,
-so routes spawn with `Jobs.spawn(...)`. Without `jobs`, no jobs are available in requests, and
-`Jobs.spawn(...)` raises `JobsMissing`.
+released. Jobs run in a context built from the state of the disposables and the declared state. The
+runtime is bound around every request scope, not added to its state, so routes use
+`Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. Where the lifespan is not running, they
+raise `JobsMissing`.
 
 - **Entering starts executing stored jobs.** Pending jobs of a store which keeps them start as the
   lifespan is entered, before the first request is served, see
-  [The Runtime](../guides/jobs.md#the-runtime). A process which only serves requests passes
-  `concurrency_limit=0` to `Jobs.scope(...)` and never claims, see
-  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
-- **Observability.** A runtime given no `observability` records jobs through the observability of
-  the context: the backend itself for an `Observability`, a logging backend for a `Logger`, and for
-  a preparing function the backend it returns for a request without trace headers. A job is not part
-  of the trace of the request which spawned it.
+  [The Runtime](../guides/jobs.md#the-runtime). `ServerContext` opens the runtime with the default
+  `concurrency_limit` of `Jobs.scope(...)`, which is 2.
+- **Durability and several processes.** The in-memory store is private to its process and never
+  deletes jobs. Pass `jobs_store=PostgresJobStore(...)` for jobs which have to survive a restart or
+  run in other processes, see [Several Processes](../guides/jobs.md#several-processes).
+- **Closing.** Leaving the lifespan cancels the running jobs and fails them, see
+  [Closing](../guides/jobs.md#closing).
 - **Migrating the job store.** Opening `PostgresJobStore` checks its schema and fails when it is
   missing, so run `await migrate_postgres_jobs(pool)` before the lifespan is entered - before
   `async with context.lifespan(app)` in a hand-built lifespan, or as a deploy step - see
@@ -732,11 +719,11 @@ state into the context the server creates its request tasks in - preparing state
 what the server context is for.
 
 The lifespan of the context yields inside its state and its presets, whether or not it was given
-`jobs=`: the state declared and the state the disposables prepared resolve through `ctx.state(...)`
-there, and a preset is entered by name through `ctx.scope(...)`, so startup work needs no scope of
-its own to read them. Work which needs more than the context carries, a resource of its own as
-above, enters a scope for it. With `ServerContext(jobs=...)` the lifespan yields inside the jobs
-block as well, so code running while the application is served also sees `Jobs` - see [Jobs](#jobs).
+`jobs_store=`: the state declared and the state the disposables prepared resolve through
+`ctx.state(...)` there, and a preset is entered by name through `ctx.scope(...)`, so startup work
+needs no scope of its own to read them. Work which needs more than the context carries, a resource
+of its own as above, enters a scope for it. The lifespan yields inside the jobs block as well, so
+code running while the application is served also sees `Jobs` - see [Jobs](#jobs).
 
 ## Testing
 

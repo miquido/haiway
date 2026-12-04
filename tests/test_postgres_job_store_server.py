@@ -24,7 +24,7 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 
 import asyncpg
 
-from haiway import Pagination
+from haiway import ObservabilityLink, Pagination
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttemptFailed,
@@ -322,6 +322,53 @@ async def test_claim_hands_out_the_oldest_job_of_the_name_first(
     other = await claim(session, name="other")
     assert other is not None
     assert other.identifier == other_name
+
+
+@pytest.mark.asyncio
+async def test_claim_hands_out_the_origin_recorded_with_the_job(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    origin = ObservabilityLink(
+        trace_id=uuid4(),
+        scope_id=uuid4(),
+        trace_context={"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
+    )
+    with_origin = await session.record(name="job", argument=ARGUMENT, origin=origin)
+    without_origin = await session.record(name="job", argument=ARGUMENT)
+    row = await database.job(with_origin)
+    assert ObservabilityLink.from_json(row["origin"]) == origin
+    assert (await database.job(without_origin))["origin"] is None
+
+    first = await claim(session)
+    second = await claim(session)
+
+    assert first is not None and first.origin == origin
+    assert second is not None and second.origin is Missing
+
+
+@pytest.mark.asyncio
+async def test_claim_treats_an_undecodable_origin_as_missing_and_never_logs_it(
+    database: Database,
+    session: JobsStoreSession,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    identifier = await session.record(name="job", argument=ARGUMENT)
+    await database.admin.execute(
+        "UPDATE haiway_jobs SET origin = '{\"secret\": 1}'::jsonb WHERE identifier = $1",
+        identifier,
+    )
+
+    with caplog.at_level("WARNING"):
+        request = await claim(session)
+
+    assert request is not None
+    assert request.identifier == identifier
+    assert request.origin is Missing
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "secret" not in warnings[0].getMessage()
+    assert str(identifier) in warnings[0].getMessage()
 
 
 @pytest.mark.asyncio

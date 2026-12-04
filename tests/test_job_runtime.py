@@ -22,6 +22,7 @@ from haiway.context.jobs import (
 )
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.runtime import JobsRuntime
+from haiway.context.types import JobsMissing
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
 from tests.job_helpers import MemoryStore, Output, Request, settled, wait_for
@@ -302,7 +303,7 @@ async def test_query_returns_the_page_of_the_store() -> None:
 @mark.parametrize("filters", ({"names": "rt_double"}, {"statuses": "pending"}))
 async def test_query_refuses_a_bare_string_filter(filters: dict[str, Any]) -> None:
     async with Jobs.scope(store=opening(QueryingStore())):
-        with raises(AssertionError):
+        with raises(TypeError):
             await Jobs.query(pagination=Pagination.of(limit=1), **filters)
 
 
@@ -315,14 +316,14 @@ async def test_query_passes_the_rejection_of_the_pagination_on() -> None:
 
 
 @mark.asyncio
-async def test_operations_outside_a_scope_raise_runtime_error() -> None:
-    with raises(RuntimeError, match="JobsRuntime"):
+async def test_operations_outside_a_scope_raise_jobs_missing() -> None:
+    with raises(JobsMissing):
         await Jobs.spawn(double, Request())
 
-    with raises(RuntimeError, match="JobsRuntime"):
+    with raises(JobsMissing):
         await Jobs.handle(uuid4())
 
-    with raises(RuntimeError, match="JobsRuntime"):
+    with raises(JobsMissing):
         await Jobs.query(pagination=Pagination.of(limit=1))
 
 
@@ -341,7 +342,7 @@ async def test_runtime_binding_makes_jobs_available_where_the_scope_is_not_enter
     async with Jobs.scope(store=opening(store)) as runtime:
         # as a request scope of a server runs, in a context the scope is not bound in
         async def requesting() -> Job[Output]:
-            with raises(RuntimeError):
+            with raises(JobsMissing):
                 await Jobs.handle(uuid4())
 
             with runtime.binding():

@@ -171,15 +171,18 @@ the iteration is left early.
   enclosing one) - a scope completes its closing before joining its tasks, which ends the iteration
   first. `ctx.spawn(...)` outside of any scope raises `ContextMissing` (a given coroutine is
   closed). Work which must outlive the scope goes to jobs (`Jobs`), not to a
-  detached spawn. Shape: register with `@Jobs.register` (one `State` argument, `State` or `None`
-  result; modules defining jobs are imported before any `Jobs.scope` is entered),
-  `async with Jobs.scope(store=InMemoryJobStore()):`, then `job = await Jobs.spawn(registered, argument)`
-  and `await job.outcome()`, which returns the result or raises a `JobError` (`JobRaised`,
-  `JobTimeLimitExceeded`, ...); `job.status()` is `"pending"`, `"failed"` or `"finished"`.
-  `Jobs.lookup(identifier)` and `Jobs.listing(...)` find stored jobs. Execution is at-least-once, so
-  jobs should be idempotent. `concurrency_limit=0` makes a runtime spawn-only (web processes), while
-  worker processes run jobs from a shared `PostgresJobStore`. `ServerContext(jobs=Jobs.scope(...))`
-  serves them from Starlette or FastAPI. Guide: `docs/guides/jobs.md`.
+  detached spawn. Shape: register with `@Jobs.register` (one `State` argument, `State` result),
+  `async with Jobs.scope(store=InMemoryJobsStore()):`, then `job = await Jobs.spawn(registered, argument)`
+  and `await job.result()`, which returns the result or raises a `JobException` whose `detail` is the
+  type name of the failure; wrap it in `asyncio.timeout(...)`. `Jobs.handle(identifier)` returns the
+  `Job` of a stored job or `Missing`, `Jobs.query(statuses=..., pagination=...)` lists them, with
+  statuses `"pending"`, `"claimed"`, `"failed"` and `"finished"`. Failed tries are retried with
+  `retry_limit`, given back to the store; closing the scope fails the running jobs. Jobs are
+  at-least-once with retries, so bodies should be idempotent. A runtime runs every job registered in
+  its process, so processes sharing a `PostgresJobStore` share the work.
+  Each try runs in a new trace linked to the spawning scope (`ctx.scope(..., links=...)`,
+  `ObservabilityLink.current()`).
+  `ServerContext(jobs_store=...)` serves them from Starlette or FastAPI. Guide: `docs/guides/jobs.md`.
 - `ctx.closing(generator)` closes an async generator on leaving its iteration - required for
   `stream_concurrently(...)`, or any generator entering a scope of its own, left early, since the
   collector finalizes a generator in a fresh context where the scope it opened can no longer be

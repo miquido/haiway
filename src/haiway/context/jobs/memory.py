@@ -18,6 +18,7 @@ from haiway.context.jobs.types import (
     JobStatus,
     JobSummary,
 )
+from haiway.context.observability import ObservabilityLink
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination, PaginationToken
 
@@ -32,16 +33,19 @@ class _Job:
         "content",
         "created",
         "name",
+        "origin",
     )
 
     def __init__(
         self,
         name: str,
         argument: str,
+        origin: ObservabilityLink | Missing,
         now: datetime,
     ) -> None:
         self.name: str = name
         self.argument: str = argument
+        self.origin: ObservabilityLink | Missing = origin
         self.attempts: list[JobAttempt] = []
         self.created: datetime = now
         # the result of a finished job
@@ -111,9 +115,10 @@ class _InMemoryJobs:
         self,
         name: str,
         argument: str,
+        origin: ObservabilityLink | Missing,
     ) -> UUID:
         identifier: UUID = uuid7()
-        self._jobs[identifier] = _Job(name, argument, datetime.now(UTC))
+        self._jobs[identifier] = _Job(name, argument, origin, datetime.now(UTC))
         return identifier
 
     async def _claim(
@@ -141,6 +146,7 @@ class _InMemoryJobs:
                 identifier=identifier,
                 content=job.argument,
                 attempt=len(job.attempts),
+                origin=job.origin,
             )
 
         return None

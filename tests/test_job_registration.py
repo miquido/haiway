@@ -6,6 +6,7 @@ from pytest import mark, raises
 
 from haiway import JobFunction, Jobs, State, ValidationError
 from haiway.context.jobs.registration import JobsRegistry
+from tests.job_helpers import Output, Request
 
 
 class A(State):
@@ -78,19 +79,6 @@ def test_registered_job_is_a_job_function() -> None:
 def test_registering_returns_the_job_found_in_the_registry() -> None:
     assert JobsRegistry.job("r") is named
     assert JobsRegistry.job("process") is process
-
-
-def test_registering_a_name_again_replaces_the_job() -> None:
-    @Jobs.register(name="replaced")
-    async def first(argument: A) -> R:
-        return R(x=1)
-
-    @Jobs.register(name="replaced")
-    async def second(argument: A) -> R:
-        return R(x=2)
-
-    assert JobsRegistry.job("replaced") is second
-    assert JobsRegistry.job("replaced") is not first
 
 
 def test_requesting_an_unregistered_job_raises() -> None:
@@ -168,3 +156,17 @@ def test_instantiation_of_jobs_is_forbidden() -> None:
 def test_instantiation_of_the_registry_is_forbidden() -> None:
     with raises(RuntimeError):
         JobsRegistry()
+
+
+def test_registering_a_taken_name_raises() -> None:
+    @Jobs.register(name="registration_taken")
+    async def first(request: Request) -> Output:
+        return Output()
+
+    with raises(ValueError, match="registration_taken"):
+
+        @Jobs.register(name="registration_taken")
+        async def second(request: Request) -> Output:
+            return Output()
+
+    assert JobsRegistry.job("registration_taken") is first

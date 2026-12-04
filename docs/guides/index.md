@@ -75,9 +75,9 @@ Master concurrent and parallel processing patterns:
 Work which outlives the scope that started it:
 
 - Registering jobs with `@Jobs.register` and running them in a `Jobs.scope` block
-- Outcomes, failures, retries and time limits
-- Web processes which spawn and worker processes which run
-- Listing stored jobs
+- Results, failures, retries and time limits
+- Several processes sharing one store
+- Querying stored jobs
 - Changing argument and result classes while older jobs are stored
 - In-memory and PostgreSQL job stores, and custom stores
 

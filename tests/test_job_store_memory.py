@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 
-from haiway import Pagination
+from haiway import ObservabilityLink, Pagination
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
@@ -540,3 +540,24 @@ async def test_release_names_the_job_by_the_store(session: JobsStoreSession) -> 
     await session.release(runner=RUNNER, result=result(request, name="other"))
 
     assert await session.fetch(request.identifier) == result(request)
+
+
+async def test_the_origin_of_a_job_is_handed_out_with_its_request(
+    session: JobsStoreSession,
+) -> None:
+    origin = ObservabilityLink(
+        trace_id=uuid4(),
+        scope_id=uuid4(),
+        trace_context={"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
+    )
+    await session.record(name="a", argument="1", origin=origin)
+
+    assert (await claimed(session)).origin == origin
+
+
+async def test_a_job_recorded_without_origin_is_handed_out_without_it(
+    session: JobsStoreSession,
+) -> None:
+    await session.record(name="a", argument="1")
+
+    assert (await claimed(session)).origin is Missing

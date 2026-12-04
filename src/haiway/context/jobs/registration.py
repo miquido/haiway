@@ -99,6 +99,9 @@ class JobsRegistry:
         cls,
         job: JobFunction[Argument, Result],
     ) -> JobFunction[Argument, Result]:
+        if job.name in cls._registry:
+            raise ValueError(f"Job {job.name!r} is already registered")
+
         # we are presenting it as immutable, it is the only place we mutate it
         cls._registry[job.name] = job  # pyright: ignore[reportIndexIssue]
         return job

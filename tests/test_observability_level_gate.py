@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from pytest import LogCaptureFixture, fixture, mark
 
-from haiway import LoggerObservability, Observability, ObservabilityLevel, ctx
+from haiway import LoggerObservability, Observability, ObservabilityLevel, ObservabilityLink, ctx
 from haiway.context import (
     ObservabilityAttribute,
     ObservabilityMetricKind,
@@ -217,6 +217,8 @@ class _Backend:
         self,
         scope: ContextIdentifier,
         /,
+        *,
+        links: Sequence[ObservabilityLink],
     ) -> str:
         return UUID(int=0).hex
 

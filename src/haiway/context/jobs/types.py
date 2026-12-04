@@ -4,6 +4,7 @@ from typing import Literal, final
 from uuid import UUID
 
 from haiway.attributes import State
+from haiway.context.observability import ObservabilityLink
 from haiway.types import Missing
 
 __all__ = (
@@ -104,7 +105,7 @@ class JobResult(State):
     identifier : UUID
         The identifier of the job.
     content : str
-        The result of the job as JSON text, ``"null"`` for a job returning ``None``.
+        The result of the job as JSON text.
     """
 
     name: str
@@ -128,12 +129,16 @@ class JobRequest(State):
     attempt : int
         The number of this claim of the job, ``1`` for the first. Claims which passed their
         deadline without a release count as well.
+    origin : ObservabilityLink | Missing
+        The position of the scope which spawned the job, or ``Missing`` when it was spawned
+        outside of any scope or the store does not hold it. The scope of each try is linked to it.
     """
 
     name: str
     identifier: UUID
     content: str
     attempt: int
+    origin: ObservabilityLink | Missing = Missing
 
 
 @final
@@ -230,7 +235,8 @@ class JobAttempt(State):
     Attributes
     ----------
     runner : UUID
-        Identifies the runtime which made the claim.
+        Identifies the claim: a runtime uses a new runner for every claim, and only that
+        runner may release it.
     started : datetime
         When the claim was made, by the clock of the store.
     deadline : datetime

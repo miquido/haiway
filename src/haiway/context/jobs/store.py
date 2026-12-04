@@ -12,6 +12,7 @@ from haiway.context.jobs.types import (
     JobStatus,
     JobSummary,
 )
+from haiway.context.observability import ObservabilityLink
 from haiway.helpers.statemethods import statemethod
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
@@ -29,12 +30,13 @@ __all__ = (
 
 
 class JobRecording(Protocol):
-    """Stores a new pending job of a name with its argument and returns its identifier."""
+    """Stores a new pending job of a name with its argument and origin, returns its identifier."""
 
     async def __call__(
         self,
         name: str,
         argument: str,
+        origin: ObservabilityLink | Missing,
     ) -> UUID: ...
 
 
@@ -85,12 +87,14 @@ class JobsStoreSession(State):
     The operations of an open job store.
 
     Stores hold arguments and results as the JSON text the runtime gives them and never
-    decode them. A job is ``"pending"`` from its recording until a release fixes its outcome.
+    decode them. The origin of a job is kept with it and handed out with its request. A job is
+    ``"pending"`` from its recording until a release fixes its outcome.
 
     Attributes
     ----------
     recording : JobRecording
-        Stores a new pending job and returns its identifier.
+        Stores a new pending job with the origin it was spawned from, ``Missing`` for none, and
+        returns its identifier.
     claiming : JobClaiming
         Hands out the oldest claimable pending job of any of the names given, or ``None`` when
         there is none, without waiting. An empty mapping matches nothing. A job is claimable
@@ -127,11 +131,13 @@ class JobsStoreSession(State):
         *,
         name: str,
         argument: str,
+        origin: ObservabilityLink | Missing = Missing,
     ) -> UUID:
         """Store a new pending job and return its identifier."""
         return await self.recording(
             name=name,
             argument=argument,
+            origin=origin,
         )
 
     @statemethod

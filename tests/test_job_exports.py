@@ -14,14 +14,9 @@ INTERFACE_NAMES = (
     "JobError",
     "JobException",
     "JobFunction",
-    "JobNotFound",
-    "JobNotListed",
     "JobStatus",
-    "JobStoreFailure",
     "JobSummary",
     "Jobs",
-    "JobsClosed",
-    "JobsError",
     "JobsMissing",
     "JobsStore",
 )
@@ -45,6 +40,11 @@ STORE_NAMES = (
 )
 
 REMOVED_NAMES = (
+    "JobNotFound",
+    "JobNotListed",
+    "JobStoreFailure",
+    "JobsClosed",
+    "JobsError",
     "InMemoryJobStore",
     "JobFailure",
     "JobFailureReason",

@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Any, final
 from uuid import UUID, uuid4
 
-from haiway import State
+from haiway import ObservabilityLink, State
 from haiway.context.jobs import (
     JobError,
     JobRequest,
@@ -45,9 +45,11 @@ class Stored:
         self,
         name: str,
         argument: str,
+        origin: ObservabilityLink | Missing = Missing,
     ) -> None:
         self.name: str = name
         self.argument: str = argument
+        self.origin: ObservabilityLink | Missing = origin
         self.claims: list[Claim] = []
         self.retries: list[JobRetry] = []
         self.outcome: JobResult | JobError | None = None
@@ -64,9 +66,10 @@ class MemoryStore:
         self,
         name: str,
         argument: str,
+        origin: ObservabilityLink | Missing = Missing,
     ) -> UUID:
         identifier: UUID = uuid4()
-        self.jobs[identifier] = Stored(name, argument)
+        self.jobs[identifier] = Stored(name, argument, origin)
         return identifier
 
     async def claim(
@@ -88,6 +91,7 @@ class MemoryStore:
                 identifier=identifier,
                 content=job.argument,
                 attempt=len(job.claims),
+                origin=job.origin,
             )
 
         return None

@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from pytest import mark, raises
 
+from haiway import ObservabilityLink
 from haiway.context.jobs import (
     Job,
     JobError,
@@ -15,6 +16,7 @@ from haiway.context.jobs import (
     JobStatus,
     JobSummary,
 )
+from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
 from tests.job_helpers import MemoryStore, Output, Request, settled, wait_for
 
@@ -25,7 +27,7 @@ async def double(request: Request) -> Output:
 
 
 class FailingRecord(MemoryStore):
-    async def record(self, name: str, argument: str) -> UUID:
+    async def record(self, name: str, argument: str, origin: ObservabilityLink | Missing) -> UUID:
         raise ConnectionError("record")
 
 

@@ -1,12 +1,14 @@
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from logging import getLogger
 from typing import Any
 from uuid import UUID, uuid4
 
 from pytest import mark
 
-from haiway import State, ctx
+from haiway import LoggerObservability, Observability, ObservabilityLink, State, ctx
+from haiway.context import ContextIdentifier, ScopeKind
 from haiway.context.jobs import (
     JobError,
     JobResult,
@@ -15,6 +17,7 @@ from haiway.context.jobs import (
     JobsStore,
     JobsStoreSession,
 )
+from haiway.types import Missing
 from tests.job_helpers import Claim, MemoryStore, Output, Request, Stored, settled
 
 
@@ -428,3 +431,96 @@ async def test_failure_of_a_task_spawned_by_a_job_fails_the_job_not_the_applicat
         _, _, outcome = await run_job(spawning, Request())
 
     assert isinstance(outcome, JobError)
+
+
+def linked_scopes(
+    entered: list[tuple[str, ScopeKind, Sequence[ObservabilityLink]]],
+) -> Observability:
+    base: Observability = LoggerObservability(getLogger("tests.job_executor"))
+
+    def scope_entering(
+        scope: ContextIdentifier,
+        /,
+        *,
+        links: Sequence[ObservabilityLink],
+    ) -> str:
+        entered.append((scope.name, scope.kind, tuple(links)))
+        return base.scope_entering(scope, links=links)
+
+    return Observability(
+        trace_identifying=base.trace_identifying,
+        log_recording=base.log_recording,
+        event_recording=base.event_recording,
+        metric_recording=base.metric_recording,
+        attributes_recording=base.attributes_recording,
+        scope_entering=scope_entering,
+        scope_exiting=base.scope_exiting,
+        trace_context_encoding=base.trace_context_encoding,
+        level_checking=base.level_checking,
+    )
+
+
+@mark.asyncio
+async def test_try_of_a_job_runs_in_a_new_trace_linked_to_the_spawning_scope() -> None:
+    traces: dict[str, str] = {}
+    entered: list[tuple[str, ScopeKind, Sequence[ObservabilityLink]]] = []
+
+    @Jobs.register(name="executor_linked")
+    async def linked(request: Request) -> Output:
+        traces["job"] = ctx.trace_id()
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with ctx.scope("app", observability=linked_scopes(entered)):
+        async with Jobs.scope(store=JobsStore(opening=store.open)):
+            async with ctx.scope("request"):
+                traces["request"] = ctx.trace_id()
+                spawner: ContextIdentifier = ContextIdentifier.current()
+                spawned = await Jobs.spawn(linked, Request())
+
+            outcome = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert traces["job"] != traces["request"]
+    (_, kind, links) = next(entry for entry in entered if entry[0] == "executor_linked")
+    assert kind == "consumer"
+    (link,) = links
+    assert link.scope_id == spawner.scope_id
+    assert link.trace_id.hex == traces["request"]
+
+
+@mark.asyncio
+async def test_job_recorded_without_origin_runs_its_try_without_links() -> None:
+    entered: list[tuple[str, ScopeKind, Sequence[ObservabilityLink]]] = []
+
+    @Jobs.register(name="executor_unlinked")
+    async def unlinked(request: Request) -> Output:
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with ctx.scope("app", observability=linked_scopes(entered)):
+        async with Jobs.scope(store=JobsStore(opening=store.open)):
+            identifier: UUID = await store.record(
+                name=unlinked.name,
+                argument=Request().to_json(),
+                origin=Missing,
+            )
+            outcome = await settled(store, identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert [links for name, _, links in entered if name == "executor_unlinked"] == [()]
+
+
+@mark.asyncio
+async def test_job_spawned_outside_of_any_scope_is_recorded_without_origin() -> None:
+    @Jobs.register(name="executor_spawned_bare")
+    async def bare(request: Request) -> Output:
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(bare, Request())
+        outcome = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert store.jobs[spawned.identifier].origin is Missing

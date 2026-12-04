@@ -22,6 +22,7 @@ from haiway.context.jobs.types import (
     JobStatus,
     JobSummary,
 )
+from haiway.context.observability import ObservabilityLink
 from haiway.postgres.client import PostgresConnectionPool
 from haiway.postgres.state import (
     MIGRATIONS_ADVISORY_LOCK_STATEMENT,
@@ -68,6 +69,8 @@ CREATE TABLE haiway_jobs (
     identifier UUID PRIMARY KEY,
     name TEXT NOT NULL CHECK (name <> ''),
     argument JSONB NOT NULL,
+    -- where the job was spawned from, only to link the scopes of its tries
+    origin JSONB CHECK (jsonb_typeof(origin) = 'object'),
     -- only the filter of the claim index: 'pending' until a release finishes or fails the job,
     -- the status listed is derived from the last attempt
     status TEXT NOT NULL CHECK (status IN ('pending', 'failed', 'finished')),
@@ -106,10 +109,10 @@ JOBS_MIGRATIONS: Final[Mapping[int, str]] = {1: JOBS_SCHEMA_VERSION_1}
 JOBS_LATEST_VERSION: Final[int] = max(JOBS_MIGRATIONS)
 
 # the database clock is the only clock: every time is a statement time of the server
-# $1 identifier, $2 name, $3 argument
+# $1 identifier, $2 name, $3 argument, $4 origin, NULL for none
 JOB_INSERT_STATEMENT: Final[str] = """\
-INSERT INTO haiway_jobs (identifier, name, argument, status, created)
-VALUES ($1::UUID, $2::TEXT, $3::JSONB, 'pending', statement_timestamp());\
+INSERT INTO haiway_jobs (identifier, name, argument, origin, status, created)
+VALUES ($1::UUID, $2::TEXT, $3::JSONB, $4::JSONB, 'pending', statement_timestamp());\
 """
 
 # the oldest claimable pending job of any of the names after the keyset: one with no attempt,
@@ -160,7 +163,7 @@ FOR UPDATE SKIP LOCKED;\
 # the state of a locked candidate as of a new statement: the claim which made it a candidate
 # may have been overtaken by a commit it did not see. $1 identifier
 JOB_CLAIM_RECHECK_STATEMENT: Final[str] = """\
-SELECT j.status, j.argument::TEXT AS argument,
+SELECT j.status, j.argument::TEXT AS argument, j.origin::TEXT AS origin,
     (SELECT count(*) FROM haiway_job_attempts AS a WHERE a.job = j.identifier) AS attempts,
     COALESCE(
         (
@@ -426,6 +429,26 @@ def _summary(
     )
 
 
+def _origin(
+    identifier: UUID,
+    origin: str | None,
+) -> ObservabilityLink | Missing:
+    if origin is None:
+        return Missing
+
+    # the origin only links observability, a job is as runnable without it
+    try:
+        return ObservabilityLink.from_json(origin)
+
+    except Exception as exc:
+        ctx.log_warning(
+            "Job store dropped the origin of job %s which cannot be decoded: %s",
+            identifier,
+            exc.__class__.__qualname__,
+        )
+        return Missing
+
+
 @contextmanager
 def _operation(name: str) -> Generator[None]:
     # names the operation only, never an argument or a result: a driver error keeps its
@@ -604,10 +627,17 @@ class _PostgresJobs:
         self,
         name: str,
         argument: str,
+        origin: ObservabilityLink | Missing,
     ) -> UUID:
         identifier: UUID = uuid4()
         with _operation("record"):
-            await self._run(JOB_INSERT_STATEMENT, identifier, name, argument)
+            await self._run(
+                JOB_INSERT_STATEMENT,
+                identifier,
+                name,
+                argument,
+                None if origin is Missing else origin.to_json(),
+            )
 
         return identifier
 
@@ -670,6 +700,7 @@ class _PostgresJobs:
                             identifier=identifier,
                             content=state.get_str("argument", required=True),
                             attempt=attempt,
+                            origin=_origin(identifier, state.get_str("origin")),
                         )
 
     async def _release(

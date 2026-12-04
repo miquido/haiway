@@ -11,6 +11,7 @@ from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.runtime import Job, JobsRuntime
 from haiway.context.jobs.store import JobsStore
 from haiway.context.jobs.types import JobStatus, JobSummary
+from haiway.context.types import JobsMissing
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
 
@@ -57,7 +58,15 @@ class Jobs:
         ------
         JobsRuntime
             The runtime bound to the context.
+
+        Raises
+        ------
+        ValueError
+            When ``concurrency_limit`` is not above 0, before the store is opened.
         """
+        if isinstance(concurrency_limit, bool) or concurrency_limit < 1:
+            raise ValueError(f"Jobs concurrency_limit has to be above 0: {concurrency_limit!r}")
+
         async with store.open() as store_session:
             runtime: JobsRuntime = JobsRuntime(
                 store=store_session,
@@ -207,7 +216,9 @@ class Jobs:
         The job is stored before this returns, and it is tied to no scope: the exit of the
         spawning scope neither waits for it, cancels it, nor fails it. It runs in a context
         copied when the runtime was entered, so nothing of the spawning scope reaches the job
-        but its argument. Any runtime sharing the store which registered the job may run it.
+        but its argument and, when spawned inside a scope, its position: the scope of each try
+        of the job starts a new trace linked to the spawning scope. Any runtime sharing the
+        store which registered the job may run it.
 
         The store records the job through its own connections: a job spawned inside an
         application transaction is stored at once, can start before that transaction
@@ -227,12 +238,12 @@ class Jobs:
 
         Raises
         ------
-        RuntimeError
-            When the context holds no jobs runtime, also outside any ``Jobs.scope``.
+        JobsMissing
+            When used outside of any ``Jobs.scope``.
         """
         runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
         if runtime is None:
-            raise RuntimeError("JobsRuntime is not available in current context")
+            raise JobsMissing("Jobs are not available outside of Jobs.scope")
 
         return await runtime.spawn(job, argument)
 
@@ -257,12 +268,12 @@ class Jobs:
 
         Raises
         ------
-        RuntimeError
-            When the context holds no jobs runtime, also outside any ``Jobs.scope``.
+        JobsMissing
+            When used outside of any ``Jobs.scope``.
         """
         runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
         if runtime is None:
-            raise RuntimeError("JobsRuntime is not available in current context")
+            raise JobsMissing("Jobs are not available outside of Jobs.scope")
 
         return await runtime.handle(identifier)
 
@@ -299,17 +310,19 @@ class Jobs:
 
         Raises
         ------
-        RuntimeError
-            When the context holds no jobs runtime, also outside any ``Jobs.scope``.
+        JobsMissing
+            When used outside of any ``Jobs.scope``.
+        TypeError
+            When ``names`` or ``statuses`` is a single ``str`` instead of a collection.
         ValueError
             When the store rejects the pagination, passed on unchanged.
         """
-        assert not isinstance(names, str)  # nosec: B101
-        assert not isinstance(statuses, str)  # nosec: B101
+        if isinstance(names, str) or isinstance(statuses, str):
+            raise TypeError("Jobs query names and statuses have to be collections, not a str")
 
         runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
         if runtime is None:
-            raise RuntimeError("JobsRuntime is not available in current context")
+            raise JobsMissing("Jobs are not available outside of Jobs.scope")
 
         return await runtime.query(
             names=None if names is None else frozenset(names),
