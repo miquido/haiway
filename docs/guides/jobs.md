@@ -52,7 +52,7 @@ async def main() -> None:
                     await asyncio.sleep(0.1)  # still pending, ask again
 
         except TimeoutError:
-            ctx.log_warning("Report not ready yet, the job goes on")
+            ctx.log_warning("Report not ready before the runtime closed")
 
         except JobException as exception:
             ctx.log_error("Report failed: %s", exception)

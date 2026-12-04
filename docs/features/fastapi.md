@@ -88,7 +88,8 @@ the application factory differs:
 `ServerContext(jobs_store=...)` works here as it does for Starlette, see [Jobs](starlette.md#jobs):
 the lifespan runs the jobs runtime, with an `InMemoryJobsStore` unless a store is given, and
 requests use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. The in-memory store keeps
-only the 256 jobs which settled last, so reporting jobs across requests takes a persistent store.
+every pending job and the 256 which settled last: a persistent store is needed to keep settled jobs
+beyond that limit, across restarts, or across processes.
 Start the job from a `POST` endpoint and report it from a `GET` one:
 
 ```python

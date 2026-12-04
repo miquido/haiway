@@ -61,8 +61,11 @@ class Stored:
         self.origin: ObservabilityLink | Missing = origin
         self.claims: list[Claim] = []
         self.retries: list[JobRetry] = []
-        self.returns: int = 0
         self.outcome: JobResult | JobError | None = None
+
+    @property
+    def returns(self) -> int:
+        return sum(1 for claim in self.claims if claim.returned)
 
 
 @final
@@ -118,7 +121,6 @@ class MemoryStore:
                 job.claims[-1].retry = asyncio.get_running_loop().time() + retry.delay
 
             case JobReturn():
-                job.returns += 1
                 job.claims[-1].returned = True
                 job.claims[-1].retry = asyncio.get_running_loop().time()
 

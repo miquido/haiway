@@ -127,11 +127,14 @@ class JobsExecutor:
                 claimed=claimed,
             )
 
-        except CancelledError:  # stopping, the try is given back and not counted
-            await self._release(runner, request.identifier, JobReturn())
-            raise
+        except BaseException as exc:
+            if isinstance(exc, CancelledError) and _cancelling():
+                # stopping, the try is given back and not counted
+                await self._release(runner, request.identifier, JobReturn())
+                raise
 
-        except BaseException as exc:  # the result or a retry setting of the job failed
+            # the result or a retry setting of the job failed - a cancellation it raised
+            # itself as well, which does not stop the worker
             ctx.log_error(
                 "Settling job %s failed: %s",
                 request.identifier,

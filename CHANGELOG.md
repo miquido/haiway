@@ -20,7 +20,7 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   `Missing`, and `Jobs.query(names=..., statuses=..., pagination=...)` returns a
   `Paginated[JobSummary]`, oldest first, with a limit of 1 to 1000, and raises `TypeError` for a
   single `str` as `names` or `statuses`. The three raise `JobsMissing` outside a block, and a
-  `concurrency_limit` below 0 raises `ValueError` on entry. `concurrency_limit=0` makes the runtime
+  `concurrency_limit` has to be at least 0. `concurrency_limit=0` makes the runtime
   spawn only: it never claims, and the jobs it spawns run in other runtimes sharing the store, for
   example worker processes. `Jobs` is not part of the context state, the runtime binds it
   separately. Closing the scope runs its shutdown to the end even when the task is cancelled again

@@ -26,10 +26,12 @@ async def failing(request: Request) -> Output:
 
 
 gates: list[asyncio.Event] = []
+entries: list[asyncio.Event] = []
 
 
 @Jobs.register(name="result_gated")
 async def gated(request: Request) -> Output:
+    entries[-1].set()
     await gates[-1].wait()
     return Output(n=request.n)
 
@@ -60,11 +62,13 @@ async def test_result_of_a_failed_job_raises_with_the_exception_type_only() -> N
 async def test_result_of_a_pending_job_is_missing_without_waiting() -> None:
     gate: asyncio.Event = asyncio.Event()
     gates.append(gate)
+    entered: asyncio.Event = asyncio.Event()
+    entries.append(entered)
     async with Jobs.scope(store=InMemoryJobsStore()):
         job: Job[Output] = await Jobs.spawn(gated, Request(n=3))
 
         assert await job.result() is Missing  # pending, then running
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(entered.wait(), 5)  # running now
         assert await job.result() is Missing
 
         gate.set()
@@ -77,6 +81,7 @@ async def test_result_of_a_pending_job_is_missing_without_waiting() -> None:
 async def test_result_released_by_another_runtime_is_polled() -> None:
     gate: asyncio.Event = asyncio.Event()
     gates.append(gate)
+    entries.append(asyncio.Event())
     store: JobsStore = InMemoryJobsStore()
     async with Jobs.scope(store=store, concurrency_limit=1):
         # the only worker of the waiting runtime is held, the other runtime runs the job

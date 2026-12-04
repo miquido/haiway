@@ -633,3 +633,26 @@ async def test_worker_cancelled_twice_during_a_claim_still_gives_the_request_bac
     assert stored.outcome is None
     assert stored.returns == 1
     assert [claim.returned for claim in stored.claims] == [True]
+
+
+@mark.asyncio
+async def test_cancellation_raised_by_the_retry_delay_fails_the_job_without_running_it_again() -> (
+    None
+):
+    runs: list[int] = []
+
+    def delay(attempt: int, exc: Exception) -> float:
+        raise asyncio.CancelledError()
+
+    @Jobs.register(name="executor_delay_cancelled", retry_limit=1, retry_delay=delay)
+    async def failing(request: Request) -> Output:
+        runs.append(1)
+        raise ValueError("retried")
+
+    _, stored, outcome = await run_job(failing, Request())
+
+    assert isinstance(outcome, JobError)
+    assert outcome.detail == "CancelledError"
+    assert runs == [1]
+    assert stored.returns == 0
+    assert len(stored.claims) == 1
