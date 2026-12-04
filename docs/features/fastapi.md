@@ -87,12 +87,12 @@ the application factory differs:
 
 `ServerContext(jobs_store=...)` works here as it does for Starlette, see [Jobs](starlette.md#jobs):
 the lifespan runs the jobs runtime, with an `InMemoryJobsStore` unless a store is given, and
-requests use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. The in-memory store
-removes a settled job once no handle to it is kept, so reporting jobs across requests takes a
-persistent store. Start the job from a `POST` endpoint and report it from a `GET` one:
+requests use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. The in-memory store keeps
+every pending job and the 256 which settled last: a persistent store is needed to keep settled jobs
+beyond that limit, across restarts, or across processes. Start the job from a `POST` endpoint and
+report it from a `GET` one:
 
 ```python
-import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
@@ -129,18 +129,15 @@ async def report_status(identifier: UUID) -> dict[str, str]:
         raise HTTPException(status_code=404)
 
     try:
-        async with asyncio.timeout(5):
-            match await job.typed(build_report).result():
-                case Report(url=url):
-                    return {"status": "finished", "url": url}
+        match await job.typed(build_report).result():
+            case Report(url=url):
+                return {"status": "finished", "url": url}
 
-    except TimeoutError:
-        return {"status": "pending"}
+            case _:  # Missing: pending
+                return {"status": "pending"}
 
     except JobException as exception:
         raise HTTPException(status_code=500, detail=str(exception.detail)) from exception
-
-    raise HTTPException(status_code=500)
 
 
 app = application(
@@ -159,8 +156,8 @@ makes the process spawn only, and `jobs_concurrency_limit` otherwise sets how ma
 (2 by default).
 
 In a test, `TestClient` runs the lifespan: entering it with `with TestClient(app) as client:` starts
-the runtime, and leaving the client closes it, cancelling the running jobs and failing them, see
-[Closing](../guides/jobs.md#closing).
+the runtime, and leaving the client closes it, cancelling the running jobs and giving them back to
+the store, see [Closing](../guides/jobs.md#closing).
 
 `middleware` and `debug` work exactly as in the Starlette factory - `debug` included its default of
 `__debug__`, see [Starlette](starlette.md#request-handling) - and `ContextMiddleware` is installed

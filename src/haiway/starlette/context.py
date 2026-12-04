@@ -104,7 +104,7 @@ class ServerContext:
     jobs_concurrency_limit : int
         Maximum number of jobs the runtime of the lifespan runs at once, 2 by default.
         ``0`` makes it spawn only, leaving the jobs to worker processes sharing a persistent
-        store. Below 0 the lifespan raises ``ValueError``.
+        store. It has to be at least 0.
 
     Examples
     --------
@@ -126,10 +126,10 @@ class ServerContext:
     __slots__ = (
         "_disposables",
         "_jobs_concurrency_limit",
+        "_jobs_runtime",
         "_jobs_store",
         "_observability",
         "_state",
-        "jobs_runtime",
         "presets",
         "state",
     )
@@ -150,7 +150,7 @@ class ServerContext:
         self._observability: Observability | Logger | ObservabilityPreparing = observability
         self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
         self._jobs_concurrency_limit: int = jobs_concurrency_limit
-        self.jobs_runtime: JobsRuntime | None = None
+        self._jobs_runtime: JobsRuntime | None = None
 
     def lifespan(
         self,
@@ -210,14 +210,14 @@ class ServerContext:
                         async with Jobs.scope(
                             store=self._jobs_store,
                             concurrency_limit=self._jobs_concurrency_limit,
-                        ) as jobs_runtime:
-                            self.jobs_runtime = jobs_runtime
+                        ):
+                            self._jobs_runtime = JobsRuntime.current()
                             try:
                                 DEFAULT_LOGGER.info("...server state initialized...")
                                 yield  # suspend until shutdown
 
                             finally:
-                                self.jobs_runtime = None
+                                self._jobs_runtime = None
 
                 finally:
                     DEFAULT_LOGGER.info("...closing server...")
@@ -270,10 +270,10 @@ class ServerContext:
             Context manager binding the runtime for as long as it is entered, or doing
             nothing while the lifespan is not running.
         """
-        if self.jobs_runtime is None:
+        if self._jobs_runtime is None:
             return nullcontext()
 
-        return self.jobs_runtime.binding()
+        return self._jobs_runtime.binding()
 
     def request_observability(
         self,

@@ -404,21 +404,19 @@ store = PostgresJobStore(
 
 async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
     job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
-    report = await job.result()
+    result = await job.result()  # Missing while pending, see the guide for polling
 ```
 
 Each claim of a job is a row in `haiway_job_attempts`, with the deadline the `time_limit` of its
-registration gives. Every attempt records how it ended, in `ended`, `outcome` (`finished`, `failed`
-or `retried`) and `detail` (the qualified exception type name of a failure, never its message). A
-failed try which is retried gives the job back: the attempt ends as `retried` with a `retry` time,
-and the job is claimable again, by any runtime, once that time came. The status of a job is derived
-from its cancellation and its last attempt only. The `status` column of `haiway_jobs` is just the
-filter of the claim index: `pending` until a release finishes or fails the job, or it is cancelled
-(`'cancelled'`, with the `cancelled` time set - both are checked together). Cancelling a job which
-is not settled records that time in one statement, and the job is never claimed again. A release of
-a cancelled job only ends its running attempt, as failed with `CancelledError`, when it is an error
-of the runner of that attempt. The schema is still version 1: it was edited in place while the jobs
-are unreleased, so a database migrated by an earlier build has to be recreated.
+registration gives. Every attempt records how it ended, in `ended`, `outcome` (`finished`, `failed`,
+`retried` or `returned`) and `detail` (the qualified exception type name of a failure, never its
+message). A failed try which is retried gives the job back: the attempt ends as `retried` with a
+`retry` time, and the job is claimable again, by any runtime, once that time came. A try cut off by
+the shutdown of its runtime ends as `returned`: the job is claimable again at once, and the attempt
+is not counted as a try. The status of a job is derived from its last attempt only. The `status`
+column of `haiway_jobs` is just the filter of the claim index: `pending` until a release finishes or
+fails the job. The schema is still version 1: it was edited in place while the jobs are unreleased,
+so a database migrated by an earlier build has to be recreated.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool, and claims and the polls of `Job.result()` share
@@ -426,8 +424,7 @@ it. A process which only spawns and reads needs enough for its concurrent spawns
 
 Every runtime opened on the store runs the jobs registered in its process, except one with
 `concurrency_limit=0`, which only spawns, see
-[Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). Each running try checks the
-store once a second for a cancellation made elsewhere, one `fetch` per try, through the same pool.
+[Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
 
 ### Schema
 
@@ -476,7 +473,10 @@ snapshot of state.
 Every time the store stores or compares - creation, claim, deadline, end and retry - is read from
 the clock of the database server, which can differ from the clock of the caller. Arguments and
 results are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded.
-`JSONB` cannot hold `\u0000`: recording such an argument raises `PostgresException`.
+`JSONB` cannot hold the escape `\u0000` in a string nor an escaped lone surrogate: the store raises
+`JobContentRejected` then, from `record` for an argument, which `Jobs.spawn(...)` passes on, and
+from `release` for a result, which fails the job with the detail `"JobContentRejected"` instead of
+running it again. Its message never holds the content.
 
 The `origin` column holds the link to the scope which spawned the job (an `ObservabilityLink` as
 JSON, an object or `NULL`), only to link the scopes of its tries. An origin which cannot be decoded
@@ -494,9 +494,8 @@ a page with one name, which follows the index of names.
 
 ### Retention
 
-The store never deletes rows, and retaining or forgetting a handle does nothing here. Delete settled
-jobs which are not needed anymore, for example the finished and failed ones whose last attempt ended
-before a given time, and the cancelled ones cancelled before it:
+The store never deletes rows. Delete settled jobs which are not needed anymore, for example the
+finished and failed ones whose last attempt ended before a given time:
 
 ```sql
 DELETE FROM haiway_jobs AS j
@@ -507,12 +506,10 @@ WHERE j.status IN ('finished', 'failed')
       ORDER BY a.number DESC
       LIMIT 1
   ) < $1;
-
-DELETE FROM haiway_jobs WHERE status = 'cancelled' AND cancelled < $1;
 ```
 
 The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found
-by `Jobs.handle(...)`, and `Job.result()` of a handle taken before raises `LookupError`.
+by `Jobs.handle(...)`, and `Job.result()` of a handle taken before gives `Missing`.
 
 ## Configuration Repository
 

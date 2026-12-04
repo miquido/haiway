@@ -575,12 +575,11 @@ created on import, which `setup_logging` disables along with every other logger 
 
 `ServerContext` runs a [jobs](../guides/jobs.md) runtime for work which has to outlive the request
 which started it. `jobs_store=` takes its `JobsStore`; without it the context uses an
-`InMemoryJobsStore`, so jobs live only as long as the process, and a settled job is removed once no
-handle to it is kept: a later request which looks it up by its identifier may find nothing. The
-example reports jobs across requests, so it uses `PostgresJobStore`:
+`InMemoryJobsStore`, so jobs live only as long as the process, and it keeps every pending job but
+only the 256 which settled last: a later request which looks up an older job by its identifier may
+find nothing. The example reports jobs across requests, so it uses `PostgresJobStore`:
 
 ```python
-import asyncio
 from uuid import UUID
 
 from haiway import Job, JobException, Jobs, Missing, State
@@ -624,13 +623,12 @@ async def report_status(request: Request) -> Response:
         return JSONResponse({"error": "unknown job"}, status_code=404)
 
     try:
-        async with asyncio.timeout(5):
-            match await job.typed(build_report).result():
-                case Report(url=url):
-                    return JSONResponse({"status": "finished", "url": url})
+        match await job.typed(build_report).result():
+            case Report(url=url):
+                return JSONResponse({"status": "finished", "url": url})
 
-    except TimeoutError:
-        return JSONResponse({"status": "pending"}, status_code=202)
+            case _:  # Missing: pending
+                return JSONResponse({"status": "pending"}, status_code=202)
 
     except JobException as exception:
         return JSONResponse({"status": "failed", "error": str(exception.detail)}, status_code=500)
@@ -651,26 +649,25 @@ only. Anything exposed beyond them maps jobs to identifiers of the application's
 
 The lifespan opens the runtime after the disposables are prepared and closes it before they are
 released. Jobs run in a context built from the state of the disposables and the declared state. The
-runtime is bound around every request scope, not added to its state, so routes use
-`Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. Where the lifespan is not running, they
-raise `JobsMissing`.
+runtime is bound around every request scope, not added to its state, and `ServerContext` does not
+expose it, so routes use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. Where the
+lifespan is not running, they raise `JobsMissing`.
 
 - **Entering starts executing stored jobs.** Pending jobs of a store which keeps them start as the
   lifespan is entered, before the first request is served, see
   [The Runtime](../guides/jobs.md#the-runtime). `jobs_concurrency_limit` is how many jobs run at
   once, 2 by default. `ServerContext(jobs_concurrency_limit=0)` makes the process spawn only: it
   never claims, and the jobs it spawns run in worker processes sharing the store, see
-  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). A value below 0 raises
-  `ValueError` when the lifespan is entered.
+  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). It has to be at least 0.
 - **Presets.** The lifespan applies the presets of the context around the runtime, as it does around
   requests. A preset named after a job prepares the scope of each try of that job, which runs in
   `ctx.scope(...)` named after the job.
-- **Durability and several processes.** The in-memory store is private to its process, and removes
-  settled jobs once no handle is kept. Pass `jobs_store=PostgresJobStore(...)` for jobs which have
-  to survive a restart or run in other processes, see
+- **Durability and several processes.** The in-memory store is private to its process, and keeps
+  every pending job but only the 256 which settled last. Pass `jobs_store=PostgresJobStore(...)` for
+  jobs which have to survive a restart or run in other processes, see
   [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
-- **Closing.** Leaving the lifespan cancels the running jobs and fails them, see
-  [Closing](../guides/jobs.md#closing).
+- **Closing.** Leaving the lifespan cancels the running jobs and gives them back to the store, so
+  another process claims them at once, see [Closing](../guides/jobs.md#closing).
 - **Migrating the job store.** Opening `PostgresJobStore` checks its schema and fails when it is
   missing, so run `await migrate_postgres_jobs(pool)` before the lifespan is entered - before
   `async with context.lifespan(app)` in a hand-built lifespan, or as a deploy step - see

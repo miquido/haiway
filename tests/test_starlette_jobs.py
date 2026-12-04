@@ -26,7 +26,7 @@ from haiway.context.jobs import (
 from haiway.starlette import ServerContext, application
 from haiway.utils.pagination import Pagination
 from tests.asgi import Result, running, send_request
-from tests.job_helpers import MemoryStore, Output, Request, settled, wait_for
+from tests.job_helpers import MemoryStore, Output, Request, settled, settled_result, wait_for
 
 
 class Config(State):
@@ -138,7 +138,7 @@ async def test_a_request_spawns_a_job_which_runs_in_the_state_of_the_server() ->
 
 
 @mark.asyncio
-async def test_a_job_still_running_at_shutdown_is_cut_off_before_the_disposables_exit() -> None:
+async def test_a_job_still_running_at_shutdown_is_given_back_before_the_disposables_exit() -> None:
     handles.clear()
     store: MemoryStore = MemoryStore()
     log: MutableSequence[str] = []
@@ -156,10 +156,10 @@ async def test_a_job_still_running_at_shutdown_is_cut_off_before_the_disposables
         await wait_for(seen.started.wait())
         seen.log = log
 
-    outcome: JobResult | JobError | None = store.jobs[handles[0].identifier].outcome
+    stored = store.jobs[handles[0].identifier]
     assert log == ["pool enter", "job ended", "pool exit"]
-    assert isinstance(outcome, JobError)
-    assert outcome.detail == "CancelledError"
+    assert stored.outcome is None  # given back, not failed
+    assert stored.returns == 1
 
 
 @mark.asyncio
@@ -219,12 +219,12 @@ async def test_the_request_state_does_not_carry_the_jobs() -> None:
 @mark.asyncio
 async def test_the_jobs_runtime_is_available_only_while_the_lifespan_lasts() -> None:
     context = ServerContext(jobs_store=JobsStore(opening=MemoryStore().open))
-    assert context.jobs_runtime is None
+    assert context._jobs_runtime is None  # pyright: ignore[reportPrivateUsage]
 
     async with context.lifespan():
-        assert context.jobs_runtime is not None
+        assert context._jobs_runtime is not None  # pyright: ignore[reportPrivateUsage]
 
-    assert context.jobs_runtime is None
+    assert context._jobs_runtime is None  # pyright: ignore[reportPrivateUsage]
 
 
 @mark.asyncio
@@ -322,7 +322,7 @@ async def test_a_preset_named_after_a_job_prepares_its_tries() -> None:
     async with context.lifespan():
         with context.request_jobs_runtime:
             job: Job[Output] = await Jobs.spawn(flavored, Request())
-            result: Output = await asyncio.wait_for(job.result(), 5)
+            result: Output = await settled_result(job, timeout=5)
 
     assert result == Output(n=len("seasoned"))
 
@@ -341,11 +341,3 @@ async def test_a_spawn_only_server_context_never_runs_jobs() -> None:
         await asyncio.sleep(0.1)
 
     assert store.jobs[job.identifier].claims == []
-
-
-@mark.asyncio
-async def test_a_negative_jobs_concurrency_limit_fails_the_lifespan() -> None:
-    context = ServerContext(jobs_concurrency_limit=-1)
-    with pytest.raises(ValueError, match="concurrency_limit"):
-        async with context.lifespan():
-            pass

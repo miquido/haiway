@@ -1,29 +1,42 @@
-from collections.abc import AsyncGenerator, Collection, Mapping, Sequence, Set
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import final
+from typing import Final, final
 from uuid import UUID, uuid7
 
 from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
-    JOB_CANCELLED_DETAIL,
     JobAttempt,
     JobAttemptFailed,
     JobAttemptFinished,
     JobAttemptRetried,
+    JobAttemptReturned,
+    JobClaim,
     JobError,
+    JobFail,
+    JobFetch,
+    JobFetchOutcome,
+    JobFinish,
+    JobPending,
+    JobQuery,
+    JobRelease,
+    JobReleaseOutcome,
     JobRequest,
     JobResult,
     JobRetry,
-    JobStatus,
+    JobReturn,
+    JobSpawn,
     JobSummary,
 )
 from haiway.context.observability import ObservabilityLink
-from haiway.types import Missing
+from haiway.types import Missing, missing
 from haiway.utils.pagination import Paginated, Pagination, PaginationToken
 
 __all__ = ("InMemoryJobsStore",)
+
+# settled jobs kept by the store, the oldest settled is removed once a newer one exceeds it
+_SETTLED_LIMIT: Final[int] = 256
 
 
 @final
@@ -31,12 +44,10 @@ class _Job:
     __slots__ = (
         "argument",
         "attempts",
-        "cancelled",
         "content",
         "created",
         "name",
         "origin",
-        "retained",
     )
 
     def __init__(
@@ -53,35 +64,18 @@ class _Job:
         self.created: datetime = now
         # the result of a finished job
         self.content: str | None = None
-        self.cancelled: datetime | Missing = Missing
-        # handles kept to the job, the one of its recording included
-        self.retained: int = 1
 
-    def settled(
-        self,
-        now: datetime,
-    ) -> bool:
-        if self.cancelled is Missing:
-            return bool(self.attempts) and isinstance(
-                self.attempts[-1].end,
-                JobAttemptFinished | JobAttemptFailed,
-            )
-
-        # cancelled: settled once the runner of its last attempt can no longer release it,
-        # it released or its deadline passed
-        if not self.attempts:
-            return True
-
-        attempt: JobAttempt = self.attempts[-1]
-        return attempt.end is not Missing or attempt.deadline <= now
+    def settled(self) -> bool:
+        # its outcome is fixed: finished or failed
+        return bool(self.attempts) and isinstance(
+            self.attempts[-1].end,
+            JobAttemptFinished | JobAttemptFailed,
+        )
 
     def claimable(
         self,
         now: datetime,
     ) -> bool:
-        if self.cancelled is not Missing:
-            return False
-
         if not self.attempts:
             return True
 
@@ -90,17 +84,26 @@ class _Job:
             case JobAttemptRetried(retry=retry):
                 return retry <= now
 
+            case JobAttemptReturned():
+                return True
+
             case JobAttemptFinished() | JobAttemptFailed():
                 return False
 
-            case _:  # not ended
+            case missing.Missing:  # not ended
                 return attempt.deadline <= now
+
+    def tries(self) -> int:
+        # the attempts given back without a failure are not counted
+        return sum(
+            1 for attempt in self.attempts if not isinstance(attempt.end, JobAttemptReturned)
+        )
 
     def held_by(
         self,
         runner: UUID,
     ) -> bool:
-        # claimed last by the runner, not ended by that claim - also when cancelled meanwhile
+        # claimed last by the runner, not ended by that claim
         return (
             bool(self.attempts)
             and self.attempts[-1].runner == runner
@@ -117,18 +120,19 @@ class _Job:
             identifier=identifier,
             attempts=tuple(self.attempts),
             created=self.created,
-            cancelled=self.cancelled,
         )
 
 
 @final
 class _InMemoryJobs:
-    __slots__ = ("_jobs",)
+    __slots__ = ("_jobs", "_settled")
 
     def __init__(self) -> None:
         # insertion order is the order of creation, oldest first, which is the order of the
         # identifiers: pagination resumes after an identifier by comparing them
         self._jobs: dict[UUID, _Job] = {}
+        # the settled jobs in the order they settled, oldest first
+        self._settled: dict[UUID, None] = {}
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
@@ -138,135 +142,82 @@ class _InMemoryJobs:
             releasing=self._release,
             fetching=self._fetch,
             querying=self._query,
-            cancelling=self._cancel,
-            retaining=self._retain,
-            forgetting=self._forget,
         )
 
     async def _record(
         self,
-        name: str,
-        argument: str,
-        origin: ObservabilityLink | Missing,
+        spawn: JobSpawn,
     ) -> UUID:
         identifier: UUID = uuid7()
         assert next(reversed(self._jobs), identifier) <= identifier  # nosec: B101
-        self._jobs[identifier] = _Job(name, argument, origin, datetime.now(UTC))
+        self._jobs[identifier] = _Job(
+            spawn.name,
+            spawn.argument,
+            spawn.origin,
+            datetime.now(UTC),
+        )
         return identifier
 
-    async def _cancel(
-        self,
-        identifier: UUID,
-    ) -> bool:
-        job: _Job | None = self._jobs.get(identifier)
-        if job is None:
-            return False
-
-        now: datetime = datetime.now(UTC)
-        if not job.settled(now):
-            job.cancelled = now
-            self._prune(identifier, job, now)
-
-        return True
-
-    def _retain(
+    def _keep_settled(
         self,
         identifier: UUID,
     ) -> None:
-        job: _Job | None = self._jobs.get(identifier)
-        if job is not None:
-            job.retained += 1
-
-    def _forget(
-        self,
-        identifier: UUID,
-    ) -> None:
-        job: _Job | None = self._jobs.get(identifier)
-        if job is not None:
-            job.retained -= 1
-            self._prune(identifier, job, datetime.now(UTC))
-
-    def _prune(
-        self,
-        identifier: UUID,
-        job: _Job,
-        now: datetime,
-    ) -> None:
-        # a settled job nobody keeps a handle to cannot be asked for any more
-        if job.retained <= 0 and job.settled(now):
-            del self._jobs[identifier]
+        self._settled[identifier] = None
+        while len(self._settled) > _SETTLED_LIMIT:
+            oldest: UUID = next(iter(self._settled))
+            del self._settled[oldest]
+            del self._jobs[oldest]
 
     async def _claim(
         self,
-        runner: UUID,
-        limits: Mapping[str, float],
+        claim: JobClaim,
     ) -> JobRequest | None:
+        limits = claim.limits
         for name, time_limit in limits.items():
             check_time_limit(name, time_limit)
 
         now: datetime = datetime.now(UTC)
-        request: JobRequest | None = None
-        # cancelled jobs nobody keeps a handle to, whose runtime stopped before it released
-        abandoned: list[UUID] = []
         for identifier, job in self._jobs.items():
-            if job.cancelled is not Missing and job.retained <= 0 and job.settled(now):
-                abandoned.append(identifier)
-                continue
-
             if job.name not in limits or not job.claimable(now):
                 continue
 
             job.attempts.append(
                 JobAttempt(
-                    runner=runner,
+                    runner=claim.runner,
                     started=now,
                     deadline=now + timedelta(seconds=limits[job.name]),
                 )
             )
-            request = JobRequest(
+            return JobRequest(
                 name=job.name,
                 identifier=identifier,
                 content=job.argument,
-                attempt=len(job.attempts),
+                attempt=job.tries(),
                 origin=job.origin,
             )
-            break
 
-        for identifier in abandoned:
-            del self._jobs[identifier]
-
-        return request
+        return None
 
     async def _release(
         self,
-        runner: UUID,
-        result: JobResult | JobError | JobRetry,
+        release: JobRelease,
     ) -> None:
-        if isinstance(result, JobRetry):
-            check_retry_delay(result.delay)
+        outcome: JobReleaseOutcome = release.outcome
+        if isinstance(outcome, JobRetry):
+            check_retry_delay(outcome.delay)
 
-        job: _Job | None = self._jobs.get(result.identifier)
-        if job is None or not job.held_by(runner):
+        job: _Job | None = self._jobs.get(release.identifier)
+        if job is None or not job.held_by(release.runner):
             return  # settled, reclaimed, given back or unknown
 
         now: datetime = datetime.now(UTC)
         attempt: JobAttempt = job.attempts[-1]
-        if job.cancelled is not Missing:
-            # only ends the open attempt, nothing else of a cancelled job changes
-            if isinstance(result, JobError):
-                job.attempts[-1] = attempt.updating(
-                    end=JobAttemptFailed(ended=now, detail=JOB_CANCELLED_DETAIL)
-                )
-                self._prune(result.identifier, job, now)
-
-            return
-
-        match result:
-            case JobResult(content=content):
+        match outcome:
+            case JobFinish(content=content):
                 job.content = content
                 job.attempts[-1] = attempt.updating(end=JobAttemptFinished(ended=now))
 
-            case JobError(detail=detail):
+            case JobFail(detail=detail):
                 job.attempts[-1] = attempt.updating(end=JobAttemptFailed(ended=now, detail=detail))
 
             case JobRetry(delay=delay, detail=detail):
@@ -278,21 +229,23 @@ class _InMemoryJobs:
                     )
                 )
 
-        self._prune(result.identifier, job, now)
+            case JobReturn():
+                job.attempts[-1] = attempt.updating(end=JobAttemptReturned(ended=now))
+
+        if job.settled():
+            self._keep_settled(release.identifier)
 
     async def _fetch(
         self,
-        identifier: UUID,
-    ) -> JobResult | JobError | Missing:
+        fetch: JobFetch,
+    ) -> JobFetchOutcome:
+        identifier: UUID = fetch.identifier
         job: _Job | None = self._jobs.get(identifier)
         if job is None:
             return Missing
 
-        if job.cancelled is not Missing:
-            return JobError(name=job.name, identifier=identifier, detail=JOB_CANCELLED_DETAIL)
-
         if not job.attempts:
-            return Missing
+            return JobPending(name=job.name, identifier=identifier)
 
         match job.attempts[-1].end:
             case JobAttemptFinished():
@@ -302,16 +255,17 @@ class _InMemoryJobs:
             case JobAttemptFailed(detail=detail):
                 return JobError(name=job.name, identifier=identifier, detail=detail)
 
-            case _:
-                return Missing
+            case JobAttemptRetried() | JobAttemptReturned() | missing.Missing:
+                return JobPending(name=job.name, identifier=identifier)
 
     async def _query(
         self,
-        identifiers: Set[UUID] | None,
-        names: Collection[str] | None,
-        statuses: Collection[JobStatus] | None,
-        pagination: Pagination,
+        query: JobQuery,
     ) -> Paginated[JobSummary]:
+        identifiers = query.identifiers
+        names = query.names
+        statuses = query.statuses
+        pagination: Pagination = query.pagination
         limit: int = pagination.limit
         check_page_limit(limit)
         after: UUID | None = _decode_token(pagination.token)
@@ -372,14 +326,11 @@ def InMemoryJobsStore() -> JobsStore:
 
     Jobs live as long as the returned store: every session opened from it shares them, and
     they are lost with the process. Only runtimes of this process can run them. Every time is
-    read from the clock of the process. A settled job - finished, failed or cancelled - is
-    removed once no handle to it is kept (a cancelled one once its running attempt released or
-    passed its deadline): the handle ``Jobs.spawn`` returned and every one
-    ``Jobs.handle`` returned count until they are garbage collected, and the job is removed
-    as soon as it is settled and the last of them is gone. Until then it can be listed,
-    fetched and waited for, afterwards the store does not hold it. A job recorded through the
-    session directly is kept by the recording until it is forgotten. Use it for development,
-    tests and applications whose jobs may be lost on restart, and a persistent store, such as
+    read from the clock of the process. Pending jobs are all kept, settled jobs - finished,
+    failed - only the 256 which settled last: once one more settles, the one which settled
+    first is removed and the store does not hold it any more. It holds any content and never
+    raises ``JobContentRejected``. Use it for development, tests and applications whose jobs
+    may be lost on restart, and a persistent store, such as
     ``PostgresJobStore``, otherwise.
 
     Returns
@@ -390,10 +341,10 @@ def InMemoryJobsStore() -> JobsStore:
     Raises
     ------
     ValueError
-        From the operations of its session: for a time limit which is not finite and above 0
-        in ``claim``, for a retry delay which is not finite and at least 0 in ``release``, and
-        for a limit outside 1 to 1000 or a pagination token the store did not make in
-        ``query``.
+        From the operations of its session: for a time limit which is not finite, above 0 and
+        at most ``MAXIMUM_TIME_LIMIT`` (365 days) in ``claim``, for a retry delay which is not
+        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, and for a limit
+        outside 1 to 1000 or a pagination token the store did not make in ``query``.
 
     Examples
     --------

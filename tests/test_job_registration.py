@@ -5,6 +5,7 @@ from typing import Any
 from pytest import mark, raises
 
 from haiway import JobFunction, Jobs, State, ValidationError
+from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT
 from haiway.context.jobs.registration import JobsRegistry
 from tests.job_helpers import Output, Request
 
@@ -110,7 +111,10 @@ def test_integer_time_limit_is_kept_as_float() -> None:
     assert isinstance(JobsRegistry.limits()["integer_limit"], float)
 
 
-@mark.parametrize("time_limit", (0, -1, -0.5, math.nan, math.inf, -math.inf, True))
+@mark.parametrize(
+    "time_limit",
+    (0, -1, -0.5, math.nan, math.inf, -math.inf, True, MAXIMUM_TIME_LIMIT + 1),
+)
 def test_time_limit_out_of_range_is_refused(time_limit: Any) -> None:
     with raises(ValueError):
         Jobs.register(name="refused", time_limit=time_limit)(plain)
@@ -122,7 +126,10 @@ def test_retry_limit_out_of_range_is_refused(retry_limit: Any) -> None:
         Jobs.register(name="refused", retry_limit=retry_limit)(plain)
 
 
-@mark.parametrize("retry_delay", (True, False, -1, -0.5, math.nan, math.inf, -math.inf))
+@mark.parametrize(
+    "retry_delay",
+    (True, False, -1, -0.5, math.nan, math.inf, -math.inf, MAXIMUM_TIME_LIMIT + 1),
+)
 def test_retry_delay_out_of_range_is_refused(retry_delay: Any) -> None:
     with raises(ValueError):
         Jobs.register(name="refused", retry_delay=retry_delay)(plain)

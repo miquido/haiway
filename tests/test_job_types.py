@@ -9,6 +9,7 @@ from haiway.context.jobs.types import (
     JobAttemptFailed,
     JobAttemptFinished,
     JobAttemptRetried,
+    JobAttemptReturned,
     JobStatus,
     JobSummary,
 )
@@ -72,6 +73,7 @@ def test_status_follows_the_last_attempt_only() -> None:
         JobAttemptFailed(ended=NOW, detail="ValueError"),
         JobAttemptRetried(ended=NOW, retry=NOW + timedelta(seconds=5)),
         JobAttemptRetried(ended=NOW, detail="TimeoutError", retry=NOW + timedelta(seconds=5)),
+        JobAttemptReturned(ended=NOW),
     ],
 )
 def test_summary_round_trips_through_json(end: JobAttemptEnd | Missing) -> None:
@@ -95,13 +97,9 @@ def test_summary_round_trips_through_json_ignoring_extra() -> None:
     assert restored == original
 
 
-def test_status_of_a_cancelled_job_is_cancelled_whatever_its_attempts() -> None:
-    now: datetime = datetime.now(UTC)
-    running: JobAttempt = attempt(deadline=now + timedelta(hours=1))
+def test_status_of_a_job_whose_last_attempt_was_returned_is_pending() -> None:
+    returned: JobAttempt = attempt(JobAttemptReturned(ended=NOW))
 
-    assert summary().updating(cancelled=NOW).status == "cancelled"
-    assert summary(running).updating(cancelled=NOW).status == "cancelled"
-    assert (
-        summary(attempt(JobAttemptRetried(ended=NOW, retry=NOW))).updating(cancelled=NOW).status
-        == "cancelled"
-    )
+    assert summary(returned).status == "pending"
+    assert summary(attempt(JobAttemptFailed(ended=NOW)), returned).status == "pending"
+    assert summary(returned, attempt(JobAttemptFinished(ended=NOW))).status == "finished"
