@@ -103,6 +103,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   `links: Sequence[ObservabilityLink]`.
 - **Breaking:** `ctx.spawn` and `ContextTaskGroup.run` called outside of any scope raise
   `ContextMissing` and close the coroutine they were given, instead of starting it.
+- Tasks spawned while the disposables of a scope are being prepared or disposed belong to the
+  enclosing scope and are joined with it.
 - `ServerContext.lifespan` yields inside the declared and prepared state and the presets of the
   context, so code running within it sees them through `ctx.state` and `ctx.scope` presets. It used
   to run outside of every context scope.

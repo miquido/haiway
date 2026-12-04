@@ -229,7 +229,10 @@ async def test_failing_retry_setting_fails_the_job_and_keeps_the_runtime_running
 
 @mark.asyncio
 async def test_invalid_retry_delay_fails_the_job() -> None:
-    @Jobs.register(name="executor_negative_delay", retry_limit=1, retry_delay=-1.0)
+    def negative(attempt: int, exc: Exception) -> float:
+        return -1.0
+
+    @Jobs.register(name="executor_negative_delay", retry_limit=1, retry_delay=negative)
     async def failing(request: Request) -> Output:
         raise ValueError("retried")
 

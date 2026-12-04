@@ -122,6 +122,12 @@ def test_retry_limit_out_of_range_is_refused(retry_limit: Any) -> None:
         Jobs.register(name="refused", retry_limit=retry_limit)(plain)
 
 
+@mark.parametrize("retry_delay", (True, False, -1, -0.5, math.nan, math.inf, -math.inf))
+def test_retry_delay_out_of_range_is_refused(retry_delay: Any) -> None:
+    with raises(ValueError):
+        Jobs.register(name="refused", retry_delay=retry_delay)(plain)
+
+
 def test_a_refused_registration_leaves_the_name_unregistered() -> None:
     with raises(ValueError):
         Jobs.register(name="refused_name", retry_limit=-1)(plain)

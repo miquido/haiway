@@ -152,7 +152,7 @@ async def test_cancelled_scope_cancels_running_tasks():
     assert cancelled.is_set()
 
 
-# --- tasks can't be spawned while disposables are being prepared ------------------------
+# --- tasks spawned while disposables are being prepared belong to the enclosing scope ---
 
 
 class SpawningDisposable:
@@ -192,6 +192,28 @@ async def test_spawn_within_scope_body_works_after_disposables_prepared():
         ctx.spawn(worker)
 
     assert completed.is_set()
+
+
+@mark.asyncio
+async def test_spawn_while_disposables_are_prepared_belongs_to_the_enclosing_scope():
+    disposable = SpawningDisposable()
+    completed = asyncio.Event()
+
+    async def worker() -> None:
+        completed.set()
+
+    class Spawning(SpawningDisposable):
+        async def __aenter__(self) -> ExampleState:
+            ctx.spawn(worker)
+            return ExampleState()
+
+    async with ctx.scope("outer"):
+        async with ctx.scope("inner", disposables=(disposable, Spawning())):
+            pass
+
+        assert disposable.error is None  # not refused
+
+    assert completed.is_set()  # joined by the outer scope
 
 
 # --- disposal is ensured -----------------------------------------------------------------

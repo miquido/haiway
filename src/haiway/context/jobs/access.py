@@ -146,7 +146,7 @@ class Jobs:
         explicit ``name`` keeps the identity stable across renames and moves.
 
         Every registered job is kept in a registry of the process, by its name. Registering
-        a name again replaces the job registered under it.
+        a name which is taken raises ``ValueError``, the registry never replaces a job.
 
         Parameters
         ----------
@@ -292,6 +292,11 @@ class Jobs:
         Jobs are listed whether or not their names are registered in this process. Each is
         described by a ``JobSummary``: its identifier, registered name, attempts and times,
         never its argument or outcome. The times are the clock of the store.
+
+        The ``statuses`` filter and ``JobSummary.status`` may read different clocks: the
+        Postgres store filters by the clock of the database server, the status of a summary
+        is derived by the local clock. A job listed as claimed can therefore report pending
+        when the deadline of its claim falls between the two clocks.
 
         Every given condition has to be met at once. An empty ``names`` or ``statuses``
         collection matches no job.

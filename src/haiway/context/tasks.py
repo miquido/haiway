@@ -182,7 +182,7 @@ class ScopeTaskGroup:
 
     @classmethod
     def spawning(cls) -> bool:
-        # `False` within a region refusing scoped tasks and outside of any scope
+        # `False` outside of any scope
         return cls._context.get(None) is not None
 
     _context: ClassVar[ContextVar[_ScopeTasks]] = ContextVar[_ScopeTasks]("ContextTaskGroup")

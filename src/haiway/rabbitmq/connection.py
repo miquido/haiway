@@ -568,8 +568,8 @@ def _text(
     value: str | bytes,
     /,
 ) -> str:
-    # pika types frame and property text as either, AMQP short strings are UTF-8
-    return value if isinstance(value, str) else value.decode("utf-8")
+    # pika decodes short strings itself and leaves bytes only where UTF-8 decoding failed
+    return value if isinstance(value, str) else value.decode("utf-8", errors="replace")
 
 
 def _resolver_for[Value](
@@ -1323,6 +1323,14 @@ class _QueueAccess[Content]:
                 )
             )
 
+    @staticmethod
+    def _discard_quietly(
+        consumers: list[_Consumer[Content]],
+        /,
+    ) -> None:
+        for consumer in consumers:
+            consumer.discard()
+
     async def _recover(
         self,
         consumers: list[_Consumer[Content]],
@@ -1343,7 +1351,10 @@ class _QueueAccess[Content]:
             pending: list[_Consumer[Content]]
             async with self._lock:
                 if self._closed:
-                    break  # teardown won the race
+                    # teardown won the race - the consumers were taken out of tracking
+                    # already, so they are ended here, quietly, as the teardown would
+                    self._discard_quietly(consumers)
+                    return
 
                 # an iteration abandoned while the recovery was waiting has
                 # nothing left to recover onto. resolved under the lock, so a

@@ -20,6 +20,7 @@ from typing import (
     Protocol,
     Self,
     final,
+    overload,
     runtime_checkable,
 )
 from uuid import UUID
@@ -1105,21 +1106,56 @@ class ContextObservability:
                 exc_info=exception,
             )
 
+    @overload
     @classmethod
     def record(
         cls,
         level: ObservabilityLevel,
         /,
         *,
-        event: str | None,
-        metric: str | None,
-        value: float | int | None,
-        unit: str | None,
-        kind: ObservabilityMetricKind | None,
-        attributes: Mapping[str, ObservabilityAttribute] | None,
+        attributes: Mapping[str, ObservabilityAttribute],
+    ) -> None: ...
+
+    @overload
+    @classmethod
+    def record(
+        cls,
+        level: ObservabilityLevel,
+        /,
+        *,
+        event: str,
+        attributes: Mapping[str, ObservabilityAttribute] | None = None,
+    ) -> None: ...
+
+    @overload
+    @classmethod
+    def record(
+        cls,
+        level: ObservabilityLevel,
+        /,
+        *,
+        metric: str,
+        value: float | int,
+        unit: str | None = None,
+        kind: ObservabilityMetricKind,
+        attributes: Mapping[str, ObservabilityAttribute] | None = None,
+    ) -> None: ...
+
+    @classmethod
+    def record(
+        cls,
+        level: ObservabilityLevel,
+        /,
+        *,
+        event: str | None = None,
+        metric: str | None = None,
+        value: float | int | None = None,
+        unit: str | None = None,
+        kind: ObservabilityMetricKind | None = None,
+        attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        # what the level specific helpers of ctx record - their overloads keep the
-        # combinations valid
+        # one record path for events, metrics and attributes - the overloads keep the
+        # public combinations valid, the implementation only dispatches
         current: Self | None = cls._context.get(None)
         if current is None:
             return  # no observability out of context - nothing to record within
@@ -1201,8 +1237,18 @@ class ContextObservability:
     def __enter__(self) -> str:
         assert self._token is None, "Context reentrance is not allowed"  # nosec: B101
         self._token = ContextObservability._context.set(self)
+        entered: str
         try:
-            entered: str = self.observability.scope_entering(self._scope, links=self._links)
+            entered = self.observability.scope_entering(self._scope, links=self._links)
+
+        except BaseException:
+            # __exit__ is never called when __enter__ raises, so the context
+            # variable has to be restored here to avoid leaking this scope
+            ContextObservability._context.reset(self._token)
+            self._token = None
+            raise
+
+        try:
             checking: ObservabilityLevelChecking | None = self.observability.level_checking
             if checking is None:
                 self._keeping = None
@@ -1215,11 +1261,23 @@ class ContextObservability:
 
             return entered
 
-        except BaseException:
-            # __exit__ is never called when __enter__ raises, so the context
-            # variable has to be restored here to avoid leaking this scope
-            ContextObservability._context.reset(self._token)
-            self._token = None
+        except BaseException as exc:
+            # the backend was told the scope started, so it has to learn it ended
+            try:
+                ContextObservability._context.reset(self._token)
+
+            finally:
+                self._token = None
+                try:
+                    self.observability.scope_exiting(self._scope, exception=exc)
+
+                except Exception as failure:
+                    ContextObservability.record_log(
+                        ObservabilityLevel.ERROR,
+                        "Failed to properly exit observability scope",
+                        exception=failure,
+                    )
+
             raise
 
     def __exit__(

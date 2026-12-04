@@ -3,6 +3,7 @@ from collections.abc import AsyncGenerator, Collection, Generator, Mapping, Sequ
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from json import dumps, loads
+from math import ceil, isfinite
 from typing import Final, Literal, final, get_args
 from uuid import UUID, uuid4
 
@@ -530,21 +531,26 @@ async def migrate_postgres_jobs(
         store.
     timeout : float, default=300.0
         Seconds any statement may wait for a lock, as PostgreSQL ``lock_timeout``.
-        ``0`` disables the bound.
+        ``0`` disables the bound, a positive value is rounded up to whole milliseconds.
 
     Raises
     ------
+    ValueError
+        When ``timeout`` is not finite, is negative or is a ``bool``.
     PostgresException
         When a statement fails, the lock is not acquired within ``timeout``, or the pool is
         entered already. A failed migration is rolled back.
     """
+    if isinstance(timeout, bool) or not isfinite(timeout) or timeout < 0:
+        raise ValueError(f"Migration timeout has to be finite and not below 0: {timeout!r}")
+
+    # whole milliseconds, a bound under one never becomes the 0 which disables it
+    lock_timeout: str = f"{ceil(timeout * 1000)}ms"
     async with pool, pool.acquire_connection() as connection:
         ctx.log_info("Preparing job store migrations...")
         try:
             with _operation("migrate"):
-                await connection.execute(
-                    MIGRATIONS_LOCK_TIMEOUT_STATEMENT, f"{int(timeout * 1000)}ms"
-                )
+                await connection.execute(MIGRATIONS_LOCK_TIMEOUT_STATEMENT, lock_timeout)
                 await connection.execute(
                     MIGRATIONS_ADVISORY_LOCK_STATEMENT,
                     JOBS_MIGRATIONS_ADVISORY_LOCK_KEY,
@@ -871,10 +877,10 @@ def PostgresJobStore(
     claims any pending job of a name it runs, so registered names have to be unique per
     database. Jobs survive a restart of the process. Every time stored or compared - creation,
     claim, deadline, end and retry - is read from the clock of the database server.
-    Arguments and results are kept as the JSON text given, in ``JSONB``, and returned as JSON
-    text, never decoded. Rows are never deleted by the store: retaining and forgetting a handle
-    do nothing, how long settled jobs are kept is up to the deployment, for example a scheduled
-    ``DELETE`` of the old ones.
+    Arguments and results are kept as JSON text in ``JSONB``, which normalizes it, and returned
+    as an equivalent JSON text, never decoded. Rows are never deleted by the store: retaining and
+    forgetting a handle do nothing, how long settled jobs are kept is up to the deployment, for
+    example a scheduled ``DELETE`` of the old ones.
 
     The store owns ``pool``: opening the store enters it and the session's exit exits it. It has
     to be used by nothing else: neither entered by the caller, nor shared with job bodies. The
@@ -883,6 +889,10 @@ def PostgresJobStore(
     query of each release is a round trip spent for nothing. Use one store for each runtime.
     Install the schema first with ``migrate_postgres_jobs``; opening the store checks its
     version.
+
+    The ``statuses`` filter of ``query`` is evaluated by the clock of the database server,
+    while ``JobSummary.status`` is derived by the local clock, so a row listed as claimed can
+    report pending.
 
     A claim looks up the oldest claimable job of each name and locks the oldest of them with
     ``FOR UPDATE SKIP LOCKED``, so concurrent claims, of one runtime or of many, never hand out
@@ -915,7 +925,7 @@ def PostgresJobStore(
     ValueError
         From the operations of its session: for a time limit which is not finite and above 0
         in ``claim``, for a retry delay which is not finite and at least 0 in ``release``, and
-        for a limit outside 1 to 1000 or a pagination token the store did not make in
+        for a limit outside 1 to 1000 or a malformed pagination token in
         ``query``.
     PostgresException
         From opening when the pool cannot be created, is entered already, or the schema is

@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from math import isfinite
 
 __all__ = (
     "retry_catching_predicate",
@@ -28,7 +29,13 @@ def retry_delay_function(
         case None:
             seconds: float = 0.0
 
+        case bool():
+            raise ValueError(f"Retry delay has to be a number of seconds, not {delay!r}")
+
         case float(strict) | int(strict):
+            if not isfinite(strict) or strict < 0:
+                raise ValueError(f"Retry delay has to be finite and not negative, got {strict!r}")
+
             seconds = float(strict)
 
         case make_delay:

@@ -1803,6 +1803,37 @@ async def test_closing_the_access_cancels_a_running_recovery(
         assert messages.is_finished is True
 
 
+@mark.asyncio
+async def test_a_recovery_finding_the_access_closed_ends_the_consumers_quietly(
+    channels: MutableSequence[FakeChannel],
+) -> None:
+    async with ctx.scope("test"), _client() as mq:
+        queue_access = await mq.queue("jobs", bytes, bytes)
+        access: Any = queue_access
+        async with queue_access as queue:
+            consumption = await queue.consume()
+            messages = await consumption.__aenter__()
+            consumers = list(access._consumers)
+            assert len(consumers) == 1
+            # as the channel loss leaves them, while the teardown is still waiting
+            access._consumers.clear()
+            access._closed = True
+
+            await access._recover(consumers, message="channel gone", cause=None)
+
+            assert messages.is_finished is True
+            async with timeout(1):
+                # the iteration ends without raising
+                assert [message async for message in messages] == []
+
+
+def test_short_text_left_as_bytes_is_decoded_leniently() -> None:
+    text = connection_module._text  # pyright: ignore[reportPrivateUsage]
+    assert text("plain") == "plain"
+    assert text(b"caf\xc3\xa9") == "caf\u00e9"
+    assert text(b"bad\xff") == "bad\ufffd"
+
+
 # --------------------------------------------------------------------------
 # flow control and error classification
 # --------------------------------------------------------------------------

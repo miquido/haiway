@@ -116,9 +116,10 @@ class JobsStoreSession(State):
     """
     The operations of an open job store.
 
-    Stores hold arguments and results as the JSON text the runtime gives them and never
-    decode them. The origin of a job is kept with it and handed out with its request. A job is
-    ``"pending"`` from its recording until a release fixes its outcome or it is cancelled.
+    Stores hold arguments and results as JSON text and never decode them: the text read back is
+    equivalent to the one given, a store may normalize it. The origin of a job is kept with it
+    and handed out with its request. A job is ``"pending"`` from its recording until a release
+    fixes its outcome or it is cancelled.
 
     Attributes
     ----------
@@ -148,7 +149,7 @@ class JobsStoreSession(State):
     querying : JobQuerying
         Lists jobs matching every given filter, oldest first. ``None`` does not filter, an empty
         set matches nothing. Pagination tokens are made by the store and opaque to callers. It
-        raises ``ValueError`` for a token it did not make or a limit it does not accept: the
+        raises ``ValueError`` for a malformed token or a limit it does not accept: the
         runtime passes it on to the caller.
     cancelling : JobCancelling
         Cancels a job which is not settled yet, whether or not it was claimed: it records the

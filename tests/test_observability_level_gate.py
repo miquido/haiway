@@ -4,10 +4,11 @@ from logging import DEBUG, ERROR, INFO, WARNING, Handler, Logger, LogRecord, get
 from typing import Any
 from uuid import UUID, uuid4
 
-from pytest import LogCaptureFixture, fixture, mark
+from pytest import LogCaptureFixture, fixture, mark, raises
 
 from haiway import LoggerObservability, Observability, ObservabilityLevel, ObservabilityLink, ctx
 from haiway.context import (
+    ContextObservability,
     ObservabilityAttribute,
     ObservabilityMetricKind,
 )
@@ -584,3 +585,76 @@ async def test_a_backend_failing_to_record_and_to_log_does_not_propagate(
     messages: list[str] = [record.getMessage() for record in caplog.records]
     assert "Failed to log a message within observability system" in messages
     assert "Failed to record event: event" in messages
+
+
+@mark.asyncio
+async def test_a_failing_level_binding_still_ends_the_scope_the_backend_saw_entered() -> None:
+    entered: list[ContextIdentifier] = []
+    exited: list[tuple[ContextIdentifier, BaseException | None]] = []
+
+    class Failing:
+        def __call__(self, scope: ContextIdentifier, /, level: ObservabilityLevel) -> bool:
+            return True
+
+        def binding(self, scope: ContextIdentifier, /) -> Any:
+            raise RuntimeError("binding failed")
+
+    def scope_entering(
+        scope: ContextIdentifier,
+        /,
+        *,
+        links: Sequence[ObservabilityLink],
+    ) -> str:
+        entered.append(scope)
+        return UUID(int=0).hex
+
+    def scope_exiting(
+        scope: ContextIdentifier,
+        /,
+        *,
+        exception: BaseException | None,
+    ) -> None:
+        exited.append((scope, exception))
+
+    backend = _Backend(kept=True)
+    observability = backend.observability()
+    observability = Observability(
+        trace_identifying=observability.trace_identifying,
+        log_recording=observability.log_recording,
+        event_recording=observability.event_recording,
+        metric_recording=observability.metric_recording,
+        attributes_recording=observability.attributes_recording,
+        scope_entering=scope_entering,
+        scope_exiting=scope_exiting,
+        level_checking=Failing(),
+    )
+    with raises(RuntimeError, match="binding failed"):
+        async with ctx.scope("root", observability=observability):
+            pass  # not reached
+
+    assert len(entered) == 1
+    assert len(exited) == 1
+    assert exited[0][0] == entered[0]
+    assert isinstance(exited[0][1], RuntimeError)
+    assert ContextObservability._context.get(None) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@mark.asyncio
+async def test_the_public_record_takes_only_valid_combinations() -> None:
+    backend = _Backend(kept=True)
+    async with ctx.scope("root", observability=backend.observability()):
+        ContextObservability.record(ObservabilityLevel.INFO, event="event")
+        ContextObservability.record(
+            ObservabilityLevel.INFO, metric="metric", value=1, kind="counter"
+        )
+        ContextObservability.record(ObservabilityLevel.INFO, attributes={"key": "value"})
+        # an event with a metric, a metric without its value and nothing at all do not type check
+        ContextObservability.record(  # pyright: ignore[reportCallIssue]
+            ObservabilityLevel.INFO, event="event", metric="metric"
+        )
+        ContextObservability.record(  # pyright: ignore[reportCallIssue]
+            ObservabilityLevel.INFO, metric="metric", kind="counter"
+        )
+        ContextObservability.record(ObservabilityLevel.INFO)  # pyright: ignore[reportCallIssue]
+
+    assert [call[0] for call in backend.calls][:3] == ["event", "metric", "attributes"]

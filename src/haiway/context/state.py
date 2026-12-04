@@ -65,7 +65,7 @@ class ContextState:
 
         initialized: StateType
         try:
-            initialized = state()  # initialize out of lock to prevent recursion
+            initialized = state()
 
         except Exception as exc:
             raise ContextStateMissing(
@@ -73,8 +73,8 @@ class ContextState:
                 " and failed to provide a default value"
             ) from exc
 
-        current._state[state] = initialized
-        return initialized
+        # concurrent first accesses may both create one, the first stored wins
+        return current._state.setdefault(state, initialized)  # pyright: ignore[reportReturnType]
 
     @classmethod
     def updating(

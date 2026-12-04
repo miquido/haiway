@@ -129,7 +129,7 @@ class JobRequest(State):
     identifier : UUID
         The identifier of the job.
     content : str
-        The argument of the job as the JSON text it was recorded with.
+        An equivalent of the JSON text the job was recorded with.
     attempt : int
         The number of this claim of the job, ``1`` for the first. Claims which passed their
         deadline without a release count as well.

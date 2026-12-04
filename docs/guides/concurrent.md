@@ -53,12 +53,11 @@ Because the shield waits for the tasks, an isolated scope needs tasks which fini
 
 ### Spawning outside of the task group
 
-Tasks can't be spawned with `ctx.spawn(...)` while the disposables of a scope are being prepared or
-disposed - the task group of the scope does not exist yet, respectively is already joined, so the
-task would end up attached to an enclosing scope or detached entirely. Such a call raises
-`RuntimeError`. A helper loop of a disposable is an `asyncio` task the disposable owns: create it on
-enter, cancel and await it on exit. Work which has to outlive the scope or the process is a
-[job](jobs.md) instead.
+A task spawned with `ctx.spawn(...)` while the disposables of a scope are being prepared or disposed
+belongs to the enclosing scope (`ContextMissing` when there is none) - the task group of the scope
+itself does not exist yet, respectively is already joined - and is joined with that scope. A helper
+loop of a disposable is an `asyncio` task the disposable owns: create it on enter, cancel and await
+it on exit. Work which has to outlive the scope or the process is a [job](jobs.md) instead.
 
 Calling `ctx.spawn(...)` outside of any scope raises `ContextMissing` - there is no task group to
 own the task. A coroutine given to the call is closed, so it is never reported as not awaited.

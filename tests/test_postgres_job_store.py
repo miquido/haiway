@@ -600,6 +600,34 @@ async def test_migrate_runs_unrecorded_versions_under_a_lock(monkeypatch: Monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeout", "expected"),
+    ((0, "0ms"), (0.0004, "1ms"), (0.0015, "2ms"), (1, "1000ms")),
+)
+async def test_migrate_never_turns_a_positive_timeout_into_no_limit(
+    monkeypatch: MonkeyPatch,
+    timeout: float,
+    expected: str,
+) -> None:
+    connection_pool, pool = _pool(monkeypatch)
+    await migrate_postgres_jobs(connection_pool, timeout=timeout)
+    assert pool.connection.calls[0][1] == (expected,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", (-1, -0.0001, float("nan"), float("inf"), True))
+async def test_migrate_refuses_an_invalid_timeout(
+    monkeypatch: MonkeyPatch,
+    timeout: float,
+) -> None:
+    connection_pool, pool = _pool(monkeypatch)
+    with pytest.raises(ValueError):
+        await migrate_postgres_jobs(connection_pool, timeout=timeout)
+
+    assert pool.connection.calls == []
+
+
+@pytest.mark.asyncio
 async def test_migrate_skips_recorded_versions(monkeypatch: MonkeyPatch) -> None:
     connection_pool, pool = _pool(monkeypatch)
     pool.connection.rows = [{"version": 1}]
