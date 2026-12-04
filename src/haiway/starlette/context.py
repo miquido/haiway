@@ -104,7 +104,7 @@ class ServerContext:
     jobs_concurrency_limit : int
         Maximum number of jobs the runtime of the lifespan runs at once, 2 by default.
         ``0`` makes it spawn only, leaving the jobs to worker processes sharing a persistent
-        store. Below 0 the lifespan raises ``ValueError``.
+        store. It has to be at least 0.
 
     Examples
     --------

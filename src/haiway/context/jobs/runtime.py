@@ -79,16 +79,11 @@ class JobsRuntime:
         identifier: UUID,
         /,
     ) -> Job[State] | Missing:
-        listed: Paginated[JobSummary]
-        try:
-            # listed by its identifier, the store knows the job whatever its status
-            listed = await self._store_session.query(
-                identifiers={identifier},
-                pagination=Pagination.of(limit=1),
-            )
-
-        except BaseException:
-            raise
+        # listed by its identifier, the store knows the job whatever its status
+        listed: Paginated[JobSummary] = await self._store_session.query(
+            identifiers={identifier},
+            pagination=Pagination.of(limit=1),
+        )
 
         if not listed.items:
             return Missing
@@ -135,9 +130,8 @@ class Job[Result: State = State](State, serializable=False):
     Handle of a job, returned by ``Jobs.spawn`` or ``Jobs.handle``.
 
     The handle owns nothing: the job lives in the job store of the runtime which created the
-    handle, and abandoning the handle never affects it. A store which removes settled jobs, such
-    as ``InMemoryJobsStore``, does so once the handle, its copies and every other handle to the
-    job are gone.
+    handle, and abandoning the handle never affects it. A store may remove settled jobs, as
+    ``InMemoryJobsStore`` removes all but the latest ones, after which the handle finds nothing.
 
     Attributes
     ----------
@@ -170,29 +164,25 @@ class Job[Result: State = State](State, serializable=False):
         """
         await self._runtime.cancel(self.identifier)
 
-    async def result(self) -> Result:
+    async def result(self) -> Result | Missing:
         """
-        Wait for the job to settle and return its result.
+        Return the result of the job as the store holds it now, without waiting.
 
         The job is looked up in the store of the runtime which created the handle, which has
-        to stay open meanwhile: its own releases wake the wait at once, those of other
-        runtimes are noticed by polling the store, at most a second apart. Waiting has no
-        time limit of its own, use ``asyncio.timeout`` to bound it - cancelling the wait
-        never affects the job.
+        to be open. Poll it to wait for a job running elsewhere.
 
         Returns
         -------
-        Result
+        Result | Missing
             The result of the job, decoded with the result type of the job registered under
-            its name in this process.
+            its name in this process, or ``Missing`` when there is no outcome yet - the job is
+            pending - or the store does not hold the job.
 
         Raises
         ------
         JobException
             When the job failed or was cancelled, with the qualified name of the exception type
             which failed it as its ``detail``, ``"CancelledError"`` for a cancelled one.
-        LookupError
-            When the store does not hold the job, also once it was deleted while waiting.
         JobDecodeFailure
             When the stored result does not decode as the result type, for example after
             the result type changed.
@@ -217,7 +207,7 @@ class Job[Result: State = State](State, serializable=False):
                 raise error.exception()
 
             case _:
-                raise LookupError(f"Job {self.identifier} is not stored")
+                return Missing
 
     def typed[R: State](
         self,

@@ -61,10 +61,6 @@ class Jobs:
         JobsRuntime
             The runtime bound to the context.
 
-        Raises
-        ------
-        ValueError
-            When ``concurrency_limit`` is below 0, before the store is opened.
         """
         assert not isinstance(concurrency_limit, bool) and concurrency_limit >= 0  # nosec: B101
 

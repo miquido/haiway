@@ -404,7 +404,7 @@ store = PostgresJobStore(
 
 async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
     job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
-    report = await job.result()
+    result = await job.result()  # Missing while pending, see the guide for polling
 ```
 
 Each claim of a job is a row in `haiway_job_attempts`, with the deadline the `time_limit` of its
@@ -494,9 +494,9 @@ a page with one name, which follows the index of names.
 
 ### Retention
 
-The store never deletes rows, and retaining or forgetting a handle does nothing here. Delete settled
-jobs which are not needed anymore, for example the finished and failed ones whose last attempt ended
-before a given time, and the cancelled ones cancelled before it:
+The store never deletes rows. Delete settled jobs which are not needed anymore, for example the
+finished and failed ones whose last attempt ended before a given time, and the cancelled ones
+cancelled before it:
 
 ```sql
 DELETE FROM haiway_jobs AS j
@@ -512,7 +512,7 @@ DELETE FROM haiway_jobs WHERE status = 'cancelled' AND cancelled < $1;
 ```
 
 The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found
-by `Jobs.handle(...)`, and `Job.result()` of a handle taken before raises `LookupError`.
+by `Jobs.handle(...)`, and `Job.result()` of a handle taken before gives `Missing`.
 
 ## Configuration Repository
 

@@ -24,7 +24,9 @@ owns. See [Concurrent Processing](concurrent.md) for the scope-bound tools.
 ## Quick Start
 
 ```python
-from haiway import InMemoryJobsStore, JobException, Jobs, State, ctx
+import asyncio
+
+from haiway import InMemoryJobsStore, JobException, Jobs, Missing, State, ctx
 
 
 class ReportRequest(State):
@@ -45,7 +47,12 @@ async def main() -> None:
     async with ctx.scope("app"), Jobs.scope(store=InMemoryJobsStore()):
         job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
         try:
-            report = await job.result()
+            async with asyncio.timeout(30):
+                while (report := await job.result()) is Missing:
+                    await asyncio.sleep(0.1)  # still pending, ask again
+
+        except TimeoutError:
+            ctx.log_warning("Report not ready yet, the job goes on")
 
         except JobException as exception:
             ctx.log_error("Report failed: %s", exception)
@@ -121,12 +128,12 @@ Jobs.scope(
 )
 ```
 
-A `concurrency_limit` below 0 raises `ValueError` on entry, before the store is opened.
+`concurrency_limit` has to be at least 0.
 
 Entering the block opens the store and starts claiming and running its pending jobs of the
 registered names, oldest first, up to `concurrency_limit` at once. An idle runtime polls the store
-with a pause growing from 50 milliseconds to 2 seconds, and a spawn made in the same process wakes
-it at once. A job spawned by another process is claimed at the next poll.
+with a pause growing from 50 milliseconds to 2 seconds, whatever process spawned the job: a job
+spawned while the runtime is idle can wait up to about 2 seconds before it starts.
 
 Jobs run in a context copied when the block is entered, and from nothing else. Enter
 `ctx.scope(...)` with the state and disposables the jobs need around `Jobs.scope(...)`: state merged
@@ -159,25 +166,26 @@ never affects the job.
 
 - `identifier` - the `UUID` of the job
 - `name` - its registered name
-- `await result()` - waits for the job to settle and returns its result, or raises the failure
+- `await result()` - returns the result the store holds now, `Missing` while there is none, or
+  raises the failure
 - `await cancel()` - cancels the job, see [Cancelling](#cancelling)
 - `typed(job)` - the same handle, with the result type of the registered job given
 
-`result()` returns the `State` the job returned. A failed or cancelled job raises a `JobException`
+`result()` never waits. It returns the `State` the job returned, and `Missing` while the job is
+pending or when the store does not hold the job. A failed or cancelled job raises a `JobException`
 instead: it carries the `name` and `identifier` of the job and a `detail`, the qualified name of the
 exception type which failed it, such as `"ValueError"`, never its message, and `"CancelledError"`
 for a cancelled job. The `detail` is `Missing` when there is none.
 
-The wait ends when the store holds an outcome. Releases made by this runtime wake it at once; those
-of other runtimes are noticed by polling the store, at most a second apart. The wait has no time
-limit of its own: wrap it in `asyncio.timeout(...)`. Cancelling the wait never affects the job. A
-job which the store does not hold, or which was deleted while waiting, raises `LookupError`.
+To wait for a job, poll `result()` and bound the loop with `asyncio.timeout(...)`, as the example
+below does. Cancelling the loop never affects the job.
 
 A finished job is decoded with the result class of the job registered under its name in this
-process, and `result()` raises `RuntimeError` when there is none. A stored result which does not
-decode as that class raises `JobDecodeFailure`: its message names the job identifier only, never the
-content, and the decoding error is its `__cause__`. The decoding skips keys the class does not
-define, see [Changing Argument and Result Classes](#changing-argument-and-result-classes).
+process, and `result()` raises `RuntimeError` when no job is registered under its name. A stored
+result which does not decode as that class raises `JobDecodeFailure`: its message names the job
+identifier only, never the content, and the decoding error is its `__cause__`. The decoding skips
+keys the class does not define, see
+[Changing Argument and Result Classes](#changing-argument-and-result-classes).
 
 ```python
 import asyncio
@@ -193,7 +201,10 @@ async def report_of(identifier: UUID) -> State | None:
 
     try:
         async with asyncio.timeout(30):
-            return await job.result()
+            while (result := await job.result()) is Missing:
+                await asyncio.sleep(0.5)  # pending, or removed by the store - ask again
+
+            return result
 
     except TimeoutError:
         return None  # not settled yet, the job goes on
@@ -302,8 +313,7 @@ store does not hold the job.
 
 - The job is never claimed or retried again, and its status is `"cancelled"` from then on.
   `JobSummary.cancelled` holds the time, by the clock of the store.
-- `result()` raises `JobException` with the detail `"CancelledError"`, also for waits which started
-  before.
+- `result()` raises `JobException` with the detail `"CancelledError"`.
 - A try running in the same runtime is interrupted at once. A try running in another runtime sharing
   the store is noticed within about a second: each running try checks the store once a second, which
   costs one `fetch` per running try per second.
@@ -467,14 +477,13 @@ every runtime opening it within one process, and nothing is persisted. Every tim
 clock of the process. Use it for tests, development and applications which can lose their jobs on a
 restart.
 
-A settled job - finished, failed or cancelled - is removed once no handle to it is kept: the handle
-`Jobs.spawn` returned and the ones `Jobs.handle` returned, with their copies made by `updating`,
-count until they are garbage collected, and a `result()` which is waiting keeps its handle. Until
-then the job can be listed, fetched and waited for; afterwards the store does not hold it, so
-`Jobs.handle` returns `Missing`. A cancelled job is removed only after its running attempt released
-or passed its deadline, and a claim sweeps the ones whose runtime abandoned them. Pagination tokens
-survive the removal of the job they name. Handles to one job compare equal, whichever call made
-them.
+The store keeps every pending job and only the 256 jobs which settled last - finished, failed or
+cancelled. A job counts as settled once it is cancelled, even with a try still running. Once one
+more job settles, the one which settled first is removed and the store does not hold it any more:
+`Jobs.handle` returns `Missing`, `Job.result()` returns `Missing` and `Job.cancel()` raises
+`LookupError`. A cancelled job removed while its try runs ignores the release of that try. Nothing
+depends on handles or garbage collection. Pagination tokens survive the removal of the job they
+name.
 
 ### PostgreSQL Store
 
@@ -488,11 +497,11 @@ A custom store is a `JobsStore(opening=...)`, typed by `JobsStoreOpening`: `open
 async context manager yielding a `JobsStoreSession`, opened by `Jobs.scope(...)` for as long as the
 scope lasts. The types of this interface are for store authors and are imported from
 `haiway.context.jobs`: `JobsStore`, `JobsStoreOpening`, `JobsStoreSession`, `JobRecording`,
-`JobClaiming`, `JobReleasing`, `JobQuerying`, `JobFetching`, `JobCancelling`, `JobRetaining`,
-`JobForgetting`, `JobRequest`, `JobResult`, `JobError`, `JobRetry`, `JobAttempt`,
-`JobAttemptFinished`, `JobAttemptFailed`, `JobAttemptRetried`, `JobSummary` and `JobStatus`.
+`JobClaiming`, `JobReleasing`, `JobQuerying`, `JobFetching`, `JobCancelling`, `JobRequest`,
+`JobResult`, `JobError`, `JobRetry`, `JobAttempt`, `JobAttemptFinished`, `JobAttemptFailed`,
+`JobAttemptRetried`, `JobSummary` and `JobStatus`.
 
-An author constructs the session from seven functions, each typed by a protocol. Every time a store
+An author constructs the session from six functions, each typed by a protocol. Every time a store
 records or compares is its own clock:
 
 - `recording=` (`JobRecording`) takes the `name`, the `argument` and the `origin` of a new job, an
@@ -526,15 +535,10 @@ records or compares is its own clock:
   `"cancelled"` from then on. A running attempt keeps no end until its runner releases a `JobError`.
   It returns `True` when the store holds the job, also when it was settled or cancelled already and
   nothing changed, `False` when it does not.
-- `retaining=` (`JobRetaining`) and `forgetting=` (`JobForgetting`), both synchronous, count one
-  handle more or less kept to a job. The `recording` counts as one retention, the handle it returns.
-  A store which removes settled jobs does so only when no handle is kept; one which keeps its jobs
-  regardless does nothing, as does either for a job the store does not hold.
 
 The runtime calls them through the methods of `JobsStoreSession`:
 `record(name=, argument=, origin=)`, `claim(runner=, limits=)`, `release(runner=, result=)`,
-`query(identifiers=, names=, statuses=, pagination=)`, `fetch(identifier)`, `cancel(identifier)`,
-`retain(identifier)` and `forget(identifier)`.
+`query(identifiers=, names=, statuses=, pagination=)`, `fetch(identifier)` and `cancel(identifier)`.
 
 ```python
 from collections.abc import AsyncGenerator
@@ -547,14 +551,12 @@ from haiway.context.jobs import JobsStore, JobsStoreSession
 async def opening() -> AsyncGenerator[JobsStoreSession]:
     # open connections here, close them after the yield
     yield JobsStoreSession(
-        recording=record,  # each is a function of the matching protocol, all async but the last two
+        recording=record,  # each is an async function of the matching protocol
         claiming=claim,
         releasing=release,
         querying=query,
         fetching=fetch,
         cancelling=cancel,
-        retaining=retain,
-        forgetting=forget,
     )
 
 
@@ -593,4 +595,5 @@ custom `ObservabilityScopeEntering` has to accept the keyword `links`.
   runtime claims the job.
 - Cancelling a try which runs in another runtime takes up to a second to reach it.
 - The PostgreSQL store never deletes jobs, see [Postgres](../features/postgres.md#retention). The
-  in-memory store removes settled jobs, and loses all of them with the process.
+  in-memory store keeps only the 256 jobs which settled last, and loses all of them with the
+  process.

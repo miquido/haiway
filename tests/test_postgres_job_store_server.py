@@ -1509,24 +1509,3 @@ async def test_concurrent_cancels_and_claims_leave_every_job_cancelled(
         # either claimed before the cancellation or never, and cancelled in the end
         assert row["status"] == "cancelled"
         assert row["result"] is None
-
-
-# retention
-
-
-@pytest.mark.asyncio
-async def test_retaining_and_forgetting_are_harmless(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    done = await claimed(database, session)
-    await session.release(runner=RUNNER, result=JobResult(name="job", identifier=done, content="1"))
-
-    session.retain(done)
-    session.forget(done)
-    session.forget(done)
-    session.retain(uuid4())
-    session.forget(uuid4())
-
-    assert (await database.job(done))["status"] == "finished"
-    assert isinstance(await session.fetch(done), JobResult)

@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from pytest import MonkeyPatch, mark, raises
+from pytest import mark, raises
 
 from haiway import State, ctx
 from haiway.context.jobs import (
@@ -478,26 +478,6 @@ async def outcome_of(
                 return fetched
 
             await asyncio.sleep(0.005)
-
-
-@mark.asyncio
-async def test_a_spawn_wakes_workers_idle_at_the_longest_backoff(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    # every empty claim of the workers is followed by the longest wait
-    monkeypatch.setattr("haiway.context.jobs.executor._IDLE_DELAY_MIN", 2.0)
-    store: JobsStore = InMemoryJobsStore()
-    async with Jobs.scope(store=store):
-        await asyncio.sleep(0.2)  # the workers claimed nothing and wait
-        started: float = asyncio.get_running_loop().time()
-
-        spawned: Job[Output] = await Jobs.spawn(double, Request(n=2))
-        outcome: JobResult | JobError = await outcome_of(store, spawned.identifier)
-
-        assert asyncio.get_running_loop().time() - started < 0.5
-
-    assert isinstance(outcome, JobResult)
-    assert Output.from_json(outcome.content) == Output(n=4)
 
 
 @mark.asyncio

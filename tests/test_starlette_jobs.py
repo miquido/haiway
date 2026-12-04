@@ -26,7 +26,7 @@ from haiway.context.jobs import (
 from haiway.starlette import ServerContext, application
 from haiway.utils.pagination import Pagination
 from tests.asgi import Result, running, send_request
-from tests.job_helpers import MemoryStore, Output, Request, settled, wait_for
+from tests.job_helpers import MemoryStore, Output, Request, settled, settled_result, wait_for
 
 
 class Config(State):
@@ -322,7 +322,7 @@ async def test_a_preset_named_after_a_job_prepares_its_tries() -> None:
     async with context.lifespan():
         with context.request_jobs_runtime:
             job: Job[Output] = await Jobs.spawn(flavored, Request())
-            result: Output = await asyncio.wait_for(job.result(), 5)
+            result: Output = await settled_result(job, timeout=5)
 
     assert result == Output(n=len("seasoned"))
 
@@ -341,11 +341,3 @@ async def test_a_spawn_only_server_context_never_runs_jobs() -> None:
         await asyncio.sleep(0.1)
 
     assert store.jobs[job.identifier].claims == []
-
-
-@mark.asyncio
-async def test_a_negative_jobs_concurrency_limit_fails_the_lifespan() -> None:
-    context = ServerContext(jobs_concurrency_limit=-1)
-    with pytest.raises(ValueError, match="concurrency_limit"):
-        async with context.lifespan():
-            pass

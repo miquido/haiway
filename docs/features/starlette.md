@@ -580,7 +580,6 @@ handle to it is kept: a later request which looks it up by its identifier may fi
 example reports jobs across requests, so it uses `PostgresJobStore`:
 
 ```python
-import asyncio
 from uuid import UUID
 
 from haiway import Job, JobException, Jobs, Missing, State
@@ -624,13 +623,12 @@ async def report_status(request: Request) -> Response:
         return JSONResponse({"error": "unknown job"}, status_code=404)
 
     try:
-        async with asyncio.timeout(5):
-            match await job.typed(build_report).result():
-                case Report(url=url):
-                    return JSONResponse({"status": "finished", "url": url})
+        match await job.typed(build_report).result():
+            case Report(url=url):
+                return JSONResponse({"status": "finished", "url": url})
 
-    except TimeoutError:
-        return JSONResponse({"status": "pending"}, status_code=202)
+            case _:  # Missing: pending
+                return JSONResponse({"status": "pending"}, status_code=202)
 
     except JobException as exception:
         return JSONResponse({"status": "failed", "error": str(exception.detail)}, status_code=500)
@@ -660,8 +658,7 @@ raise `JobsMissing`.
   [The Runtime](../guides/jobs.md#the-runtime). `jobs_concurrency_limit` is how many jobs run at
   once, 2 by default. `ServerContext(jobs_concurrency_limit=0)` makes the process spawn only: it
   never claims, and the jobs it spawns run in worker processes sharing the store, see
-  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). A value below 0 raises
-  `ValueError` when the lifespan is entered.
+  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). It has to be at least 0.
 - **Presets.** The lifespan applies the presets of the context around the runtime, as it does around
   requests. A preset named after a job prepares the scope of each try of that job, which runs in
   `ctx.scope(...)` named after the job.

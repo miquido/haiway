@@ -92,7 +92,6 @@ removes a settled job once no handle to it is kept, so reporting jobs across req
 persistent store. Start the job from a `POST` endpoint and report it from a `GET` one:
 
 ```python
-import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
@@ -129,18 +128,15 @@ async def report_status(identifier: UUID) -> dict[str, str]:
         raise HTTPException(status_code=404)
 
     try:
-        async with asyncio.timeout(5):
-            match await job.typed(build_report).result():
-                case Report(url=url):
-                    return {"status": "finished", "url": url}
+        match await job.typed(build_report).result():
+            case Report(url=url):
+                return {"status": "finished", "url": url}
 
-    except TimeoutError:
-        return {"status": "pending"}
+            case _:  # Missing: pending
+                return {"status": "pending"}
 
     except JobException as exception:
         raise HTTPException(status_code=500, detail=str(exception.detail)) from exception
-
-    raise HTTPException(status_code=500)
 
 
 app = application(

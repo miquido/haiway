@@ -1,6 +1,5 @@
 from asyncio import (
     CancelledError,
-    Event,
     Semaphore,
     Task,
     Timeout,
@@ -64,9 +63,8 @@ class JobsExecutor:
         /,
     ) -> None:
         # the store cancelled a job through a handle of this runtime: its running try, if it
-        # runs here, ends at once, and the waiting results find the outcome without polling
+        # runs here, ends at once
         self._interrupt(identifier)
-        self._wake_results()
 
     async def startup(self) -> None:
         assert self._executor is None  # nosec: B101
@@ -122,8 +120,6 @@ class JobsExecutor:
         # the store counts the deadline from within the claim, counting the time limit from
         # before it keeps the local limit from ending past the deadline
         claimed: float = get_running_loop().time()
-        # taken before the claim, so a spawn made while claiming is not missed
-        spawned: Event = self._spawned
         # a runner of its own for each claim, so only this claim may release what it claimed -
         # not a late try of an earlier claim of this runtime, which expired
         runner: UUID = uuid7()
@@ -145,7 +141,7 @@ class JobsExecutor:
             request = None
 
         if request is None:
-            await self._idle(spawned)
+            await self._idle()
             return  # try again - polling
 
         self._idle_delay = _IDLE_DELAY_MIN
@@ -217,7 +213,6 @@ class JobsExecutor:
                 runner=runner,
                 result=result,
             )
-            self._wake_results()
 
         except BaseException as exc:
             # the job stays claimed until its deadline passes, the claim after it counts it
@@ -227,10 +222,6 @@ class JobsExecutor:
                 result.identifier,
                 exc.__class__.__qualname__,
             )
-
-    def _wake_results(self) -> None:
-        self._released.set()
-        self._released = Event()
 
     def _interrupt(
         self,
@@ -270,19 +261,10 @@ class JobsExecutor:
                 self._interrupt(identifier)
                 return
 
-    async def _idle(
-        self,
-        spawned: Event,
-        /,
-    ) -> None:
+    async def _idle(self) -> None:
         delay: float = self._idle_delay
         self._idle_delay = min(delay * 2, _IDLE_DELAY_MAX)
-        try:
-            async with timeout(delay):
-                await spawned.wait()
-
-        except TimeoutError:
-            pass  # nothing spawned here meanwhile, poll the store again
+        await sleep(delay)
 
     async def _run(
         self,

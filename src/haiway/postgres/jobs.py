@@ -871,8 +871,8 @@ def PostgresJobStore(
     database. Jobs survive a restart of the process. Every time stored or compared - creation,
     claim, deadline, end and retry - is read from the clock of the database server.
     Arguments and results are kept as JSON text in ``JSONB``, which normalizes it, and returned
-    as an equivalent JSON text, never decoded. Rows are never deleted by the store: retaining and
-    forgetting a handle do nothing, how long settled jobs are kept is up to the deployment, for
+    as an equivalent JSON text, never decoded. Rows are never deleted by the store: how long settled
+    jobs are kept is up to the deployment, for
     example a scheduled ``DELETE`` of the old ones.
 
     The store owns ``pool``: opening the store enters it and the session's exit exits it. It has

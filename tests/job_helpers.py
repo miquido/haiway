@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from haiway import ObservabilityLink, State
 from haiway.context.jobs import (
+    Job,
     JobError,
     JobRequest,
     JobResult,
@@ -153,18 +154,6 @@ class MemoryStore:
     ) -> bool:
         return identifier in self.jobs
 
-    def retain(
-        self,
-        identifier: UUID,
-    ) -> None:
-        pass
-
-    def forget(
-        self,
-        identifier: UUID,
-    ) -> None:
-        pass
-
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
         yield JobsStoreSession(
@@ -174,8 +163,6 @@ class MemoryStore:
             fetching=self.fetch,
             querying=self.query,
             cancelling=self.cancel,
-            retaining=self.retain,
-            forgetting=self.forget,
         )
 
 
@@ -190,6 +177,21 @@ async def settled(
                 return outcome
 
             await asyncio.sleep(0.001)
+
+
+async def settled_result[Result: State](
+    job: Job[Result],
+    *,
+    timeout: float = 5.0,
+) -> Result:
+    # result() does not wait: poll it until the job has an outcome
+    async with asyncio.timeout(timeout):
+        while True:
+            result: Result | Missing = await job.result()
+            if result is not Missing:
+                return result
+
+            await asyncio.sleep(0.005)
 
 
 async def wait_for(

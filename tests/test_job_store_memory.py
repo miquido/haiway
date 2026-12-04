@@ -681,35 +681,6 @@ async def test_release_of_an_error_ends_the_open_attempt_of_a_cancelled_job(
     assert again.attempts[-1].end == end
 
 
-async def test_cancelled_job_with_an_open_attempt_is_kept_until_it_released_or_expired(
-    session: JobsStoreSession,
-) -> None:
-    await session.record(name="a", argument="1")
-    request: JobRequest = await claimed(session, limits={"a": SHORT})
-    await session.cancel(request.identifier)
-    session.forget(request.identifier)  # the retention of the recording
-
-    assert len(await summaries(session)) == 1  # its runner may still release it
-
-    await asyncio.sleep(PASSED)
-    assert await session.claim(runner=OTHER, limits=LIMITS) is None  # sweeps it
-
-    assert await summaries(session) == []
-
-
-async def test_cancelled_job_is_pruned_once_its_attempt_released(
-    session: JobsStoreSession,
-) -> None:
-    request: JobRequest = await _claim_after_record(session)
-    await session.cancel(request.identifier)
-    session.forget(request.identifier)
-    assert len(await summaries(session)) == 1
-
-    await session.release(runner=RUNNER, result=error(request.identifier))
-
-    assert await summaries(session) == []
-
-
 async def test_query_pagination_survives_the_removal_of_the_last_job_listed(
     session: JobsStoreSession,
 ) -> None:
@@ -718,7 +689,11 @@ async def test_query_pagination_survives_the_removal_of_the_last_job_listed(
     assert [item.identifier for item in first.items] == identifiers[:2]
 
     await session.cancel(identifiers[1])
-    session.forget(identifiers[1])  # pruned: the job of the token is gone
+    for _ in range(256):  # the 257th settled job removes it: the job of the token is gone
+        await session.cancel(await session.record(name="a", argument="1"))
+
+    assert await session.fetch(identifiers[1]) is Missing
+    assert identifiers[1] not in {item.identifier for item in await summaries(session)}
     second = await session.query(pagination=Pagination.of(limit=2, token=first.token))
 
     assert [item.identifier for item in second.items] == identifiers[2:4]

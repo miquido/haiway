@@ -1,5 +1,4 @@
 import asyncio
-import gc
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from math import nan
@@ -19,7 +18,7 @@ from haiway.context.jobs import (
 )
 from haiway.types import Missing
 from haiway.utils.pagination import Pagination
-from tests.job_helpers import Output, Request, wait_for
+from tests.job_helpers import Output, Request, settled_result, wait_for
 
 
 class Measured(State):
@@ -28,7 +27,7 @@ class Measured(State):
 
 async def failure_of(job: Job[Any]) -> JobException:
     with pytest.raises(JobException) as raised:
-        await wait_for(job.result(), 5)
+        await settled_result(job, timeout=5)
 
     return raised.value
 
@@ -148,39 +147,6 @@ async def test_claim_past_the_tries_fails_with_timeout_without_running_the_body(
     assert [attempt.runner == UUID(int=1) for attempt in summary.attempts] == [True, False]
 
 
-# cancelling
-
-
-async def collected() -> None:
-    # the finalizer of the retention hands the forgetting to the loop
-    gc.collect()
-    for _ in range(5):
-        await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_cancelling_a_job_the_store_pruned_raises_lookup_error() -> None:
-    @Jobs.register(name="scenario_pruned")
-    async def pruned(request: Request) -> Output:
-        return Output()
-
-    async with Jobs.scope(store=InMemoryJobsStore()) as runtime:
-        job: Job[Output] = await Jobs.spawn(pruned, Request())
-        await wait_for(job.result())
-        identifier: UUID = job.identifier
-
-        del job
-        await collected()
-
-        with pytest.raises(LookupError):
-            async with asyncio.timeout(2):
-                while True:  # pruned once the forgetting ran
-                    await runtime.cancel(identifier)
-                    await asyncio.sleep(0.01)
-
-        assert await Jobs.handle(identifier) is Missing
-
-
 # concurrency
 
 
@@ -197,7 +163,7 @@ async def test_a_runtime_without_concurrency_never_claims() -> None:
         spawned: Job[Output] = await Jobs.spawn(job, Request())
         await asyncio.sleep(0.3)
         with pytest.raises(TimeoutError):
-            await wait_for(spawned.result(), 0.1)
+            await settled_result(spawned, timeout=0.1)
 
     assert runs == []
 
@@ -225,7 +191,7 @@ async def test_exactly_the_limit_of_jobs_run_at_once(limit: int) -> None:
         jobs: list[Job[Output]] = [await Jobs.spawn(counting, Request()) for _ in range(limit * 3)]
         await wait_for(full.wait(), 5)
         for job in jobs:
-            await wait_for(job.result(), 5)
+            await settled_result(job, timeout=5)
 
     assert peak == limit
 
@@ -251,7 +217,7 @@ async def test_the_innermost_runtime_is_used_by_a_scope_nested_in_another() -> N
         # the outer runtime is bound again, and it never saw the job of the inner store
         assert await Jobs.handle(nested.identifier) is Missing
         spawned: Job[Output] = await Jobs.spawn(job, Request())
-        await wait_for(spawned.result(), 5)
+        await settled_result(spawned, timeout=5)
 
     assert runs == ["ran"]
     assert await has(inner, nested.identifier)
@@ -308,7 +274,7 @@ async def test_a_huge_time_limit_of_one_job_does_not_stop_the_others() -> None:
 
         job: Job[Output] = await Jobs.spawn(normal, Request(n=3))
 
-        assert await wait_for(job.result(), 2) == Output(n=3)
+        assert await settled_result(job, timeout=2) == Output(n=3)
 
 
 @pytest.mark.asyncio
@@ -346,7 +312,7 @@ async def test_a_huge_retry_delay_settles_the_job_promptly() -> None:
 
         elapsed: float = asyncio.get_running_loop().time() - failed_at[0]
         with pytest.raises(JobException):
-            await wait_for(job.result(), max(0.5 - elapsed, 0.05))
+            await settled_result(job, timeout=max(0.5 - elapsed, 0.05))
 
 
 @pytest.mark.asyncio

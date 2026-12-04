@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator, Collection, Mapping, Sequence, Set
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import final
+from typing import Final, final
 from uuid import UUID, uuid7
 
 from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
@@ -24,6 +24,9 @@ from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination, PaginationToken
 
 __all__ = ("InMemoryJobsStore",)
+
+# settled jobs kept by the store, the oldest settled is removed once a newer one exceeds it
+_SETTLED_LIMIT: Final[int] = 256
 
 
 @final
@@ -54,23 +57,15 @@ class _Job:
         self.content: str | None = None
         self.cancelled: datetime | Missing = Missing
 
-    def settled(
-        self,
-        now: datetime,
-    ) -> bool:
-        if self.cancelled is Missing:
-            return bool(self.attempts) and isinstance(
+    def settled(self) -> bool:
+        # its outcome is fixed: cancelled, finished or failed
+        return self.cancelled is not Missing or (
+            bool(self.attempts)
+            and isinstance(
                 self.attempts[-1].end,
                 JobAttemptFinished | JobAttemptFailed,
             )
-
-        # cancelled: settled once the runner of its last attempt can no longer release it,
-        # it released or its deadline passed
-        if not self.attempts:
-            return True
-
-        attempt: JobAttempt = self.attempts[-1]
-        return attempt.end is not Missing or attempt.deadline <= now
+        )
 
     def claimable(
         self,
@@ -120,12 +115,14 @@ class _Job:
 
 @final
 class _InMemoryJobs:
-    __slots__ = ("_jobs",)
+    __slots__ = ("_jobs", "_settled")
 
     def __init__(self) -> None:
         # insertion order is the order of creation, oldest first, which is the order of the
         # identifiers: pagination resumes after an identifier by comparing them
         self._jobs: dict[UUID, _Job] = {}
+        # the settled jobs in the order they settled, oldest first
+        self._settled: dict[UUID, None] = {}
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
@@ -157,22 +154,21 @@ class _InMemoryJobs:
         if job is None:
             return False
 
-        now: datetime = datetime.now(UTC)
-        if not job.settled(now):
-            job.cancelled = now
-            self._prune(identifier, job, now)
+        if not job.settled():
+            job.cancelled = datetime.now(UTC)
+            self._keep_settled(identifier)
 
         return True
 
-    def _prune(
+    def _keep_settled(
         self,
         identifier: UUID,
-        job: _Job,
-        now: datetime,
     ) -> None:
-        # a settled job nobody keeps a handle to cannot be asked for any more
-        if job.settled(now):
-            del self._jobs[identifier]
+        self._settled[identifier] = None
+        while len(self._settled) > _SETTLED_LIMIT:
+            oldest: UUID = next(iter(self._settled))
+            del self._settled[oldest]
+            del self._jobs[oldest]
 
     async def _claim(
         self,
@@ -183,14 +179,7 @@ class _InMemoryJobs:
             check_time_limit(name, time_limit)
 
         now: datetime = datetime.now(UTC)
-        request: JobRequest | None = None
-        # cancelled jobs nobody keeps a handle to, whose runtime stopped before it released
-        abandoned: list[UUID] = []
         for identifier, job in self._jobs.items():
-            if job.cancelled is not Missing and job.settled(now):
-                abandoned.append(identifier)
-                continue
-
             if job.name not in limits or not job.claimable(now):
                 continue
 
@@ -201,19 +190,15 @@ class _InMemoryJobs:
                     deadline=now + timedelta(seconds=limits[job.name]),
                 )
             )
-            request = JobRequest(
+            return JobRequest(
                 name=job.name,
                 identifier=identifier,
                 content=job.argument,
                 attempt=len(job.attempts),
                 origin=job.origin,
             )
-            break
 
-        for identifier in abandoned:
-            del self._jobs[identifier]
-
-        return request
+        return None
 
     async def _release(
         self,
@@ -235,7 +220,6 @@ class _InMemoryJobs:
                 job.attempts[-1] = attempt.updating(
                     end=JobAttemptFailed(ended=now, detail=JOB_CANCELLED_DETAIL)
                 )
-                self._prune(result.identifier, job, now)
 
             return
 
@@ -256,7 +240,8 @@ class _InMemoryJobs:
                     )
                 )
 
-        self._prune(result.identifier, job, now)
+        if job.settled():
+            self._keep_settled(result.identifier)
 
     async def _fetch(
         self,
@@ -350,13 +335,10 @@ def InMemoryJobsStore() -> JobsStore:
 
     Jobs live as long as the returned store: every session opened from it shares them, and
     they are lost with the process. Only runtimes of this process can run them. Every time is
-    read from the clock of the process. A settled job - finished, failed or cancelled - is
-    removed once no handle to it is kept (a cancelled one once its running attempt released or
-    passed its deadline): the handle ``Jobs.spawn`` returned and every one
-    ``Jobs.handle`` returned count until they are garbage collected, and the job is removed
-    as soon as it is settled and the last of them is gone. Until then it can be listed,
-    fetched and waited for, afterwards the store does not hold it. A job recorded through the
-    session directly is kept by the recording until it is forgotten. Use it for development,
+    read from the clock of the process. Pending jobs are all kept, settled jobs - finished,
+    failed or cancelled - only the 256 which settled last: once one more settles, the one
+    which settled first is removed and the store does not hold it any more. A cancelled job
+    removed while its try runs ignores the release of that try. Use it for development,
     tests and applications whose jobs may be lost on restart, and a persistent store, such as
     ``PostgresJobStore``, otherwise.
 

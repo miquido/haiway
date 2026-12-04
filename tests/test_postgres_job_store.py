@@ -686,14 +686,3 @@ async def test_cancel_reports_whether_the_store_holds_the_job(monkeypatch: Monke
 
         pool.connection.rows = [{"held": False}]
         assert await session.cancel(IDENTIFIER) is False
-
-
-@pytest.mark.asyncio
-async def test_retain_and_forget_touch_no_connection(monkeypatch: MonkeyPatch) -> None:
-    store, pool = _store(monkeypatch)
-    async with store.open() as session:
-        before = len(pool.connection.calls)
-        session.retain(IDENTIFIER)
-        session.forget(IDENTIFIER)
-
-        assert len(pool.connection.calls) == before

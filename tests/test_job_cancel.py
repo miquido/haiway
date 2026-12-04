@@ -20,7 +20,7 @@ from haiway.context.jobs import (
 )
 from haiway.types import Missing
 from haiway.utils.pagination import Pagination
-from tests.job_helpers import Output, Request, wait_for
+from tests.job_helpers import Output, Request, settled_result, wait_for
 
 # seconds the polling of a cancellation takes at most, with a margin of the test machine
 POLLED = 3.0
@@ -137,7 +137,7 @@ async def test_pending_job_is_cancelled_and_never_runs() -> None:
             await asyncio.sleep(0.3)
 
         with raises(JobException) as raised:
-            await wait_for(job.result())
+            await settled_result(job)
 
     assert current.runs == 0
     assert raised.value.detail == "CancelledError"
@@ -155,7 +155,7 @@ async def test_running_job_of_the_same_runtime_is_interrupted_at_once() -> None:
         await wait_for(current.interrupted.wait(), 0.5)  # well before any polling
 
         with raises(JobException) as raised:
-            await wait_for(job.result(), 0.5)
+            await settled_result(job, timeout=0.5)
 
         found: JobSummary = await summary(job.identifier)
 
@@ -179,7 +179,7 @@ async def test_running_job_of_another_runtime_is_interrupted_by_polling() -> Non
             await wait_for(current.interrupted.wait(), POLLED)
 
             with raises(JobException) as raised:
-                await wait_for(job.result(), POLLED)
+                await settled_result(job, timeout=POLLED)
 
     assert raised.value.detail == "CancelledError"
     assert current.runs == 1
@@ -195,7 +195,7 @@ async def test_worker_goes_on_with_the_next_job_after_an_interruption() -> None:
         await wait_for(current.interrupted.wait())
 
         next_job: Job[Output] = await Jobs.spawn(double, Request(n=4))
-        assert await wait_for(next_job.result()) == Output(n=8)
+        assert await settled_result(next_job) == Output(n=8)
 
 
 @mark.asyncio
@@ -210,7 +210,7 @@ async def test_job_which_swallows_its_interruption_has_its_outcome_discarded() -
 
         found: JobSummary = await summary(job.identifier)
         with raises(JobException) as raised:
-            await wait_for(job.result())
+            await settled_result(job)
 
     assert found.status == "cancelled"
     end = found.attempts[-1].end
@@ -233,12 +233,12 @@ async def test_interruption_of_a_try_ends_the_scope_of_the_try() -> None:
 async def test_cancelling_a_finished_job_changes_nothing() -> None:
     async with Jobs.scope(store=InMemoryJobsStore()):
         job: Job[Output] = await Jobs.spawn(double, Request(n=2))
-        assert await wait_for(job.result()) == Output(n=4)
+        assert await settled_result(job) == Output(n=4)
 
         await job.cancel()
 
         found: JobSummary = await summary(job.identifier)
-        assert await wait_for(job.result()) == Output(n=4)
+        assert await settled_result(job) == Output(n=4)
 
     assert found.status == "finished"
     assert found.cancelled is Missing
@@ -253,13 +253,13 @@ async def test_cancelling_a_failed_job_changes_nothing() -> None:
     async with Jobs.scope(store=InMemoryJobsStore()):
         job: Job[Output] = await Jobs.spawn(failing, Request())
         with raises(JobException):
-            await wait_for(job.result())
+            await settled_result(job)
 
         await job.cancel()
 
         found: JobSummary = await summary(job.identifier)
         with raises(JobException) as raised:
-            await wait_for(job.result())
+            await settled_result(job)
 
     assert found.status == "failed"
     assert raised.value.detail == "KeyError"
@@ -324,7 +324,7 @@ async def test_cancelled_job_given_back_for_a_retry_is_not_claimed_again() -> No
         found = await summary(job.identifier)
         assert found.status == "cancelled"
         with raises(JobException) as raised:
-            await wait_for(job.result())
+            await settled_result(job)
 
     assert raised.value.detail == "CancelledError"
     assert current.runs == 1

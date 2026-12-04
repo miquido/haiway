@@ -1195,22 +1195,6 @@ async def test_release_accepts_a_retry_delay_of_zero(session: JobsStoreSession) 
     assert again.attempt == 2
 
 
-# retain and forget
-
-
-@pytest.mark.asyncio
-async def test_retaining_and_forgetting_an_unknown_job_do_nothing(
-    session: JobsStoreSession,
-) -> None:
-    unknown: UUID = uuid4()
-
-    session.retain(unknown)
-    session.forget(unknown)
-    session.forget(unknown)
-
-    assert await session.fetch(unknown) is Missing
-
-
 # per store: what the stores legitimately differ in
 
 
@@ -1255,57 +1239,19 @@ async def test_postgres_store_normalizes_the_json_text(
 
 
 @pytest.mark.asyncio
-async def test_memory_store_removes_a_settled_job_once_the_last_handle_is_forgotten(
-    kind: Kind,
-    session: JobsStoreSession,
-) -> None:
-    if kind != "memory":
-        pytest.skip("only the in-memory store removes settled jobs")
-
-    identifier: UUID = await make_finished(session)
-    session.retain(identifier)  # a second handle
-
-    session.forget(identifier)  # the recording is still kept by the other
-    assert isinstance(await session.fetch(identifier), JobResult)
-
-    session.forget(identifier)
-    assert await session.fetch(identifier) is Missing
-    assert await listed(session) == []
-    assert await session.cancel(identifier) is False
-
-
-@pytest.mark.asyncio
-async def test_memory_store_keeps_a_job_which_is_not_settled_whatever_the_handles(
-    kind: Kind,
-    session: JobsStoreSession,
-) -> None:
-    if kind != "memory":
-        pytest.skip("only the in-memory store removes settled jobs")
-
-    identifier: UUID = await record(session)
-
-    session.forget(identifier)
-
-    assert await listed(session) == [identifier]
-    assert await claim(session) is not None
-
-
-@pytest.mark.asyncio
-async def test_postgres_store_keeps_settled_jobs_whatever_the_handles(
+async def test_postgres_store_keeps_every_settled_job(
     kind: Kind,
     session: JobsStoreSession,
 ) -> None:
     if kind != "postgres":
-        pytest.skip("only the in-memory store removes settled jobs")
+        pytest.skip("only the in-memory store removes settled jobs, see test_job_prune")
 
-    identifier: UUID = await make_finished(session)
+    identifiers: list[UUID] = [await record(session) for _ in range(257)]
+    for identifier in identifiers:
+        assert await session.cancel(identifier) is True
 
-    session.forget(identifier)
-    session.forget(identifier)
-
-    assert isinstance(await session.fetch(identifier), JobResult)
-    assert await listed(session) == [identifier]
-    assert await session.cancel(identifier) is True
+    assert await listed(session) == identifiers
+    assert isinstance(await session.fetch(identifiers[0]), JobError)
 
 
 @pytest.mark.asyncio
