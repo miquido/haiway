@@ -2,6 +2,15 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.68.1
+
+### Fixed
+
+- The wheels of 0.68.0 failed to build for Linux and the release was not published to PyPI:
+  `[tool.uv] required-version` asked for uv 0.13.12, while cibuildwheel builds the Linux wheels with
+  the uv of its build image (0.13.5). The range starts at 0.13.5 again. 0.68.1 is the first release
+  on PyPI with the changes of 0.68.0.
+
 ## 0.68.0
 
 ### Added
