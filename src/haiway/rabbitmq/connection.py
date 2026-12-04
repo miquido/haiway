@@ -1,4 +1,14 @@
-from asyncio import AbstractEventLoop, Future, Lock, get_running_loop, sleep, timeout
+from asyncio import (
+    AbstractEventLoop,
+    Future,
+    Lock,
+    Task,
+    create_task,
+    gather,
+    get_running_loop,
+    sleep,
+    timeout,
+)
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, MutableMapping
 from contextlib import AbstractAsyncContextManager
 from functools import partial
@@ -9,6 +19,7 @@ from typing import Any, Final, final
 from pika import BaseConnection, BasicProperties, DeliveryMode, URLParameters
 from pika.adapters.asyncio_connection import AsyncioConnection
 from pika.channel import Channel
+from pika.connection import Connection as PikaConnection
 from pika.connection import Parameters
 from pika.exceptions import AMQPError
 from pika.frame import Method
@@ -123,19 +134,19 @@ class RabbitMQConnection:
 
     def _connection_blocked(
         self,
-        _connection: BaseConnection,
+        _connection: PikaConnection,
         frame: Method[Connection.Blocked],
         /,
     ) -> None:
         # the broker stops reading from the socket under a resource alarm, so
         # everything published from here on waits for the alarm to clear
-        reason: str = frame.method.reason or "unspecified"
+        reason: str = _text(frame.method.reason) or "unspecified"
         self._blocked = reason
         ctx.log_warning(f"RabbitMQ broker applied flow control: {reason}")
 
     def _connection_unblocked(
         self,
-        _connection: BaseConnection,
+        _connection: PikaConnection,
         _frame: Method[Connection.Unblocked],
         /,
     ) -> None:
@@ -327,7 +338,7 @@ class RabbitMQConnection:
         state: _ChannelState = _ChannelState(channel, queue=queue)
         # a single close hook spans the whole channel lifetime, the open
         # included, so nothing awaited on it can outlive the channel
-        channel.add_on_close_callback(  # pyright: ignore[reportUnknownMemberType]
+        channel.add_on_close_callback(
             partial(_channel_aborted, state),
         )
         # the channel number is allocated from here on, so every failure has to
@@ -391,7 +402,7 @@ class RabbitMQConnection:
                 callback=_resolver_for(confirmed),
             )
             if self._mandatory:
-                channel.add_on_return_callback(  # pyright: ignore[reportUnknownMemberType]
+                channel.add_on_return_callback(
                     partial(_publish_returned, state),
                 )
 
@@ -428,7 +439,7 @@ class RabbitMQConnection:
                 self._blocked = None
 
             ctx.log_info("Opening rabbitmq connection...")
-            connected: Future[BaseConnection] = loop.create_future()
+            connected: Future[None] = loop.create_future()
             # pika reports the completed close through a callback, which is the
             # only way to tell an initiated close from a finished one
             disconnected: Future[None] = loop.create_future()
@@ -436,7 +447,7 @@ class RabbitMQConnection:
             try:
                 connection = AsyncioConnection(
                     parameters=self._parameters,
-                    on_open_callback=_resolver_for(connected),
+                    on_open_callback=lambda _connection: _resolve(connected, value=None),
                     # without this pika raises inside a loop callback, where the
                     # awaiting coroutine would never see the cause
                     on_open_error_callback=lambda _connection, exc: _reject(
@@ -553,6 +564,14 @@ def _resolve[Value](
     future.set_result(value)
 
 
+def _text(
+    value: str | bytes,
+    /,
+) -> str:
+    # pika decodes short strings itself and leaves bytes only where UTF-8 decoding failed
+    return value if isinstance(value, str) else value.decode("utf-8", errors="replace")
+
+
 def _resolver_for[Value](
     future: Future[Value],
 ) -> Callable[[Value], None]:
@@ -645,7 +664,7 @@ def _publish_returned(
     # Basic.Return carries no delivery tag, but it does echo the properties of
     # the returned message, so the publish tag travels back in message_id -
     # application attributes are published as headers, leaving that field free
-    message_id: str | None = properties.message_id
+    message_id: str | None = None if properties.message_id is None else _text(properties.message_id)
     if not message_id:
         return  # published by something else
 
@@ -1051,6 +1070,7 @@ class _QueueAccess[Content]:
         "_publish_timeout",
         "_publisher_confirms",
         "_queue",
+        "_recoveries",
         "_recovery_attempts",
         "_recovery_delay",
     )
@@ -1086,6 +1106,7 @@ class _QueueAccess[Content]:
         self._lock: Lock = Lock()
         self._channel: _ChannelState | None = None
         self._consumers: list[_Consumer[Content]] = []
+        self._recoveries: set[Task[None]] = set()
         self._closed: bool = False
 
     async def __aenter__(self) -> MQQueue[Content]:
@@ -1129,6 +1150,14 @@ class _QueueAccess[Content]:
                     message="Timed out closing RabbitMQ channel",
                 )
 
+        # the recoveries are owned by this access, not by any scope - the channel
+        # callbacks starting them may run outside of one
+        recoveries: tuple[Task[None], ...] = tuple(self._recoveries)
+        for recovery in recoveries:
+            recovery.cancel()
+
+        await gather(*recoveries, return_exceptions=True)
+
         for consumer in consumers:
             consumer.discard()
 
@@ -1158,10 +1187,10 @@ class _QueueAccess[Content]:
             return channel  # opened while waiting for the lock
 
         channel = await self._opening()
-        channel.channel.add_on_close_callback(  # pyright: ignore[reportUnknownMemberType]
+        channel.channel.add_on_close_callback(
             partial(self._channel_closed, channel),
         )
-        channel.channel.add_on_cancel_callback(  # pyright: ignore[reportUnknownMemberType]
+        channel.channel.add_on_cancel_callback(
             partial(self._consumer_cancelled, channel),
         )
         self._channel = channel
@@ -1193,7 +1222,10 @@ class _QueueAccess[Content]:
         # the broker cancels a consumer when the queue it reads is deleted or
         # moves to another node; pika answers that by dropping its own
         # bookkeeping only, which would leave the iteration waiting forever
-        consumer_tag: str = frame.method.consumer_tag
+        if frame.method.consumer_tag is None:
+            return  # names no consumer, so none of ours
+
+        consumer_tag: str = _text(frame.method.consumer_tag)
         self._interrupted(
             [
                 consumer
@@ -1227,17 +1259,20 @@ class _QueueAccess[Content]:
 
         if not (self._closed or self._recovery_attempts < 1):
             try:
-                ctx.spawn(
-                    self._recover,
-                    consumers,
-                    message=message,
-                    cause=cause,
+                recovery: Task[None] = create_task(
+                    self._recover(
+                        consumers,
+                        message=message,
+                        cause=cause,
+                    )
                 )
+                self._recoveries.add(recovery)
+                recovery.add_done_callback(partial(self._recovery_done, consumers))
                 return  # the recovery owns them now
 
             except Exception as exc:
-                # nothing is left to run the recovery on - the scope owning the
-                # queue access is gone, which ends the iteration either way
+                # nothing is left to run the recovery on - no running loop is left,
+                # which ends the iteration either way
                 ctx.log_error(
                     "Failed to start RabbitMQ consumer recovery",
                     exception=exc,
@@ -1253,6 +1288,48 @@ class _QueueAccess[Content]:
                     retryable=True,
                 )
             )
+
+    def _recovery_done(
+        self,
+        consumers: list[_Consumer[Content]],
+        recovery: Task[None],
+        /,
+    ) -> None:
+        self._recoveries.discard(recovery)
+        if recovery.cancelled():
+            # closed meanwhile, possibly before it started - nothing is left to recover onto
+            for consumer in consumers:
+                consumer.discard()
+
+            return
+
+        # retrieved here, so that asyncio does not report it as never retrieved
+        failure: BaseException | None = recovery.exception()
+        if failure is None:
+            return
+
+        ctx.log_error(
+            "RabbitMQ consumer recovery failed",
+            exception=failure,
+        )
+        for consumer in consumers:
+            consumer.discard(
+                RabbitMQException(
+                    "RabbitMQ consumer recovery failed",
+                    operation="consume",
+                    queue=self._queue,
+                    cause=failure if isinstance(failure, Exception) else None,
+                    retryable=True,
+                )
+            )
+
+    @staticmethod
+    def _discard_quietly(
+        consumers: list[_Consumer[Content]],
+        /,
+    ) -> None:
+        for consumer in consumers:
+            consumer.discard()
 
     async def _recover(
         self,
@@ -1274,7 +1351,10 @@ class _QueueAccess[Content]:
             pending: list[_Consumer[Content]]
             async with self._lock:
                 if self._closed:
-                    break  # teardown won the race
+                    # teardown won the race - the consumers were taken out of tracking
+                    # already, so they are ended here, quietly, as the teardown would
+                    self._discard_quietly(consumers)
+                    return
 
                 # an iteration abandoned while the recovery was waiting has
                 # nothing left to recover onto. resolved under the lock, so a

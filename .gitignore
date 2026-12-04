@@ -81,3 +81,6 @@ pip-selfcheck.json
 .vscode/
 .idea/
 local_cache/
+
+# design specifications, kept local
+specs/

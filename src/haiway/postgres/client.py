@@ -3,7 +3,7 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from ssl import SSLContext
 from time import monotonic
 from types import TracebackType
-from typing import Any, Self, final
+from typing import Any, Literal, Self, final
 
 from asyncpg import (
     Connection,
@@ -102,6 +102,19 @@ class PostgresConnectionPool:
         disables it, which is required behind a proxy pooling by transaction.
     initialize : Callable[[Connection], Coroutine[None, None, None]] | None, optional
         Async hook executed by ``asyncpg`` for every newly created connection.
+    connection_reset : Literal["full", "minimal"], default="full"
+        What happens to a connection when it is returned to the pool. ``"full"``
+        is ``asyncpg``'s own reset: listeners are cleared, an open transaction is
+        rolled back and the reset query runs, which unlocks advisory locks,
+        closes cursors, removes ``LISTEN`` registrations and restores session
+        settings. ``"minimal"`` keeps the first two and skips the reset query,
+        which saves a round trip per use. Only for pools whose users leave no
+        session state behind, such as the pool of the task store.
+
+    Raises
+    ------
+    ValueError
+        When ``connection_reset`` is neither ``"full"`` nor ``"minimal"``.
 
     Notes
     -----
@@ -121,9 +134,9 @@ class PostgresConnectionPool:
     is merged into it, no parameter is taken out of it, and anything it omits is
     resolved by ``asyncpg`` itself.
 
-    Pool behavior - the connection limit, the timeouts, the statement cache, and
-    the initialization hook - is configured by arguments either way, as a
-    connection string cannot express it.
+    Pool behavior - the connection limit, the timeouts, the statement cache, the
+    initialization hook, and the reset of released connections - is configured by
+    arguments either way, as a connection string cannot express it.
 
     One instance owns a single pool and supports one active scope at a time.
     """
@@ -132,13 +145,16 @@ class PostgresConnectionPool:
     # when it is left
     __slots__ = (
         "_close_pool",
+        "_connection_limit",
         "_pool",
         "_prepare_connection_context",
         "_prepare_pool",
     )
 
+    _connection_limit: int
     _pool: Pool | None  # initialized on demand
-    # the whole configuration lives in these closures - see the note above
+    # the rest of the configuration lives in these closures, the connection limit is the
+    # attribute above - see the note above
     _prepare_pool: Callable[[], Pool]
     _prepare_connection_context: Callable[[Pool], PostgresConnectionContext]
     _close_pool: Callable[[Pool], Coroutine[None, None, None]]
@@ -154,6 +170,7 @@ class PostgresConnectionPool:
         close_timeout: float | Missing = Missing,
         statement_cache: int | Missing = Missing,
         initialize: Callable[[Connection], Coroutine[None, None, None]] | None = None,
+        connection_reset: Literal["full", "minimal"] = "full",
     ) -> Self:
         """Create a pool connecting through the given dsn.
 
@@ -176,11 +193,22 @@ class PostgresConnectionPool:
         initialize : Callable[[Connection], Coroutine[None, None, None]] | None, default=None
             Optional async hook executed by ``asyncpg`` for every newly created
             connection.
+        connection_reset : Literal["full", "minimal"], default="full"
+            What happens to a connection when it is returned to the pool:
+            ``"full"`` is ``asyncpg``'s own reset, ``"minimal"`` clears
+            listeners and rolls back an open transaction but skips the reset
+            query. Only for pools whose users leave no session state behind,
+            such as the pool of the task store.
 
         Returns
         -------
         Self
             Pool configuration ready to be used as a disposable.
+
+        Raises
+        ------
+        ValueError
+            When ``connection_reset`` is neither ``"full"`` nor ``"minimal"``.
 
         Notes
         -----
@@ -221,10 +249,11 @@ class PostgresConnectionPool:
             close_timeout=close_timeout,
             statement_cache=statement_cache,
             initialize=initialize,
+            connection_reset=connection_reset,
             _dsn=dsn,
         )
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         host: str | Missing = Missing,
@@ -239,6 +268,7 @@ class PostgresConnectionPool:
         close_timeout: float | Missing = Missing,
         statement_cache: int | Missing = Missing,
         initialize: Callable[[Connection], Coroutine[None, None, None]] | None = None,
+        connection_reset: Literal["full", "minimal"] = "full",
         _dsn: str | None = None,  # provided by `of`, which owns the dsn path
     ) -> None:
         connection_arguments: Mapping[str, Any]
@@ -288,12 +318,29 @@ class PostgresConnectionPool:
             else getenv_float("POSTGRES_CLOSE_TIMEOUT", 30.0)
         )
 
+        async def skip_reset(
+            connection: Connection,
+            /,
+        ) -> None:
+            return None
+
+        if connection_reset not in ("full", "minimal"):
+            raise ValueError(
+                "PostgresConnectionPool connection_reset has to be 'full' or 'minimal':"
+                f" {connection_reset!r}"
+            )
+
+        resolved_reset: Callable[[Connection], Coroutine[None, None, None]] | None = (
+            None if connection_reset == "full" else skip_reset
+        )
+
         def prepare_pool() -> Pool:
             return create_pool(
                 **connection_arguments,
                 min_size=1,
-                max_size=resolved_connection_limit,
+                max_size=self._connection_limit,
                 init=initialize,
+                reset=resolved_reset,
                 command_timeout=resolved_command_timeout or None,
                 statement_cache_size=resolved_statement_cache,
             )
@@ -314,10 +361,16 @@ class PostgresConnectionPool:
             async with timeout(resolved_close_timeout or None):
                 await pool.close()
 
+        object.__setattr__(self, "_connection_limit", resolved_connection_limit)
         object.__setattr__(self, "_pool", None)
         object.__setattr__(self, "_prepare_pool", prepare_pool)
         object.__setattr__(self, "_prepare_connection_context", prepare_connection_context)
         object.__setattr__(self, "_close_pool", close_pool)
+
+    @property
+    def connection_limit(self) -> int:
+        """Maximum number of connections kept by the pool, as resolved at construction."""
+        return self._connection_limit
 
     async def __aenter__(self) -> Postgres:
         """Create the connection pool and expose contextual Postgres state.

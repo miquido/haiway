@@ -69,11 +69,11 @@ class ContextIdentifier:
         cls,
         /,
     ) -> Self:
-        try:
-            return cls._context.get()
-
-        except LookupError:
+        current: Self | None = cls._context.get(None)
+        if current is None:
             raise ContextMissing("Context identifier requested but not defined!") from None
+
+        return current
 
     @classmethod
     def scope(

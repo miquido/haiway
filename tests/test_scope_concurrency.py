@@ -152,7 +152,7 @@ async def test_cancelled_scope_cancels_running_tasks():
     assert cancelled.is_set()
 
 
-# --- tasks can't be spawned while disposables are being prepared ------------------------
+# --- tasks spawned while disposables are being prepared belong to the enclosing scope ---
 
 
 class SpawningDisposable:
@@ -181,27 +181,6 @@ class SpawningDisposable:
 
 
 @mark.asyncio
-async def test_spawn_within_disposable_preparation_is_rejected_in_root_scope():
-    disposable = SpawningDisposable()
-    async with ctx.scope("root", disposables=(disposable,)):
-        pass
-
-    assert isinstance(disposable.error, RuntimeError)
-    assert "disposable" in str(disposable.error).lower()
-
-
-@mark.asyncio
-async def test_spawn_within_disposable_preparation_is_rejected_in_nested_scope():
-    disposable = SpawningDisposable()
-    async with ctx.scope("outer"):
-        async with ctx.scope("inner", disposables=(disposable,)):
-            pass
-
-    # must not attach the task to the enclosing scope
-    assert isinstance(disposable.error, RuntimeError)
-
-
-@mark.asyncio
 async def test_spawn_within_scope_body_works_after_disposables_prepared():
     disposable = SpawningDisposable()
     completed = asyncio.Event()
@@ -216,34 +195,25 @@ async def test_spawn_within_scope_body_works_after_disposables_prepared():
 
 
 @mark.asyncio
-async def test_spawn_background_within_disposable_preparation_is_allowed():
-    errors: list[BaseException] = []
+async def test_spawn_while_disposables_are_prepared_belongs_to_the_enclosing_scope():
+    disposable = SpawningDisposable()
+    completed = asyncio.Event()
 
-    class BackgroundDisposable:
+    async def worker() -> None:
+        completed.set()
+
+    class Spawning(SpawningDisposable):
         async def __aenter__(self) -> ExampleState:
-            async def noop() -> None:
-                pass
-
-            try:
-                await ctx.spawn_background(noop)
-
-            except BaseException as exc:
-                errors.append(exc)
-
+            ctx.spawn(worker)
             return ExampleState()
 
-        async def __aexit__(
-            self,
-            exc_type: type[BaseException] | None,
-            exc_val: BaseException | None,
-            exc_tb: TracebackType | None,
-        ) -> None:
+    async with ctx.scope("outer"):
+        async with ctx.scope("inner", disposables=(disposable, Spawning())):
             pass
 
-    async with ctx.scope("root", disposables=(BackgroundDisposable(),)):
-        pass
+        assert disposable.error is None  # not refused
 
-    assert errors == []
+    assert completed.is_set()  # joined by the outer scope
 
 
 # --- disposal is ensured -----------------------------------------------------------------
@@ -343,35 +313,6 @@ async def test_disposal_completes_when_the_scope_body_is_cancelled():
 
 
 # --- spawn outside of a scope ------------------------------------------------------------
-
-
-@mark.asyncio
-async def test_spawn_outside_of_scope_logs_debug_message(caplog: LogCaptureFixture):
-    done = asyncio.Event()
-
-    async def worker() -> None:
-        done.set()
-
-    with caplog.at_level(logging.DEBUG):
-        ctx.spawn(worker)
-        await done.wait()
-
-    messages: list[str] = [
-        record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG
-    ]
-    assert any("outside" in message and "background" in message for message in messages)
-
-
-@mark.asyncio
-async def test_spawn_within_scope_does_not_log_fallback(caplog: LogCaptureFixture):
-    async def worker() -> None:
-        pass
-
-    with caplog.at_level(logging.DEBUG):
-        async with ctx.scope("scoped"):
-            ctx.spawn(worker)
-
-    assert not any("background" in record.getMessage() for record in caplog.records)
 
 
 # --- closing future ----------------------------------------------------------------------

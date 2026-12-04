@@ -6,6 +6,7 @@ from time import sleep as sleep_sync
 from typing import cast, overload
 
 from haiway.context import ctx
+from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
 
 __all__ = ("retry",)
 
@@ -132,16 +133,8 @@ def retry[**Args, Result](
     ...     return perform_operation()
     """
 
-    catch_check: Callable[[Exception], bool]
-    if isinstance(catching, type):
-
-        def check(exc: Exception) -> bool:
-            return isinstance(exc, catching)
-
-        catch_check = check
-
-    else:
-        catch_check = catching
+    catch_check: Callable[[Exception], bool] = retry_catching_predicate(catching)
+    make_delay: Callable[[int, Exception], float] = retry_delay_function(delay)
 
     def _wrap(
         function: Callable[Args, Result],
@@ -153,7 +146,7 @@ def retry[**Args, Result](
                 _wrap_async(
                     function,
                     limit=limit,
-                    delay=delay,
+                    delay=make_delay,
                     catching=catch_check,
                 ),
             )
@@ -162,7 +155,7 @@ def retry[**Args, Result](
             return _wrap_sync(
                 function,
                 limit=limit,
-                delay=delay,
+                delay=make_delay,
                 catching=catch_check,
             )
 
@@ -177,7 +170,7 @@ def _wrap_sync[**Args, Result](
     function: Callable[Args, Result],
     *,
     limit: int,
-    delay: Callable[[int, Exception], float] | float | int | None,
+    delay: Callable[[int, Exception], float],
     catching: Callable[[Exception], bool],
 ) -> Callable[Args, Result]:
     assert limit > 0, "Limit has to be greater than zero"  # nosec: B101
@@ -204,15 +197,9 @@ def _wrap_sync[**Args, Result](
                         exception=exc,
                     )
 
-                    match delay:
-                        case None:
-                            continue
-
-                        case float(strict) | int(strict):
-                            sleep_sync(float(strict))
-
-                        case make_delay:
-                            sleep_sync(make_delay(attempt, exc))
+                    seconds: float = delay(attempt, exc)
+                    if seconds != 0:
+                        sleep_sync(seconds)
 
                 else:
                     raise
@@ -224,7 +211,7 @@ def _wrap_async[**Args, Result](
     function: Callable[Args, Coroutine[None, None, Result]],
     *,
     limit: int,
-    delay: Callable[[int, Exception], float] | float | int | None,
+    delay: Callable[[int, Exception], float],
     catching: Callable[[Exception], bool],
 ) -> Callable[Args, Coroutine[None, None, Result]]:
     assert limit > 0, "Limit has to be greater than zero"  # nosec: B101
@@ -251,15 +238,9 @@ def _wrap_async[**Args, Result](
                         exception=exc,
                     )
 
-                    match delay:
-                        case None:
-                            continue
-
-                        case float(strict) | int(strict):
-                            await sleep(float(strict))
-
-                        case make_delay:
-                            await sleep(make_delay(attempt, exc))
+                    seconds: float = delay(attempt, exc)
+                    if seconds != 0:
+                        await sleep(seconds)
 
                 else:
                     raise

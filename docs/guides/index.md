@@ -70,6 +70,17 @@ Master concurrent and parallel processing patterns:
 - Streaming multiple sources
 - Performance optimization strategies
 
+### [Jobs](jobs.md)
+
+Work which outlives the scope that started it:
+
+- Registering jobs with `@Jobs.register` and running them in a `Jobs.scope` block
+- Results, failures, retries and time limits
+- Several processes sharing one store
+- Querying stored jobs
+- Changing argument and result classes while older jobs are stored
+- In-memory and PostgreSQL job stores, and custom stores
+
 ## Learning Path
 
 1. **Start with State** - Understanding immutable state is fundamental to using Haiway effectively

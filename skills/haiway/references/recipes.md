@@ -34,9 +34,9 @@ web app use `ServerContext` + `application(...)` instead (`integrations.md`).
 Open a nested scope per unit of work and add what is specific to it; it inherits the rest.
 
 ```python
-async def handle(job: Job) -> None:
-    async with ctx.scope("job", JobContext(job_id=job.id)):
-        await process(job)
+async def handle(task: Task) -> None:
+    async with ctx.scope("task", TaskContext(task_id=task.id)):
+        await process(task)
 ```
 
 Use `with ctx.updating(SomeState(...)):` to override state for a block without a new scope.
@@ -70,9 +70,34 @@ async def store(content: str, **extra: Any) -> None:
 | many coroutines, bounded, keep failures | `await concurrently(coros, concurrent_tasks=8, return_exceptions=True)` |
 | consume a source, no results | `await process_concurrently(source, handler, concurrent_tasks=8)` |
 | work alongside the current task | `task = ctx.spawn(fn, arg)`; `await task` or let the scope join it |
-| work that must survive the scope | `ctx.spawn_background(fn, arg)` - no scope state, pass what it needs |
+| work that must survive the scope | jobs (`Jobs`), not `ctx.spawn` |
 
 `concurrent_tasks` defaults to 2. Never leave tasks unreferenced or reach for `asyncio.create_task`.
+
+Work which must survive the scope is a job (guide: `docs/guides/jobs.md`):
+
+```python
+@Jobs.register
+async def build_report(request: ReportRequest) -> Report: ...
+
+
+async with ctx.scope("app"), Jobs.scope(store=InMemoryJobsStore()):
+    job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
+    try:
+        async with asyncio.timeout(30):  # the wait has no limit of its own
+            report = await job.result()  # the Report, or a JobException is raised
+
+    except JobException as error: ...  # error.detail is the exception type name, never the message
+```
+
+Write job bodies to be idempotent: a job can run again after a crash or a claim lost past its
+deadline. Find stored jobs with `Jobs.handle(identifier)` (a `Job` or `Missing`) and
+`Jobs.query(pagination=Pagination.of(limit=50))`; the status of a `JobSummary` is `"pending"`,
+`"claimed"`, `"failed"`, `"finished"` or `"cancelled"`, and `await job.cancel()` stops a job. With a
+shared `PostgresJobStore`, every process which registers a job runs it, unless its runtime only
+spawns (`concurrency_limit=0`, `ServerContext(jobs_concurrency_limit=0)`). `InMemoryJobsStore`
+removes settled jobs once no handle to them is kept. `ServerContext(jobs_store=...)` serves jobs from
+Starlette or FastAPI.
 
 ## Resilient adapter around an unreliable call
 
@@ -189,7 +214,7 @@ Never call blocking code directly in a coroutine, and do not start threads yours
 | code using `HTTPClient` | `HTTPClient(requesting=fake_request)` returning `HTTPResponse(...)` (`integrations.md`) |
 | `Configuration` | `ConfigurationRepository.volatile(MyConfig(...))` |
 | replacing one piece of a preset | `ctx.scope(preset, Fake(...))` - explicit state wins |
-| per-test isolation | everything inside `ctx.scope(...)`; autouse fixture calling `ctx.shutdown_background_tasks()` after each test |
+| per-test isolation | everything inside `ctx.scope(...)` |
 | several inputs | `pytest.mark.parametrize`, not loops |
 | async code | `@pytest.mark.asyncio`, no `sleep` for synchronisation - await the task or event |
 

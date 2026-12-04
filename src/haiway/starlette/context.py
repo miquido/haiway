@@ -1,7 +1,9 @@
 from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
+    AbstractContextManager,
     asynccontextmanager,
+    nullcontext,
 )
 from logging import Logger, getLogger
 from typing import Final, final
@@ -17,6 +19,11 @@ from haiway.context import (
     Disposables,
     Observability,
 )
+from haiway.context.access import ctx
+from haiway.context.jobs.access import Jobs
+from haiway.context.jobs.memory import InMemoryJobsStore
+from haiway.context.jobs.runtime import JobsRuntime
+from haiway.context.jobs.store import JobsStore
 from haiway.context.observability import LoggerObservability
 from haiway.starlette.trace import request_trace_context
 from haiway.starlette.types import ObservabilityPreparing
@@ -65,7 +72,8 @@ class ServerContext:
         application lifespan.
     presets : Iterable[ContextPresets]
         Context presets made available within request scopes, allowing a request
-        handler to enter a nested scope by preset name.
+        handler to enter a nested scope by preset name, and to the jobs: a preset named
+        after a job prepares the scope of each of its tries.
     observability : Observability | Logger | ObservabilityPreparing
         Observability backend recording request scopes. A callable is invoked
         per request with the W3C trace context the request carries, which is
@@ -80,7 +88,23 @@ class ServerContext:
         Defaults to logging through the root logger, which is where a logging
         setup always applies - a named one of ours would be silenced by a
         ``setup_logging`` call made after this module was imported.
-
+    jobs_store : JobsStore | None
+        Store of the jobs runtime, an ``InMemoryJobsStore`` of the context when ``None`` -
+        jobs spawned then live only as long as the process. The lifespan opens it with
+        ``Jobs.scope`` after the disposables are prepared and closes it before they are
+        released. The runtime is bound
+        around every request scope, so ``Jobs.spawn`` is available to the handler and to what
+        it spawns, without being part of the state. Jobs run in a context built from the
+        state of the disposables and the declared state. Entering the lifespan starts
+        claiming the pending jobs of the store, so a job can start before the first request
+        is served. Requires ``lifespan`` to be installed as the application lifespan. Without
+        it, no jobs are available in requests. Pass a persistent store, such as
+        ``PostgresJobStore``, for jobs which have to survive a restart or run in other
+        processes.
+    jobs_concurrency_limit : int
+        Maximum number of jobs the runtime of the lifespan runs at once, 2 by default.
+        ``0`` makes it spawn only, leaving the jobs to worker processes sharing a persistent
+        store. Below 0 the lifespan raises ``ValueError``.
 
     Examples
     --------
@@ -101,8 +125,11 @@ class ServerContext:
 
     __slots__ = (
         "_disposables",
-        "_observability_preparing",
+        "_jobs_concurrency_limit",
+        "_jobs_store",
+        "_observability",
         "_state",
+        "jobs_runtime",
         "presets",
         "state",
     )
@@ -113,36 +140,17 @@ class ServerContext:
         disposables: Iterable[Disposable | None] = (),
         presets: Iterable[ContextPresets] = (),
         observability: Observability | Logger | ObservabilityPreparing = DEFAULT_LOGGER,
+        jobs_store: JobsStore | None = None,
+        jobs_concurrency_limit: int = 2,
     ) -> None:
         self._state: Sequence[State] = tuple(element for element in state if element is not None)
         self.state: Sequence[State]
         self._disposables: Disposables = Disposables.of(*disposables)
         self.presets: Collection[ContextPresets] = tuple(presets)
-        self._observability_preparing: ObservabilityPreparing
-        if isinstance(observability, Observability):
-
-            def _observability(
-                *,
-                traceparent: str | None,
-                tracestate: str | None,
-            ) -> Observability:
-                return observability
-
-            self._observability_preparing = _observability
-
-        elif isinstance(observability, Logger):
-
-            def _observability(
-                *,
-                traceparent: str | None,
-                tracestate: str | None,
-            ) -> Observability:
-                return LoggerObservability(observability)
-
-            self._observability_preparing = _observability
-
-        else:
-            self._observability_preparing = observability
+        self._observability: Observability | Logger | ObservabilityPreparing = observability
+        self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
+        self._jobs_concurrency_limit: int = jobs_concurrency_limit
+        self.jobs_runtime: JobsRuntime | None = None
 
     def lifespan(
         self,
@@ -195,10 +203,21 @@ class ServerContext:
                 # explicitly declared state goes last to take precedence
                 # over the state prepared by the disposables
                 self.state = (*disposable_state, *self._state)
-                DEFAULT_LOGGER.info("...server state initialized...")
-
                 try:
-                    yield  # suspend until shutdown
+                    # the presets reach the jobs as they reach the requests - a preset named
+                    # after a job prepares the scope of each of its tries
+                    with ctx.updating(*self.state), ctx.presets(*self.presets):
+                        async with Jobs.scope(
+                            store=self._jobs_store,
+                            concurrency_limit=self._jobs_concurrency_limit,
+                        ) as jobs_runtime:
+                            self.jobs_runtime = jobs_runtime
+                            try:
+                                DEFAULT_LOGGER.info("...server state initialized...")
+                                yield  # suspend until shutdown
+
+                            finally:
+                                self.jobs_runtime = None
 
                 finally:
                     DEFAULT_LOGGER.info("...closing server...")
@@ -241,6 +260,21 @@ class ServerContext:
                 " are served"
             ) from None
 
+    @property
+    def request_jobs_runtime(self) -> AbstractContextManager[None]:
+        """Bind the jobs runtime of the lifespan around a request scope.
+
+        Returns
+        -------
+        AbstractContextManager[None]
+            Context manager binding the runtime for as long as it is entered, or doing
+            nothing while the lifespan is not running.
+        """
+        if self.jobs_runtime is None:
+            return nullcontext()
+
+        return self.jobs_runtime.binding()
+
     def request_observability(
         self,
         request_scope: Scope,
@@ -266,7 +300,15 @@ class ServerContext:
         # the trace context of every request is resolved here, so a backend which
         # continues the trace of its caller needs no wiring of its own
         trace_context: Mapping[str, str] = request_trace_context(request_scope)
-        return self._observability_preparing(
-            traceparent=trace_context.get("traceparent"),
-            tracestate=trace_context.get("tracestate"),
-        )
+        if isinstance(self._observability, Observability):
+            return self._observability
+
+        elif isinstance(self._observability, Logger):
+            return LoggerObservability(self._observability)
+
+        else:
+            assert callable(self._observability)  # nosec: B101
+            return self._observability(
+                traceparent=trace_context.get("traceparent"),
+                tracestate=trace_context.get("tracestate"),
+            )

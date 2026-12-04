@@ -1,11 +1,11 @@
 import sys
 from collections.abc import Callable
-from inspect import iscoroutinefunction
+from inspect import iscoroutinefunction, signature
 
 import pytest
 
 from haiway import State, ctx, statemethod
-from haiway.context import ContextStateMissing
+from haiway.context import ContextMissing, ContextStateMissing
 
 
 def _do_stuff(self: Example) -> str:
@@ -130,3 +130,180 @@ async def test_statemethod_inherited_class_call_resolves_the_subclass() -> None:
         assert Child.ping() == "Child"
         assert Child.ping is Child.ping
         assert Child.ping is not Parent.ping
+
+
+def _combine(
+    self: Combining,
+    first: int,
+    second: int = 0,
+    *rest: int,
+    flag: bool = False,
+    **extra: int,
+) -> tuple[int, int, tuple[int, ...], bool, dict[str, int]]:
+    """Combine the arguments."""
+    return (self.base + first, second, rest, flag, extra)
+
+
+class Combining(State):
+    base: int
+
+    combine = statemethod(_combine)
+
+    @statemethod
+    async def combine_later(self, first: int, *, scale: int = 1) -> int:
+        return (self.base + first) * scale
+
+
+@pytest.mark.asyncio
+async def test_statemethod_passes_positional_keyword_and_star_arguments() -> None:
+    async with ctx.scope("combine", Combining(base=100)):
+        assert Combining.combine(1) == (101, 0, (), False, {})
+        assert Combining.combine(1, 2) == (101, 2, (), False, {})
+        assert Combining.combine(1, 2, 3, 4) == (101, 2, (3, 4), False, {})
+        assert Combining.combine(first=1, second=2) == (101, 2, (), False, {})
+        assert Combining.combine(1, flag=True, a=5, b=6) == (101, 0, (), True, {"a": 5, "b": 6})
+        assert Combining.combine(*(1, 2, 3), flag=True, **{"c": 7}) == (
+            101,
+            2,
+            (3,),
+            True,
+            {"c": 7},
+        )
+
+    instance = Combining(base=10)
+    assert instance.combine(1, 2, 3, flag=True, a=5) == (11, 2, (3,), True, {"a": 5})
+
+
+@pytest.mark.asyncio
+async def test_statemethod_reports_bad_arguments_as_type_error() -> None:
+    async with ctx.scope("combine", Combining(base=1)):
+        with pytest.raises(TypeError):
+            Combining.combine()  # pyright: ignore[reportCallIssue]
+
+        with pytest.raises(TypeError):
+            Combining.combine(1, first=2)  # pyright: ignore[reportCallIssue]
+
+        with pytest.raises(TypeError):
+            await Combining.combine_later(1, 2)  # pyright: ignore[reportCallIssue]
+
+        with pytest.raises(TypeError):
+            await Combining.combine_later(1, other=2)  # pyright: ignore[reportCallIssue]
+
+        with pytest.raises(TypeError):
+            Combining(base=1).combine()  # pyright: ignore[reportCallIssue]
+
+
+def test_statemethod_class_call_outside_of_a_scope_fails() -> None:
+    with pytest.raises(ContextMissing):
+        Combining.combine(1)
+
+    with pytest.raises(ContextMissing):
+        Counting.advance_now(1)  # a state which could be made is not made outside of a scope
+
+
+@pytest.mark.asyncio
+async def test_statemethod_class_call_of_a_missing_state_fails() -> None:
+    async with ctx.scope("empty"):
+        with pytest.raises(ContextStateMissing, match="Combining"):
+            Combining.combine(1)
+
+        with pytest.raises(ContextStateMissing, match="Combining"):
+            await Combining.combine_later(1)
+
+
+@pytest.mark.asyncio
+async def test_statemethod_class_call_resolves_the_innermost_state() -> None:
+    async with ctx.scope("outer", Combining(base=100)):
+        async with ctx.scope("inner", Combining(base=200)):
+            assert Combining.combine(1)[0] == 201
+
+        assert Combining.combine(1)[0] == 101
+
+
+def test_statemethod_keeps_coroutine_function_kind_with_arguments() -> None:
+    assert iscoroutinefunction(Combining.combine_later)
+    assert iscoroutinefunction(Combining(base=1).combine_later)
+    assert not iscoroutinefunction(Combining.combine)
+    assert not iscoroutinefunction(Combining(base=1).combine)
+
+
+@pytest.mark.asyncio
+async def test_statemethod_coroutine_created_in_an_outer_scope_keeps_its_state() -> None:
+    async with ctx.scope("outer", Combining(base=100)):
+        pending = Combining.combine_later(1, scale=2)
+        async with ctx.scope("inner", Combining(base=200)):
+            assert await pending == 202
+            assert await Combining.combine_later(1, scale=2) == 402
+
+        assert await Combining.combine_later(1) == 101
+
+
+def test_statemethod_class_callable_describes_the_wrapped_function() -> None:
+    assert Combining.combine.__name__ == "_combine"
+    assert Combining.combine.__doc__ == "Combine the arguments."
+    assert Combining.combine.__wrapped__ is _combine  # pyright: ignore[reportFunctionMemberAccess]
+    assert Combining.combine.__module__ == _combine.__module__
+    assert Combining.combine.__qualname__ == "_combine"
+    # follows the wrapped function, so it still shows the instance as its first parameter
+    assert list(signature(Combining.combine).parameters) == [
+        "self",
+        "first",
+        "second",
+        "rest",
+        "flag",
+        "extra",
+    ]
+    assert Combining.combine_later.__name__ == "combine_later"
+    assert list(signature(Combining.combine_later).parameters) == ["self", "first", "scale"]
+
+
+def test_statemethod_instance_callable_is_bound_to_the_instance() -> None:
+    instance = Combining(base=1)
+    bound = instance.combine
+    assert bound.__self__ is instance  # pyright: ignore[reportFunctionMemberAccess]
+    assert bound.__name__ == "_combine"
+    assert list(signature(bound).parameters) == ["first", "second", "rest", "flag", "extra"]
+    assert Combining.combine is Combining.combine
+    assert Combining.combine_later is Combining.combine_later
+
+
+class Base(State):
+    @statemethod
+    def kind(self) -> str:
+        return type(self).__name__
+
+    @statemethod
+    async def kind_later(self) -> str:
+        return type(self).__name__
+
+
+class FirstKind(Base):
+    pass
+
+
+class SecondKind(Base):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_statemethod_of_a_base_resolves_the_state_of_each_subclass() -> None:
+    async with ctx.scope("kinds", FirstKind(), SecondKind()):
+        assert FirstKind.kind() == "FirstKind"
+        assert SecondKind.kind() == "SecondKind"
+        assert await FirstKind.kind_later() == "FirstKind"
+        assert await SecondKind.kind_later() == "SecondKind"
+        assert FirstKind.kind is FirstKind.kind
+        assert SecondKind.kind is SecondKind.kind
+        assert FirstKind.kind is not SecondKind.kind
+        assert FirstKind.kind is not Base.kind
+
+
+@pytest.mark.asyncio
+async def test_statemethod_of_a_base_does_not_resolve_a_state_of_another_type() -> None:
+    async with ctx.scope("kinds", FirstKind()):
+        assert Base.kind() == "Base"  # the base is a state of its own, made from defaults
+        assert FirstKind.kind() == "FirstKind"
+
+    async with ctx.scope("kinds", Base()):
+        assert FirstKind.kind() == "FirstKind"  # made from defaults, not taken from the base
+        assert SecondKind.kind() == "SecondKind"

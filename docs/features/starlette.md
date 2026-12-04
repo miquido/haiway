@@ -571,6 +571,112 @@ filter by. Two things the default deliberately avoids: a logger named after the 
 `ctx.scope` would request and which allocates one per distinct request path, and a logger of our own
 created on import, which `setup_logging` disables along with every other logger predating it.
 
+## Jobs
+
+`ServerContext` runs a [jobs](../guides/jobs.md) runtime for work which has to outlive the request
+which started it. `jobs_store=` takes its `JobsStore`; without it the context uses an
+`InMemoryJobsStore`, so jobs live only as long as the process, and a settled job is removed once no
+handle to it is kept: a later request which looks it up by its identifier may find nothing. The
+example reports jobs across requests, so it uses `PostgresJobStore`:
+
+```python
+import asyncio
+from uuid import UUID
+
+from haiway import Job, JobException, Jobs, Missing, State
+from haiway.postgres import PostgresConnectionPool, PostgresJobStore
+from haiway.starlette import ServerContext, application
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+
+class ReportRequest(State):
+    month: str
+
+
+class Report(State):
+    url: str
+
+
+@Jobs.register
+async def build_report(request: ReportRequest) -> Report: ...
+
+
+context = ServerContext(
+    ServiceConfig(),
+    jobs_store=PostgresJobStore(
+        PostgresConnectionPool(connection_limit=4, connection_reset="minimal"),
+    ),
+)
+
+
+async def start_report(request: Request) -> Response:
+    job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
+    # the identifier goes to trusted callers only, see the note below
+    return JSONResponse({"job": str(job.identifier)}, status_code=202)
+
+
+async def report_status(request: Request) -> Response:
+    identifier: UUID = request.path_params["job"]
+    job: Job[State] | Missing = await Jobs.handle(identifier)
+    if job is Missing:
+        return JSONResponse({"error": "unknown job"}, status_code=404)
+
+    try:
+        async with asyncio.timeout(5):
+            match await job.typed(build_report).result():
+                case Report(url=url):
+                    return JSONResponse({"status": "finished", "url": url})
+
+    except TimeoutError:
+        return JSONResponse({"status": "pending"}, status_code=202)
+
+    except JobException as exception:
+        return JSONResponse({"status": "failed", "error": str(exception.detail)}, status_code=500)
+
+
+app = application(
+    context,
+    routes=[
+        Route("/reports", start_report, methods=["POST"]),
+        Route("/reports/{job:uuid}", report_status),
+    ],
+)
+```
+
+A job identifier is an identifier, not a credential, so the example hands it to trusted callers
+only. Anything exposed beyond them maps jobs to identifiers of the application's own, see
+[Jobs](../guides/jobs.md#the-job-handle).
+
+The lifespan opens the runtime after the disposables are prepared and closes it before they are
+released. Jobs run in a context built from the state of the disposables and the declared state. The
+runtime is bound around every request scope, not added to its state, so routes use
+`Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. Where the lifespan is not running, they
+raise `JobsMissing`.
+
+- **Entering starts executing stored jobs.** Pending jobs of a store which keeps them start as the
+  lifespan is entered, before the first request is served, see
+  [The Runtime](../guides/jobs.md#the-runtime). `jobs_concurrency_limit` is how many jobs run at
+  once, 2 by default. `ServerContext(jobs_concurrency_limit=0)` makes the process spawn only: it
+  never claims, and the jobs it spawns run in worker processes sharing the store, see
+  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). A value below 0 raises
+  `ValueError` when the lifespan is entered.
+- **Presets.** The lifespan applies the presets of the context around the runtime, as it does around
+  requests. A preset named after a job prepares the scope of each try of that job, which runs in
+  `ctx.scope(...)` named after the job.
+- **Durability and several processes.** The in-memory store is private to its process, and removes
+  settled jobs once no handle is kept. Pass `jobs_store=PostgresJobStore(...)` for jobs which have
+  to survive a restart or run in other processes, see
+  [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
+- **Closing.** Leaving the lifespan cancels the running jobs and fails them, see
+  [Closing](../guides/jobs.md#closing).
+- **Migrating the job store.** Opening `PostgresJobStore` checks its schema and fails when it is
+  missing, so run `await migrate_postgres_jobs(pool)` before the lifespan is entered - before
+  `async with context.lifespan(app)` in a hand-built lifespan, or as a deploy step - see
+  [Postgres](postgres.md#schema).
+- The lifespan has to be installed as the application lifespan, as for every request context.
+
 ## Context Presets
 
 Presets declared by the application context are available within request scopes, which lets an
@@ -627,9 +733,12 @@ Note the scope entered and exited before the `yield`. A scope held open across i
 state into the context the server creates its request tasks in - preparing state for requests is
 what the server context is for.
 
-Startup runs outside of every context scope, the disposables of the context included: they are
-prepared, but nothing entered a scope carrying their state, so `ctx.state(...)` resolves nothing
-there. Startup work needing state enters a scope of its own, as above.
+The lifespan of the context yields inside its state and its presets, whether or not it was given
+`jobs_store=`: the state declared and the state the disposables prepared resolve through
+`ctx.state(...)` there, and a preset is entered by name through `ctx.scope(...)`, so startup work
+needs no scope of its own to read them. Work which needs more than the context carries, a resource
+of its own as above, enters a scope for it. The lifespan yields inside the jobs block as well, so
+code running while the application is served also sees `Jobs` - see [Jobs](#jobs).
 
 ## Testing
 

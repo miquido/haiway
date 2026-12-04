@@ -1,6 +1,6 @@
 from asyncio import CancelledError, sleep
 from collections.abc import Callable, Generator, MutableMapping
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pytest import MonkeyPatch, raises
@@ -450,3 +450,41 @@ async def test_statement_cache_applies_to_a_dsn_pool(
 
     assert recorded["dsn"] == "postgresql://localhost/test?sslmode=disable"
     assert recorded["statement_cache_size"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection_reset", ["full", "minimal"])
+async def test_postgres_connection_pool_passes_the_reset_to_the_driver(
+    connection_reset: Literal["full", "minimal"],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    recorded: MutableMapping[str, Any] = await _driver_arguments(
+        PostgresConnectionPool.of(
+            "postgresql://db.internal/service", connection_reset=connection_reset
+        ),
+        monkeypatch,
+    )
+
+    if connection_reset == "full":
+        assert recorded["reset"] is None
+
+    else:
+        assert await recorded["reset"](None) is None
+
+
+@pytest.mark.asyncio
+async def test_postgres_connection_pool_resets_fully_by_default(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    recorded: MutableMapping[str, Any] = await _driver_arguments(
+        PostgresConnectionPool(),
+        monkeypatch,
+    )
+
+    assert recorded["reset"] is None
+
+
+def test_connection_reset_rejects_an_unknown_value() -> None:
+    untyped: Any = "none"
+    with raises(ValueError, match="connection_reset"):
+        PostgresConnectionPool(connection_reset=untyped)

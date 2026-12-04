@@ -470,3 +470,9 @@ def test_sync_stops_sleeping_after_success(monkeypatch: MonkeyPatch):
 
     assert compute() == 2
     assert delays == [0.5]
+
+
+@mark.parametrize("delay", (True, False, -1, -0.5, float("nan"), float("inf"), float("-inf")))
+def test_rejects_an_invalid_numeric_delay(delay: object) -> None:
+    with raises(ValueError):
+        retry(delay=delay)  # pyright: ignore[reportArgumentType, reportCallIssue]

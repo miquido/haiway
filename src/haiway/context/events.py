@@ -148,14 +148,11 @@ class ContextEvents:
         *,
         broadcast: bool = False,
     ) -> None:
-        events: Self
-        try:
-            events = cls._context.get()
-
-        except LookupError:
+        current: Self | None = cls._context.get(None)
+        if current is None:
             raise ContextMissing("ContextEvents requested but not defined!") from None
 
-        return events._send(
+        return current._send(
             event,
             # without a path the event reaches every subscriber of its type
             path=() if broadcast else ContextIdentifier.current().path,
@@ -167,14 +164,11 @@ class ContextEvents:
         event: type[Event],
         /,
     ) -> EventsSubscription[Event]:
-        events: Self
-        try:
-            events = cls._context.get()
-
-        except LookupError:
+        current: Self | None = cls._context.get(None)
+        if current is None:
             raise ContextMissing("ContextEvents requested but not defined!") from None
 
-        return events._subscribe(
+        return current._subscribe(
             event,
             scope_id=ContextIdentifier.current().scope_id,
             # bound to the scope subscribing, not to the one iterating - the two

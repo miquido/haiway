@@ -183,6 +183,13 @@ giving `Observability` a `level_checking` function - `(scope, level) -> bool` - 
 anything recorded at that level would be kept. Leaving it out passes every recording on, for the
 recording functions to decide.
 
+The backend's gate is resolved once per scope, when the scope is entered. A `level_checking` object
+may offer a `binding(scope)` method returning the `(level) -> bool` gate of that scope directly,
+which spares looking the scope up with every recording; without it, `level_checking` is called with
+the scope each time. The gate of the logger backend stays live, so changing the level with
+`Logger.setLevel` or `logging.disable` still applies to the very next recording, including in scopes
+which were entered earlier.
+
 ```python
 from haiway import LoggerObservability, ctx
 

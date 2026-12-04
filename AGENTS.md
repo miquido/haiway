@@ -5,7 +5,7 @@ Haiway is a Python framework helping to build high-quality codebases. It focuses
 ## Development Toolchain
 
 - Python: 3.15 only (`.python-version`) - ruff and pyright target 3.15, CI tests 3.15. The free-threaded build is not supported yet, but the native code has to stay ready for it (see below)
-- uv: pinned to 0.13.9 (`[tool.uv] required-version`, `UV_VERSION` in `Makefile`)
+- uv: pinned to 0.13.12 (`[tool.uv] required-version`, `UV_VERSION` in `Makefile`)
 - Virtualenv: managed by uv at `./.venv`; `uv sync` installs every dependency group and integration extra it needs. Run tools through make targets or `uv run`, no activation required
 - Formatting: Ruff formatter (`make format`), no other formatter
 - Linters/Type-checkers: Ruff, Bandit, Pyright (strict). Run via `make lint`
@@ -67,7 +67,8 @@ Apply to every design decision, new or changed code, and review:
 ### Concurrency & Async
 
 - All I/O is async, keep boundaries async and use `ctx.spawn` for scoped tasks.
-  Use `ctx.spawn_background` only when work must outlive the current scope.
+  `ctx.spawn` outside of any scope raises `ContextMissing`. Use jobs (`Jobs`)
+  when work must outlive the current scope.
 - Ensure structured concurrency concepts and valid coroutine usage
 - Rely on haiway and asyncio packages with coroutines, avoid custom threading
 - Await long-running operations directly; never block the event loop with sync calls.
@@ -84,6 +85,7 @@ Apply to every design decision, new or changed code, and review:
 - Use observability hooks from `ctx` helper (`ctx.log_debug/info/warning/error` and `ctx.record_debug/info/warning/error`) instead of `print`/`logging`.
 - Record metrics, events, and attributes through the level-specific `ctx.record_*` helpers; there is no generic `ctx.record(...)` helper.
 - Surface user-facing errors via structured events before raising typed exceptions.
+- Jobs: the scopes of a job (its job scope and the scope of each try) log their exception like any `ctx.scope`, message and traceback through the backend. The records of the jobs runtime itself carry only the exception type and never job arguments, results or exception messages.
 
 ## Testing & CI
 

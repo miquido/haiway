@@ -9,6 +9,7 @@ except ImportError as exc:  # pragma: no cover
 
 from haiway.postgres.client import PostgresConnectionPool
 from haiway.postgres.configuration import PostgresConfigurationRepository
+from haiway.postgres.jobs import PostgresJobStore, migrate_postgres_jobs
 from haiway.postgres.state import Postgres, PostgresConnection
 from haiway.postgres.types import (
     PostgresErrorCode,
@@ -25,7 +26,9 @@ __all__ = (
     "PostgresConnectionPool",
     "PostgresErrorCode",
     "PostgresException",
+    "PostgresJobStore",
     "PostgresRow",
     "PostgresTransactionIsolation",
     "PostgresValue",
+    "migrate_postgres_jobs",
 )

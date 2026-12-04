@@ -11,6 +11,7 @@ framework's functional style while handling connection pooling and transactions 
   and primitive types
 - **Protocol Driven**: Backends plug in via protocols, enabling custom clients in tests
 - **Migrations Included**: Built-in runner discovers and executes ordered migration modules
+- **Job Store**: `PostgresJobStore` keeps jobs in the database
 - **Configuration Storage**: Optional `ConfigurationRepository` backed by versioned Postgres rows
 - **Immutable State**: Connections are exposed as `State`; rows are immutable `Mapping` wrappers
   with strict typing helpers
@@ -123,7 +124,8 @@ options. Mind the consequence: a DSN without `sslmode` connects under `asyncpg`'
 `ssl` argument. State `sslmode` explicitly in every DSN.
 
 Pool behavior is configured by arguments either way - a connection string cannot express it. `of`
-accepts `connection_limit`, `acquire_timeout`, `command_timeout`, `close_timeout` and `initialize`.
+accepts `connection_limit`, `acquire_timeout`, `command_timeout`, `close_timeout`, `initialize` and
+`connection_reset`.
 
 The DSN itself is not inspected, which is what keeps it byte for byte faithful - but it also means a
 pool setting left in one is not caught at construction time:
@@ -165,6 +167,14 @@ an idle timeout on a proxy or NAT in between. A connection killed while pooled -
 server restart - is reported as a `PostgresException` by the first statement that runs on it. That
 failure is not classified as retriable, since `retries` covers transaction aborts rather than a
 broken path to the server, so handle it where re-running the work is safe.
+
+`connection_reset` sets what happens to a connection when it returns to the pool. The default,
+`"full"`, is the reset of `asyncpg`: listeners are cleared, an open transaction is rolled back and a
+reset query runs, which unlocks advisory locks, closes cursors, removes `LISTEN` registrations and
+restores session settings. `"minimal"` keeps the first two steps and skips the reset query, which
+saves one round trip per use. Choose it only for a pool whose users leave no session state behind,
+such as the pool of the [job store](#the-pool). The pool exposes the resolved `connection_limit` as
+a read-only property.
 
 ### Connection pooling proxies
 
@@ -373,6 +383,136 @@ my_app/db/migrations/
 ```
 
 Each module should export an async `migration(connection: PostgresConnection) -> None` callable.
+
+## Job Store
+
+`PostgresJobStore` keeps [jobs](../guides/jobs.md) in PostgreSQL. Jobs survive a restart of the
+process, and any runtime opening the same database can run them. PostgreSQL 16 is the minimum
+verified version.
+
+```python
+from haiway import Jobs, ctx
+from haiway.postgres import PostgresConnectionPool, PostgresJobStore, migrate_postgres_jobs
+
+# once per deployment, before any runtime opens the store, through a pool of its own
+async with ctx.scope("migrate"):
+    await migrate_postgres_jobs(PostgresConnectionPool())
+
+store = PostgresJobStore(
+    PostgresConnectionPool(connection_limit=10, connection_reset="minimal"),
+)
+
+async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
+    job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
+    report = await job.result()
+```
+
+Each claim of a job is a row in `haiway_job_attempts`, with the deadline the `time_limit` of its
+registration gives. Every attempt records how it ended, in `ended`, `outcome` (`finished`, `failed`
+or `retried`) and `detail` (the qualified exception type name of a failure, never its message). A
+failed try which is retried gives the job back: the attempt ends as `retried` with a `retry` time,
+and the job is claimable again, by any runtime, once that time came. The status of a job is derived
+from its cancellation and its last attempt only. The `status` column of `haiway_jobs` is just the
+filter of the claim index: `pending` until a release finishes or fails the job, or it is cancelled
+(`'cancelled'`, with the `cancelled` time set - both are checked together). Cancelling a job which
+is not settled records that time in one statement, and the job is never claimed again. A release of
+a cancelled job only ends its running attempt, as failed with `CancelledError`, when it is an error
+of the runner of that attempt. The schema is still version 1: it was edited in place while the jobs
+are unreleased, so a database migrated by an earlier build has to be recreated.
+
+Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
+since each running job releases through the pool, and claims and the polls of `Job.result()` share
+it. A process which only spawns and reads needs enough for its concurrent spawns and polls.
+
+Every runtime opened on the store runs the jobs registered in its process, except one with
+`concurrency_limit=0`, which only spawns, see
+[Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). Each running try checks the
+store once a second for a cancellation made elsewhere, one `fetch` per try, through the same pool.
+
+### Schema
+
+Under a server, `migrate_postgres_jobs` runs as a deploy step, or before the lifespan of the
+application is entered: opening the store checks the schema and fails otherwise, see
+[Starlette](starlette.md#jobs).
+
+`await migrate_postgres_jobs(pool, timeout=300.0)` installs or upgrades the schema: the
+`haiway_jobs` and `haiway_job_attempts` tables and their indexes, tracked in
+`haiway_jobs_migrations`. It runs every migration not recorded yet under an advisory lock, each in
+its own transaction, and needs no `Postgres` in the context. It enters and exits the pool it is
+given, which must not be entered already, nor be the pool of an open store. `timeout` is the seconds
+any statement may wait for a lock, `300` by default, `0` to disable the bound. It does not use the
+`migrations` table of `Postgres.execute_migrations`.
+
+A runtime opening a store whose schema is missing or older than the store's raises
+`PostgresException` naming both versions - run `migrate_postgres_jobs` first. A schema of a higher
+version opens: later migrations of these tables are additive and compatible with stores of earlier
+versions, so during a rolling deploy a newer replica can migrate first.
+
+### The Pool
+
+The store owns its pool: opening the store enters it and closing the session exits it. Rules:
+
+- the pool has to be used by nothing else - neither entered by the caller, nor shared with job
+  bodies, which could hold every connection the store needs. Give the job bodies a pool of their
+  own.
+- create it with `connection_reset="minimal"`: the store leaves no session state behind, so the
+  reset query of every release is a round trip spent for nothing
+- use one store, with its own pool, for each runtime
+
+The store never uses a connection found in the context, so it works whatever connection the calling
+job holds.
+
+### Shared Queue and Registered Names
+
+Every runtime on one database is a worker of one shared queue: any open runtime claims any pending
+job of a name it runs, so registered names are shared per database. A claim looks up the oldest
+claimable job of each name the runtime registers, and locks the oldest of them with
+`FOR UPDATE SKIP LOCKED`, so concurrent claims, of one runtime or of many, never hand out one job
+twice. There is no `LISTEN` or `NOTIFY`: a runtime sees a job spawned by another one at its next
+polling round. A job whose name no runtime registers waits as it is, until one does. Runtimes of
+different applications sharing a database run each other's jobs of one name, each under its own
+snapshot of state.
+
+Every time the store stores or compares - creation, claim, deadline, end and retry - is read from
+the clock of the database server, which can differ from the clock of the caller. Arguments and
+results are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded.
+`JSONB` cannot hold `\u0000`: recording such an argument raises `PostgresException`.
+
+The `origin` column holds the link to the scope which spawned the job (an `ObservabilityLink` as
+JSON, an object or `NULL`), only to link the scopes of its tries. An origin which cannot be decoded
+is dropped with a warning naming the job identifier and the exception type, and the job still runs.
+
+A row holding a status or an attempt outcome which a newer version wrote and this one does not know
+raises `PostgresException` naming the value when it is read.
+
+### Listing
+
+`Jobs.query(...)` lists every row until the application deletes it, whether or not the runtime
+registers its name. Creation and attempt times are the clock of the database server. A page with
+several names in the filter reads and sorts the matching rows past the keyset, so it costs more than
+a page with one name, which follows the index of names.
+
+### Retention
+
+The store never deletes rows, and retaining or forgetting a handle does nothing here. Delete settled
+jobs which are not needed anymore, for example the finished and failed ones whose last attempt ended
+before a given time, and the cancelled ones cancelled before it:
+
+```sql
+DELETE FROM haiway_jobs AS j
+WHERE j.status IN ('finished', 'failed')
+  AND (
+      SELECT a.ended FROM haiway_job_attempts AS a
+      WHERE a.job = j.identifier
+      ORDER BY a.number DESC
+      LIMIT 1
+  ) < $1;
+
+DELETE FROM haiway_jobs WHERE status = 'cancelled' AND cancelled < $1;
+```
+
+The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found
+by `Jobs.handle(...)`, and `Job.result()` of a handle taken before raises `LookupError`.
 
 ## Configuration Repository
 

@@ -1,8 +1,7 @@
 from collections.abc import Collection, Iterable, Mapping, MutableMapping
-from contextvars import ContextVar, Token
-from threading import Lock
+from contextvars import Context, ContextVar, Token
 from types import TracebackType
-from typing import ClassVar, Self, cast, final
+from typing import ClassVar, Self, final
 
 from haiway.attributes import State
 from haiway.context.types import ContextMissing, ContextStateMissing
@@ -14,11 +13,22 @@ __all__ = ("ContextState",)
 class ContextState:
     @classmethod
     def snapshot(cls) -> Collection[State]:
-        try:
-            return tuple(cls._context.get()._state.values())
-
-        except LookupError:
+        current: Self | None = cls._context.get(None)
+        if current is None:
             return ()  # return empty as default
+
+        return tuple(current._state.values())
+
+    @classmethod
+    def installing(
+        cls,
+        context: Context,
+        state: Iterable[State | None],
+        /,
+    ) -> None:
+        # sets exactly the given state, ignoring the state current here, as the root
+        # of a context built apart from the current one
+        context.run(cls._context.set, cls(state=state))
 
     @classmethod
     def contains[StateType: State](
@@ -26,11 +36,11 @@ class ContextState:
         state: type[StateType],
         /,
     ) -> bool:
-        try:
-            return state in cls._context.get()._state
-
-        except LookupError:
+        current: Self | None = cls._context.get(None)
+        if current is None:
             return False  # no context no state
+
+        return state in current._state
 
     @classmethod
     def state[StateType: State](
@@ -39,36 +49,32 @@ class ContextState:
         /,
         default: StateType | None = None,
     ) -> StateType:
-        try:
-            current: Self = cls._context.get()
-            if state in current._state:
-                return cast(StateType, current._state[state])
-
+        current: Self | None = cls._context.get(None)
+        if current is None:
             if default is not None:
                 return default  # do not store default
 
-            initialized: StateType
-            try:
-                initialized = state()  # initialize out of lock to prevent recursion
+            else:
+                raise ContextMissing("ContextState requested but not defined!") from None
 
-            except Exception as exc:
-                raise ContextStateMissing(
-                    f"{state.__qualname__} is not defined in current scope"
-                    " and failed to provide a default value"
-                ) from exc
+        if state in current._state:
+            return current._state[state]  # pyright: ignore[reportReturnType]
 
-            with _DEFAULTS_LOCK:
-                if state in current._state:  # check again under lock
-                    return cast(StateType, current._state[state])
+        if default is not None:
+            return default  # do not store default
 
-                current._state[state] = initialized
-                return initialized
+        initialized: StateType
+        try:
+            initialized = state()
 
-        except LookupError:
-            if default is not None:
-                return default
+        except Exception as exc:
+            raise ContextStateMissing(
+                f"{state.__qualname__} is not defined in current scope"
+                " and failed to provide a default value"
+            ) from exc
 
-            raise ContextMissing("ContextState requested but not defined!") from None
+        # concurrent first accesses may both create one, the first stored wins
+        return current._state.setdefault(state, initialized)  # pyright: ignore[reportReturnType]
 
     @classmethod
     def updating(
@@ -108,7 +114,8 @@ class ContextState:
             type(element): element for element in state if element is not None
         }
         updated: Self = object.__new__(cls)  # always provide a copy
-        updated._state = {**current._state, **resolved}
+        updated._state = current._state.copy()  # pyright: ignore[reportUnknownMemberType,  reportAttributeAccessIssue]
+        updated._state.update(resolved)  # pyright: ignore[reportUnknownMemberType]
         updated._token = None
         return updated
 
@@ -151,7 +158,7 @@ class ContextState:
         self,
         state: Iterable[State | None],
     ) -> None:
-        self._state: MutableMapping[type[State], State] = {
+        self._state: MutableMapping[type, State] = {
             type(element): element for element in state if element is not None
         }
         self._token: Token[ContextState] | None = None
@@ -169,8 +176,3 @@ class ContextState:
         assert self._token is not None, "Unbalanced context enter/exit"  # nosec: B101
         ContextState._context.reset(self._token)
         self._token = None
-
-
-# guards the defaults a scope creates on demand - rarely taken, and briefly, so one lock
-# serves every scope rather than each scope and update allocating its own
-_DEFAULTS_LOCK: Lock = Lock()

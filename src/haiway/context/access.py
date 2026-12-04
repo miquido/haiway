@@ -9,6 +9,7 @@ from collections.abc import (
     Coroutine,
     Iterable,
     Mapping,
+    Sequence,
 )
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, aclosing
 from logging import Logger
@@ -23,6 +24,7 @@ from haiway.context.observability import (
     Observability,
     ObservabilityAttribute,
     ObservabilityLevel,
+    ObservabilityLink,
     ObservabilityMetricKind,
 )
 
@@ -30,7 +32,7 @@ from haiway.context.observability import (
 from haiway.context.presets import ContextPresets, ContextPresetsRegistry
 from haiway.context.scope import ContextScope
 from haiway.context.state import ContextState
-from haiway.context.tasks import BackgroundTaskGroup, ContextTaskGroup, ScopeTaskGroup
+from haiway.context.tasks import ScopeTaskGroup
 from haiway.utils.context import NoopAsyncContext, NoopContext
 
 __all__ = ("ctx",)
@@ -158,6 +160,7 @@ class ctx:
         observability: Observability | Logger | None = None,
         kind: ScopeKind = "internal",
         isolated: bool = False,
+        links: Sequence[ObservabilityLink] = (),
     ) -> AbstractAsyncContextManager[str]:
         """
         Prepare scope context with given parameters.
@@ -218,6 +221,12 @@ class ctx:
             still flows from parent to child when the scope is entered, but updates remain
             local to the child scope. Root scope is always isolated.
 
+        links: Sequence[ObservabilityLink] = ()
+            positions of scopes, usually of other traces, the scope refers to. A scope entered
+            with links starts a new trace of its own, with no parent in the trace it is nested
+            in, and observability backends record the references to the linked scopes. Capture
+            a link with ``ObservabilityLink.current()``. Without links nothing changes.
+
         Returns
         -------
         AbstractAsyncContextManager[str]
@@ -250,6 +259,7 @@ class ctx:
             observability=observability,
             kind=kind,
             isolated=isolated,
+            links=tuple(links),
         )
 
     @staticmethod
@@ -357,25 +367,25 @@ class ctx:
         Spawn an async task within current scope context task group.
 
         Spawned tasks inherit the current context snapshot via ``contextvars`` at
-        spawn time. When called outside of any scope, this falls back to the global
-        background task group instead.
+        spawn time. Called outside of any scope, ``ContextMissing`` is raised and a
+        given coroutine is closed, so it is never reported as not awaited.
 
         Every scope owns a task group, so a task is awaited by the scope it was
         spawned in when that scope exits - never by an enclosing one. This keeps the
         scope, its state and its observability records alive for as long as the task
         runs. Tasks are not automatically cancelled on a healthy scope exit; use
-        ``task.cancel()`` or ``ctx.spawn_background(...)`` when different lifetime
-        semantics are required.
+        ``task.cancel()`` when different lifetime semantics are required, or jobs
+        for work which has to outlive the scope.
 
         A failed task does not cancel the scope body or its sibling tasks - the
         errors of all failed tasks are raised when the scope exits, even when the
         body handled them by awaiting the task. When the body itself fails, its
         tasks are cancelled and its error takes precedence.
 
-        Tasks can't be spawned while the disposables of a scope are being prepared
-        or disposed, ``RuntimeError`` is raised - use ``ctx.spawn_background(...)``.
-        Outside of any scope the task is spawned in the background, which is logged
-        at debug level.
+        A task spawned while the disposables of a scope are being prepared or
+        disposed belongs to the enclosing scope, the one the scope was entered in,
+        and is joined with it (``ContextMissing`` when there is none) - use jobs for work
+        which has to outlive the scope.
 
         A task consuming ``ctx.subscribe(...)`` ends together with the scope the
         subscription was created in, including a nested non isolated one sharing
@@ -398,76 +408,14 @@ class ctx:
         -------
         Task[Result]
             task for tracking function execution and result
+
+        Raises
+        ------
+        ContextMissing
+            when called outside of any scope - a given coroutine is closed
         """
 
         return ScopeTaskGroup.run(coro, *args, **kwargs)
-
-    @overload
-    @staticmethod
-    def spawn_background[Result](
-        coro: Coroutine[None, None, Result],
-        /,
-    ) -> Task[Result]: ...
-
-    @overload
-    @staticmethod
-    def spawn_background[Result, **Arguments](
-        coro: Callable[Arguments, Coroutine[None, None, Result]],
-        /,
-        *args: Arguments.args,
-        **kwargs: Arguments.kwargs,
-    ) -> Task[Result]: ...
-
-    @staticmethod
-    def spawn_background[Result, **Arguments](
-        coro: Callable[Arguments, Coroutine[None, None, Result]] | Coroutine[None, None, Result],
-        /,
-        *args: Arguments.args,
-        **kwargs: Arguments.kwargs,
-    ) -> Task[Result]:
-        """
-        Spawn an async task within background task group.
-
-        Background tasks are fully detached - they run with an empty context instead
-        of a snapshot of the current one, and may outlive the scope they were spawned
-        in. Inheriting that snapshot would bind them to a scope which is free to
-        complete while they still run, silently voiding their state, events and
-        observability records.
-
-        As a consequence ``ctx.state(...)`` and ``ctx.subscribe(...)`` raise
-        ``ContextMissing`` within a background task, and records go to the root
-        logger. Enter a scope within the task, or pass what it needs as arguments,
-        when either is required. Use ``ctx.shutdown_background_tasks()`` for
-        best-effort cleanup during shutdown or tests.
-
-        Parameters
-        ----------
-        coro: Callable[Arguments, Coroutine[None, None, Result]] | Coroutine[None, None, Result]
-            function or coroutine to be called within the task group
-
-        *args: Arguments.args
-            positional arguments passed to function call
-
-        **kwargs: Arguments.kwargs
-            keyword arguments passed to function call
-
-        Returns
-        -------
-        Task[Result]
-            task for tracking function execution and result
-        """
-
-        return ContextTaskGroup.background_run(coro, *args, **kwargs)
-
-    @staticmethod
-    def shutdown_background_tasks() -> None:
-        """
-        Cancel all background tasks created via ``ctx.spawn_background`` or fallback spawns.
-
-        Intended for graceful shutdown and test teardown to avoid task leaks.
-        """
-
-        BackgroundTaskGroup.shutdown_all()
 
     @staticmethod
     def closing[Element](
@@ -976,15 +924,30 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        _record(
-            ObservabilityLevel.ERROR,
-            event=event,
-            metric=metric,
-            value=value,
-            unit=unit,
-            kind=kind,
-            attributes=attributes,
-        )
+        if event is not None:
+            ContextObservability.record(
+                ObservabilityLevel.ERROR,
+                event=event,
+                attributes=attributes,
+            )
+
+        elif metric is not None:
+            assert value is not None and kind is not None  # nosec: B101
+            ContextObservability.record(
+                ObservabilityLevel.ERROR,
+                metric=metric,
+                value=value,
+                unit=unit,
+                kind=kind,
+                attributes=attributes,
+            )
+
+        else:
+            assert attributes is not None  # nosec: B101
+            ContextObservability.record(
+                ObservabilityLevel.ERROR,
+                attributes=attributes,
+            )
 
     @overload
     @staticmethod
@@ -1022,15 +985,30 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        _record(
-            ObservabilityLevel.WARNING,
-            event=event,
-            metric=metric,
-            value=value,
-            unit=unit,
-            kind=kind,
-            attributes=attributes,
-        )
+        if event is not None:
+            ContextObservability.record(
+                ObservabilityLevel.WARNING,
+                event=event,
+                attributes=attributes,
+            )
+
+        elif metric is not None:
+            assert value is not None and kind is not None  # nosec: B101
+            ContextObservability.record(
+                ObservabilityLevel.WARNING,
+                metric=metric,
+                value=value,
+                unit=unit,
+                kind=kind,
+                attributes=attributes,
+            )
+
+        else:
+            assert attributes is not None  # nosec: B101
+            ContextObservability.record(
+                ObservabilityLevel.WARNING,
+                attributes=attributes,
+            )
 
     @overload
     @staticmethod
@@ -1068,15 +1046,30 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        _record(
-            ObservabilityLevel.INFO,
-            event=event,
-            metric=metric,
-            value=value,
-            unit=unit,
-            kind=kind,
-            attributes=attributes,
-        )
+        if event is not None:
+            ContextObservability.record(
+                ObservabilityLevel.INFO,
+                event=event,
+                attributes=attributes,
+            )
+
+        elif metric is not None:
+            assert value is not None and kind is not None  # nosec: B101
+            ContextObservability.record(
+                ObservabilityLevel.INFO,
+                metric=metric,
+                value=value,
+                unit=unit,
+                kind=kind,
+                attributes=attributes,
+            )
+
+        else:
+            assert attributes is not None  # nosec: B101
+            ContextObservability.record(
+                ObservabilityLevel.INFO,
+                attributes=attributes,
+            )
 
     @overload
     @staticmethod
@@ -1114,54 +1107,30 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        _record(
-            ObservabilityLevel.DEBUG,
-            event=event,
-            metric=metric,
-            value=value,
-            unit=unit,
-            kind=kind,
-            attributes=attributes,
-        )
+        if event is not None:
+            ContextObservability.record(
+                ObservabilityLevel.DEBUG,
+                event=event,
+                attributes=attributes,
+            )
+
+        elif metric is not None:
+            assert value is not None and kind is not None  # nosec: B101
+            ContextObservability.record(
+                ObservabilityLevel.DEBUG,
+                metric=metric,
+                value=value,
+                unit=unit,
+                kind=kind,
+                attributes=attributes,
+            )
+
+        else:
+            assert attributes is not None  # nosec: B101
+            ContextObservability.record(
+                ObservabilityLevel.DEBUG,
+                attributes=attributes,
+            )
 
     def __init__(self) -> NoReturn:
         raise RuntimeError("ctx instantiation is forbidden")
-
-
-def _record(
-    level: ObservabilityLevel,
-    /,
-    *,
-    event: str | None,
-    metric: str | None,
-    value: float | int | None,
-    unit: str | None,
-    kind: ObservabilityMetricKind | None,
-    attributes: Mapping[str, ObservabilityAttribute] | None,
-) -> None:
-    # what the level specific helpers of ctx record - the overloads keep the combinations valid
-    if event is not None:
-        assert metric is None  # nosec: B101
-        ContextObservability.record_event(
-            level,
-            event,
-            attributes=attributes or {},
-        )
-
-    elif metric is not None:
-        assert value is not None  # nosec: B101
-        assert kind is not None  # nosec: B101
-        ContextObservability.record_metric(
-            level,
-            metric,
-            value=value,
-            unit=unit,
-            kind=kind,
-            attributes=attributes or {},
-        )
-
-    else:
-        ContextObservability.record_attributes(
-            level,
-            attributes=attributes or {},
-        )

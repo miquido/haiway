@@ -40,25 +40,6 @@ async def test_body_without_cause_gets_task_failure_as_cause() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ctx_disposables_forbid_spawning_while_preparing() -> None:
-    async def noop() -> None:
-        pass
-
-    class Spawning:
-        async def __aenter__(self) -> tuple[()]:
-            ctx.spawn(noop)
-            return ()
-
-        async def __aexit__(self, *args: object) -> None:
-            pass
-
-    async with ctx.scope("disposables"):
-        with pytest.raises(RuntimeError):
-            async with ctx.disposables(Spawning()):
-                pass
-
-
-@pytest.mark.asyncio
 async def test_task_spawned_while_cancelling_is_cancelled() -> None:
     spawned: list[asyncio.Task[None]] = []
 
@@ -100,24 +81,6 @@ async def test_external_cache_write_failure_does_not_fail_scope() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ctx_disposables_forbid_spawning_while_disposing() -> None:
-    async def noop() -> None:
-        pass
-
-    class Spawning:
-        async def __aenter__(self) -> tuple[()]:
-            return ()
-
-        async def __aexit__(self, *args: object) -> None:
-            ctx.spawn(noop)
-
-    async with ctx.scope("disposables"):
-        with pytest.raises(RuntimeError):
-            async with ctx.disposables(Spawning()):
-                pass
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("hops", range(4))
 async def test_disposal_errors_are_logged_when_cancellation_lands_on_completion(
     hops: int,
@@ -156,30 +119,6 @@ async def test_disposal_errors_are_logged_when_cancellation_lands_on_completion(
     assert any(
         record.exc_info is not None and record.exc_info[0] is OSError for record in caplog.records
     )
-
-
-@pytest.mark.asyncio
-async def test_failed_background_task_is_logged_to_root_after_scope_exit(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    async def failing() -> None:
-        await asyncio.sleep(0.01)
-        raise ValueError("background")
-
-    with caplog.at_level("ERROR"):
-        async with ctx.scope("background"):
-            task = ctx.spawn_background(failing)
-
-        with pytest.raises(ValueError):
-            await task
-
-        await asyncio.sleep(0)
-
-    records = [
-        record for record in caplog.records if record.getMessage() == "Background task failed"
-    ]
-    assert len(records) == 1
-    assert records[0].name == "root"
 
 
 class _Ping(State):
