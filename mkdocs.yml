@@ -91,6 +91,7 @@ nav:
   - Guides:
       - guides/index.md
       - State: guides/state.md
+      - Annotations: guides/annotations.md
       - Types: guides/types.md
       - Functionalities: guides/functionalities.md
       - Helpers: guides/helpers.md

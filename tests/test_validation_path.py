@@ -153,13 +153,16 @@ def test_verifier_failure_reports_the_element() -> None:
     def reject(value: int) -> int:
         raise ValueError("refused")
 
+    class Element(State):
+        value: Annotated[int, Verifier(reject)]
+
     class Verified(State):
-        values: Sequence[Annotated[int, Verifier(reject)]]
+        values: Sequence[Element]
 
     with raises(ValidationError) as exception:
-        Verified(values=[1, 2])
+        Verified(values=[{"value": 1}, {"value": 2}])
 
-    assert exception.value.path == (".values", "[0]")
+    assert exception.value.path == (".values", "[0]", ".value")
 
 
 def test_function_argument_paths() -> None:

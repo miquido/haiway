@@ -1,10 +1,10 @@
 import math
 from collections.abc import Mapping
-from typing import Any
+from typing import Annotated, Any
 
 from pytest import mark, raises
 
-from haiway import JobFunction, Jobs, State, ValidationError
+from haiway import JobFunction, Jobs, State, ValidationError, Validator, Verifier
 from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT
 from haiway.context.jobs.registration import JobsRegistry
 from tests.job_helpers import Output, Request
@@ -183,3 +183,68 @@ def test_registering_a_taken_name_raises() -> None:
             return Output()
 
     assert JobsRegistry.job("registration_taken") is first
+
+
+def _non_negative(result: R) -> R:
+    if result.x < 0:
+        raise ValueError("negative")
+
+    return result
+
+
+def _incremented(argument: Any) -> Any:
+    return A(n=argument.n + 1) if isinstance(argument, A) else argument
+
+
+@Jobs.register(name="annotated_job")
+async def annotated(
+    argument: Annotated[A, Validator(_incremented)],
+) -> Annotated[R, Verifier(_non_negative)]:
+    return R(x=argument.n)
+
+
+def test_annotated_argument_and_result_register() -> None:
+    assert JobsRegistry.job("annotated_job") is annotated
+    assert annotated._argument is A  # pyright: ignore[reportPrivateUsage]
+    assert annotated._result is R  # pyright: ignore[reportPrivateUsage]
+
+
+@mark.asyncio
+async def test_annotated_job_applies_validators_on_direct_call() -> None:
+    assert await annotated(A(n=1)) == R(x=2)
+    with raises(ValidationError):
+        await annotated(A(n=-5))
+
+
+type _ArgumentOf = Annotated[A, Validator(_incremented)]
+type _ResultOf = Annotated[R, Verifier(_non_negative)]
+type _PlainResultOf = R
+
+
+@Jobs.register(name="annotated_alias_job")
+async def annotated_alias(argument: _ArgumentOf) -> _ResultOf:
+    return R(x=argument.n)
+
+
+@Jobs.register(name="plain_alias_job")
+async def plain_alias(argument: A) -> _PlainResultOf:
+    return R(x=argument.n)
+
+
+def test_aliases_of_annotated_argument_and_result_register() -> None:
+    assert annotated_alias._argument is A  # pyright: ignore[reportPrivateUsage]
+    assert annotated_alias._result is R  # pyright: ignore[reportPrivateUsage]
+    assert plain_alias._result is R  # pyright: ignore[reportPrivateUsage]
+    assert plain_alias.attribute_annotations("return") == ()
+
+
+@mark.asyncio
+async def test_alias_of_annotated_result_is_validated() -> None:
+    assert await annotated_alias(A(n=1)) == R(x=2)
+    with raises(ValidationError):
+        await annotated_alias(A(n=-5))
+
+
+def test_generic_state_result_keeps_its_specialization() -> None:
+    assert boxed._argument is Box[int]  # pyright: ignore[reportPrivateUsage]
+    assert boxed._result is Box[str]  # pyright: ignore[reportPrivateUsage]

@@ -77,7 +77,14 @@ class Invoice(State):
   avoid them in States meant for strict structured outputs.
 - A `State` with attributes cannot be subclassed. Share attributes by holding an instance, type a
   variant with a generic (`class Page[T](State)`), share behavior with an attribute-less base.
-- States cannot be pickled and the class cannot be patched after creation.
+- `Annotated` is the outermost annotation of an attribute (`Required`/`NotRequired`/`ReadOnly`/`Final`
+  may wrap it or sit directly inside it): `Annotated[int | None, Validator(f)]`, never
+  `Annotated[int, Validator(f)] | None`, `list[Annotated[int, ...]]` or `Box[Annotated[int, ...]]`,
+  which raise `TypeError`. Items Haiway does not read are extras, returned by
+  `Invoice.attribute_annotations("customer", Kind)` (declared field name, not the alias). See
+  `docs/guides/annotations.md`.
+- States cannot be pickled (use `to_json` or `to_basic_object`) and the class cannot be patched
+  after creation.
 - `case Missing:` captures; use `case haiway.Missing:` or `is Missing`.
 
 ## Configuration
@@ -221,8 +228,13 @@ a, b = await gather(fetch_a(), fetch_b())        # all or nothing, the rest canc
 results = await execute_concurrently(handler, items, concurrent_tasks=8)  # ordered, limited
 ```
 
-A task a scope waits on must be able to finish by itself. Work which must outlive the scope belongs
-to jobs (`Jobs`). See `recipes.md` for choosing among the helpers.
+Every scope owns a task group: a task is awaited by the scope it was spawned in, never by an
+enclosing one, and scope exit awaits tasks instead of cancelling them. So a task must be able to
+finish by itself - it must not wait for something signalled after its scope exits. A failed task
+does not cancel the body or its siblings; its error is raised when the scope exits, as it is when
+one task failed, as an `ExceptionGroup` when several did. When the body itself fails, the tasks are
+cancelled and its error wins. Work which must outlive the scope belongs to jobs (`Jobs`). See
+`recipes.md` for choosing among the helpers.
 
 ## Errors
 

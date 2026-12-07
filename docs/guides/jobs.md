@@ -86,6 +86,16 @@ instance of a `State` class. The argument and the result are stored as JSON, so 
 `to_json` and `from_json`. The argument is the only data a job receives from the code which spawned
 it.
 
+The argument and the result may be written as `Annotated[SomeState, Validator(...), ...]`, with
+`Validator`, `Verifier` and the other markers of an attribute (see [Annotations](annotations.md)),
+or as a `type` alias of one. The validators run on a direct call and in the runtime. `Jobs.spawn`
+runs the validators and verifiers of the argument, discards what they return and stores the raw
+argument. They run again when the job executes, so they run twice on the same raw input and never on
+their own output; they have to be deterministic and free of side effects. An argument refused at
+spawn raises `ValidationError`. So does a `State` of another class with the same shape as the
+argument class. A refusal at execution is a failure which is never retried, see
+[Execution](#execution). A result refused is a failure of the try, retried as any other.
+
 ```python
 from haiway import Jobs, State
 
@@ -284,8 +294,9 @@ which logs its exception like any scope and joins the tasks the job spawned when
   by a callable fails the job with the `detail` `"ValueError"`, and a callable which raises fails it
   with the type of that exception as its `detail`. A try past its time limit is decided with a
   `TimeoutError`. Every try is a claim of its own, in a context copied the same way.
-- **Never retried.** An argument which fails to decode, a cancellation and any failure which is not
-  an `Exception` fail the job at once.
+- **Never retried.** An argument which fails to decode or is refused by its validators or verifiers
+  at execution, a cancellation and any failure which is not an `Exception` fail the job at once. A
+  refused argument is recorded with the exception type only.
 - **Rejected content.** A result which the store cannot hold, see [Stores](#stores), fails the job
   with the `detail` `"JobContentRejected"`, and it is not run again.
 - **Tries.** `JobRequest.attempt` counts the tries of the job, this claim included, `1` for the

@@ -1,7 +1,7 @@
 from typing import Any, final
 
 from haiway._native import nstruct
-from haiway.attributes.annotations import AttributeAnnotation
+from haiway.attributes.annotations import AttributeAnnotation, Redaction, attribute_redaction
 from haiway.attributes.specification import type_specification
 from haiway.types import (
     DefaultValue,
@@ -18,11 +18,35 @@ _bind = object.__setattr__
 
 @final
 class Attribute:
+    """
+    Resolved description of a single attribute of a ``State`` or an argument of a ``Function``.
+
+    Instances are immutable.
+
+    Attributes
+    ----------
+    name : str
+        Name the attribute is declared under.
+    key : str
+        Name the attribute is rendered and serialized under - its alias when one was
+        declared, ``name`` otherwise.
+    alias : str | None
+        Alias declared with ``Alias``, ``None`` when there is none.
+    redaction : Redaction | None
+        How the value is rendered when the attribute is marked as ``Sensitive``, derived
+        from its annotation, ``None`` when it is not sensitive.
+    description : str | None
+        Description declared with ``Description``, ``None`` when there is none.
+    required : bool
+        ``False`` when the attribute can be left out - it has a default or accepts
+        ``Missing`` - ``True`` otherwise.
+    """
+
     name: str
     annotation: AttributeAnnotation
     default: DefaultValue
     spec: Any
-    redaction: str | None
+    redaction: Redaction | None
     alias: str | None
     key: str
     __slots__ = (
@@ -42,13 +66,12 @@ class Attribute:
         annotation: AttributeAnnotation,
         default: DefaultValue,
         spec: Any,
-        redaction: str | None = None,
     ) -> None:
         _bind(self, "name", name)
         _bind(self, "annotation", annotation)
         _bind(self, "default", default)
         _bind(self, "spec", spec)
-        _bind(self, "redaction", redaction)
+        _bind(self, "redaction", attribute_redaction(annotation))
         # read for each rendering and whenever the class is worked with - held, not asked
         # of the annotation each time. the key is the name this attribute is rendered or
         # serialized under: the alias when one was declared, the declared name otherwise

@@ -1,8 +1,14 @@
 from collections.abc import Callable, Coroutine, Mapping
-from typing import Any, ClassVar, NoReturn, final
+from typing import Any, ClassVar, NoReturn, final, get_type_hints
 
 from haiway.attributes import Function, State
-from haiway.attributes.annotations import AttributeAnnotation, ObjectAttribute
+from haiway.attributes.annotations import (
+    AliasAttribute,
+    AttributeAnnotation,
+    ObjectAttribute,
+    ValidableAttribute,
+    resolve_annotation_attribute,
+)
 from haiway.context.jobs.checks import check_retry_delay, check_time_limit
 from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
 
@@ -24,7 +30,9 @@ class JobFunction[Argument: State, Result: State](
     as a job.
 
     The function takes exactly one positional parameter, annotated with a ``State`` class,
-    and returns an instance of a ``State`` class.
+    and returns an instance of a ``State`` class. Both can be annotated with
+    ``Annotated[State, ...]`` instead - also as a type alias of one - and its validators
+    and verifiers are applied to the argument and to the result.
 
     Attributes
     ----------
@@ -55,7 +63,6 @@ class JobFunction[Argument: State, Result: State](
             )
         )
         assert not self._variadic_keyword_arguments  # nosec: B101
-        assert issubclass(self._return_annotation, State)  # nosec: B101
         self.name: str = name if name is not None else function.__name__
         assert self.name  # nosec: B101
         check_time_limit(self.name, time_limit)
@@ -70,11 +77,50 @@ class JobFunction[Argument: State, Result: State](
             check_retry_delay(retry_delay)  # the delay of a callable is checked when it is used
 
         self._retry_catching: Callable[[Exception], bool] = retry_catching_predicate(retry_catching)
-        argument: AttributeAnnotation = self._positional_arguments[0].annotation
-        assert isinstance(argument, ObjectAttribute)  # nosec: B101
-        self._argument: type[Argument] = argument.base
-        assert issubclass(self._argument, State)  # nosec: B101
-        self._result: type[Result] = self._return_annotation  # pyright: ignore[reportAttributeAccessIssue]
+        self._argument: type[Argument] = _state_type(self._positional_arguments[0].annotation)
+        # an Annotated result is validated by the function, a plain one is not - both
+        # are described the same way, by the annotation of the return
+        self._result: type[Result] = _state_type(
+            self._result_attribute.annotation
+            if self._result_attribute is not None
+            else resolve_annotation_attribute(
+                get_type_hints(function, include_extras=True).get("return"),
+                module=function.__module__,
+                resolved_parameters={},
+                recursion_guard={},
+            )
+        )
+
+    def _validated_argument(
+        self,
+        argument: Argument,
+        /,
+    ) -> Argument:
+        (validated,), _ = self.validate_arguments(argument)
+        return validated
+
+    async def _run_validated(
+        self,
+        argument: Argument,
+        /,
+    ) -> Result:
+        return await self._invoke(argument)
+
+
+def _state_type(annotation: AttributeAnnotation, /) -> Any:
+    while True:  # validators, verifiers and type aliases wrap it
+        if isinstance(annotation, ValidableAttribute):
+            annotation = annotation.attribute
+
+        elif isinstance(annotation, AliasAttribute) and annotation.is_resolved:
+            annotation = annotation.resolved
+
+        else:
+            break
+
+    assert isinstance(annotation, ObjectAttribute)  # nosec: B101
+    assert issubclass(annotation.base, State)  # nosec: B101
+    return annotation.base
 
 
 @final

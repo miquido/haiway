@@ -412,11 +412,11 @@ def test_sensitive_values_are_hidden_from_text_but_kept_in_data() -> None:
     assert credentials.token == "t0k"
 
 
-def test_sensitive_redaction_is_derived_from_nested_structure() -> None:
+def test_sensitive_redaction_is_derived_from_the_whole_annotation() -> None:
     class Holder(State):
-        tokens: list[Annotated[str, Sensitive]]
-        optional: Annotated[str, Sensitive] | None = None
-        mapping: dict[str, Annotated[str, Sensitive]]
+        tokens: Annotated[list[str], Sensitive]
+        optional: Annotated[str | None, Sensitive] = None
+        mapping: Annotated[dict[str, str], Sensitive]
 
     holder = Holder(tokens=["a"], mapping={"k": "v"})
 

@@ -15,5 +15,5 @@ prune .claude
 prune .codex
 prune .zed
 
-exclude llms.txt mkdocs.yml Makefile AGENTS.md uv.lock
+exclude mkdocs.yml Makefile AGENTS.md uv.lock
 global-exclude .DS_Store *.pyc __pycache__ *.so

@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timedelta
 from enum import IntEnum, StrEnum
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, Concatenate, Literal, NotRequired, TypedDict
+from typing import Annotated, Any, Concatenate, Literal, NotRequired, TypedDict, get_origin
 from uuid import UUID
 
 import pytest
@@ -72,8 +72,16 @@ class Holder[Value](State):
     value: Value
 
 
-def _holder(annotation: Any) -> type[Holder[Any]]:
-    return Holder[annotation]
+def _holder(annotation: Any) -> type[State]:
+    if get_origin(annotation) is not Annotated:
+        return Holder[annotation]
+
+    # Annotated is the whole of the annotation of an attribute - a generic argument
+    # could not be one
+    class Held(State):
+        value: annotation  # pyright: ignore[reportInvalidTypeForm]
+
+    return Held
 
 
 ACCEPTED: list[tuple[Any, Any, Any]] = [
@@ -256,9 +264,12 @@ def test_union_attempts_each_alternative_once() -> None:
         calls.append(value)
         raise ValueError("rejected")
 
-    holder = _holder(Annotated[int, Verifier(rejecting)] | str)
+    class Rejecting(State):
+        value: Annotated[int, Verifier(rejecting)]
+
+    holder = _holder(Rejecting | str)
     with pytest.raises(ValidationError) as exc:
-        holder(value=1)  # pyright: ignore[reportCallIssue]
+        holder(value={"value": 1})  # pyright: ignore[reportCallIssue]
 
     assert calls == [1]
     cause = exc.value.cause

@@ -1,9 +1,11 @@
+import annotationlib
 import collections.abc
 import threading
 import typing
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import (
     Any,
+    Final,
     ParamSpec,
     TypeAliasType,
     TypeVar,
@@ -15,15 +17,26 @@ from typing import (
 )
 
 __all__ = (
+    "QUALIFIERS",
     "Variance",
     "VariancesCell",
+    "alias_value",
     "argument_variances",
     "bind_type_arguments",
+    "is_annotated",
     "is_open_type_argument",
     "parameter_variances",
+    "peel_alias",
     "refused_self_specialization",
     "type_parameters_of",
+    "unannotated",
     "unspecialized_defaults",
+    "unspecialized_type",
+)
+
+# the qualifiers of a TypedDict key, which only stand for the annotation they wrap
+QUALIFIERS: Final[frozenset[Any]] = frozenset(
+    (typing.Required, typing.NotRequired, typing.Final, typing.ReadOnly)
 )
 
 type Variance = typing.Literal["co", "contra", "inv"]
@@ -61,7 +74,7 @@ class VariancesCell:
 
 
 def type_parameters_of(
-    cls: type[Any],
+    cls: type[Any] | TypeAliasType,
     /,
 ) -> Sequence[Any]:
     """
@@ -69,8 +82,9 @@ def type_parameters_of(
 
     Parameters
     ----------
-    cls : type[Any]
-        Generic class, declared as ``class Box[T]`` or as ``class Box(Generic[T])``.
+    cls : type[Any] | TypeAliasType
+        Generic class, declared as ``class Box[T]`` or as ``class Box(Generic[T])``, or a
+        generic type alias.
 
     Returns
     -------
@@ -133,7 +147,7 @@ def unspecialized_defaults(
         if has_default is None or not has_default():
             continue
 
-        default: Any = parameter.__default__
+        default: Any = unannotated(parameter.__default__)
         if isinstance(parameter, TypeVarTuple):
             # `*Ts = *tuple[int, str]` - the arguments it stands for, as a tuple
             elements: Sequence[Any] = get_args(default)
@@ -151,6 +165,247 @@ def unspecialized_defaults(
         defaults[parameter.__name__] = value
 
     return defaults
+
+
+def unannotated(
+    annotation: Any,
+    /,
+) -> Any:
+    """
+    Read what a declaration of a type parameter stands for, ``Annotated`` ignored.
+
+    The bound, the constraints and the default of a type parameter are types, not
+    attributes - what an ``Annotated`` carries there is dropped.
+
+    Parameters
+    ----------
+    annotation : Any
+        Bound, constraint or default of a type parameter.
+
+    Returns
+    -------
+    Any
+        The annotation without the outermost ``Annotated``, looked through type
+        aliases, generic ones included - the annotation itself when there is none.
+    """
+    if get_origin(annotation) is typing.Annotated:
+        return unannotated(get_args(annotation)[0])
+
+    if (peeled := peel_alias(annotation)) is not None:
+        return unannotated(peeled[1])
+
+    return annotation
+
+
+def is_annotated(
+    annotation: Any,
+    /,
+) -> bool:
+    """
+    Tell whether an annotation is an ``Annotated``, also as a type alias of one.
+
+    Parameters
+    ----------
+    annotation : Any
+        Annotation to inspect, looked through the qualifiers of a TypedDict key
+        and type aliases.
+
+    Returns
+    -------
+    bool
+        ``True`` when the annotation ends with ``Annotated``.
+    """
+    # looks through what only stands for another annotation - an alias, a qualifier of a
+    # TypedDict key - to the `Annotated` it ends with, if any
+    visited: set[int] = set()
+    current: Any = annotation
+    while True:
+        origin: Any = get_origin(current)
+        if origin is typing.Annotated:
+            return True
+
+        if origin in QUALIFIERS:
+            current = get_args(current)[0]
+
+        elif isinstance(origin, TypeAliasType):
+            current = origin
+
+        elif isinstance(current, TypeAliasType) and id(current) not in visited:
+            visited.add(id(current))
+            current = alias_value(current)
+
+        else:
+            return False
+
+
+def peel_alias(
+    annotation: Any,
+    /,
+) -> tuple[TypeAliasType, Any] | None:
+    """
+    Peel a type alias which ends with ``Annotated`` or a qualifier, whatever it is given.
+
+    Parameters
+    ----------
+    annotation : Any
+        Annotation to inspect, a type alias or a generic one specialized.
+
+    Returns
+    -------
+    tuple[TypeAliasType, Any] | None
+        The alias and what it stands for - its value, with each of its parameters
+        replaced by the argument bound to it, by the order the parameters were declared
+        in. A generic alias which is not specialized is given what each parameter stands
+        for - its default, its bound, its constraints or anything. ``None`` when the
+        annotation is not an alias of one.
+
+    Raises
+    ------
+    TypeError
+        When the arguments do not match the parameters of the alias.
+    """
+    alias: Any
+    given: tuple[Any, ...] | None
+    if isinstance(annotation, TypeAliasType):
+        alias, given = annotation, None
+
+    elif isinstance(alias := get_origin(annotation), TypeAliasType):
+        given = get_args(annotation)
+
+    else:
+        return None
+
+    if not _stands_for_wrapper(alias):
+        return None
+
+    value: Any = alias_value(alias)
+    if not alias.__type_params__:
+        return alias, value
+
+    if given is None:
+        # each of the parameters stands for something, whatever it is not given
+        given = tuple(
+            unspecialized_type(parameter)
+            for parameter in alias.__type_params__
+            if not isinstance(parameter, TypeVarTuple) and not parameter.has_default()
+        )
+
+    bindings, _ = bind_type_arguments(alias, given)
+    if not (parameters := getattr(value, "__parameters__", ())):
+        return alias, value  # nothing of the value is left to be given an argument
+
+    bound: Mapping[str, Any] = {parameter.__name__: argument for parameter, argument in bindings}
+    arguments: list[Any] = []
+    # the value takes its arguments in the order its parameters first appear, which is not
+    # the order they were declared in, and does not list the ones it does not use
+    for parameter in parameters:
+        argument: Any = bound.get(parameter.__name__, parameter)
+        if isinstance(parameter, TypeVarTuple):
+            arguments.extend(argument)  # the arguments it stands for, spliced in place
+
+        elif isinstance(parameter, ParamSpec) and isinstance(argument, tuple):
+            arguments.append(list(cast(tuple[Any, ...], argument)))
+
+        else:
+            arguments.append(argument)
+
+    return alias, value[tuple(arguments)]
+
+
+def _stands_for_wrapper(
+    alias: TypeAliasType,
+    /,
+) -> bool:
+    # an alias which ends with what only wraps the annotation - `Annotated`, or a qualifier
+    # of a TypedDict key - through any number of other aliases
+    visited: set[int] = set()
+    current: Any = alias
+    while True:
+        if isinstance(origin := get_origin(current), TypeAliasType):
+            current = origin
+
+        if not isinstance(current, TypeAliasType) or id(current) in visited:
+            break
+
+        visited.add(id(current))
+        current = alias_value(current)
+
+    return get_origin(current) in QUALIFIERS or is_annotated(current)
+
+
+def alias_value(
+    alias: TypeAliasType,
+    /,
+) -> Any:
+    """
+    Read the value of a type alias.
+
+    Parameters
+    ----------
+    alias : TypeAliasType
+        Type alias to read.
+
+    Returns
+    -------
+    Any
+        The value of the alias. What it refers to which is not defined yet is left as a
+        forward reference.
+
+    Raises
+    ------
+    AttributeError
+        When the value refers to an attribute which does not exist, naming the alias.
+    """
+    try:
+        return alias.__value__
+
+    except AttributeError as error:
+        raise AttributeError(
+            f"{error} within the value of type alias '{alias.__name__}'",
+            name=error.name,
+            obj=error.obj,
+        ) from error
+
+    except NameError:
+        # the value is evaluated lazily, when the names it refers to may not exist yet - a
+        # class being created is not bound in its module. what is not defined is left as a
+        # reference, resolved the way any other is
+        return annotationlib.call_evaluate_function(
+            alias.evaluate_value,
+            annotationlib.Format.FORWARDREF,
+        )
+
+
+def unspecialized_type(
+    parameter: TypeVar | ParamSpec,
+    /,
+) -> Any:
+    """
+    What a type parameter stands for when it is not given an argument.
+
+    Parameters
+    ----------
+    parameter : TypeVar | ParamSpec
+        The parameter, its default is not taken into account.
+
+    Returns
+    -------
+    Any
+        Its bound, any one of its constraints or anything - any signature for a
+        ``ParamSpec``.
+    """
+    if isinstance(parameter, ParamSpec):
+        return Ellipsis
+
+    if parameter.__bound__ is not None:
+        return unannotated(parameter.__bound__)
+
+    if parameter.__constraints__:
+        return typing.Union[  # noqa: UP007  # built from a tuple
+            tuple(unannotated(constraint) for constraint in parameter.__constraints__)
+        ]
+
+    return Any
 
 
 def is_open_type_argument(
@@ -178,7 +433,7 @@ def is_open_type_argument(
 
 
 def bind_type_arguments(
-    cls: type[Any],
+    cls: type[Any] | TypeAliasType,
     given: tuple[Any, ...],
     /,
 ) -> tuple[Sequence[tuple[Any, Any]], tuple[Any, ...]]:
@@ -284,7 +539,7 @@ def _defaults(
         if not parameter.has_default():
             break  # the rest is missing, and reported as such
 
-        default: Any = _substituted(_normalized(parameter.__default__), bound)
+        default: Any = _substituted(_normalized(unannotated(parameter.__default__)), bound)
         bound[parameter.__name__] = default
         defaults.append(default)
 

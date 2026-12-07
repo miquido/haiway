@@ -1,11 +1,26 @@
-from collections.abc import Callable, Mapping, MutableSet, Sequence
+from collections.abc import Awaitable, Callable, Mapping, MutableSet, Sequence
 from functools import update_wrapper
 from inspect import Parameter as InspectParameter
-from inspect import Signature, isfunction, ismethod, signature
-from typing import Any, cast, get_type_hints
+from inspect import (
+    Signature,
+    isasyncgenfunction,
+    iscoroutinefunction,
+    isfunction,
+    isgeneratorfunction,
+    ismethod,
+    signature,
+    unwrap,
+)
+from typing import Any, cast, get_type_hints, overload
 
 from haiway.attributes import native
-from haiway.attributes.annotations import AttributeAnnotation, resolve_attribute
+from haiway.attributes.annotations import (
+    AttributeAnnotation,
+    is_annotated,
+    refuse_nested_annotated,
+    resolve_annotation_attribute,
+    selected_extras,
+)
 from haiway.attributes.attribute import Attribute
 from haiway.attributes.validation import ValidationError
 from haiway.types import Default, DefaultValue, Missing
@@ -45,7 +60,17 @@ class Function[**Args, Result]:
     through Haiway's attribute system, and validates every argument before
     calling the underlying callable. Keyword aliases declared through
     ``typing.Annotated[..., Alias(...)]`` are supported in the same way as for
-    ``State`` fields.
+    ``State`` fields. An alias can only take effect on a parameter accepting
+    keywords, so one declared on a positional-only or variadic parameter raises
+    ``TypeError`` at construction. The name of a positional-only parameter is
+    free for a variadic keyword parameter to take, as in Python.
+
+    The return value is validated only when the return annotation is
+    ``typing.Annotated``: it is resolved like a parameter, so its validators and
+    verifiers apply to the result. For a coroutine function the awaited result
+    is validated. A plain return annotation is not checked. Generator and async
+    generator functions with an ``Annotated`` return are not supported and
+    raise ``TypeError`` at construction.
     """
 
     def __init__(
@@ -69,7 +94,11 @@ class Function[**Args, Result]:
         # it, so resolving one here would coerce a value the caller never passed
         self._deferred_defaults: MutableSet[str] = set()
         shape: Signature = signature(function)
-        self._return_annotation: Any = shape.return_annotation
+        self._result_attribute: Attribute | None = None
+        # a wrapper of a coroutine function, as `functools.wraps` makes, returns the
+        # coroutine its target does
+        target: Callable[..., Any] = unwrap(function)
+        self._asynchronous: bool = iscoroutinefunction(function) or iscoroutinefunction(target)
 
         type_hints: Mapping[str, Any] = get_type_hints(
             function,
@@ -85,6 +114,7 @@ class Function[**Args, Result]:
                         _resolve_parameter(
                             parameter,
                             module=function.__module__,
+                            owner=function.__qualname__,
                             type_hint=type_hints.get(parameter.name),
                         )
                     )
@@ -93,6 +123,7 @@ class Function[**Args, Result]:
                     resolved: Attribute = _resolve_parameter(
                         parameter,
                         module=function.__module__,
+                        owner=function.__qualname__,
                         type_hint=type_hints.get(parameter.name),
                     )
                     self._positional_arguments.append(resolved)
@@ -104,6 +135,7 @@ class Function[**Args, Result]:
                     resolved: Attribute = _resolve_parameter(
                         parameter,
                         module=function.__module__,
+                        owner=function.__qualname__,
                         type_hint=type_hints.get(parameter.name),
                     )
                     self._keyword_arguments[parameter.name] = resolved
@@ -115,6 +147,7 @@ class Function[**Args, Result]:
                     self._variadic_positional_arguments = _resolve_parameter(
                         parameter,
                         module=function.__module__,
+                        owner=function.__qualname__,
                         type_hint=type_hints.get(parameter.name),
                     )
 
@@ -123,12 +156,92 @@ class Function[**Args, Result]:
                     self._variadic_keyword_arguments = _resolve_parameter(
                         parameter,
                         module=function.__module__,
+                        owner=function.__qualname__,
                         type_hint=type_hints.get(parameter.name),
                     )
 
+        _refuse_unreachable_aliases(
+            self._positional_arguments,
+            self._keyword_arguments,
+            self._variadic_positional_arguments,
+            self._variadic_keyword_arguments,
+        )
+
+        self._result_attribute = _resolve_result(function, type_hints.get("return"))
+
         update_wrapper(self, function)
 
-    def validate_arguments(  # noqa: C901
+    @overload
+    def attribute_annotations(
+        self,
+        name: str,
+        /,
+    ) -> tuple[Any, ...]: ...
+
+    @overload
+    def attribute_annotations[Kind](
+        self,
+        name: str,
+        kind: type[Kind],
+        /,
+    ) -> tuple[Kind, ...]: ...
+
+    def attribute_annotations(
+        self,
+        name: str,
+        kind: type[Any] | None = None,
+        /,
+    ) -> tuple[Any, ...]:
+        """
+        Extra ``Annotated`` metadata of a parameter or of the result.
+
+        Extras are the items of ``typing.Annotated`` which haiway does not consume itself,
+        such as markers read by a library built on top of it.
+
+        Parameters
+        ----------
+        name : str
+            Name of a parameter, variadic ones included, or ``"return"`` for the return
+            annotation.
+        kind : type[Kind] | None, default=None
+            When given, only the extras which are instances of it are returned.
+
+        Returns
+        -------
+        tuple[Any, ...]
+            The extras in the order they were declared - the ones of a type alias first,
+            the outer ones after. Empty when there are none, as it is for a return annotation
+            which is not ``Annotated``. A class used as an extra is kept as the class, it is
+            not instantiated.
+
+        Raises
+        ------
+        KeyError
+            If the function has no parameter of the given name.
+        """
+        attribute: Attribute | None = self._attribute(name)
+        return selected_extras(() if attribute is None else attribute.annotation.extras, kind)
+
+    def _attribute(
+        self,
+        name: str,
+        /,
+    ) -> Attribute | None:
+        if name == "return":
+            return self._result_attribute
+
+        for attribute in (
+            *self._positional_arguments,
+            self._variadic_positional_arguments,
+            *self._keyword_arguments.values(),
+            self._variadic_keyword_arguments,
+        ):
+            if attribute is not None and attribute.name == name:
+                return attribute
+
+        raise KeyError(f"Function {self._call.__qualname__} has no parameter named '{name}'")
+
+    def validate_arguments(
         self,
         *args: Args.args,
         **kwargs: Args.kwargs,
@@ -142,9 +255,10 @@ class Function[**Args, Result]:
             if idx < len(self._positional_arguments):
                 attribute = self._positional_arguments[idx]
                 validated_args.append(_validated(attribute, attribute.name, value))
-                consumed_args.add(attribute.name)
-                if attribute.alias is not None:
-                    consumed_args.add(attribute.alias)
+                # a positional-only parameter is not reachable by keyword, its name
+                # and alias stay free for the variadic keyword parameter
+                if attribute.name in self._keyword_arguments:
+                    _consume(attribute, consumed_args)
 
             elif self._variadic_positional_arguments is not None:
                 attribute = self._variadic_positional_arguments
@@ -160,9 +274,7 @@ class Function[**Args, Result]:
             if key in self._keyword_arguments:
                 attribute: Attribute = self._keyword_arguments[key]
                 validated_kwargs[attribute.name] = _validated(attribute, key, value)
-                consumed_args.add(attribute.name)
-                if attribute.alias is not None:
-                    consumed_args.add(attribute.alias)
+                _consume(attribute, consumed_args)
 
             elif key in self._aliased_keyword_arguments:
                 attribute: Attribute = self._aliased_keyword_arguments[key]
@@ -231,7 +343,91 @@ class Function[**Args, Result]:
         **kwargs: Args.kwargs,
     ) -> Result:
         validated_args, validated_kwargs = self.validate_arguments(*args, **kwargs)
-        return self._call(*validated_args, **validated_kwargs)  # pyright: ignore[reportCallIssue]
+        return self._invoke(*validated_args, **validated_kwargs)  # pyright: ignore[reportCallIssue]
+
+    def _invoke(
+        self,
+        *args: Args.args,
+        **kwargs: Args.kwargs,
+    ) -> Result:
+        # calls with arguments already validated and validates the result
+        result: Result = self._call(*args, **kwargs)
+        if self._result_attribute is None:
+            return result
+
+        if self._asynchronous:
+            return cast(
+                Result,
+                self._validated_awaiting(self._result_attribute, cast(Awaitable[Any], result)),
+            )
+
+        return cast(Result, _validated(self._result_attribute, "return", result))
+
+    async def _validated_awaiting(
+        self,
+        attribute: Attribute,
+        awaitable: Awaitable[Any],
+        /,
+    ) -> Any:
+        return _validated(attribute, "return", await awaitable)
+
+
+def _resolve_result(
+    function: Callable[..., Any],
+    type_hint: Any,
+    /,
+) -> Attribute | None:
+    if not is_annotated(type_hint):
+        # a plain return annotation is not checked, but it has no markers to ignore either
+        try:
+            refuse_nested_annotated(type_hint)
+
+        except TypeError as exc:
+            exc.add_note(f"in 'return' of function {function.__qualname__}")
+            raise
+
+        return None
+
+    target: Callable[..., Any] = unwrap(function)
+    if (
+        isgeneratorfunction(function)
+        or isasyncgenfunction(function)
+        or isgeneratorfunction(target)
+        or isasyncgenfunction(target)
+    ):
+        raise TypeError("Annotated return of a generator function is not supported")
+
+    return _resolve_attribute(
+        "return",
+        module=function.__module__,
+        owner=function.__qualname__,
+        type_hint=type_hint,
+    )
+
+
+def _consume(
+    attribute: Attribute,
+    consumed_args: set[str],
+    /,
+) -> None:
+    consumed_args.add(attribute.name)
+    if attribute.alias is not None:
+        consumed_args.add(attribute.alias)
+
+
+def _refuse_unreachable_aliases(
+    positional: Sequence[Attribute],
+    keyword: Mapping[str, Attribute],
+    *variadic: Attribute | None,
+) -> None:
+    for attribute in (
+        *(argument for argument in positional if argument.name not in keyword),
+        *variadic,
+    ):
+        if attribute is not None and attribute.alias is not None:
+            raise TypeError(
+                f"Alias of argument {attribute.name} has no effect, it is not accepted by keyword"
+            )
 
 
 def _validated(
@@ -254,35 +450,57 @@ def _resolve_parameter(
     /,
     *,
     module: str,
+    owner: str,
     type_hint: Any,
 ) -> Attribute:
     if parameter.annotation is InspectParameter.empty or type_hint is None:
         raise TypeError(f"Untyped argument {parameter.name}")
 
-    attribute: AttributeAnnotation = resolve_attribute(
-        type_hint,
+    return _resolve_attribute(
+        parameter.name,
         module=module,
-        resolved_parameters={},
-        recursion_guard={},
+        owner=owner,
+        type_hint=type_hint,
+        default=parameter.default,
     )
 
-    if isinstance(parameter.default, DefaultValue):
+
+def _resolve_attribute(
+    name: str,
+    /,
+    *,
+    module: str,
+    owner: str,
+    type_hint: Any,
+    default: Any = InspectParameter.empty,
+) -> Attribute:
+    try:
+        attribute: AttributeAnnotation = resolve_annotation_attribute(
+            type_hint,
+            module=module,
+            resolved_parameters={},
+            recursion_guard={},
+        )
+
+    except TypeError as exc:
+        exc.add_note(f"in '{name}' of function {owner}")
+        raise
+
+    if isinstance(default, DefaultValue):
         return Attribute(
-            name=parameter.name,
+            name=name,
             annotation=attribute,
-            default=parameter.default,
+            default=default,
             spec=native.compile(attribute),
         )
 
     else:
         return Attribute(
-            name=parameter.name,
+            name=name,
             annotation=attribute,
             default=cast(
                 DefaultValue,
-                Default(
-                    Missing if parameter.default is InspectParameter.empty else parameter.default
-                ),
+                Default(Missing if default is InspectParameter.empty else default),
             ),
             spec=native.compile(attribute),
         )

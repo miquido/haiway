@@ -49,7 +49,6 @@ class _Holder(State):
     verified_alias: Annotated[_Alias, Verifier(lambda value: value)]
     validated_any: Annotated[Any, Validator(lambda value: value)]
     verified_any: Annotated[Any, Verifier(lambda value: value)]
-    inner_validator: Annotated[int, Validator(lambda value: value)] | Missing
 
 
 OMITTABLE: frozenset[str] = frozenset(
@@ -64,7 +63,6 @@ OMITTABLE: frozenset[str] = frozenset(
         "plain_optional",
         "validating_optional",
         "validated_optional",
-        "inner_validator",
     )
 )
 

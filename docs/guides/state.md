@@ -139,19 +139,23 @@ Supported annotations include:
   which only checks and returns nothing stores `None`. Raise to reject.
 - `Sensitive` — marks the attribute as carrying a secret or personal data. `str()`, `repr()`, and
   `format_str` render `<redacted>` instead of the value, which keeps it out of logs and
-  observability backends. The class and `Sensitive()` mark the attribute alike; pass a custom marker
-  - `Sensitive(redaction="<api-key>")` - when the shape of the omission is worth keeping.
-
-Marking an attribute sensitive covers rendering only: attribute access, `to_mapping`, `to_json`, and
-the generated JSON schema all keep working on the real value, so persistence and outgoing requests
-are unaffected. Review those call sites separately when handling secrets.
+  observability backends. The class and `Sensitive()` mark the attribute alike. Pass a custom
+  marker, `Sensitive(redaction="<api-key>")`, when the shape of the omission is worth keeping. It
+  may also stand on a key of a `TypedDict`, and a nested `State` hides its own sensitive attributes;
+  what it covers and what it does not is in [Sensitive Values](annotations.md#sensitive-values).
 
 Several `Validator`s, or several `Verifier`s, of one attribute compose in the order they are
 declared: each is given what the previous one returned, and a failure of any stops the rest and is
 reported at the position of the attribute. Validators all run before the base validation, verifiers
-all after it - writing a verifier before a validator changes nothing. Declarations nested through
-`Annotated` or a `type` alias read inner first: given `type Checked = Annotated[int, Validator(a)]`,
-`Annotated[Checked, Validator(b)]` runs `a` and then `b`.
+all after it - writing a verifier before a validator changes nothing. The order of an `Annotated`
+written over a `type` alias of an `Annotated` is described in
+[Annotations](annotations.md#what-is-allowed).
+
+`Annotated` must be the outermost annotation of an attribute: write
+`Annotated[int | None, Validator(a)]`, not `Annotated[int, Validator(a)] | None`. See
+[The Annotated Rule](annotations.md#the-annotated-rule). Items of an `Annotated` which Haiway does
+not consume are kept as extras for libraries, read through `State.attribute_annotations`; see
+[Reading Extras](annotations.md#reading-extras).
 
 `typing.NotRequired[T]` belongs to `TypedDict` definitions embedded in State fields. It is refused
 with a `TypeError` on an attribute of a State itself, which has no default - validation would still

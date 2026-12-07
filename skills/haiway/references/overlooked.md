@@ -11,11 +11,11 @@ use.
 | --- | --- |
 | `os.getenv`, `os.environ[...]`, manual casting | `getenv_str/int/float/bool/base64`, `getenv`, `parse_bool`; `load_env()` reads `.env`; in a `State`, `DefaultEnv("NAME", mapping=int, fallback=..., required=True)` |
 | `field(default_factory=...)`, `__post_init__` defaults | `Default(value)`, `Default(factory=fn)`, `DefaultFactory(fn, *args)`, `DefaultEnv(...)` |
-| hand-written validation in `__init__` | `Annotated[T, Validator(fn)]` (before the built-in validation, coerces raw input) and `Verifier(fn)` (after it, on the typed value); both return the value (what a `Verifier` returns is what is stored) and raise to reject; several of either compose in declaration order |
+| hand-written validation in `__init__` | `Annotated[T, Validator(fn)]` (before the built-in validation, coerces raw input) and `Verifier(fn)` (after it, on the typed value); both return the value (what a `Verifier` returns is what is stored) and raise to reject; several of either compose in declaration order; `Annotated` is the outermost annotation of a `State` attribute, `TypedDict` key, `Function` parameter or return - only `Required`/`NotRequired`/`ReadOnly`/`Final` may wrap it or sit directly inside it (`Final[Annotated[int, X]]`, `Annotated[Final[int], X]`); write `Annotated[int \| None, ...]`, never `Annotated[int, ...] \| None`, `list[Annotated[...]]` or `Box[Annotated[...]]` (nested in a union, container, `Callable` or generic argument it raises `TypeError`; in a `TypeVar` bound, constraints or default it is accepted and ignored); items Haiway does not consume are kept as extras and read back with `State.attribute_annotations("field", Kind)` or `Function(fn).attribute_annotations("param" \| "return", Kind)` (declared names, not aliases; `kind` optional, a marker class is kept as the class so read it without `kind`); reference: `docs/guides/annotations.md` |
 | nested `dataclasses.replace(...)` | `state.updating(...)`; for deep paths `AttributePath`: `User._.profile.name(user)` reads, `User._.profile.name(user, updated="new")` returns an updated copy validated as construction is (`ValidationError` with the path from the root), `User._.roles[0]` for items |
 | JSON/dict (de)serialization, schema | `to_json`, `to_mapping`, `from_json`, `from_json_array`, `from_mapping`, `State.validate(value)`, `State.json_schema()`; `ignore_extra=True` on the `from_*` helpers skips keys which are not attributes |
 | renaming/describing fields for APIs and LLM tools | `Alias`, `Description`, `Specification`, `Meta.of(...)` annotations; describe the type itself with `class X(State, description="...")` |
-| masking secrets in repr/logs | `Annotated[str, Sensitive()]` |
+| masking secrets in repr/logs | `Annotated[str, Sensitive()]`; on a `TypedDict` key it hides that key wherever the `TypedDict` sits in the attribute (union, tuple, sequence, mapping value, nested `TypedDict`); rendering only - `to_json`, `to_mapping` and the schema keep the value |
 | `Optional` sentinels, `None` meaning "unset" | `Missing` (`is Missing`), `without_missing(mapping)` to drop unset values |
 | `list(x)`, `dict(x)`, `set(x)`, `tuple(x)` of unknown input | `as_tuple`, `as_list`, `as_set`, `as_dict`, `as_map` |
 | immutable dict / metadata container | `Map`, `Meta` |
@@ -47,6 +47,10 @@ use.
 
 - `ctx.scope(..., kind="server"|"client"|"producer"|"consumer", isolated=True)` - span kind, and
   a task group and event bus of its own.
+- `ctx.scope(..., links=(ObservabilityLink.current(),))` starts a new trace of its own, with no
+  parent, which refers to the linked scopes (`ObservabilityLink` is from `haiway`; `current()`
+  raises `ContextMissing` outside a scope). Jobs use it: each try runs in a new trace linked to the
+  scope which spawned the job.
 - `ctx.state(Type, default=...)` and `ctx.contains_state(Type)` for optional dependencies; a
   `State` with no required attribute is built from its defaults when absent.
 - `ContextPresets.of(name, *state, disposables=(factories...))` + `with ctx.presets(...)` for
@@ -54,6 +58,8 @@ use.
 - `ctx.record_*` takes `event=`, or `metric=, value=, kind="counter"|"histogram"|"gauge"`
   (optional `unit=`), each optionally with `attributes=`, or `attributes=` alone. The scope's
   observability level filters what is recorded.
+- `ctx.log_debug/warning/error` take `exception=`; `ctx.log_info` does not, and there is no
+  `ctx.log_critical`.
 - `@statemethod` gives both `Service.method(...)` (context lookup) and `instance.method(...)`.
 
 ## Before adding a dependency to the project

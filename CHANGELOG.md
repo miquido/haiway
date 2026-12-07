@@ -2,6 +2,99 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Changed
+
+- **Breaking:** `Annotated` must be the outermost annotation of a `State` attribute, a `TypedDict`
+  key, a `Function` parameter or a `Function` return. The qualifiers `Required`, `NotRequired`,
+  `ReadOnly` and `Final` may wrap it or sit directly inside it - `Final[Annotated[int, X()]]` and
+  `ReadOnly[Annotated[int, X()]]` on a `State` attribute, `Annotated[Final[int], X()]` and
+  `Annotated[NotRequired[int], "d"]` as a `TypedDict` key. Nested in a union
+  (`Annotated[int, ...] | None`, `Optional[Annotated[...]]`), a container element
+  (`list[Annotated[...]]`), a `Callable` parameter or result, a generic type argument
+  (`Box[Annotated[int, ...]]`) or a `type` alias of an `Annotated` used that way, it raises
+  `TypeError`. Before this release a nested `Validator`, `Verifier`, `Sensitive`
+  (`Annotated[str, Sensitive] | None`) or `Specification` took effect; only `Description` (missing
+  from the schema) and `Alias` (unusable) were dropped. Move the
+  markers to the whole value: `Annotated[str | None, Sensitive]`,
+  `Annotated[int | None, Validator(f)]`. A validator which ran on an element of a container
+  (`list[Annotated[int, Validator(f)]]`) moves to a validator of the whole value, or to a `State`
+  element. A `type` alias of an `Annotated` as the whole annotation and an `Annotated` written over
+  such an alias stay valid. The declaration of a type parameter - a `TypeVar` bound, its constraints
+  or its default, also through a `type` alias of an `Annotated` - accepts an `Annotated` and ignores
+  it, with no error. An `Annotated` nested inside a bound (`T: list[Annotated[...]]`), which used to
+  be accepted, now raises `TypeError`. A recursive `type` alias whose value is an `Annotated`
+  (`type Tree = Annotated[list[Tree] | int, ...]`) raises too, as its reference to itself is nested.
+- **Breaking:** the `Validator`s and other markers of an `Annotated` in the bound, the constraints
+  or the default of a type parameter no longer take effect. Before this release a validator in a
+  bound, in the constraints or in a default ran on the fields of the class which were not
+  specialized. The bound, constraints and default are checked as the bare types.
+- **Breaking:** `Required`, `NotRequired`, `Final` or `ReadOnly`, written directly
+  (`list[Final[int]]`) or through a `type` alias, in a nested position, such as an element of a
+  container, raises `TypeError`, "Unsupported annotation". A qualifier alias as the whole annotation
+  (`type A = Final[int]`) works as before. Before this release a nested qualifier was accepted, both
+  written directly and through an alias.
+- A `TypeError` raised while the annotation of a `State` field, a `TypedDict` key, a generic type
+  argument or a `Function` parameter or return is resolved carries notes (`__notes__`), innermost
+  first, naming where it was found. The error is a plain `TypeError`. Errors a `Function` raises
+  before resolving an annotation - an untyped argument, an `Alias` on a positional-only or variadic
+  parameter, an `Annotated` generator return - carry none.
+- **Breaking:** a bare generic `type` alias of an `Annotated` or of a qualifier used as the whole
+  annotation (`x: PA`) stands for its parameter defaults (PEP 696), then its bound or constraints,
+  then `Any`. Before this release the defaults were not applied: with `type PD[T = int] = Annotated[T, X]`,
+  `x: PD` meant `Any` and now means `int`.
+- **Breaking:** `Function` validates the return value when the return annotation is `Annotated`, or
+  a `type` alias of one; for a coroutine function, and a `functools.wraps` wrapper of one, the
+  awaited result. A return which was not checked before may now raise `ValidationError`.
+- **Breaking:** an `Annotated` return of a generator or async generator function raises `TypeError`
+  when the `Function` is created.
+- **Breaking:** an `Alias` on a positional-only, `*args` or `**kwargs` parameter of a `Function`
+  raises `TypeError` instead of having no effect.
+- **Breaking:** `Jobs.spawn` validates the argument of the job, with its type and its `Validator`s
+  and `Verifier`s, and raises `ValidationError` for a refused one. A `State` of another class with
+  the same shape as the argument class is refused; it used to be stored and decoded as the argument
+  class. What the validators return is discarded and the raw argument is stored, so they run twice
+  on the same raw input - at spawn and at execution - and never on their own output; they have to
+  be deterministic and free of side effects. A refusal at execution fails the job
+  without retries and is recorded with the exception type only.
+- **Breaking:** a field of a `State` named `attribute_annotations` is refused with `TypeError`, as
+  one named `json_schema` or `from_mapping` is. It used to be accepted.
+- **Breaking:** `haiway.attributes.Attribute` lost the `redaction=` parameter of its constructor, and
+  `Attribute.redaction` is no longer a `str | None` but an internal redaction value derived from the
+  annotation. The construction and the `redaction` of an `Attribute` are not meant for use outside
+  Haiway.
+- `llms.txt` is removed: the agent skill in `skills/haiway` is the reference for coding agents.
+
+### Added
+
+- Extras: the items of `Annotated` which Haiway does not consume are kept in the order they were
+  declared, with no effect on validation, serialization, schemas or equality of `State` instances,
+  for libraries defining their own markers.
+- `State.attribute_annotations(name, /)` and `State.attribute_annotations(name, kind, /)`: the
+  extras of a field by its declared name, optionally only the instances of `kind`. An unknown name
+  raises `KeyError`.
+- `Function.attribute_annotations(name, /)` and `Function.attribute_annotations(name, kind, /)`: the same for a parameter, variadic ones included,
+  or `"return"` for the return annotation.
+- A guide, [Annotations and Attribute Introspection](docs/guides/annotations.md): the rule of
+  `Annotated`, the markers Haiway reads, the extras API and the rendering of `Sensitive` values,
+  with an example for library authors.
+- A specialized generic `type` alias of an `Annotated` or of a qualifier works as the whole
+  annotation (`type P[T] = Annotated[T, X]`, `x: P[int]`). The arguments bind by the parameter order
+  of the alias, and its defaults, unused parameters and `*Ts` are supported. A wrong number of
+  arguments raises `TypeError`, `takes N type arguments`.
+- Jobs: the argument and the result of a registered job may be
+  `Annotated[SomeState, Validator(...)]` or carry other markers. They run on direct calls and in
+  the runtime.
+
+### Fixed
+
+- The name of a positional-only parameter can be passed through `**kwargs` of a `Function`, as in
+  Python.
+- `Sensitive` keys of a `TypedDict` are now hidden when rendering: `str()`, `repr()` and
+  `format_str` of the `State` show their redaction instead of the value, wherever the `TypedDict`
+  sits in the attribute.
+
 ## 0.68.1
 
 ### Fixed

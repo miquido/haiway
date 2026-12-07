@@ -10,6 +10,7 @@ import uuid
 from collections import abc as collections_abc
 from collections.abc import (
     Callable,
+    Generator,
     Hashable,
     Iterable,
     Mapping,
@@ -18,12 +19,14 @@ from collections.abc import (
     Sequence,
     Set,
 )
+from contextlib import contextmanager
 from types import GenericAlias
 from typing import (
     Any,
     Final,
     ForwardRef,
     Literal,
+    NoReturn,
     Protocol,
     TypeVar,
     cast,
@@ -36,9 +39,14 @@ from typing import (
 
 from haiway import types as haiway_types
 from haiway.attributes.generics import (
+    QUALIFIERS,
+    alias_value,
+    is_annotated,
     is_open_type_argument,
+    peel_alias,
     refused_self_specialization,
     type_parameters_of,
+    unspecialized_type,
 )
 from haiway.attributes.validation import (
     Validating,
@@ -55,6 +63,7 @@ from haiway.types import (
     TypeSpecification,
 )
 from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+from haiway.types.sensitive import Redacted
 
 __all__ = (
     "AliasAttribute",
@@ -72,6 +81,7 @@ __all__ = (
     "FunctionSignature",
     "IntEnumAttribute",
     "IntegerAttribute",
+    "KeysRedaction",
     "LiteralAttribute",
     "MappingAttribute",
     "MetaAttribute",
@@ -82,10 +92,12 @@ __all__ = (
     "OpenTupleAttribute",
     "PathAttribute",
     "ProtocolSignature",
+    "Redaction",
     "SequenceAttribute",
     "SetAttribute",
     "StrEnumAttribute",
     "StringAttribute",
+    "TextRedaction",
     "TimeAttribute",
     "TimedeltaAttribute",
     "TupleAttribute",
@@ -93,8 +105,12 @@ __all__ = (
     "UUIDAttribute",
     "UnionAttribute",
     "ValidableAttribute",
+    "is_annotated",
+    "refuse_nested_annotated",
+    "resolve_annotation_attribute",
     "resolve_attribute",
     "resolve_self_attribute",
+    "selected_extras",
 )
 
 
@@ -149,6 +165,17 @@ Annotation = (
     | NotRequired
     | str
 )
+
+
+def selected_extras[Extra](
+    extras: tuple[Any, ...],
+    kind: type[Extra] | None,
+    /,
+) -> tuple[Any, ...] | tuple[Extra, ...]:
+    if kind is None:
+        return extras
+
+    return tuple(extra for extra in extras if isinstance(extra, kind))
 
 
 def _annotation_markers(
@@ -212,6 +239,9 @@ class AttributeAnnotation(Protocol):
 
     @property
     def required(self) -> bool: ...
+
+    @property
+    def extras(self) -> tuple[Any, ...]: ...
 
     def annotated(
         self,
@@ -293,6 +323,8 @@ class AttributeMetadata:
         Metadata attached to the attribute.
     redaction : str | None
         Text to render instead of the value of a sensitive attribute.
+    extras : tuple[Any, ...]
+        What an ``Annotated`` carries that is not a marker read here, as declared.
     """
 
     alias: str | None
@@ -302,7 +334,9 @@ class AttributeMetadata:
     specification: TypeSpecification | None
     meta: Meta
     redaction: str | None
+    _extras: tuple[Any, ...]
     __slots__ = (
+        "_extras",
         "alias",
         "description",
         "meta",
@@ -329,6 +363,7 @@ class AttributeMetadata:
         specification: TypeSpecification | None = None,
         meta: Meta = Meta.empty,
         redaction: str | None = None,
+        extras: tuple[Any, ...] = (),
     ) -> None:
         object.__setattr__(self, "alias", alias)
         object.__setattr__(self, "description", description)
@@ -337,6 +372,13 @@ class AttributeMetadata:
         object.__setattr__(self, "specification", specification)
         object.__setattr__(self, "meta", meta)
         object.__setattr__(self, "redaction", redaction)
+        # not rendered by the text of the record - recursion keys are made of it, and what
+        # an extra renders as is up to its owner
+        object.__setattr__(self, "_extras", extras)
+
+    @property
+    def extras(self) -> tuple[Any, ...]:
+        return self._extras
 
     def annotated(  # noqa: C901
         self,
@@ -347,7 +389,9 @@ class AttributeMetadata:
 
         The last of an alias, description, specification, meta or sensitivity wins.
         Validators and verifiers do not replace one another - the ones already held
-        run first, the given ones after them, in order they are given.
+        run first, the given ones after them, in order they are given. Anything else
+        is kept as an extra, after the ones already held and in order it is given -
+        a class which is not one of the markers is kept as the class.
 
         Parameters
         ----------
@@ -367,6 +411,7 @@ class AttributeMetadata:
         specification: TypeSpecification | None = self.specification
         meta: Meta = self.meta
         redaction: str | None = self.redaction
+        extras: list[Any] = list(self.extras)
         validators: list[Validating[Any]] = []
         verifiers: list[Verifying[Any]] = [] if self.verifying is None else [self.verifying]
 
@@ -398,6 +443,9 @@ class AttributeMetadata:
             elif isinstance(annotation, Sensitive):
                 redaction = annotation.redaction
 
+            else:
+                extras.append(annotation)
+
         return (
             AttributeMetadata(
                 alias=alias,
@@ -407,6 +455,7 @@ class AttributeMetadata:
                 specification=specification,
                 meta=meta,
                 redaction=redaction,
+                extras=tuple(extras),
             ),
             _composed(validators),
         )
@@ -453,6 +502,10 @@ class _MetadataAnnotation:
     @property
     def required(self) -> bool:
         return self.metadata.required
+
+    @property
+    def extras(self) -> tuple[Any, ...]:
+        return self.metadata.extras
 
     def annotated(
         self,
@@ -613,6 +666,10 @@ class AliasAttribute:
     @property
     def required(self) -> bool:
         return self.metadata.required
+
+    @property
+    def extras(self) -> tuple[Any, ...]:
+        return self.metadata.extras
 
     def annotated(
         self,
@@ -1204,6 +1261,10 @@ class ValidableAttribute:
     def required(self) -> bool:
         return self.attribute.required
 
+    @property
+    def extras(self) -> tuple[Any, ...]:
+        return self.attribute.extras
+
     def annotated(
         self,
         annotations: Sequence[Any],
@@ -1217,73 +1278,333 @@ class ValidableAttribute:
         return self
 
 
+@final
+class TextRedaction:
+    """
+    Redaction hiding a value as a whole.
+
+    Attributes
+    ----------
+    text : str
+        Text rendered instead of the value.
+    """
+
+    text: str
+    __slots__ = ("text",)
+
+    def __init__(
+        self,
+        text: str,
+        /,
+    ) -> None:
+        object.__setattr__(self, "text", text)
+
+    def render(
+        self,
+        value: Any,
+        /,
+    ) -> Redacted:
+        """
+        Make what to render instead of a value.
+
+        Parameters
+        ----------
+        value : Any
+            Value of the attribute, never looked at.
+
+        Returns
+        -------
+        Redacted
+            The text standing for the value.
+        """
+        return Redacted(self.text)
+
+    def __eq__(
+        self,
+        other: object,
+        /,
+    ) -> bool:
+        return isinstance(other, TextRedaction) and other.text == self.text
+
+    def __hash__(self) -> int:
+        return hash(self.text)
+
+    def __repr__(self) -> str:
+        return f"TextRedaction({self.text!r})"
+
+    __copy__ = same_copy
+    __deepcopy__ = same_deepcopy
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
+
+
+@final
+class KeysRedaction:
+    """
+    Redaction hiding the sensitive keys of the ``TypedDict`` an attribute holds.
+
+    Attributes
+    ----------
+    annotation : AttributeAnnotation
+        Annotation of the attribute, which tells where the sensitive keys are.
+    """
+
+    annotation: AttributeAnnotation
+    __slots__ = ("annotation",)
+
+    def __init__(
+        self,
+        annotation: AttributeAnnotation,
+        /,
+    ) -> None:
+        object.__setattr__(self, "annotation", annotation)
+
+    def render(
+        self,
+        value: Any,
+        /,
+    ) -> Any:
+        """
+        Make what to render instead of a value.
+
+        Parameters
+        ----------
+        value : Any
+            Value of the attribute.
+
+        Returns
+        -------
+        Any
+            A copy of the value with the text standing where the sensitive keys are, the
+            rest of it as it is.
+        """
+        return _redacted_value(self.annotation, value)
+
+    def __repr__(self) -> str:
+        return f"KeysRedaction({self.annotation})"
+
+    __copy__ = same_copy
+    __deepcopy__ = same_deepcopy
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
+
+
+type Redaction = TextRedaction | KeysRedaction
+
+
 def attribute_redaction(
     annotation: AttributeAnnotation,
     /,
-) -> str | None:
+) -> Redaction | None:
     """Resolve the redaction of an attribute annotation.
 
     Parameters
     ----------
     annotation : AttributeAnnotation
-        Annotation to inspect, including through wrapping annotations.
+        Annotation to inspect.
 
     Returns
     -------
-    str | None
-        Text to render instead of the value when the annotation was marked with
-        ``Sensitive``, otherwise ``None``.
+    Redaction | None
+        The text to render instead of the value when the annotation was marked with
+        ``Sensitive``. When it is not, but a ``TypedDict`` within it has a key which is,
+        the redaction of those keys. ``None`` when nothing is sensitive.
 
     Notes
     -----
-    A marker nested within a union or a container makes the whole value
-    sensitive - the concrete runtime value is not known here, so the redaction
-    replaces the entire attribute instead of the sensitive part of it. Redacting
-    more than strictly required keeps a secret out of the output either way,
-    while resolving to ``None`` would leak it.
+    ``Annotated`` is allowed only as the outermost annotation of an attribute, so a
+    marker can only stand on the annotation itself or on a key of a ``TypedDict`` -
+    annotations wrapping another one (validators, verifiers, aliases of types) hold the
+    marker of what they wrap. A nested ``State`` is not looked into, it redacts itself.
     """
-    return _attribute_redaction(annotation, set())
+    if (text := annotation.metadata.redaction) is not None:
+        return TextRedaction(text)
+
+    # a leaf holds no key, which is what almost every attribute is - not worth the walk
+    if isinstance(annotation, _KEYS_HOLDERS) and _has_sensitive_keys(annotation, set(), [0]):
+        return KeysRedaction(annotation)
+
+    return None
 
 
-def _attribute_redaction(  # noqa: PLR0911
+def _has_sensitive_keys(  # noqa: PLR0911
     annotation: AttributeAnnotation,
     /,
-    visited_aliases: set[tuple[str, str]],
-) -> str | None:
-    # the marker on the attribute itself, including the one delegated by wrapping annotations
-    if annotation.metadata.redaction is not None:
-        return annotation.metadata.redaction
+    visited: set[int],
+    cuts: list[int],
+) -> bool:
+    # `cuts` counts where the walk stopped short - a node already being looked through,
+    # an alias not resolved yet. what is found short of it may be more, so a `TypedDict`
+    # keeps its answer only when it is the whole one
+    if not isinstance(annotation, _KEYS_HOLDERS):
+        return False  # a leaf holds no key, and is shared by whatever it is
 
-    # otherwise it can still be nested within the structure of the attribute
+    if id(annotation) in visited:
+        cuts[0] += 1
+        return False  # already being looked through, whatever it leads to is found there
+
+    visited.add(id(annotation))
     match annotation:
         case ValidableAttribute() as validable:
-            return _attribute_redaction(validable.attribute, visited_aliases)
+            return _has_sensitive_keys(validable.attribute, visited, cuts)
 
         case AliasAttribute() as aliased:
             if not aliased.is_resolved:
-                return None  # an unresolved alias can't be inspected further
+                cuts[0] += 1
+                return False
 
-            identity: tuple[str, str] = (aliased.module, aliased.type_alias)
-            if identity in visited_aliases:
-                return None  # a recursive alias is already being inspected
-
-            visited_aliases.add(identity)
-            return _attribute_redaction(aliased.resolved, visited_aliases)
+            return _has_sensitive_keys(aliased.resolved, visited, cuts)
 
         case UnionAttribute() as union:
-            return _any_redaction(union.alternatives, visited_aliases)
+            return any(
+                _has_sensitive_keys(element, visited, cuts) for element in union.alternatives
+            )
 
         case TupleAttribute() | OpenTupleAttribute() as elements:
-            return _any_redaction(_tuple_elements(elements), visited_aliases)
+            return any(
+                _has_sensitive_keys(element, visited, cuts) for element in _tuple_elements(elements)
+            )
 
-        case SequenceAttribute() | SetAttribute() as collection:
-            return _attribute_redaction(collection.values, visited_aliases)
+        case SequenceAttribute() | MappingAttribute() as container:
+            return _has_sensitive_keys(container.values, visited, cuts)
 
-        case MappingAttribute() as mapping:
-            return _any_redaction((mapping.keys, mapping.values), visited_aliases)
+        case TypedDictAttribute() as typed_dict:
+            return _typed_dict_has_sensitive_keys(typed_dict, visited, cuts)
 
         case _:
-            return None
+            return False  # the other holders of a key are matched above
+
+
+def _typed_dict_has_sensitive_keys(
+    typed_dict: TypedDictAttribute,
+    /,
+    visited: set[int],
+    cuts: list[int],
+) -> bool:
+    if (known := typed_dict.sensitive_keys) is not None:
+        return known
+
+    before: int = cuts[0]
+    found: bool = any(
+        key.metadata.redaction is not None or _has_sensitive_keys(key, visited, cuts)
+        for key in typed_dict.attributes.values()
+    )
+    if found or cuts[0] == before:
+        typed_dict.remember_sensitive_keys(found)
+
+    return found
+
+
+def _redacted_value(  # noqa: C901, PLR0911, PLR0912
+    annotation: AttributeAnnotation,
+    value: Any,
+    /,
+) -> Any:
+    # a copy of the value to render, which is never the value itself - the text of the
+    # redaction stands where a sensitive key was. what is not what the annotation says is
+    # left as it is, there is nothing to be told about it
+    match annotation:
+        case ValidableAttribute() as validable:
+            return _redacted_value(validable.attribute, value)
+
+        case AliasAttribute() as aliased:
+            if aliased.is_resolved:
+                return _redacted_value(aliased.resolved, value)
+
+            return value
+
+        case UnionAttribute() as union:
+            # which of the alternatives the value is of is not told, each one hides its own
+            for alternative in union.alternatives:
+                value = _redacted_value(alternative, value)
+
+            return value
+
+        case TupleAttribute() as elements:
+            items: tuple[Any, ...] | None = _tuple_items(value)
+            if items is None or len(items) != len(elements.values):
+                return value
+
+            return _redacted_items(elements.values, items)
+
+        case OpenTupleAttribute() as open_elements:
+            items = _tuple_items(value)
+            leading: int = len(open_elements.leading)
+            trailing: int = len(open_elements.trailing)
+            if items is None or len(items) < leading + trailing:
+                return value
+
+            return _redacted_items(
+                (
+                    *open_elements.leading,
+                    *(open_elements.variadic,) * (len(items) - leading - trailing),
+                    *open_elements.trailing,
+                ),
+                items,
+            )
+
+        case SequenceAttribute() as sequence:
+            items = _tuple_items(value)
+            if items is None:
+                return value
+
+            return _redacted_items((sequence.values,) * len(items), items)
+
+        case MappingAttribute() as mapping:
+            if not isinstance(value, Mapping):
+                return value
+
+            return {
+                key: _redacted_value(mapping.values, item)
+                for key, item in cast(Mapping[Any, Any], value).items()
+            }
+
+        case TypedDictAttribute() as typed_dict:
+            if not isinstance(value, Mapping):
+                return value
+
+            return {
+                key: _redacted_key(typed_dict.attributes.get(key), item)
+                for key, item in cast(Mapping[str, Any], value).items()
+            }
+
+        case _:
+            return value
+
+
+def _tuple_items(
+    value: Any,
+    /,
+) -> tuple[Any, ...] | None:
+    if isinstance(value, tuple):
+        return cast(tuple[Any, ...], value)
+
+    return None
+
+
+def _redacted_items(
+    annotations: Sequence[AttributeAnnotation],
+    items: tuple[Any, ...],
+    /,
+) -> tuple[Any, ...]:
+    return tuple(
+        _redacted_value(annotation, item)
+        for annotation, item in zip(annotations, items, strict=True)
+    )
+
+
+def _redacted_key(
+    annotation: AttributeAnnotation | None,
+    value: Any,
+    /,
+) -> Any:
+    if annotation is None:
+        return value  # not a key the TypedDict declares
+
+    if (text := annotation.metadata.redaction) is not None:
+        return Redacted(text)
+
+    return _redacted_value(annotation, value)
 
 
 def _tuple_elements(
@@ -1294,21 +1615,6 @@ def _tuple_elements(
         return attribute.values
 
     return (*attribute.leading, attribute.variadic, *attribute.trailing)
-
-
-def _any_redaction(
-    annotations: Iterable[AttributeAnnotation],
-    /,
-    visited_aliases: set[tuple[str, str]],
-) -> str | None:
-    return next(
-        (
-            redaction
-            for annotation in annotations
-            if (redaction := _attribute_redaction(annotation, visited_aliases)) is not None
-        ),
-        None,
-    )
 
 
 @final
@@ -1348,7 +1654,11 @@ class TypedDictAttribute(_MetadataAnnotation):
     parameters: Sequence[AttributeAnnotation]
     attributes: Mapping[str, AttributeAnnotation]
     metadata: AttributeMetadata
+    # whether a key of it is sensitive, kept once known - the keys are only complete when
+    # the annotation is resolved, so what is asked of it before is not kept
+    _sensitive_keys: bool | None
     __slots__ = (
+        "_sensitive_keys",
         "attributes",
         "base",
         "metadata",
@@ -1367,10 +1677,23 @@ class TypedDictAttribute(_MetadataAnnotation):
         object.__setattr__(self, "parameters", parameters)
         object.__setattr__(self, "attributes", attributes)
         object.__setattr__(self, "metadata", metadata)
+        object.__setattr__(self, "_sensitive_keys", None)
 
     @property
     def type_name(self) -> str:
         return self.base.__qualname__
+
+    @property
+    def sensitive_keys(self) -> bool | None:
+        return self._sensitive_keys
+
+    def remember_sensitive_keys(
+        self,
+        found: bool,
+        /,
+    ) -> None:
+        # published whole, whichever thread works it out gets the same answer
+        object.__setattr__(self, "_sensitive_keys", found)
 
 
 @final
@@ -1791,16 +2114,21 @@ def resolve_self_attribute(
         **{parameter.__name__: parameter for parameter in declared_parameters},
         generic.__name__: generic,
     }
-    resolved_parameters: Mapping[str, AttributeAnnotation] = {
-        key: resolve_attribute(
-            value,
-            localns=localns,
-            module=cls.__module__,
-            resolved_parameters=parameters,
-            recursion_guard=recursion_guard,
-        )
-        for key, value in parameters.items()
-    }
+    resolved_parameters: dict[str, AttributeAnnotation] = {}
+    for key, value in parameters.items():
+        try:
+            resolved_parameters[key] = resolve_attribute(
+                value,
+                localns=localns,
+                module=cls.__module__,
+                resolved_parameters=parameters,
+                recursion_guard=recursion_guard,
+            )
+
+        except TypeError as exc:
+            exc.add_note(f"in type argument '{key}' of {generic.__qualname__}")
+            raise
+
     attributes: MutableMapping[Any, AttributeAnnotation] = {}
     self_attribute: ObjectAttribute = ObjectAttribute(
         base=cls,
@@ -1827,13 +2155,19 @@ def resolve_self_attribute(
     ] = self_attribute
 
     for key, annotation in annotations.items():
-        attribute: AttributeAnnotation = resolve_attribute(
-            annotation,
-            localns=localns,
-            module=self_attribute.base.__module__,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
+        try:
+            attribute: AttributeAnnotation = resolve_annotation_attribute(
+                annotation,
+                localns=localns,
+                module=self_attribute.base.__module__,
+                resolved_parameters=resolved_parameters,
+                recursion_guard=recursion_guard,
+            )
+
+        except TypeError as exc:
+            exc.add_note(f"in field '{key}' of {cls.__qualname__}")
+            raise
+
         if key in defaults and attribute.required:
             attribute = attribute.annotated((NOT_REQUIRED,))
 
@@ -2082,6 +2416,9 @@ def _resolve_forward_reference(
     resolved_parameters: Mapping[str, AttributeAnnotation],
     recursion_guard: MutableMapping[Any, AttributeAnnotation],
 ) -> AttributeAnnotation:
+    # checked before the guard is asked, which holds what was resolved as a whole annotation
+    _refuse_nested_annotated(resolved)
+
     hashable: bool = isinstance(resolved, Hashable)
     if hashable and (guard := recursion_guard.get(resolved)):
         return guard
@@ -2371,30 +2708,6 @@ def _alias_scope(
     }
 
 
-def _alias_value(
-    annotation: typing.TypeAliasType,
-    /,
-) -> Any:
-    try:
-        return annotation.__value__
-
-    except AttributeError as error:
-        raise AttributeError(
-            f"{error} within the value of type alias '{annotation.__name__}'",
-            name=error.name,
-            obj=error.obj,
-        ) from error
-
-    except NameError:
-        # the value is evaluated lazily, when the names it refers to may not exist yet - a
-        # class being created is not bound in its module. what is not defined is left as a
-        # reference, resolved the way any other is
-        return annotationlib.call_evaluate_function(
-            annotation.evaluate_value,
-            annotationlib.Format.FORWARDREF,
-        )
-
-
 def _resolve_alias_value(
     annotation: typing.TypeAliasType,
     value: Any,
@@ -2405,7 +2718,7 @@ def _resolve_alias_value(
     resolved_parameters: Mapping[str, AttributeAnnotation],
     recursion_guard: MutableMapping[Any, AttributeAnnotation],
 ) -> AttributeAnnotation:
-    try:
+    with _alias_errors(annotation):
         return resolve_attribute(
             value,
             localns=_alias_scope(annotation, localns),
@@ -2413,6 +2726,15 @@ def _resolve_alias_value(
             resolved_parameters=resolved_parameters,
             recursion_guard=recursion_guard,
         )
+
+
+@contextmanager
+def _alias_errors(
+    annotation: typing.TypeAliasType,
+    /,
+) -> Generator[None]:
+    try:
+        yield
 
     except RuntimeError as error:
         # reported as it is when an alias can't be evaluated - naming the alias
@@ -2483,7 +2805,7 @@ def _resolve_generic_type_alias(
     scope.update(references)
     resolved_attribute: AttributeAnnotation = _resolve_alias_value(
         annotation,
-        _alias_value(annotation),
+        alias_value(annotation),
         localns=localns,
         module=module,
         resolved_parameters=resolved_parameters,
@@ -2513,6 +2835,9 @@ def _resolve_type_alias(
     resolved_parameters: Mapping[str, AttributeAnnotation],
     recursion_guard: MutableMapping[Any, AttributeAnnotation],
 ) -> AttributeAnnotation:
+    # checked before the guards are asked, which hold what was resolved as a whole annotation
+    _refuse_nested_annotated(annotation)
+
     if annotation.__type_params__:
         return _resolve_generic_type_alias(
             annotation,
@@ -2526,7 +2851,7 @@ def _resolve_type_alias(
     if guard := recursion_guard.get(annotation):
         return guard
 
-    value: Any = _alias_value(annotation)
+    value: Any = alias_value(annotation)
     recursion_key: str = _recursion_key(
         origin=get_origin(value) or value,
         alias=annotation.__name__,
@@ -2569,21 +2894,6 @@ def _resolve_type_alias(
     )
 
     return resolved_attribute
-
-
-def _unspecialized_type(
-    parameter: TypeVar,
-    /,
-) -> Any:
-    # what a parameter which is not given an argument stands for: its bound, any one of
-    # its constraints, or anything
-    if parameter.__bound__ is not None:
-        return parameter.__bound__
-
-    if parameter.__constraints__:
-        return typing.Union[parameter.__constraints__]  # noqa: UP007  # built from a tuple
-
-    return Any
 
 
 def _specialized_callable(
@@ -2638,7 +2948,7 @@ def _resolved_alias_arguments(
                 resolved.append(parameter.base)
 
             else:
-                resolved.append(_unspecialized_type(argument))
+                resolved.append(unspecialized_type(argument))
 
         elif isinstance(argument, typing.ParamSpec):
             # the signature it stands for, `...` while the class is not specialized
@@ -2858,13 +3168,18 @@ def _resolve_typeddict(
             localns={annotation.__name__: annotation},
             include_extras=True,
         ).items():
-            attribute: AttributeAnnotation = resolve_attribute(
-                element,
-                localns=localns,
-                module=getattr(annotation, "__module__", module),
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
-            )
+            try:
+                attribute: AttributeAnnotation = resolve_annotation_attribute(
+                    element,
+                    localns=localns,
+                    module=getattr(annotation, "__module__", module),
+                    resolved_parameters=resolved_parameters,
+                    recursion_guard=recursion_guard,
+                )
+
+            except TypeError as exc:
+                exc.add_note(f"in key '{key}' of TypedDict {annotation.__qualname__}")
+                raise
 
             if not attribute.required:
                 attributes[key] = attribute
@@ -3169,7 +3484,6 @@ _TYPEDDICT_CHECKS: Final[tuple[Callable[[object], bool], ...]] = _typeddict_chec
 # specialized as a generic is
 _PARAMETER_WRAPPING_FORMS: Final[frozenset[Any]] = frozenset(
     (
-        typing.Annotated,
         typing.Union,
         types.UnionType,
         typing.Required,
@@ -3180,6 +3494,200 @@ _PARAMETER_WRAPPING_FORMS: Final[frozenset[Any]] = frozenset(
 )
 
 
+def refuse_nested_annotated(
+    annotation: Any,
+    /,
+) -> None:
+    """
+    Refuse an annotation which nests ``Annotated`` anywhere within, aliases included.
+
+    Parameters
+    ----------
+    annotation : Any
+        Annotation which is not an ``Annotated`` itself.
+
+    Raises
+    ------
+    TypeError
+        When ``Annotated`` stands within the annotation.
+    """
+    if _nests_annotated(annotation, set()):
+        _raise_nested_annotated(
+            annotation,
+            "nests it in another annotation",
+            hint="move Annotated to the outermost annotation",
+        )
+
+
+def _refuse_nested_annotated(
+    annotation: Any,
+    /,
+    *,
+    union: bool = False,
+) -> None:
+    if is_annotated(annotation):
+        _nested_annotated(annotation, union=union)
+
+
+def _nested_annotated(
+    annotation: Any,
+    /,
+    *,
+    union: bool = False,
+) -> NoReturn:
+    _raise_nested_annotated(
+        annotation,
+        "is nested in another annotation",
+        hint=(
+            "use Annotated[int | None, ...] instead of Annotated[int, ...] | None"
+            if union
+            else "move Annotated to the outermost annotation of the attribute"
+        ),
+    )
+
+
+def _raise_nested_annotated(
+    annotation: Any,
+    /,
+    reason: str,
+    *,
+    hint: str,
+) -> NoReturn:
+    raise TypeError(
+        f"Annotated is allowed only as the outermost annotation, but '{annotation}'"
+        f" {reason} - {hint}"
+    )
+
+
+def _nests_annotated(
+    annotation: Any,
+    /,
+    visited: set[int],
+) -> bool:
+    # whether an `Annotated` stands anywhere within an annotation, through aliases
+    if isinstance(annotation, list | tuple):
+        return any(
+            _nests_annotated(element, visited) for element in cast(Iterable[Any], annotation)
+        )
+
+    if is_annotated(annotation):
+        return True
+
+    for alias in (annotation, get_origin(annotation)):
+        if isinstance(alias, typing.TypeAliasType) and id(alias) not in visited:
+            visited.add(id(alias))
+            if _nests_annotated(alias_value(alias), visited):
+                return True
+
+    if get_origin(annotation) is typing.Literal:
+        return False  # values, not annotations
+
+    return any(_nests_annotated(argument, visited) for argument in get_args(annotation))
+
+
+def _qualified(
+    qualifier: Any,
+    attribute: AttributeAnnotation,
+    /,
+) -> AttributeAnnotation:
+    if qualifier is typing.NotRequired and attribute.required:
+        return attribute.annotated((NOT_REQUIRED,))
+
+    return attribute
+
+
+_KEYS_HOLDERS: Final = (
+    ValidableAttribute,
+    AliasAttribute,
+    UnionAttribute,
+    TupleAttribute,
+    OpenTupleAttribute,
+    SequenceAttribute,
+    MappingAttribute,
+    TypedDictAttribute,
+)
+
+
+def resolve_annotation_attribute(
+    annotation: Any,
+    /,
+    module: str,
+    resolved_parameters: Mapping[str, AttributeAnnotation],
+    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    localns: Mapping[str, Any] | None = None,
+) -> AttributeAnnotation:
+    # the whole annotation of a State field, a TypedDict key or a parameter or the result
+    # of a function - the only place `Annotated` is allowed. It peels what may wrap the
+    # whole annotation - a qualifier, a forward reference, a type alias - down to the
+    # `Annotated` it ends with and applies its markers, whatever is not that is resolved
+    # as the nested annotation it is
+    origin: Any | None = get_origin(annotation)
+    if origin is typing.Annotated:
+        arguments: Sequence[Any] = get_args(annotation)
+        return resolve_annotation_attribute(
+            arguments[0],
+            module,
+            resolved_parameters,
+            recursion_guard,
+            localns,
+        ).annotated(_annotation_markers(arguments[1:]))
+
+    if origin in QUALIFIERS:
+        return _qualified(
+            origin,
+            resolve_annotation_attribute(
+                get_args(annotation)[0],
+                module,
+                resolved_parameters,
+                recursion_guard,
+                localns,
+            ),
+        )
+
+    if isinstance(annotation, str | typing.ForwardRef):
+        resolved: Any = _evaluate_forward_ref(
+            annotation,
+            localns=localns,
+            module=module,
+        )
+        # what only wraps the annotation is peeled here, as it is for any other whole one
+        if is_annotated(resolved) or get_origin(resolved) in QUALIFIERS:
+            return resolve_annotation_attribute(
+                resolved,
+                module,
+                resolved_parameters,
+                recursion_guard,
+                localns,
+            )
+
+        return _resolve_forward_reference(
+            resolved,
+            localns=localns,
+            module=module,
+            resolved_parameters=resolved_parameters,
+            recursion_guard=recursion_guard,
+        )
+
+    if (peeled := peel_alias(annotation)) is not None:
+        alias, value = peeled
+        with _alias_errors(alias):
+            return resolve_annotation_attribute(
+                value,
+                module,
+                resolved_parameters,
+                recursion_guard,
+                _alias_scope(alias, localns),
+            )
+
+    return resolve_attribute(
+        annotation,
+        localns=localns,
+        module=module,
+        resolved_parameters=resolved_parameters,
+        recursion_guard=recursion_guard,
+    )
+
+
 def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
     annotation: Any,
     /,
@@ -3188,11 +3696,13 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
     recursion_guard: MutableMapping[Any, AttributeAnnotation],
     localns: Mapping[str, Any] | None = None,
 ) -> AttributeAnnotation:
+    # `Annotated` is never met here - it is the whole annotation of an attribute, which is
+    # resolved by `resolve_annotation_attribute`, or it is nested and refused
     origin: Any | None = get_origin(annotation)
 
     # a generic given a type parameter is specialized once the parameter is known - a
-    # special form wrapping a parameter, `Annotated[T, ...]` among them, is resolved by
-    # its own case below instead, which resolves the parameter and keeps the form. So is a
+    # special form wrapping a parameter, `Union[T, ...]` among them, is resolved by its own
+    # case below instead, which resolves the parameter and keeps the form. So is a
     # builtin or abstract collection, `Sequence[T]` among them - it declares no type
     # parameters to specialize, and its own case resolves the element types
     if (
@@ -3220,6 +3730,9 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
             return NONE_ATTRIBUTE
 
         case typing.Union | types.UnionType:
+            for alternative in get_args(annotation) or getattr(annotation, "__args__", ()):
+                _refuse_nested_annotated(alternative, union=True)
+
             return UnionAttribute(
                 base=annotation,
                 alternatives=tuple(
@@ -3244,22 +3757,14 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
             )
 
         case typing.Annotated:
-            annotation_args: Sequence[Any] = get_args(annotation)
-            attribute: AttributeAnnotation = resolve_attribute(
-                annotation_args[0],
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
-            )
-            return attribute.annotated(_annotation_markers(annotation_args[1:]))
+            _nested_annotated(annotation)
 
         case typing.TypeVar:
             if resolved := resolved_parameters.get(annotation.__name__):
                 return resolved
 
             return resolve_attribute(
-                _unspecialized_type(annotation),
+                unspecialized_type(annotation),
                 localns=localns,
                 module=module,
                 resolved_parameters=resolved_parameters,
@@ -3270,6 +3775,13 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
             return _resolve_literal(annotation)
 
         case collections_abc.Callable | typing.Callable:  # pyright: ignore[reportUnknownMemberType]
+            if _nests_annotated(get_args(annotation), set()):
+                _raise_nested_annotated(
+                    annotation,
+                    "nests it in the parameters or the result of a callable",
+                    hint="move Annotated to the outermost annotation of the attribute",
+                )
+
             return FunctionAttribute(base=_specialized_callable(annotation, resolved_parameters))
 
         case typing.Self:  # pyright: ignore[reportUnknownMemberType]
@@ -3278,31 +3790,6 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
 
             else:
                 raise RuntimeError(f"Unresolved Self annotation: {annotation}")
-
-        case typing.Required:
-            attribute: AttributeAnnotation = resolve_attribute(
-                get_args(annotation)[0],
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
-            )
-
-            return attribute
-
-        case typing.NotRequired:
-            attribute: AttributeAnnotation = resolve_attribute(
-                get_args(annotation)[0],
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
-            )
-
-            if attribute.required:
-                return attribute.annotated((NOT_REQUIRED,))
-
-            return attribute
 
         case typing.Optional:
             return UnionAttribute(
@@ -3317,18 +3804,6 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
                     ),
                     NONE_ATTRIBUTE,
                 ),
-            )
-
-        # a qualifier of a TypedDict key which only tells a type checker the key is not
-        # to be assigned, it changes nothing about the value - State attributes are
-        # immutable already
-        case typing.Final | typing.ReadOnly:
-            return resolve_attribute(
-                get_args(annotation)[0],
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
             )
 
         case typing.ForwardRef:
@@ -3371,4 +3846,6 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
             )
 
         case _:
+            # an alias of `Annotated` is none of the cases above, whatever it is given
+            _refuse_nested_annotated(annotation)
             raise TypeError(f"Unsupported annotation of '{annotation}'")

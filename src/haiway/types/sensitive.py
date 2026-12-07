@@ -1,6 +1,11 @@
 from typing import final
 
-__all__ = ("Sensitive",)
+from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+
+__all__ = (
+    "Redacted",
+    "Sensitive",
+)
 
 
 @final
@@ -64,3 +69,40 @@ class Sensitive:
             raise ValueError("Sensitive redaction can't be empty")
 
         self.redaction: str = redaction
+
+
+@final
+class Redacted:
+    """
+    What is rendered instead of a value which is sensitive.
+
+    Parameters
+    ----------
+    text : str
+        The redaction, rendered as it is by ``str``, ``repr`` and ``format_str``.
+
+    Attributes
+    ----------
+    text : str
+        The redaction, rendered as it is.
+    """
+
+    __slots__ = ("text",)
+
+    def __init__(
+        self,
+        text: str,
+        /,
+    ) -> None:
+        object.__setattr__(self, "text", text)
+
+    def __str__(self) -> str:
+        return self.text
+
+    def __repr__(self) -> str:
+        return self.text
+
+    __copy__ = same_copy
+    __deepcopy__ = same_deepcopy
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion

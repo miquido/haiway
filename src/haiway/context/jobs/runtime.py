@@ -53,6 +53,9 @@ class JobsRuntime:
         argument: Argument,
         /,
     ) -> Job[Result]:
+        # refused right here rather than by the run, which would never accept it - what
+        # is stored is the argument as given, the run validates it again
+        job._validated_argument(argument)  # pyright: ignore[reportPrivateUsage]
         origin: ObservabilityLink | Missing
         try:
             origin = ObservabilityLink.current()
