@@ -327,6 +327,8 @@ Haiway consumes several types through `typing.Annotated[...]` when resolving `St
 - `Verifier(callable)` applies an additional check after the base type has been validated; it has to
   return the value, which is what the attribute then holds. Several validators, or several
   verifiers, of one attribute compose in the order they are declared
+- An attribute annotated `Annotated[int | Missing, Verifier(f)] = Missing` is optional: `Missing` is
+  never given to a `Validator` or a `Verifier`, any other value is
 
 ```python
 from typing import Annotated

@@ -425,6 +425,13 @@ enum {
 
 static int spec_check(ModuleState *state, Spec *spec, PyObject *value);
 static PyObject *validate_spec(ModuleState *state, Spec *spec, PyObject *value, int flags);
+typedef struct MissingWalk MissingWalk;
+/* how a spec is told to accept `Missing`: through its validators and verifiers (a spec nested in
+ * an annotation), as the outermost spec of an annotation, whose own validators and verifiers
+ * never see `Missing`, or as that one when it holds some - then a union within has to accept it */
+enum { MISSING_CHECKED = 0, MISSING_OUTERMOST = 1, MISSING_UNCHECKED = 2 };
+
+static int spec_accepts_missing(ModuleState *state, Spec *spec, MissingWalk *outer, int mode);
 static PyObject *undeclared_key(Spec *spec, PyObject *entries);
 
 static inline int
@@ -1744,6 +1751,12 @@ validate_kind(ModuleState *state, Spec *spec, PyObject *value, int flags)
 static PyObject *
 validate_spec_unbounded(ModuleState *state, Spec *spec, PyObject *value, int flags)
 {
+    if (value == state->missing && (spec->validating != NULL || spec->verifying != NULL)) {
+        /* `Missing` is no value to validate or verify, where the annotation admits it */
+        int accepted = spec_accepts_missing(state, spec, NULL, MISSING_OUTERMOST);
+        if (accepted < 0) return NULL;
+        if (accepted > 0) return Py_NewRef(value);
+    }
     PyObject *raw = value;
     if (spec->validating != NULL) {
         raw = PyObject_CallOneArg(spec->validating, value);
@@ -1803,40 +1816,47 @@ check_native(PyObject *mod, PyObject *const *args, Py_ssize_t nargs)
 
 /* ------------------------------------------- omitting a value */
 
-typedef struct MissingWalk {
+struct MissingWalk {
     struct MissingWalk *outer;
     Spec *spec;
-} MissingWalk;
+};
 
 /*
  * Whether a spec validates `Missing`, which is what omitting a value yields - 1, 0, or -1 with an
  * error set. No validator or verifier is run to tell: a validator receives the raw value and a
  * verifier the validated one, either may refuse `Missing` or replace it - so a spec holding one
  * does not accept it, and neither does one validating itself, a class with a `validate` of its own
- * included. Other code of the user may still run while it is told: the comparison of a literal,
+ * included. The one exception is the outermost spec of an annotation: its own validators and
+ * verifiers are never run for `Missing`, so a union within it, `int | Missing` under a `Verifier`,
+ * accepts it. Other code of the user may still run while it is told: the comparison of a literal,
  * the lookup of `validate` on a class (a descriptor or a metaclass), `isinstance` against a class
  * (an `__instancecheck__`, an ABC or a Protocol), and resolving an alias, which describes its
  * annotation. The walk stays within the unions and the aliases, which an alias referring back to
  * itself may only leave through another alternative.
  */
 static int
-spec_accepts_missing(ModuleState *state, Spec *spec, MissingWalk *outer)
+spec_accepts_missing(ModuleState *state, Spec *spec, MissingWalk *outer, int mode)
 {
-    if (spec->validating != NULL || spec->verifying != NULL) return 0;
+    if (spec->validating != NULL || spec->verifying != NULL) {
+        if (mode == MISSING_CHECKED) return 0;
+        mode = MISSING_UNCHECKED;
+    }
     for (MissingWalk *walked = outer; walked != NULL; walked = walked->outer) {
         if (walked->spec == spec) return 0;
     }
     switch (spec->kind) {
     case SPEC_ANY:
     case SPEC_MISSING:
-        return 1;
+        return mode != MISSING_UNCHECKED;
     case SPEC_LITERAL: {
+        if (mode == MISSING_UNCHECKED) return 0;
         PyObject *accepted;
         int r = literal_match(spec->data, state->missing, &accepted);
         if (r > 0) Py_DECREF(accepted);
         return r;
     }
     case SPEC_CUSTOM: {
+        if (mode == MISSING_UNCHECKED) return 0;
         PyObject *validate;
         if (PyObject_GetOptionalAttr(spec->base, state->str_validate, &validate) < 0) return -1;
         if (validate != NULL) {
@@ -1853,7 +1873,7 @@ spec_accepts_missing(ModuleState *state, Spec *spec, MissingWalk *outer)
     case SPEC_UNION: {
         MissingWalk walk = {outer, spec};
         for (Py_ssize_t i = 0; i < spec->count; i++) {
-            int r = spec_accepts_missing(state, spec->children[i], &walk);
+            int r = spec_accepts_missing(state, spec->children[i], &walk, MISSING_CHECKED);
             if (r != 0) return r;
         }
         return 0;
@@ -1862,7 +1882,7 @@ spec_accepts_missing(ModuleState *state, Spec *spec, MissingWalk *outer)
         Spec *target = alias_target(state, spec);
         if (target == NULL) return -1;
         MissingWalk walk = {outer, spec};
-        return spec_accepts_missing(state, target, &walk);
+        return spec_accepts_missing(state, target, &walk, mode);
     }
     case SPEC_NONE:
     case SPEC_BOOL:
@@ -1888,8 +1908,11 @@ spec_accepts_missing(ModuleState *state, Spec *spec, MissingWalk *outer)
     case SPEC_STATE:
     case SPEC_CUSTOM_STATE:
     case SPEC_FUNCTION:
-    case SPEC_VALIDABLE:
         return 0;
+    case SPEC_VALIDABLE: {
+        MissingWalk walk = {outer, spec};
+        return spec_accepts_missing(state, spec->children[0], &walk, mode);
+    }
     }
     Py_UNREACHABLE();
 }
@@ -1903,7 +1926,7 @@ accepts_missing_native(PyObject *mod, PyObject *spec_object)
     Spec *spec = spec_of(state, spec_object);
     if (spec == NULL) return NULL;
     if (Py_EnterRecursiveCall(" while checking for Missing")) return NULL;
-    int r = spec_accepts_missing(state, spec, NULL);
+    int r = spec_accepts_missing(state, spec, NULL, MISSING_OUTERMOST);
     Py_LeaveRecursiveCall();
     if (r < 0) return NULL;
     return PyBool_FromLong(r);
