@@ -180,7 +180,7 @@ def format_str(  # noqa: PLR0911 PLR0912 C901
         return f"<<<{len(value)} bytes>>>"
 
     elif isinstance(value, Redacted):
-        return value.text
+        return escape_controls(value.text)
 
     elif is_set(value):
         return _set_str(

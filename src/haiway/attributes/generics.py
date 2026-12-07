@@ -464,7 +464,9 @@ def bind_type_arguments(
     # a lone parameter is a signature - `Handler[int, str]` is `Handler[[int, str]]`
     lone: bool = len(parameters) == 1 and isinstance(parameters[0], ParamSpec)
     if lone and not _is_signature(arguments):
-        arguments = [tuple(arguments)]
+        # nothing given is not an empty signature when the parameter declares its default
+        if arguments or not parameters[0].has_default():
+            arguments = [tuple(arguments)]
 
     bindings: list[tuple[Any, Any]] = []
     if variadic_at is None:

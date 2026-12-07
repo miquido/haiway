@@ -177,8 +177,8 @@ async with ctx.closing(rows()) as stream:       # always close early-left genera
 ```
 
 A generator that needs a scope keeps it inside its body. Merge sources with `stream_concurrently`;
-it and the other concurrent helpers take an `AsyncGenerator` or a sync `Iterable`, not any async
-iterable, and close the source they consumed.
+it takes only `AsyncGenerator` sources; the other concurrent helpers also take a sync `Iterable`.
+None takes any async iterable, and they close the source they consumed.
 For HTTP responses use `StreamResponse` so the request scope stays open until the last chunk. To
 answer with a State as JSON use `StateResponse(state)`, not `JSONResponse(state.to_mapping())`.
 Bridge a callback-style producer with `AsyncQueue` (`enqueue(...)`, `finish()` ends it, buffered

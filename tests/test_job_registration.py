@@ -213,7 +213,10 @@ def test_annotated_argument_and_result_register() -> None:
 async def test_annotated_job_applies_validators_on_direct_call() -> None:
     assert await annotated(A(n=1)) == R(x=2)
     with raises(ValidationError):
-        await annotated(A(n=-5))
+        await annotated(A(n=-5))  # refused by the verifier of the result
+
+    with raises(ValidationError):
+        await annotated(R(x=1))  # pyright: ignore[reportArgumentType]  # refused as an argument
 
 
 type _ArgumentOf = Annotated[A, Validator(_incremented)]

@@ -264,7 +264,7 @@ def test_union_attempts_each_alternative_once() -> None:
         calls.append(value)
         raise ValueError("rejected")
 
-    class Rejecting(State):
+    class Rejecting(TypedDict):
         value: Annotated[int, Verifier(rejecting)]
 
     holder = _holder(Rejecting | str)

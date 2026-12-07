@@ -50,7 +50,8 @@ use.
 - `ctx.scope(..., links=(ObservabilityLink.current(),))` starts a new trace of its own, with no
   parent, which refers to the linked scopes (`ObservabilityLink` is from `haiway`; `current()`
   raises `ContextMissing` outside a scope). Jobs use it: each try runs in a new trace linked to the
-  scope which spawned the job.
+  scope which spawned the job. A job spawned outside any scope has no origin: no link, and the
+  try stays in the trace of the scope the executor runs in, if any.
 - `ctx.state(Type, default=...)` and `ctx.contains_state(Type)` for optional dependencies; a
   `State` with no required attribute is built from its defaults when absent.
 - `ContextPresets.of(name, *state, disposables=(factories...))` + `with ctx.presets(...)` for

@@ -528,7 +528,7 @@ async def test_jobs_run_end_to_end_on_the_in_memory_store() -> None:
 async def test_a_failing_job_is_retried_on_the_in_memory_store() -> None:
     tries: list[int] = []
 
-    @Jobs.register(name="rt_memory_retries", retry_limit=2, retry_delay=0.011)
+    @Jobs.register(name="rt_memory_retries", retry_limit=2, retry_delay=0.01)
     async def flaky(request: Request) -> Output:
         tries.append(len(tries) + 1)
         if len(tries) < 3:
@@ -610,6 +610,25 @@ async def test_runtime_applies_validators_of_annotated_argument_and_result() -> 
     assert isinstance(first, JobResult)
     assert Output.from_json(first.content) == Output(n=4)
     assert isinstance(second, JobError)
+
+
+@mark.asyncio
+async def test_spawn_stores_the_argument_as_given_not_as_the_validator_made_it() -> None:
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store)):
+        spawned: Job[Output] = await Jobs.spawn(annotated, Request(n=2))
+
+    assert store.jobs[spawned.identifier].argument == Request(n=2).to_json()
+
+
+@mark.asyncio
+async def test_spawn_refuses_another_state_class_before_its_validators_convert_it() -> None:
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store)):
+        with raises(ValidationError):
+            await Jobs.spawn(annotated, Output(n=2))  # pyright: ignore[reportArgumentType]
+
+    assert store.jobs == {}
 
 
 refusals: list[Request] = []

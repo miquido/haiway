@@ -1495,28 +1495,53 @@ def _typed_dict_has_sensitive_keys(
     return found
 
 
-def _redacted_value(  # noqa: C901, PLR0911, PLR0912
+def _redacted_value(
     annotation: AttributeAnnotation,
     value: Any,
     /,
+    active: set[tuple[int, int]] | None = None,
+) -> Any:
+    # a container which is met again while it is being redacted is a cycle of the value,
+    # which has no end to be redacted to - it is cut where it comes back
+    if not isinstance(value, Mapping | tuple):
+        return _redacted_content(annotation, value, active if active is not None else set())
+
+    visiting: set[tuple[int, int]] = active if active is not None else set()
+    marker: tuple[int, int] = (id(annotation), id(cast(object, value)))
+    if marker in visiting:
+        return Redacted("...")
+
+    visiting.add(marker)
+    try:
+        return _redacted_content(annotation, value, visiting)
+
+    finally:
+        visiting.discard(marker)
+
+
+def _redacted_content(  # noqa: C901, PLR0911, PLR0912
+    annotation: AttributeAnnotation,
+    value: Any,
+    /,
+    active: set[tuple[int, int]],
 ) -> Any:
     # a copy of the value to render, which is never the value itself - the text of the
     # redaction stands where a sensitive key was. what is not what the annotation says is
     # left as it is, there is nothing to be told about it
     match annotation:
         case ValidableAttribute() as validable:
-            return _redacted_value(validable.attribute, value)
+            return _redacted_value(validable.attribute, value, active)
 
         case AliasAttribute() as aliased:
             if aliased.is_resolved:
-                return _redacted_value(aliased.resolved, value)
+                return _redacted_value(aliased.resolved, value, active)
 
             return value
 
         case UnionAttribute() as union:
             # which of the alternatives the value is of is not told, each one hides its own
             for alternative in union.alternatives:
-                value = _redacted_value(alternative, value)
+                value = _redacted_value(alternative, value, active)
 
             return value
 
@@ -1525,7 +1550,7 @@ def _redacted_value(  # noqa: C901, PLR0911, PLR0912
             if items is None or len(items) != len(elements.values):
                 return value
 
-            return _redacted_items(elements.values, items)
+            return _redacted_items(elements.values, items, active)
 
         case OpenTupleAttribute() as open_elements:
             items = _tuple_items(value)
@@ -1541,6 +1566,7 @@ def _redacted_value(  # noqa: C901, PLR0911, PLR0912
                     *open_elements.trailing,
                 ),
                 items,
+                active,
             )
 
         case SequenceAttribute() as sequence:
@@ -1548,14 +1574,14 @@ def _redacted_value(  # noqa: C901, PLR0911, PLR0912
             if items is None:
                 return value
 
-            return _redacted_items((sequence.values,) * len(items), items)
+            return _redacted_items((sequence.values,) * len(items), items, active)
 
         case MappingAttribute() as mapping:
             if not isinstance(value, Mapping):
                 return value
 
             return {
-                key: _redacted_value(mapping.values, item)
+                key: _redacted_value(mapping.values, item, active)
                 for key, item in cast(Mapping[Any, Any], value).items()
             }
 
@@ -1564,7 +1590,7 @@ def _redacted_value(  # noqa: C901, PLR0911, PLR0912
                 return value
 
             return {
-                key: _redacted_key(typed_dict.attributes.get(key), item)
+                key: _redacted_key(typed_dict.attributes.get(key), item, active)
                 for key, item in cast(Mapping[str, Any], value).items()
             }
 
@@ -1585,10 +1611,11 @@ def _tuple_items(
 def _redacted_items(
     annotations: Sequence[AttributeAnnotation],
     items: tuple[Any, ...],
+    active: set[tuple[int, int]],
     /,
 ) -> tuple[Any, ...]:
     return tuple(
-        _redacted_value(annotation, item)
+        _redacted_value(annotation, item, active)
         for annotation, item in zip(annotations, items, strict=True)
     )
 
@@ -1596,6 +1623,7 @@ def _redacted_items(
 def _redacted_key(
     annotation: AttributeAnnotation | None,
     value: Any,
+    active: set[tuple[int, int]],
     /,
 ) -> Any:
     if annotation is None:
@@ -1604,7 +1632,7 @@ def _redacted_key(
     if (text := annotation.metadata.redaction) is not None:
         return Redacted(text)
 
-    return _redacted_value(annotation, value)
+    return _redacted_value(annotation, value, active)
 
 
 def _tuple_elements(
@@ -3003,6 +3031,7 @@ def _resolve_generic_alias(  # noqa: PLR0911
     origin_type: Any = annotation.__origin__
     if is_callback_protocol(origin_type):
         # checked by the shape of its signature, whatever its type arguments
+        _refuse_nested_annotated_in_callback(annotation)
         return FunctionAttribute(base=annotation)
 
     if isinstance(origin_type, typing.TypeAliasType):
@@ -3185,7 +3214,7 @@ def _resolve_typeddict(
                 attributes[key] = attribute
                 continue  # already annotated
 
-            if key not in annotation.__required_keys__:
+            if key not in annotation.__required_keys__ and not _declares_required(element):
                 attribute = attribute.annotated((NOT_REQUIRED,))
 
             attributes[key] = attribute
@@ -3440,6 +3469,7 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
             )
 
         case protocol if is_callback_protocol(protocol):
+            _refuse_nested_annotated_in_callback(annotation)
             return FunctionAttribute(base=annotation)
 
         case origin:
@@ -3585,6 +3615,37 @@ def _nests_annotated(
     return any(_nests_annotated(argument, visited) for argument in get_args(annotation))
 
 
+def _refuse_nested_annotated_in_callback(
+    annotation: Any,
+    /,
+) -> None:
+    if _nests_annotated(get_args(annotation), set()):
+        _raise_nested_annotated(
+            annotation,
+            "nests it in the type arguments of a callback protocol",
+            hint="move Annotated to the outermost annotation of the attribute",
+        )
+
+
+def _declares_required(
+    annotation: Any,
+    /,
+) -> bool:
+    # python knows `Required` of a key by looking at the annotation itself, through no
+    # type alias - an alias of it is looked through here
+    origin: Any = get_origin(annotation)
+    if origin is typing.Required:
+        return True
+
+    if origin is typing.Annotated or origin is typing.ReadOnly:
+        return _declares_required(get_args(annotation)[0])
+
+    if (peeled := peel_alias(annotation)) is not None:
+        return _declares_required(peeled[1])
+
+    return False
+
+
 def _qualified(
     qualifier: Any,
     attribute: AttributeAnnotation,
@@ -3651,7 +3712,11 @@ def resolve_annotation_attribute(
             module=module,
         )
         # what only wraps the annotation is peeled here, as it is for any other whole one
-        if is_annotated(resolved) or get_origin(resolved) in QUALIFIERS:
+        if (
+            is_annotated(resolved)
+            or get_origin(resolved) in QUALIFIERS
+            or peel_alias(resolved) is not None
+        ):
             return resolve_annotation_attribute(
                 resolved,
                 module,
@@ -3666,6 +3731,14 @@ def resolve_annotation_attribute(
             module=module,
             resolved_parameters=resolved_parameters,
             recursion_guard=recursion_guard,
+        )
+
+    # checked before the arguments are substituted, which would put them in the whole one
+    if isinstance(origin, typing.TypeAliasType) and _nests_annotated(get_args(annotation), set()):
+        _raise_nested_annotated(
+            annotation,
+            "nests it in the type arguments of an alias",
+            hint="move Annotated to the outermost annotation of the attribute",
         )
 
     if (peeled := peel_alias(annotation)) is not None:

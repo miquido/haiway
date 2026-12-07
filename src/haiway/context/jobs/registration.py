@@ -9,6 +9,7 @@ from haiway.attributes.annotations import (
     ValidableAttribute,
     resolve_annotation_attribute,
 )
+from haiway.attributes.validation import ValidationError
 from haiway.context.jobs.checks import check_retry_delay, check_time_limit
 from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
 
@@ -96,6 +97,17 @@ class JobFunction[Argument: State, Result: State](
         argument: Argument,
         /,
     ) -> Argument:
+        # before the validators of the annotation, which may convert any value into the
+        # class of the argument
+        if not isinstance(argument, self._argument):
+            ValidationError.report(
+                f".{self._positional_arguments[0].name}",
+                TypeError(
+                    f"Job {self.name} takes {self._argument.__qualname__},"
+                    f" not {type(argument).__qualname__}"
+                ),
+            )
+
         (validated,), _ = self.validate_arguments(argument)
         return validated
 

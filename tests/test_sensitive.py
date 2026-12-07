@@ -557,3 +557,22 @@ def test_format_str_renders_redacted_raw() -> None:
     assert format_str(Redacted("<hidden>")) == "<hidden>"
     assert format_str({"token": Redacted("<hidden>")}) == '{\n  ["token"]: <hidden>\n}'
     assert format_str(["a", Redacted("<hidden>")]) == '[\n  [0]: "a"\n  [1]: <hidden>\n]'
+
+
+class CyclicNode(TypedDict):
+    token: Annotated[str, Sensitive()]
+    next: Any | CyclicNode
+
+
+def test_a_value_which_contains_itself_is_cut_where_it_comes_back_never_leaked() -> None:
+    class Holder(State):
+        value: Any | CyclicNode
+
+    cyclic: dict[str, Any] = {"token": "sk-live-SECRET"}
+    cyclic["next"] = cyclic
+
+    holder = Holder(value=cyclic)
+
+    for rendered in (str(holder), repr(holder), format_str(holder)):
+        assert "sk-live-SECRET" not in rendered
+        assert "<redacted>" in rendered

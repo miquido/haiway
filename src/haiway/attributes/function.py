@@ -4,6 +4,7 @@ from inspect import Parameter as InspectParameter
 from inspect import (
     Signature,
     isasyncgenfunction,
+    isawaitable,
     iscoroutinefunction,
     isfunction,
     isgeneratorfunction,
@@ -95,10 +96,13 @@ class Function[**Args, Result]:
         self._deferred_defaults: MutableSet[str] = set()
         shape: Signature = signature(function)
         self._result_attribute: Attribute | None = None
-        # a wrapper of a coroutine function, as `functools.wraps` makes, returns the
-        # coroutine its target does
-        target: Callable[..., Any] = unwrap(function)
-        self._asynchronous: bool = iscoroutinefunction(function) or iscoroutinefunction(target)
+        self._asynchronous: bool = iscoroutinefunction(function)
+        # a wrapper of a coroutine function, as `functools.wraps` makes, may return the
+        # coroutine its target does, or run it to the end and return the result - only
+        # the call tells which
+        self._wrapping_coroutine: bool = not self._asynchronous and iscoroutinefunction(
+            unwrap(function)
+        )
 
         type_hints: Mapping[str, Any] = get_type_hints(
             function,
@@ -258,7 +262,7 @@ class Function[**Args, Result]:
                 # a positional-only parameter is not reachable by keyword, its name
                 # and alias stay free for the variadic keyword parameter
                 if attribute.name in self._keyword_arguments:
-                    _consume(attribute, consumed_args)
+                    _consume(attribute, consumed_args, self._keyword_arguments)
 
             elif self._variadic_positional_arguments is not None:
                 attribute = self._variadic_positional_arguments
@@ -274,7 +278,7 @@ class Function[**Args, Result]:
             if key in self._keyword_arguments:
                 attribute: Attribute = self._keyword_arguments[key]
                 validated_kwargs[attribute.name] = _validated(attribute, key, value)
-                _consume(attribute, consumed_args)
+                _consume(attribute, consumed_args, self._keyword_arguments)
 
             elif key in self._aliased_keyword_arguments:
                 attribute: Attribute = self._aliased_keyword_arguments[key]
@@ -285,8 +289,7 @@ class Function[**Args, Result]:
                     value,
                 )
 
-                consumed_args.add(attribute.name)
-                consumed_args.add(attribute.alias)
+                _consume(attribute, consumed_args, self._keyword_arguments)
 
             elif self._variadic_keyword_arguments is not None:
                 attribute = self._variadic_keyword_arguments
@@ -355,7 +358,7 @@ class Function[**Args, Result]:
         if self._result_attribute is None:
             return result
 
-        if self._asynchronous:
+        if self._asynchronous or (self._wrapping_coroutine and isawaitable(result)):
             return cast(
                 Result,
                 self._validated_awaiting(self._result_attribute, cast(Awaitable[Any], result)),
@@ -408,10 +411,15 @@ def _resolve_result(
 def _consume(
     attribute: Attribute,
     consumed_args: set[str],
+    keyword_arguments: Mapping[str, Attribute],
     /,
 ) -> None:
     consumed_args.add(attribute.name)
-    if attribute.alias is not None:
+    # an alias which is the name of another parameter is not reachable, the name wins
+    if (
+        attribute.alias is not None
+        and keyword_arguments.get(attribute.alias, attribute) is attribute
+    ):
         consumed_args.add(attribute.alias)
 
 

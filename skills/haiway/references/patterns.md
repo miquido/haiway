@@ -233,7 +233,8 @@ enclosing one, and scope exit awaits tasks instead of cancelling them. So a task
 finish by itself - it must not wait for something signalled after its scope exits. A failed task
 does not cancel the body or its siblings; its error is raised when the scope exits, as it is when
 one task failed, as an `ExceptionGroup` when several did. When the body itself fails, the tasks are
-cancelled and its error wins. Work which must outlive the scope belongs to jobs (`Jobs`). See
+cancelled and its error wins - except cancellation of the body of an `isolated=True` scope: its
+tasks are not cancelled, the exit awaits them, then propagates the cancellation. Work which must outlive the scope belongs to jobs (`Jobs`). See
 `recipes.md` for choosing among the helpers.
 
 ## Errors

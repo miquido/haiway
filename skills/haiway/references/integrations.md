@@ -131,7 +131,10 @@ app = application(context, routers=(router,), exception_handler=handle_500)
   `exception_handlers`. Translate domain errors into HTTP responses here, at the edge only.
 - State derived from the request (caller, tenant) is added by a middleware passed in `middleware=`
   that wraps the app call in `with ctx.updating(Caller(...)):`.
-- Responses carry a `trace-id` header. `HTTPException`, `WebSocketException`, `ClientDisconnect` and
+- Responses sent within the request scope carry a `trace-id` header. An unhandled `500` has none
+  when the error handler sits outside `ContextMiddleware` - as it does for an existing app, where
+  Starlette's own is outermost; `application(...)` nests `exception_handler` inside, so its
+  responses carry it. `HTTPException`, `WebSocketException`, `ClientDisconnect` and
   `WebSocketDisconnect` are not recorded as request failures; any other unhandled exception is
   recorded and reraised for the framework's `500`. Do not register `Exception` or `500` among
   `exception_handlers` - use `exception_handler`.

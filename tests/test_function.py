@@ -525,3 +525,30 @@ def test_arguments_and_result_carry_extras() -> None:
     assert parametrized.attribute_annotations("value", int) == ()
     assert parametrized.attribute_annotations("rest") == ()
     assert parametrized.attribute_annotations("return") == (marker,)
+
+
+def test_annotated_return_of_sync_wrapper_of_coroutine_function_is_validated_directly() -> None:
+    @_wrapped
+    async def foo(value: int) -> Annotated[int, Verifier(_positive)]:
+        return value
+
+    @wraps(foo)
+    def blocking(value: int) -> int:
+        return asyncio.run(foo(value))
+
+    parametrized = Function(blocking)
+
+    assert parametrized(2) == 2
+    with pytest.raises(ValidationError):
+        parametrized(-1)
+
+
+def test_canonical_keyword_wins_over_alias_regardless_of_keyword_order() -> None:
+    def foo(a: Annotated[int, Alias("b")], b: int) -> tuple[int, int]:
+        return (a, b)
+
+    parametrized = Function(foo)
+
+    assert parametrized(a=1, b=2) == (1, 2)
+    assert parametrized(b=2, a=1) == (1, 2)
+    assert parametrized(1, b=2) == (1, 2)

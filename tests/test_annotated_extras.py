@@ -6,6 +6,7 @@ from typing import (
     Final,
     NotRequired,
     Optional,
+    Protocol,
     ReadOnly,
     Required,
     TypedDict,
@@ -354,6 +355,29 @@ def test_annotated_in_callable_is_rejected(annotation: Any) -> None:
 
         class Example(State):
             value: resolved  # pyright: ignore[reportInvalidTypeForm]
+
+
+class _Callback[T](Protocol):
+    def __call__(self, value: T, /) -> int: ...
+
+
+def test_annotated_in_the_arguments_of_a_callback_protocol_is_rejected() -> None:
+    with pytest.raises(TypeError, match=_OUTERMOST):
+
+        class Example(State):
+            value: _Callback[Annotated[int, Tag("x")]]
+
+
+def test_plain_and_outermost_annotated_callback_protocols_are_allowed() -> None:
+    def callback(value: int, /) -> int:
+        return value
+
+    class Example(State):
+        plain: _Callback[int]
+        marked: Annotated[_Callback[int], Tag("callback")]
+
+    assert Example(plain=callback, marked=callback).plain is callback
+    assert Example.attribute_annotations("marked") == (Tag("callback"),)
 
 
 def test_outermost_annotated_callable_is_allowed() -> None:
@@ -943,3 +967,67 @@ def test_generic_alias_of_annotated_with_a_wrong_number_of_arguments_is_refused_
 
         class Holder(State):
             x: NoParameters[int]  # pyright: ignore[reportInvalidTypeArguments]
+
+
+type _DefaultedSignature[**P = [int]] = Annotated[Callable[P, int], Tag("defaulted-signature")]
+
+
+def test_bare_generic_alias_of_annotated_uses_the_default_of_a_signature_parameter() -> None:
+    def one(x: int) -> int:
+        return x
+
+    def none() -> int:
+        return 1
+
+    class Holder(State):
+        bare: _DefaultedSignature
+        empty: _DefaultedSignature[[]]
+
+    assert Holder(bare=one, empty=none).bare is one
+    with pytest.raises(ValidationError):
+        Holder(bare=none, empty=none)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(ValidationError):
+        Holder(bare=one, empty=one)  # pyright: ignore[reportArgumentType]
+
+
+def test_deferred_qualifier_alias_is_resolved_as_a_whole_annotation() -> None:
+    class Holder(State):
+        fixed: _FinalAlias
+        annotated: _FinalAnnotatedAlias
+
+    assert Holder(fixed=1, annotated=2).fixed == 1
+    assert Holder.attribute_annotations("annotated") == (Tag("final"),)
+    with pytest.raises(ValidationError):
+        Holder(fixed="a", annotated=2)  # pyright: ignore[reportArgumentType]
+
+
+class _PartialKeys(TypedDict, total=False):
+    required: _RequiredAlias
+    optional: int
+
+
+def test_alias_of_required_keeps_a_key_required_in_a_partial_typeddict() -> None:
+    class Holder(State):
+        keys: _PartialKeys
+
+    assert Holder(keys={"required": 1}).keys == {"required": 1}
+    with pytest.raises(ValidationError):
+        Holder(keys={})
+    with pytest.raises(ValidationError):
+        Holder(keys={"optional": 1})  # pyright: ignore[reportArgumentType]
+
+
+def test_annotated_in_the_explicit_arguments_of_a_generic_alias_is_refused() -> None:
+    with pytest.raises(TypeError, match=_OUTERMOST):
+
+        class Holder(State):
+            x: _GenericAnnotated[_Alias]
+
+
+def test_generic_alias_wrapped_by_an_outer_annotated_stays_valid() -> None:
+    class Holder(State):
+        x: Annotated[_GenericAnnotated[int], Tag("outer")]
+
+    assert Tag("generic") in Holder.attribute_annotations("x")
+    assert Tag("outer") in Holder.attribute_annotations("x")
