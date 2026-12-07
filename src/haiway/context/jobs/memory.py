@@ -2,7 +2,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Final, final
-from uuid import UUID, uuid4
+from uuid import UUID, uuid7
 
 from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
@@ -51,18 +51,15 @@ class _Job:
         "created",
         "name",
         "origin",
-        "sequence",
     )
 
     def __init__(
         self,
-        sequence: int,
         name: str,
         argument: str,
         origin: ObservabilityLink | Missing,
         now: datetime,
     ) -> None:
-        self.sequence: int = sequence
         self.name: str = name
         self.argument: str = argument
         self.origin: ObservabilityLink | Missing = origin
@@ -140,15 +137,12 @@ class _Job:
 
 @final
 class _InMemoryJobs:
-    __slots__ = ("_jobs", "_sequence", "_settled")
+    __slots__ = ("_jobs", "_settled")
 
     def __init__(self) -> None:
         # insertion order is the order of creation, oldest first, which is the order of the
-        # sequence numbers: pagination resumes after a sequence number by comparing them,
-        # the identifiers are random and carry no order
+        # identifiers: pagination resumes after an identifier by comparing them
         self._jobs: dict[UUID, _Job] = {}
-        # the sequence number of the last job recorded
-        self._sequence: int = 0
         # the settled jobs in the order they settled, oldest first
         self._settled: dict[UUID, None] = {}
 
@@ -167,10 +161,9 @@ class _InMemoryJobs:
         self,
         spawn: JobSpawn,
     ) -> UUID:
-        identifier: UUID = uuid4()
-        self._sequence += 1
+        identifier: UUID = uuid7()
+        assert next(reversed(self._jobs), identifier) <= identifier  # nosec: B101
         self._jobs[identifier] = _Job(
-            self._sequence,
             spawn.name,
             spawn.argument,
             spawn.origin,
@@ -306,11 +299,10 @@ class _InMemoryJobs:
         pagination: Pagination = query.pagination
         limit: int = pagination.limit
         check_page_limit(limit)
-        after: int | None = _decode_token(pagination.token)
+        after: UUID | None = _decode_token(pagination.token)
         summaries: list[JobSummary] = []
-        last: int = 0
         for identifier, job in self._jobs.items():
-            if after is not None and job.sequence <= after:
+            if after is not None and identifier <= after:
                 continue  # listed already, the job of the token may be gone
 
             if identifiers is not None and identifier not in identifiers:
@@ -324,34 +316,39 @@ class _InMemoryJobs:
                 continue
 
             summaries.append(summary)
-            last = job.sequence
             if len(summaries) == limit:
                 break
 
         listed: Sequence[JobSummary] = tuple(summaries)
         return Paginated(
             listed,
-            pagination=pagination.with_token(str(last) if len(listed) == limit else None),
+            pagination=pagination.with_token(
+                str(listed[-1].identifier) if len(listed) == limit else None
+            ),
         )
 
 
 def _decode_token(
     token: PaginationToken | None,
     /,
-) -> int | None:
+) -> UUID | None:
     if token is None:
         return None
 
     # never echoes the token: it is caller input, made by the store as the text of the
-    # sequence number of the last job listed
-    if isinstance(token, str) and token.isascii() and token.isdecimal():
+    # identifier of the last job listed
+    identifier: UUID | None = None
+    if isinstance(token, str):
         try:
-            return int(token)
+            identifier = UUID(token)
 
-        except ValueError:  # beyond the limit of digits of an integer
+        except ValueError:
             pass
 
-    raise ValueError("Invalid job pagination token")
+    if identifier is None:
+        raise ValueError("Invalid job pagination token")
+
+    return identifier
 
 
 def InMemoryJobsStore() -> JobsStore:
@@ -363,9 +360,8 @@ def InMemoryJobsStore() -> JobsStore:
     read from the clock of the process. Pending jobs are all kept, settled jobs - finished,
     failed or cancelled - only the 256 which settled last: once one more settles, the one
     which settled first is removed and the store does not hold it any more. It holds any
-    content and never raises ``JobContentRejected``. Identifiers are random ``uuid4`` values.
-    Use it for development, tests and applications whose jobs may be lost on restart, and a
-    persistent store, such as
+    content and never raises ``JobContentRejected``. Use it for development, tests and
+    applications whose jobs may be lost on restart, and a persistent store, such as
     ``PostgresJobStore``, otherwise.
 
     Returns

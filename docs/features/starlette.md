@@ -643,9 +643,8 @@ app = application(
 )
 ```
 
-Job identifiers are random `uuid4` values, so one cannot be guessed from another, but Haiway does
-not treat them as secrets: they appear in logs and in listed summaries. An application handing them
-out as bearer tokens has to protect its logs and its query access accordingly, see
+A job identifier is an identifier, not a credential, so the example hands it to trusted callers
+only. Anything exposed beyond them maps jobs to identifiers of the application's own, see
 [Jobs](../guides/jobs.md#the-job-handle).
 
 The lifespan opens the runtime after the disposables are prepared and closes it before they are

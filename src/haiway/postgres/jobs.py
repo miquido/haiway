@@ -5,7 +5,7 @@ from datetime import datetime
 from json import dumps, loads
 from math import ceil, isfinite
 from typing import Final, Literal, final, get_args
-from uuid import UUID, uuid4
+from uuid import UUID, uuid7
 
 from haiway.context import ctx
 from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
@@ -711,7 +711,7 @@ class _PostgresJobs:
         self,
         spawn: JobSpawn,
     ) -> UUID:
-        identifier: UUID = uuid4()
+        identifier: UUID = uuid7()
         with _rejecting("record"), _operation("record"):
             await self._run(
                 JOB_INSERT_STATEMENT,

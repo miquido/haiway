@@ -30,10 +30,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   it, and `JobFetchOutcome` has the new member `JobCancelled`.
 - **Breaking:** `JobsStoreSession` has a new required field, `cancelling`. Custom job stores have
   to implement it, skip cancelled jobs in `claiming` and ignore their releases in `releasing`.
-  Identifiers returned by `recording` have to be random and unguessable.
-- **Breaking:** `InMemoryJobsStore` makes identifiers with `uuid4` instead of `uuid7`, and its
-  pagination tokens are a new opaque format: tokens of an earlier release are refused with
-  `ValueError`. Cancelled jobs count as settled for its limit of 256 settled jobs.
+- The Postgres job store generates `uuid7` identifiers, as `InMemoryJobsStore` does.
+- Cancelled jobs count as settled for the limit of 256 settled jobs of `InMemoryJobsStore`.
 - **Breaking:** the jobs operations of a closed runtime - `Jobs.spawn`, `Jobs.handle`,
   `Jobs.query`, `Jobs.cancel`, `Job.result()` - raise `JobsMissing` instead of reaching a closed
   store.

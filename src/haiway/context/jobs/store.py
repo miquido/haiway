@@ -100,10 +100,6 @@ class JobsStoreSession(State):
     equivalent to the one given, a store may normalize it. The origin of a job is kept with it
     and handed out with its request. A job is ``"pending"`` from its recording until a release
     fixes its outcome or it is cancelled. Cancelled, finished and failed jobs are settled.
-    Identifiers have to be unguessable - random, such as ``uuid4`` - so one cannot be guessed
-    from another, because callers may hand them out as bearer tokens: whoever knows one can read
-    the outcome of the job and cancel it. Haiway does not treat them as secrets, they appear in
-    logs and in the summaries listed.
     Every operation takes one record, so a field with a default can
     be added to a record later without breaking a store. A time limit and a retry delay are at
     most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days.
@@ -112,8 +108,8 @@ class JobsStoreSession(State):
     ----------
     recording : JobRecording
         Stores a new pending job with the origin it was spawned from, ``Missing`` for none, and
-        returns its identifier, which is random and unguessable. It raises ``JobContentRejected``
-        when the store cannot hold the argument.
+        returns its identifier. It raises ``JobContentRejected`` when the store cannot hold the
+        argument.
     claiming : JobClaiming
         Hands out the oldest claimable pending job of any of the names given, or ``None`` when
         there is none, without waiting. An empty mapping matches nothing. A job is claimable

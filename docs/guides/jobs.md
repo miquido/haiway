@@ -232,13 +232,10 @@ async def report_of(identifier: UUID) -> State | None:
 store does not hold it. Its result is typed `State`: `job.typed(build_report)` narrows it to the
 result of a registered job of the same name.
 
-The identifier is a random `uuid4` in both stores, and every store has to make it so, so one cannot
-be guessed from another. Haiway does not treat identifiers as secrets: they appear in logs - the
-error logs of the executor, the warnings of the Postgres store - and in listed summaries. An
-application handing them out as bearer tokens, where whoever knows one can read the outcome of the
-job and cancel it, has to protect its logs and its query access accordingly. `Job.result()` raises
-`JobCancelledException`, with the `name` and `identifier` of the job, for a cancelled job, see
-[Cancelling](#cancelling).
+The identifier is a random `UUID`, but it is an identifier, not a credential: it appears in the
+store and in the summaries listed. Code exposing jobs to remote callers has to check the access of
+the caller itself. `Job.result()` raises `JobCancelledException`, with the `name` and `identifier`
+of the job, for a cancelled job, see [Cancelling](#cancelling).
 
 ## Cancelling
 
@@ -572,9 +569,8 @@ restart.
 The store keeps every pending job and only the 256 jobs which settled last - finished, failed or
 cancelled. Once one more job settles, the one which settled first is removed and the store does not
 hold it any more: `Jobs.handle` returns `Missing` and `Job.result()` returns `Missing`. Nothing
-depends on handles or garbage collection. Pagination tokens stay valid after the job they name is
-removed. Identifiers are random `uuid4` values. It holds any content, and never raises
-`JobContentRejected`.
+depends on handles or garbage collection. Pagination tokens survive the removal of the job they
+name. It holds any content, and never raises `JobContentRejected`.
 
 ### PostgreSQL Store
 
@@ -601,9 +597,8 @@ Records can gain fields with defaults in later versions, so a store reads the fi
 accepts the ones it does not. Every time a store records or compares is its own clock:
 
 - `recording=` (`JobRecording`) takes a `JobSpawn` - the `name`, the `argument` and the `origin` of
-  a new job, an `ObservabilityLink` or `Missing` - stores it pending and returns its identifier,
-  which has to be random and unguessable, such as a `uuid4`, since callers use it as a bearer token.
-  The store keeps the origin and hands it out as the `origin` of the `JobRequest` of every claim. It
+  a new job, an `ObservabilityLink` or `Missing` - stores it pending and returns its identifier. The
+  store keeps the origin and hands it out as the `origin` of the `JobRequest` of every claim. It
   raises `JobContentRejected` when it cannot hold the argument.
 - `claiming=` (`JobClaiming`) takes a `JobClaim` - the `runner` identifier and `limits`, a mapping
   of the names the runtime runs to their time limit in seconds. It returns the oldest claimable
@@ -647,7 +642,7 @@ operation, `cancelling`, so a session built without it fails validation. `JobFet
 member, `JobCancelled`, which `fetching` returns for a cancelled job and which a `match` over it has
 to handle. `JobStatus` gained `"cancelled"`, which breaks a `match` or a mapping over the statuses
 that was exhaustive. `claiming` must skip cancelled jobs and `releasing` must ignore them,
-atomically with its own check. Identifiers returned by `recording` must be random and unguessable.
+atomically with its own check.
 
 The runtime calls them through the methods of `JobsStoreSession`: `record(spawn)`, `claim(claim)`,
 `release(release)`, `fetch(fetch)`, `cancel(cancel)` and `query(query)`.

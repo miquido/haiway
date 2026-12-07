@@ -119,7 +119,7 @@ router = APIRouter(prefix="/reports")
 @router.post("", status_code=202)
 async def start_report(month: str) -> dict[str, str]:
     job = await Jobs.spawn(build_report, ReportRequest(month=month))
-    return {"job": str(job.identifier)}  # random, not secret
+    return {"job": str(job.identifier)}  # for trusted callers, a job identifier is not a credential
 
 
 @router.get("/{identifier}")
