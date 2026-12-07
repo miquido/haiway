@@ -273,12 +273,21 @@ class JobsExecutor:
                 # of a runtime which stopped or crashed - the job is not run again
                 return JobFail(detail=TimeoutError.__qualname__)
 
-            argument: State = job._argument.from_json(  # pyright: ignore[reportPrivateUsage]
-                request.content,
-                ignore_extra=True,
+            # refused by a validator or a verifier of its annotation is the same as not
+            # decoded - once and not retried, unlike a result refused by one
+            argument: State = job._validated_argument(  # pyright: ignore[reportPrivateUsage]
+                job._argument.from_json(  # pyright: ignore[reportPrivateUsage]
+                    request.content,
+                    ignore_extra=True,
+                )
             )
 
         except Exception as exc:  # the same argument fails the same way, never retried
+            ctx.log_error(
+                "Preparing job %s failed: %s",
+                request.identifier,
+                exc.__class__.__qualname__,
+            )
             return JobFail(detail=exc.__class__.__qualname__)
 
         limit: Timeout = timeout_at(claimed + job._time_limit)  # pyright: ignore[reportPrivateUsage]
@@ -292,7 +301,7 @@ class JobsExecutor:
                     kind="consumer",
                     links=() if request.origin is Missing else (request.origin,),
                 ):
-                    result: State = await job(argument)
+                    result: State = await job._run_validated(argument)  # pyright: ignore[reportPrivateUsage]
 
         except BaseException as exc:
             if isinstance(exc, CancelledError) and _cancelling():

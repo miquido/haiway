@@ -250,6 +250,16 @@ def test_format_str_state_redacts_sensitive_attributes() -> None:
     assert "┝ secret: <redacted>" in formatted
 
 
+def test_format_str_escapes_control_characters_of_a_redaction() -> None:
+    class Controlled(State):
+        secret: Annotated[str, Sensitive(redaction="<hidden>\x1b[2J")]
+
+    formatted = format_str(Controlled(secret="hunter2"))
+
+    assert "\x1b" not in formatted
+    assert "<hidden>" in formatted
+
+
 def test_format_str_object_inside_collections() -> None:
     formatted = format_str({"key": _DataclassObject(value=1)})
 

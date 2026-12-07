@@ -14,6 +14,14 @@ Learn how to work with Haiway's immutable state system, including:
 - Path-based updates for nested structures
 - Performance considerations
 
+### [Annotations and Attribute Introspection](annotations.md)
+
+Reference for `Annotated` and the extras API for libraries building on Haiway:
+
+- The rules of `Annotated` and the markers Haiway reads
+- Extras, read with `State.attribute_annotations` and `Function.attribute_annotations`
+- How `Sensitive` values are kept out of rendered output
+
 ### [Types](types.md)
 
 Reference for Haiway's foundational type primitives:

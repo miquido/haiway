@@ -30,6 +30,7 @@ from haiway import (
     Validator,
     Verifier,
 )
+from haiway.attributes.annotations import TextRedaction
 
 
 class Mode(StrEnum):
@@ -280,8 +281,6 @@ CHECKED: Sequence[Any] = (
     param(Callable[[str], int], len, 1, id="callable"),
     param(Runner, Impl(), 1, id="protocol"),
     param(Box[int], Box[int](value=1), Box[str](value="a"), id="nested-state"),
-    param(Annotated[int, Validator(lambda value: value)], 1, "1", id="validable"),
-    param(Annotated[int, Alias("renamed")], 1, "1", id="annotated"),
 )
 
 
@@ -365,7 +364,7 @@ def test_annotations_alias_description_redaction_and_specification(
     assert str(state) == "Dynamic(external: <hidden>)"
     assert state_type.__FIELDS__[0].alias == "external"
     assert state_type.__FIELDS__[0].description == "described"
-    assert state_type.__FIELDS__[0].redaction == "<hidden>"
+    assert state_type.__FIELDS__[0].redaction == TextRedaction("<hidden>")
     assert state_type.__FIELDS__[0].specification == {
         "type": "string",
         "description": "specified",

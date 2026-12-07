@@ -1,9 +1,12 @@
-from typing import Annotated
+import asyncio
+from collections.abc import AsyncGenerator, Generator
+from functools import wraps
+from typing import Annotated, Any
 
 import pytest
 
 from haiway.attributes.function import Function
-from haiway.attributes.validation import ValidationError
+from haiway.attributes.validation import ValidationError, Validator, Verifier
 from haiway.types import Alias, Default, DefaultEnv
 
 
@@ -270,3 +273,282 @@ def test_keeps_plain_defaults_untouched() -> None:
 
     # a plain default is bound by python and is not validated or coerced
     assert parametrized() is marker
+
+
+def test_positional_only_name_passes_to_variadic_keywords() -> None:
+    def foo(a: int, /, **kw: int) -> tuple[int, dict[str, int]]:
+        return (a, kw)
+
+    assert Function(foo)(1, a=2) == (1, {"a": 2})
+
+
+def test_positional_or_keyword_alias_still_duplicates() -> None:
+    def foo(a: Annotated[int, Alias("x")], **kw: int) -> int:
+        return a
+
+    with pytest.raises(TypeError):
+        Function(foo)(1, x=2)
+
+
+def test_alias_on_positional_only_is_refused() -> None:
+    def foo(a: Annotated[int, Alias("x")], /) -> int:
+        return a
+
+    with pytest.raises(TypeError):
+        Function(foo)
+
+
+def test_alias_on_variadic_positional_is_refused() -> None:
+    def foo(*a: Annotated[int, Alias("x")]) -> int:
+        return 0
+
+    with pytest.raises(TypeError):
+        Function(foo)
+
+
+def test_alias_on_variadic_keyword_is_refused() -> None:
+    def foo(**a: Annotated[int, Alias("x")]) -> int:
+        return 0
+
+    with pytest.raises(TypeError):
+        Function(foo)
+
+
+def test_return_validator_transforms_sync_result() -> None:
+    def foo() -> Annotated[int, Validator(lambda value: value + 1)]:
+        return 1
+
+    assert Function(foo)() == 2
+
+
+def test_return_verifier_rejects_sync_result() -> None:
+    def check(value: int) -> int:
+        if value < 0:
+            raise ValueError("negative")
+
+        return value
+
+    def foo(value: int) -> Annotated[int, Verifier(check)]:
+        return value
+
+    parametrized = Function(foo)
+
+    assert parametrized(1) == 1
+    with pytest.raises(ValidationError):
+        parametrized(-1)
+
+
+def test_return_type_is_validated() -> None:
+    def foo() -> Annotated[int, Validator(lambda value: value)]:
+        return "text"  # pyright: ignore[reportReturnType]
+
+    with pytest.raises(ValidationError):
+        Function(foo)()
+
+
+@pytest.mark.asyncio
+async def test_return_validated_for_async_function() -> None:
+    def check(value: int) -> int:
+        if value < 0:
+            raise ValueError("negative")
+
+        return value
+
+    async def foo(
+        value: int,
+    ) -> Annotated[int, Validator(lambda value: value + 1), Verifier(check)]:
+        return value
+
+    parametrized = Function(foo)
+
+    assert await parametrized(1) == 2
+    with pytest.raises(ValidationError):
+        await parametrized(-5)
+
+
+def test_plain_return_is_not_checked() -> None:
+    def foo() -> int:
+        return "text"  # pyright: ignore[reportReturnType]
+
+    parametrized = Function(foo)
+
+    assert parametrized() == "text"
+    assert parametrized.attribute_annotations("return") == ()
+
+
+def test_annotated_return_of_generator_is_refused() -> None:
+    def foo() -> Annotated[Generator[int], Validator(lambda value: value)]:
+        yield 1
+
+    with pytest.raises(TypeError):
+        Function(foo)
+
+
+def test_annotated_return_of_async_generator_is_refused() -> None:
+    async def foo() -> Annotated[AsyncGenerator[int], Validator(lambda value: value)]:
+        yield 1
+
+    with pytest.raises(TypeError):
+        Function(foo)
+
+
+def test_annotations_cover_every_parameter_with_variadics() -> None:
+    def foo(
+        a: Annotated[int, (1,)],
+        /,
+        b: Annotated[str, Alias("bee"), (2,)],
+        *rest: Annotated[float, (3,)],
+        c: Annotated[int, (4,)] = 1,
+        **kw: Annotated[str, (5,)],
+    ) -> Annotated[int, (6,), Verifier(lambda value: value)]:
+        return 1
+
+    parametrized = Function(foo)
+
+    names = ("a", "b", "rest", "c", "kw", "return")
+    assert [parametrized.attribute_annotations(name) for name in names] == [
+        ((1,),),
+        ((2,),),
+        ((3,),),
+        ((4,),),
+        ((5,),),
+        ((6,),),
+    ]
+
+
+def test_annotations_of_unknown_parameter_raise_key_error() -> None:
+    def foo(value: int) -> int:
+        return value
+
+    with pytest.raises(KeyError, match="other"):
+        Function(foo).attribute_annotations("other")
+
+
+def test_annotations_of_plain_return_are_empty() -> None:
+    def foo(value: int) -> int:
+        return value
+
+    assert Function(foo).attribute_annotations("return") == ()
+
+
+def _positive(value: int) -> int:
+    if value <= 0:
+        raise ValueError("not positive")
+
+    return value
+
+
+def _wrapped(function: Any) -> Any:
+    @wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return function(*args, **kwargs)
+
+    return wrapper
+
+
+def test_annotated_return_of_wrapped_coroutine_function_is_awaited_then_validated() -> None:
+    calls: list[int] = []
+
+    @_wrapped
+    async def foo(value: int) -> Annotated[int, Verifier(_positive)]:
+        calls.append(value)
+        return value
+
+    parametrized = Function(foo)
+
+    assert asyncio.run(parametrized(2)) == 2
+    with pytest.raises(ValidationError):
+        asyncio.run(parametrized(-1))
+
+    assert calls == [2, -1]
+
+
+def test_annotated_return_of_wrapped_generator_function_is_refused() -> None:
+    @_wrapped
+    def foo() -> Annotated[Generator[int], Validator(lambda value: value)]:
+        yield 1
+
+    with pytest.raises(TypeError):
+        Function(foo)
+
+
+def test_annotated_return_of_wrapped_async_generator_function_is_refused() -> None:
+    @_wrapped
+    async def foo() -> Annotated[AsyncGenerator[int], Validator(lambda value: value)]:
+        yield 1
+
+    with pytest.raises(TypeError):
+        Function(foo)
+
+
+type _Positive = Annotated[int, Verifier(_positive)]
+type _PositiveAgain = _Positive
+
+
+@pytest.mark.parametrize("alias", [_Positive, _PositiveAgain])
+def test_return_typed_as_alias_of_annotated_is_validated(alias: Any) -> None:
+    def foo(value: int) -> alias:
+        return value
+
+    parametrized = Function(foo)
+
+    assert parametrized(1) == 1
+    with pytest.raises(ValidationError):
+        parametrized(-1)
+
+
+def test_return_typed_as_alias_of_plain_type_is_not_validated() -> None:
+    type Plain = int
+
+    def foo(value: int) -> Plain:
+        return value
+
+    parametrized = Function(foo)
+
+    assert parametrized(-1) == -1
+
+
+def test_arguments_and_result_carry_extras() -> None:
+    marker = object()
+
+    def foo(
+        value: Annotated[int, marker],
+        /,
+        *rest: Annotated[int, "text"],
+    ) -> Annotated[int, marker, Verifier(_positive)]:
+        return value
+
+    parametrized = Function(foo)
+
+    assert parametrized.attribute_annotations("value") == (marker,)
+    assert parametrized.attribute_annotations("value", object) == (marker,)
+    assert parametrized.attribute_annotations("value", int) == ()
+    assert parametrized.attribute_annotations("rest") == ()
+    assert parametrized.attribute_annotations("return") == (marker,)
+
+
+def test_annotated_return_of_sync_wrapper_of_coroutine_function_is_validated_directly() -> None:
+    @_wrapped
+    async def foo(value: int) -> Annotated[int, Verifier(_positive)]:
+        return value
+
+    @wraps(foo)
+    def blocking(value: int) -> int:
+        return asyncio.run(foo(value))
+
+    parametrized = Function(blocking)
+
+    assert parametrized(2) == 2
+    with pytest.raises(ValidationError):
+        parametrized(-1)
+
+
+def test_canonical_keyword_wins_over_alias_regardless_of_keyword_order() -> None:
+    def foo(a: Annotated[int, Alias("b")], b: int) -> tuple[int, int]:
+        return (a, b)
+
+    parametrized = Function(foo)
+
+    assert parametrized(a=1, b=2) == (1, 2)
+    assert parametrized(b=2, a=1) == (1, 2)
+    assert parametrized(1, b=2) == (1, 2)

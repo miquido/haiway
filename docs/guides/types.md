@@ -342,7 +342,8 @@ class Invoice(State):
     ]
 ```
 
-These annotations feed both runtime validation metadata and generated state schemas.
+How each marker reaches the generated schema, the extras and where `Annotated` may be written are
+described in [Annotations and Attribute Introspection](annotations.md#markers-haiway-consumes).
 
 ## Type Specifications
 

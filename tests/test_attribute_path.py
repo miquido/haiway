@@ -413,7 +413,7 @@ def test_serialized_components_keep_python_components_untouched() -> None:
 
 
 class _SerializedFixedTuple(State):
-    pair: tuple[_SerializedLeaf, Annotated[_SerializedLeaf, Alias("second")]]
+    pair: tuple[_SerializedLeaf, _SerializedLeaf]
     by_int: Mapping[int, _SerializedLeaf] = Map()
 
 
@@ -464,7 +464,7 @@ def test_serialized_components_use_alias_not_python_name() -> None:
     assert "leaf" not in _SerializedRoot._.leaf.serialized_components
 
 
-def test_serialized_components_of_fixed_tuple_element_alias() -> None:
+def test_serialized_components_of_fixed_tuple_element() -> None:
     path = _SerializedFixedTuple._.pair[1].field
     assert path.serialized_components == ("pair", 1, "f")
 

@@ -50,8 +50,8 @@ from haiway.attributes import native
 from haiway.attributes.annotations import (
     AttributeAnnotation,
     ObjectAttribute,
-    attribute_redaction,
     resolve_self_attribute,
+    selected_extras,
 )
 from haiway.attributes.attribute import Attribute
 from haiway.attributes.generics import (
@@ -61,6 +61,7 @@ from haiway.attributes.generics import (
     bind_type_arguments,
     is_open_type_argument,
     refused_self_specialization,
+    unannotated,
     unspecialized_defaults,
 )
 from haiway.attributes.path import AttributePath
@@ -748,7 +749,6 @@ def _declared_fields(
             name=key,
             annotation=attribute,
             default=_resolve_default(defaults.get(key, Missing)),
-            redaction=attribute_redaction(attribute),
             spec=native.compile(attribute),
         )
         for key, attribute in attributes.items()
@@ -954,8 +954,10 @@ def _check_type_argument(
     # a variant is distinguished by its arguments, so one which can never hold a
     # value of the declared type is refused where it is spelled out, rather than
     # surfacing as a validation failure of every value it is ever given
-    bound: Any = getattr(parameter, "__bound__", None)
-    constraints: Sequence[Any] = getattr(parameter, "__constraints__", ())
+    bound: Any = unannotated(getattr(parameter, "__bound__", None))
+    constraints: Sequence[Any] = tuple(
+        unannotated(constraint) for constraint in getattr(parameter, "__constraints__", ())
+    )
     if bound is not None and not _satisfies(argument, bound):
         raise TypeError(
             f"{cls.__name__} can't be specialized with '{_type_name(argument)}' -"
@@ -1031,10 +1033,6 @@ def _parametrized_name(
 
     if origin is typing.Literal:
         return f"Literal[{', '.join(repr(value) for value in arguments)}]"
-
-    if origin is typing.Annotated:
-        metadata: str = ", ".join(repr(value) for value in arguments[1:])
-        return f"Annotated[{_argument_name(arguments[0])}, {metadata}]"
 
     unpacking: str = "*" if getattr(argument, "__unpacked__", False) else ""
     if not arguments:
@@ -1250,6 +1248,73 @@ class State(nstruct.Struct, metaclass=StateMeta):
             return cast(type[Self], GenericAlias(cls, type_arguments))
 
         return cast(type[Self], _specialize(cls, type_arguments))
+
+    @overload
+    @classmethod
+    def attribute_annotations(
+        cls,
+        name: str,
+        /,
+    ) -> tuple[Any, ...]: ...
+
+    @overload
+    @classmethod
+    def attribute_annotations[Kind](
+        cls,
+        name: str,
+        kind: type[Kind],
+        /,
+    ) -> tuple[Kind, ...]: ...
+
+    @classmethod
+    def attribute_annotations(
+        cls,
+        name: str,
+        kind: type[Any] | None = None,
+        /,
+    ) -> tuple[Any, ...]:
+        """
+        Extra ``Annotated`` metadata of a field.
+
+        Extras are the items of ``typing.Annotated`` which haiway does not consume itself,
+        such as markers read by a library built on top of it. A field can't be named
+        ``attribute_annotations``, as it can't be named like any other method of ``State``.
+
+        Parameters
+        ----------
+        name : str
+            Declared name of a field of this class - not its alias. Fields of nested
+            types are read on their own class.
+        kind : type[Kind] | None, default=None
+            When given, only the extras which are instances of it are returned.
+
+        Returns
+        -------
+        tuple[Any, ...]
+            The extras in the order they were declared - the ones of a type alias first,
+            the outer ones after. Empty when there are none. A class used as an extra is
+            kept as the class, it is not instantiated.
+
+        Raises
+        ------
+        KeyError
+            If the class has no field of the given name.
+
+        Examples
+        --------
+        >>> class Column:
+        ...     def __init__(self, title: str) -> None:
+        ...         self.title = title
+        >>> class User(State):
+        ...     email: Annotated[str, Column("Email")]
+        >>> User.attribute_annotations("email", Column)[0].title
+        'Email'
+        """
+        for field in cls.__FIELDS__:
+            if field.name == name:
+                return selected_extras(field.annotation.extras, kind)
+
+        raise KeyError(f"State {cls.__qualname__} has no field named '{name}'")
 
     @classmethod
     def from_mapping(
@@ -1633,7 +1698,11 @@ class State(nstruct.Struct, metaclass=StateMeta):
         """
         attributes: str = ", ".join(
             f"{field.key}:"
-            f" {getattr(self, field.name) if field.redaction is None else field.redaction}"
+            f" {
+                getattr(self, field.name)
+                if field.redaction is None
+                else field.redaction.render(getattr(self, field.name))
+            }"
             for field in self.__FIELDS__
         )
         return f"{self.__class__.__name__}({attributes})"
@@ -1651,7 +1720,11 @@ class State(nstruct.Struct, metaclass=StateMeta):
         """
         attributes: str = ", ".join(
             f"{field.key}:"
-            f" {repr(getattr(self, field.name)) if field.redaction is None else field.redaction}"
+            f" {
+                repr(getattr(self, field.name))
+                if field.redaction is None
+                else repr(field.redaction.render(getattr(self, field.name)))
+            }"
             for field in self.__FIELDS__
         )
         return f"{self.__class__.__name__}({attributes})"

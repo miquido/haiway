@@ -5,7 +5,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from types import GenericAlias
-from typing import Annotated, Any, Literal, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 import pytest
 from pytest import mark, raises
@@ -114,10 +114,10 @@ def test_specialization_cache_does_not_keep_dynamic_classes_alive() -> None:
 
 
 def test_specialization_with_unhashable_argument_is_not_cached() -> None:
-    first = Box[Annotated[int, {"unhashable": 1}]]  # pyright: ignore[reportInvalidTypeForm]
-    second = Box[Annotated[int, {"unhashable": 1}]]  # pyright: ignore[reportInvalidTypeForm]
+    first = Box[Literal[[1]]]  # pyright: ignore[reportInvalidTypeForm]
+    second = Box[Literal[[1]]]  # pyright: ignore[reportInvalidTypeForm]
 
-    assert first(value=1.0).value == 1
+    assert first(value=[1]).value == [1]
     assert first is not second
     assert Box[int] is Box[int]
 
@@ -534,8 +534,6 @@ Local: Any = _local_state()
         (Literal["a"], "Named[Literal['a']]"),
         (Literal["typing.x"], "Named[Literal['typing.x']]"),
         (Literal["a", 1], "Named[Literal['a', 1]]"),
-        (Annotated[int, "meta"], "Named[Annotated[int, 'meta']]"),
-        (Annotated[list[int], "a", 2], "Named[Annotated[list[int], 'a', 2]]"),
         (dict[str, list[int]], "Named[dict[str, list[int]]]"),
         (collections.abc.Callable[[int], str], "Named[Callable[[int], str]]"),
         (Box[int], "Named[Box[int]]"),

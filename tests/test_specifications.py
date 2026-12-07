@@ -9,7 +9,6 @@ from haiway import (
     Specification,
     State,
     TypeSpecification,
-    Verifier,
 )
 from haiway.attributes.annotations import (
     BoolAttribute,
@@ -442,8 +441,10 @@ def test_literal_of_mixed_types_names_only_the_values() -> None:
 
 
 def test_union_of_the_same_type_names_it_once() -> None:
+    type Null = None
+
     class Example(State):
-        value: Annotated[None, Verifier(lambda value: None)] | None = None
+        value: Null | None = None
 
     # a type can be named only once within a list of types
     assert properties_of(Example)["value"] == {"type": "null"}  # pyright: ignore[reportTypedDictNotRequiredAccess]
@@ -475,13 +476,19 @@ def test_recursive_anchor_is_a_plain_name() -> None:
     assert re.fullmatch(r"[A-Za-z_][-A-Za-z0-9._]*", anchor)
 
 
-def test_declared_specification_is_used_at_every_depth() -> None:
+def test_declared_specification_is_used_for_every_kind_of_attribute() -> None:
     positive: Specification = Specification({"type": "integer", "minimum": 0})
+    positives: Specification = Specification(
+        {"type": "array", "items": {"type": "integer", "minimum": 0}}
+    )
+    by_name: Specification = Specification(
+        {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+    )
 
     class Example(State):
         value: Annotated[int, positive]
-        values: Sequence[Annotated[int, positive]]
-        mapped: Mapping[str, Annotated[int, positive]]
+        values: Annotated[Sequence[int], positives]
+        mapped: Annotated[Mapping[str, int], by_name]
 
     properties = properties_of(Example)
     assert properties["value"] == {"type": "integer", "minimum": 0}
@@ -558,14 +565,19 @@ def test_specialization_keeps_description() -> None:
 
 
 class _DescribedContainers(State):
-    items: Sequence[Annotated[_Described, Description("Item description")]]
+    items: Annotated[Sequence[_Described], Description("Items description")]
     plain: Sequence[_Described]
-    values: Mapping[str, Annotated[_Described, Description("Value description")]]
+    values: Annotated[Mapping[str, _Described], Description("Values description")]
 
 
-def test_element_description_replaces_the_one_of_its_type() -> None:
+def test_container_description_leaves_the_one_of_its_elements() -> None:
     properties = properties_of(_DescribedContainers)
-    assert properties["items"]["items"]["description"] == "Item description"
+    assert properties["items"]["description"] == "Items description"
+    assert properties["items"]["items"]["description"] == "Settings of the assistant"
+    assert "description" not in properties["plain"]
     assert properties["plain"]["items"]["description"] == "Settings of the assistant"
-    assert properties["values"]["additionalProperties"]["description"] == "Value description"
+    assert properties["values"]["description"] == "Values description"
+    assert properties["values"]["additionalProperties"]["description"] == (
+        "Settings of the assistant"
+    )
     assert _Described.__SPECIFICATION__["description"] == "Settings of the assistant"

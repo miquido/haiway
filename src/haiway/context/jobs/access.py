@@ -263,6 +263,10 @@ class Jobs:
         ------
         JobsMissing
             When used outside of any ``Jobs.scope``.
+        ValidationError
+            When the argument is refused by the annotation of the job's argument, its
+            validators or verifiers. The argument is validated at spawn, so a State of
+            a different class with the same shape is refused as well. Nothing is stored.
         JobContentRejected
             When the store cannot hold the argument as JSON, nothing is stored.
         """

@@ -121,34 +121,16 @@ def test_recursive_aliases_are_resolved() -> None:
 type AnnotatedTree = Sequence[Annotated["AnnotatedTree", Alias("children")]] | int
 
 
-def test_recursive_alias_annotated_with_alias_is_resolved() -> None:
-    # `Alias(...)` overrides what `AliasAttribute.alias` reports, so resolution
-    # has to match on the declared type alias rather than the exposed name
-    attribute = resolve_attribute(
-        AnnotatedTree,
-        module=__name__,
-        resolved_parameters={},
-        recursion_guard={},
-    )
-
-    assert native.validate(native.compile(attribute), [[1], 2]) == ((1,), 2)
-
-
-def test_recursive_alias_annotated_with_alias_exposes_alias() -> None:
-    attribute = resolve_attribute(
-        AnnotatedTree,
-        module=__name__,
-        resolved_parameters={},
-        recursion_guard={},
-    )
-    assert isinstance(attribute, UnionAttribute)
-    sequence = next(
-        alternative
-        for alternative in attribute.alternatives
-        if isinstance(alternative, SequenceAttribute)
-    )
-    # the annotation still renames the nested element
-    assert sequence.values.alias == "children"
+def test_recursive_alias_with_annotated_element_is_refused() -> None:
+    # `Annotated` is only ever the whole annotation, which a recursive alias can't have
+    # as it refers to itself within the elements of its own value
+    with pytest.raises(TypeError, match="outermost"):
+        resolve_attribute(
+            AnnotatedTree,
+            module=__name__,
+            resolved_parameters={},
+            recursion_guard={},
+        )
 
 
 class _GenericBox[T](TypedDict):

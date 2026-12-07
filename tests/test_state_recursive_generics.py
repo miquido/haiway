@@ -460,7 +460,7 @@ class HeadAndCall[T, **P](State):
 
 class Described[V](State):
     value: V
-    children: Sequence[Annotated[Described[V], "a child"]] = ()
+    children: Annotated[Sequence[Described[V]], "a child"] = ()
 
 
 def test_own_parameters_of_a_variadic_generic_with_a_leading_parameter() -> None:

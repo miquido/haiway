@@ -1,14 +1,15 @@
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, Collection, Set
 from contextlib import asynccontextmanager
 from contextvars import Context
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
-from pytest import mark, raises
+from pytest import LogCaptureFixture, mark, raises
 
-from haiway import State, ctx
+from haiway import State, ValidationError, Validator, Verifier, ctx
 from haiway.context.jobs import (
     Job,
     JobAttemptRetried,
@@ -73,6 +74,24 @@ async def double(request: Request) -> Output:
 @Jobs.register(name="rt_failing")
 async def failing(request: Request) -> Output:
     raise ValueError("failing")
+
+
+def _doubled(value: Any) -> Any:
+    return Request(n=value.n * 2)
+
+
+def _small(value: Output) -> Output:
+    if value.n > 10:
+        raise ValueError("too big")
+
+    return value
+
+
+@Jobs.register(name="rt_annotated")
+async def annotated(
+    request: Annotated[Request, Validator(_doubled)],
+) -> Annotated[Output, Verifier(_small)]:
+    return Output(n=request.n)
 
 
 def opening(store: MemoryStore) -> JobsStore:
@@ -577,3 +596,95 @@ async def test_shutdown_gives_a_running_job_back_instead_of_failing_it() -> None
     (found,) = page.items
     assert found.status == "pending"
     assert isinstance(found.attempts[-1].end, JobAttemptReturned)
+
+
+@mark.asyncio
+async def test_runtime_applies_validators_of_annotated_argument_and_result() -> None:
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store)):
+        accepted: Job[Output] = await Jobs.spawn(annotated, Request(n=2))
+        rejected: Job[Output] = await Jobs.spawn(annotated, Request(n=6))
+        first: JobResult | JobError = await settled(store, accepted.identifier)
+        second: JobResult | JobError = await settled(store, rejected.identifier)
+
+    assert isinstance(first, JobResult)
+    assert Output.from_json(first.content) == Output(n=4)
+    assert isinstance(second, JobError)
+
+
+@mark.asyncio
+async def test_spawn_stores_the_argument_as_given_not_as_the_validator_made_it() -> None:
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store)):
+        spawned: Job[Output] = await Jobs.spawn(annotated, Request(n=2))
+
+    assert store.jobs[spawned.identifier].argument == Request(n=2).to_json()
+
+
+@mark.asyncio
+async def test_spawn_refuses_another_state_class_before_its_validators_convert_it() -> None:
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store)):
+        with raises(ValidationError):
+            await Jobs.spawn(annotated, Output(n=2))  # pyright: ignore[reportArgumentType]
+
+    assert store.jobs == {}
+
+
+refusals: list[Request] = []
+
+
+def _refusing(value: Request) -> Request:
+    refusals.append(value)
+    raise ValueError("refused")
+
+
+@Jobs.register(name="rt_refusing_argument", retry_limit=2, retry_delay=0.01)
+async def refusing_argument(
+    request: Annotated[Request, Verifier(_refusing)],
+) -> Output:
+    return Output(n=request.n)
+
+
+@mark.asyncio
+async def test_spawn_raises_for_an_argument_refused_by_its_verifier() -> None:
+    refusals.clear()
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store)):
+        with raises(ValidationError):
+            await Jobs.spawn(refusing_argument, Request(n=1))
+
+    assert store.jobs == {}
+
+
+@mark.asyncio
+async def test_stored_argument_refused_by_its_verifier_fails_without_retries() -> None:
+    refusals.clear()
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store)):
+        identifier: UUID = await store.record(
+            JobSpawn(name="rt_refusing_argument", argument=Request(n=1).to_json())
+        )
+        outcome: JobResult | JobError = await settled(store, identifier)
+
+    assert isinstance(outcome, JobError)
+    assert outcome.detail == "ValidationError"
+    assert len(refusals) == 1
+
+
+@mark.asyncio
+async def test_stored_argument_refused_at_execution_is_logged_without_its_message(
+    caplog: LogCaptureFixture,
+) -> None:
+    refusals.clear()
+    store: MemoryStore = MemoryStore()
+    with caplog.at_level(logging.ERROR):
+        async with Jobs.scope(store=opening(store)):
+            identifier: UUID = await store.record(
+                JobSpawn(name="rt_refusing_argument", argument=Request(n=1).to_json())
+            )
+            await settled(store, identifier)
+
+    assert "ValidationError" in caplog.text
+    assert str(identifier) in caplog.text
+    assert "refused" not in caplog.text

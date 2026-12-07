@@ -9,7 +9,10 @@ import pytest
 
 from haiway import Map, Meta, Missing, State, Verifier
 from haiway.attributes import native
-from haiway.attributes.annotations import AttributeAnnotation, resolve_attribute
+from haiway.attributes.annotations import (
+    AttributeAnnotation,
+    resolve_annotation_attribute,
+)
 
 
 class Leaf(State):
@@ -103,7 +106,7 @@ VERIFIED_CASES: Sequence[tuple[str, Any, Any, Any]] = (
 
 
 def annotation_of(annotation: Any) -> AttributeAnnotation:
-    return resolve_attribute(
+    return resolve_annotation_attribute(
         annotation,
         module=__name__,
         resolved_parameters={},

@@ -15,6 +15,8 @@ from typing import (
 import pytest
 
 from haiway import Alias, Description, Sensitive, State, Validator, Verifier
+
+# the package binds a function by that name, so the module is imported by its path
 from haiway.attributes import annotations
 from haiway.attributes.generics import (
     VariancesCell,
@@ -683,7 +685,7 @@ class _Described[T](State):
 
 
 class _OptionalSecret[T](State):
-    secret: Annotated[T, Sensitive()] | None = None
+    secret: Annotated[T | None, Sensitive()] = None
 
 
 class _SecretItems[T](State):

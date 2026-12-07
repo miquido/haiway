@@ -29,6 +29,8 @@ async with ctx.scope("app", disposables=(HTTPXClient(base_url="https://api.examp
 - The body is read up front unless `stream=True`; a streamed body (`response.stream_body()`) is read
   once and inside the scope that issued the request.
 - `trace_propagation=True` per request, only for services you own.
+- A streamed request `body` (an async byte generator) stays owned by the caller: close it at the call
+  site.
 - Fake for tests: a function with the `HTTPRequesting` signature held in `HTTPClient`:
 
 ```python
@@ -96,7 +98,9 @@ async with ctx.scope("worker", disposables=(RabbitMQClient(),)):
 - Handlers must be idempotent: consumers are re-established after a connection loss and in-flight
   messages are delivered again.
 - `RabbitMQ.declare_queue/delete_queue/purge_queue` manage queues; publisher confirms and trace
-  propagation in headers are on by default.
+  propagation in headers are on by default. Publishing runs in a `producer` scope.
+- `RabbitMQException.retryable` tells a transient broker failure from one a retry cannot fix; check
+  it before retrying.
 
 ## Starlette / FastAPI - `haiway.starlette`, `haiway.fastapi`
 
@@ -127,10 +131,22 @@ app = application(context, routers=(router,), exception_handler=handle_500)
   `exception_handlers`. Translate domain errors into HTTP responses here, at the edge only.
 - State derived from the request (caller, tenant) is added by a middleware passed in `middleware=`
   that wraps the app call in `with ctx.updating(Caller(...)):`.
+- Responses sent within the request scope carry a `trace-id` header. An unhandled `500` has none
+  when the error handler sits outside `ContextMiddleware` - as it does for an existing app, where
+  Starlette's own is outermost; `application(...)` nests `exception_handler` inside, so its
+  responses carry it. `HTTPException`, `WebSocketException`, `ClientDisconnect` and
+  `WebSocketDisconnect` are not recorded as request failures; any other unhandled exception is
+  recorded and reraised for the framework's `500`. Do not register `Exception` or `500` among
+  `exception_handlers` - use `exception_handler`.
+- The context `lifespan` is required: a request reaching an app without it fails. An existing app
+  takes `lifespan=context.lifespan` and `add_middleware(ContextMiddleware, context=context)`;
+  `application(...)` takes no `lifespan` of its own.
+- Startup and shutdown run outside any scope: what the lifespan logs goes to the root logger.
 - Startup and shutdown work is a disposable of the context. One `ServerContext` backs one
   application run: build a new context and application for each test.
 - Stream with `StreamResponse(generator, media_type="text/event-stream")`; it keeps the request
-  scope open until the last chunk.
+  scope open until the last chunk. It takes an `AsyncGenerator` and needs a server on ASGI spec 2.4
+  or newer; a generator that needs a scope of its own keeps it inside its body.
 - A `State` is not a pydantic type: FastAPI refuses it as a return annotation or body parameter.
   Read input with `State.from_mapping(...)`/`from_json(...)` - unknown keys are refused, pass
   `ignore_extra=True` for a third-party payload which carries more than the State declares - and
@@ -148,6 +164,7 @@ async with ctx.scope("app", observability=OpenTelemetry.observability()):   # ca
 ServerContext(..., observability=OpenTelemetry.observability)              # uncalled for a server
 ```
 
+Events and exceptions are written as log records correlated with the span, not as span events.
 `configure` once per process (guard with `OpenTelemetry.configured()`); a second call is refused.
 `ServerContext` needs the callable to continue the trace of each request - an instance records every
 request as a separate trace. Code keeps using `ctx.log_*`/`ctx.record_*`; logs, metrics and spans

@@ -85,15 +85,24 @@ async with ctx.scope("app"), Jobs.scope(store=InMemoryJobsStore()):
     job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
     try:
         async with asyncio.timeout(30):  # the wait has no limit of its own
-            report = await job.result()  # the Report, or a JobException is raised
+            while (report := await job.result()) is Missing:  # never waits: poll it
+                await asyncio.sleep(0.5)
 
     except JobException as error: ...  # error.detail is the exception type name, never the message
 ```
 
+Configure a job with `@Jobs.register(name=..., time_limit=3600.0, retry_limit=0, retry_delay=...,
+retry_catching=Exception)`; `retry_limit` counts retries after the first try. A job runs in a context
+copied when `Jobs.scope(...)` is entered, so enter `ctx.scope(...)` with the state it needs around
+it. The scope of each try logs the failure like any `ctx.scope`, and runs in a new trace linked to
+the spawning scope. Leaving `Jobs.scope(...)` cancels running jobs and gives them back to the store
+(not counted as a try). `Jobs.spawn` stores the job at once, even inside a transaction: spawn after
+the commit.
+
 Write job bodies to be idempotent: a job can run again after a crash or a claim lost past its
 deadline. Find stored jobs with `Jobs.handle(identifier)` (a `Job` or `Missing`) and
 `Jobs.query(pagination=Pagination.of(limit=50))`; the status of a `JobSummary` is `"pending"`,
-`"claimed"`, `"failed"`, `"finished"` or `"cancelled"`, and `await job.cancel()` stops a job. With a
+`"claimed"`, `"failed"` or `"finished"`; there is no cancelling of a job. With a
 shared `PostgresJobStore`, every process which registers a job runs it, unless its runtime only
 spawns (`concurrency_limit=0`, `ServerContext(jobs_concurrency_limit=0)`). `InMemoryJobsStore`
 removes settled jobs once no handle to them is kept. `ServerContext(jobs_store=...)` serves jobs from
@@ -167,7 +176,9 @@ async with ctx.closing(rows()) as stream:       # always close early-left genera
         ...
 ```
 
-A generator that needs a scope keeps it inside its body. Merge sources with `stream_concurrently`.
+A generator that needs a scope keeps it inside its body. Merge sources with `stream_concurrently`;
+it takes only `AsyncGenerator` sources; the other concurrent helpers also take a sync `Iterable`.
+None takes any async iterable, and they close the source they consumed.
 For HTTP responses use `StreamResponse` so the request scope stays open until the last chunk. To
 answer with a State as JSON use `StateResponse(state)`, not `JSONResponse(state.to_mapping())`.
 Bridge a callback-style producer with `AsyncQueue` (`enqueue(...)`, `finish()` ends it, buffered
@@ -193,7 +204,10 @@ create it before spawning the consumer - subscribing inside the spawned task los
 before the task first runs. Dispatch is by exact type; events nobody subscribed to are dropped.
 `broadcast=True` reaches every subscriber of the bus regardless of the scope tree; a scope opened
 with `isolated=True` has a bus of its own. The subscription ends when the scope that created it
-exits, so consume it in a task of that scope.
+exits, delivering the events which already arrived first, so consume it in a task of that scope.
+Iterating it to exhaustion directly in the body of that scope hangs - the scope begins closing only
+once the body returns - and so does a task spawned in a nested scope, which joins it before the
+creating scope can close. Wrap it in `ctx.closing(...)` when the iteration is left early.
 
 ## Calling sync or blocking code
 
