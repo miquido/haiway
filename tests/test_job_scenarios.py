@@ -400,7 +400,10 @@ async def test_shutdown_during_a_claim_gives_the_claimed_job_back() -> None:
 
     # and its body runs, with no try used up, in a runtime of the same store
     async with Jobs.scope(store=inner):
-        await settled_result(spawned.typed(job), timeout=5)
+        # the handle of the closed runtime refuses, the one of the new runtime reads the store
+        handle = await Jobs.handle(spawned.identifier)
+        assert handle is not Missing
+        await settled_result(handle.typed(job), timeout=5)
 
     assert runs == [1]
 
@@ -436,6 +439,8 @@ async def test_shutdown_gives_the_running_try_back_for_another_runtime_to_run() 
     started.clear()
     gate.set()
     async with Jobs.scope(store=store):
-        assert await settled_result(spawned, timeout=5) == Output(n=4)
+        handle = await Jobs.handle(spawned.identifier)
+        assert handle is not Missing
+        assert await settled_result(handle.typed(restarted), timeout=5) == Output(n=4)
 
     assert runs == [1, 2]

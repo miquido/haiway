@@ -413,10 +413,12 @@ registration gives. Every attempt records how it ended, in `ended`, `outcome` (`
 message). A failed try which is retried gives the job back: the attempt ends as `retried` with a
 `retry` time, and the job is claimable again, by any runtime, once that time came. A try cut off by
 the shutdown of its runtime ends as `returned`: the job is claimable again at once, and the attempt
-is not counted as a try. The status of a job is derived from its last attempt only. The `status`
-column of `haiway_jobs` is just the filter of the claim index: `pending` until a release finishes or
-fails the job. The schema is still version 1: it was edited in place while the jobs are unreleased,
-so a database migrated by an earlier build has to be recreated.
+is not counted as a try. The status of a job is derived from its last attempt only, unless it was
+cancelled. The `status` column of `haiway_jobs` is just the filter of the claim index: `pending`
+until a release finishes or fails the job, or `cancelled` once `Jobs.cancel(...)` cancelled it. A
+cancellation is one `UPDATE` which sets the status and the `cancelled` time of a pending job: claims
+and releases take pending jobs only, so a cancelled job is never claimed again and the release of a
+try running meanwhile is ignored. The schema is at version 2, see [Schema](#schema).
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool, and claims and the polls of `Job.result()` share
@@ -440,10 +442,22 @@ given, which must not be entered already, nor be the pool of an open store. `tim
 any statement may wait for a lock, `300` by default, `0` to disable the bound. It does not use the
 `migrations` table of `Postgres.execute_migrations`.
 
+Schema version 1 is the first release of the tables. Version 2 adds the nullable `cancelled`
+`TIMESTAMPTZ` column to `haiway_jobs`, allows the status `cancelled` and checks that the column is
+set exactly for it; `migrate_postgres_jobs` applies it to a version 1 database. It replaces the
+constraint `haiway_jobs_status_check`, the name PostgreSQL gives the column check. Both checks are
+added `NOT VALID`, so the migration does not scan the table while it holds its lock: the rows of
+version 1 satisfy them by construction and every row written afterwards is checked.
+
+Version 2 works with runtimes of version 1 until the first cancellation, so the order of an upgrade
+is: migrate the schema, roll out every runtime, and only then call `Jobs.cancel`. A runtime of
+version 1 meeting a cancelled job fails in two ways. `Job.result()` and `Jobs.handle(...)` raise
+`PostgresException` naming the status it does not know, and `Jobs.query(...)` lists the job as
+pending or claimed, without an error.
+
 A runtime opening a store whose schema is missing or older than the store's raises
 `PostgresException` naming both versions - run `migrate_postgres_jobs` first. A schema of a higher
-version opens: later migrations of these tables are additive and compatible with stores of earlier
-versions, so during a rolling deploy a newer replica can migrate first.
+version opens, so during a rolling deploy a newer replica can migrate first.
 
 ### The Pool
 

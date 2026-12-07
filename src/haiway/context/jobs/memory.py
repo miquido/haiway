@@ -2,7 +2,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Final, final
-from uuid import UUID, uuid7
+from uuid import UUID, uuid4
 
 from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
@@ -12,6 +12,8 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobAttemptReturned,
+    JobCancel,
+    JobCancelled,
     JobClaim,
     JobError,
     JobFail,
@@ -44,38 +46,49 @@ class _Job:
     __slots__ = (
         "argument",
         "attempts",
+        "cancelled",
         "content",
         "created",
         "name",
         "origin",
+        "sequence",
     )
 
     def __init__(
         self,
+        sequence: int,
         name: str,
         argument: str,
         origin: ObservabilityLink | Missing,
         now: datetime,
     ) -> None:
+        self.sequence: int = sequence
         self.name: str = name
         self.argument: str = argument
         self.origin: ObservabilityLink | Missing = origin
         self.attempts: list[JobAttempt] = []
         self.created: datetime = now
+        self.cancelled: datetime | None = None
         # the result of a finished job
         self.content: str | None = None
 
     def settled(self) -> bool:
-        # its outcome is fixed: finished or failed
-        return bool(self.attempts) and isinstance(
-            self.attempts[-1].end,
-            JobAttemptFinished | JobAttemptFailed,
+        # its outcome is fixed: cancelled, finished or failed
+        return self.cancelled is not None or (
+            bool(self.attempts)
+            and isinstance(
+                self.attempts[-1].end,
+                JobAttemptFinished | JobAttemptFailed,
+            )
         )
 
     def claimable(
         self,
         now: datetime,
     ) -> bool:
+        if self.cancelled is not None:
+            return False
+
         if not self.attempts:
             return True
 
@@ -105,7 +118,8 @@ class _Job:
     ) -> bool:
         # claimed last by the runner, not ended by that claim
         return (
-            bool(self.attempts)
+            self.cancelled is None
+            and bool(self.attempts)
             and self.attempts[-1].runner == runner
             and self.attempts[-1].end is Missing
             and self.content is None
@@ -120,17 +134,21 @@ class _Job:
             identifier=identifier,
             attempts=tuple(self.attempts),
             created=self.created,
+            cancelled=Missing if self.cancelled is None else self.cancelled,
         )
 
 
 @final
 class _InMemoryJobs:
-    __slots__ = ("_jobs", "_settled")
+    __slots__ = ("_jobs", "_sequence", "_settled")
 
     def __init__(self) -> None:
         # insertion order is the order of creation, oldest first, which is the order of the
-        # identifiers: pagination resumes after an identifier by comparing them
+        # sequence numbers: pagination resumes after a sequence number by comparing them,
+        # the identifiers are random and carry no order
         self._jobs: dict[UUID, _Job] = {}
+        # the sequence number of the last job recorded
+        self._sequence: int = 0
         # the settled jobs in the order they settled, oldest first
         self._settled: dict[UUID, None] = {}
 
@@ -141,6 +159,7 @@ class _InMemoryJobs:
             claiming=self._claim,
             releasing=self._release,
             fetching=self._fetch,
+            cancelling=self._cancel,
             querying=self._query,
         )
 
@@ -148,9 +167,10 @@ class _InMemoryJobs:
         self,
         spawn: JobSpawn,
     ) -> UUID:
-        identifier: UUID = uuid7()
-        assert next(reversed(self._jobs), identifier) <= identifier  # nosec: B101
+        identifier: UUID = uuid4()
+        self._sequence += 1
         self._jobs[identifier] = _Job(
+            self._sequence,
             spawn.name,
             spawn.argument,
             spawn.origin,
@@ -235,6 +255,21 @@ class _InMemoryJobs:
         if job.settled():
             self._keep_settled(release.identifier)
 
+    async def _cancel(
+        self,
+        cancel: JobCancel,
+    ) -> JobSummary | Missing:
+        identifier: UUID = cancel.identifier
+        job: _Job | None = self._jobs.get(identifier)
+        if job is None:
+            return Missing
+
+        if not job.settled():  # a settled job, cancelled included, is left as it is
+            job.cancelled = datetime.now(UTC)
+            self._keep_settled(identifier)
+
+        return job.summary(identifier)
+
     async def _fetch(
         self,
         fetch: JobFetch,
@@ -243,6 +278,9 @@ class _InMemoryJobs:
         job: _Job | None = self._jobs.get(identifier)
         if job is None:
             return Missing
+
+        if job.cancelled is not None:
+            return JobCancelled(name=job.name, identifier=identifier)
 
         if not job.attempts:
             return JobPending(name=job.name, identifier=identifier)
@@ -268,10 +306,11 @@ class _InMemoryJobs:
         pagination: Pagination = query.pagination
         limit: int = pagination.limit
         check_page_limit(limit)
-        after: UUID | None = _decode_token(pagination.token)
+        after: int | None = _decode_token(pagination.token)
         summaries: list[JobSummary] = []
+        last: int = 0
         for identifier, job in self._jobs.items():
-            if after is not None and identifier <= after:
+            if after is not None and job.sequence <= after:
                 continue  # listed already, the job of the token may be gone
 
             if identifiers is not None and identifier not in identifiers:
@@ -285,39 +324,34 @@ class _InMemoryJobs:
                 continue
 
             summaries.append(summary)
+            last = job.sequence
             if len(summaries) == limit:
                 break
 
         listed: Sequence[JobSummary] = tuple(summaries)
         return Paginated(
             listed,
-            pagination=pagination.with_token(
-                str(listed[-1].identifier) if len(listed) == limit else None
-            ),
+            pagination=pagination.with_token(str(last) if len(listed) == limit else None),
         )
 
 
 def _decode_token(
     token: PaginationToken | None,
     /,
-) -> UUID | None:
+) -> int | None:
     if token is None:
         return None
 
     # never echoes the token: it is caller input, made by the store as the text of the
-    # identifier of the last job listed
-    identifier: UUID | None = None
-    if isinstance(token, str):
+    # sequence number of the last job listed
+    if isinstance(token, str) and token.isascii() and token.isdecimal():
         try:
-            identifier = UUID(token)
+            return int(token)
 
-        except ValueError:
+        except ValueError:  # beyond the limit of digits of an integer
             pass
 
-    if identifier is None:
-        raise ValueError("Invalid job pagination token")
-
-    return identifier
+    raise ValueError("Invalid job pagination token")
 
 
 def InMemoryJobsStore() -> JobsStore:
@@ -327,10 +361,11 @@ def InMemoryJobsStore() -> JobsStore:
     Jobs live as long as the returned store: every session opened from it shares them, and
     they are lost with the process. Only runtimes of this process can run them. Every time is
     read from the clock of the process. Pending jobs are all kept, settled jobs - finished,
-    failed - only the 256 which settled last: once one more settles, the one which settled
-    first is removed and the store does not hold it any more. It holds any content and never
-    raises ``JobContentRejected``. Use it for development, tests and applications whose jobs
-    may be lost on restart, and a persistent store, such as
+    failed or cancelled - only the 256 which settled last: once one more settles, the one
+    which settled first is removed and the store does not hold it any more. It holds any
+    content and never raises ``JobContentRejected``. Identifiers are random ``uuid4`` values.
+    Use it for development, tests and applications whose jobs may be lost on restart, and a
+    persistent store, such as
     ``PostgresJobStore``, otherwise.
 
     Returns

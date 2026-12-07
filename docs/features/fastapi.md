@@ -87,10 +87,10 @@ the application factory differs:
 
 `ServerContext(jobs_store=...)` works here as it does for Starlette, see [Jobs](starlette.md#jobs):
 the lifespan runs the jobs runtime, with an `InMemoryJobsStore` unless a store is given, and
-requests use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. The in-memory store keeps
-every pending job and the 256 which settled last: a persistent store is needed to keep settled jobs
-beyond that limit, across restarts, or across processes. Start the job from a `POST` endpoint and
-report it from a `GET` one:
+requests use `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)` and `Jobs.cancel(...)`. The
+in-memory store keeps every pending job and the 256 which settled last: a persistent store is needed
+to keep settled jobs beyond that limit, across restarts, or across processes. Start the job from a
+`POST` endpoint and report it from a `GET` one:
 
 ```python
 from uuid import UUID
@@ -119,7 +119,7 @@ router = APIRouter(prefix="/reports")
 @router.post("", status_code=202)
 async def start_report(month: str) -> dict[str, str]:
     job = await Jobs.spawn(build_report, ReportRequest(month=month))
-    return {"job": str(job.identifier)}  # for trusted callers, a job identifier is not a credential
+    return {"job": str(job.identifier)}  # random, not secret
 
 
 @router.get("/{identifier}")

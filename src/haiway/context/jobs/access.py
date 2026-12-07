@@ -8,7 +8,7 @@ from uuid import UUID
 from haiway.attributes import State
 from haiway.context.jobs.executor import JobsExecutor
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
-from haiway.context.jobs.runtime import Job, JobsRuntime
+from haiway.context.jobs.runtime import Job, JobsBinding, JobsRuntime
 from haiway.context.jobs.store import JobsStore
 from haiway.context.jobs.types import JobStatus, JobSummary
 from haiway.context.types import JobsMissing
@@ -36,7 +36,8 @@ class Jobs:
         Open the store and run the registered jobs for the duration of the scope.
 
         The runtime is bound to the context for the scope, making ``Jobs.spawn``,
-        ``Jobs.handle`` and ``Jobs.query`` available. While the scope lasts it claims pending
+        ``Jobs.handle``, ``Jobs.query`` and ``Jobs.cancel`` available, and ``Jobs.binding``
+        to bind it elsewhere. While the scope lasts it claims pending
         jobs of the registered names from the store and runs them, each in a context copied
         when the scope was entered. Each try runs in a ``ctx.scope`` of its own, named after
         the job, which logs its failure and holds the tasks the job spawns. On exit it stops
@@ -81,6 +82,7 @@ class Jobs:
                 yield
 
             finally:
+                runtime.close()  # no binding made of it enters from here on
                 JobsRuntime._context.reset(token)  # pyright: ignore[reportPrivateUsage]
                 shutdown: Task[None] = get_running_loop().create_task(
                     runtime._shutdown()  # pyright: ignore[reportPrivateUsage]
@@ -307,8 +309,112 @@ class Jobs:
         return await runtime.handle(identifier)
 
     @staticmethod
+    async def cancel(
+        identifier: UUID,
+        /,
+    ) -> JobSummary | Missing:
+        """
+        Cancel a job, whichever process runs or will run it.
+
+        The cancellation is recorded in the job store, which fences it: the job is settled
+        as cancelled and never claimed again, and the release of a claim running meanwhile is
+        ignored, so its result is discarded. The running attempt is not stopped - it runs to
+        its end or its time limit, and a job may call ``Jobs.cancel_requested`` to stop early.
+        Nothing polls the store for it. It works from any process sharing the store and is
+        idempotent: a job already settled - finished, failed or cancelled - is left unchanged,
+        keeps its outcome and, when cancelled, the time of its cancellation.
+
+        Parameters
+        ----------
+        identifier : UUID
+            The identifier of the job.
+
+        Returns
+        -------
+        JobSummary | Missing
+            The summary of the job after the operation, so its ``status`` tells the effect:
+            ``"cancelled"``, or ``"finished"`` or ``"failed"`` when the job had settled
+            already. ``Missing`` when the store does not hold the job.
+
+        Raises
+        ------
+        JobsMissing
+            When used outside of any ``Jobs.scope``.
+        """
+        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+        if runtime is None:
+            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+
+        return await runtime.cancel(identifier)
+
+    @staticmethod
+    async def cancel_requested() -> bool:
+        """
+        Check whether the job being run was cancelled, or is gone.
+
+        An opt-in checkpoint for a job which wants to stop early: it fetches the current job
+        from the store of the runtime running it once, with no caching and no background
+        task. That is the runtime which claimed the job, whatever is bound in the context of
+        the job body - a nested ``Jobs.scope`` or ``JobsBinding`` does not change it. It is
+        true when the job was cancelled, and also when the store does not hold the job any
+        more - a settled job the store removed, such as an evicted ``InMemoryJobsStore``
+        job, or a deleted row - since nothing will take its result then. Cancelling does not
+        stop a running attempt, and its result is discarded anyway.
+
+        Returns
+        -------
+        bool
+            ``True`` when the job being run is cancelled or no longer held by the store.
+
+        Raises
+        ------
+        JobsMissing
+            When used outside of a running job and outside of any ``Jobs.scope`` as well, or
+            when the runtime running the job closed.
+        RuntimeError
+            When used outside of a running job, inside some ``Jobs.scope`` or binding.
+        """
+        current: tuple[UUID, JobsRuntime] | None = JobsExecutor._current.get(None)  # pyright: ignore[reportPrivateUsage]
+        if current is None:
+            if JobsRuntime._context.get(None) is None:  # pyright: ignore[reportPrivateUsage]
+                raise JobsMissing("Jobs are not available outside of Jobs.scope")
+
+            raise RuntimeError("Jobs.cancel_requested is available only inside of a running job")
+
+        identifier, runtime = current
+        return await runtime.cancel_requested(identifier)
+
+    @staticmethod
+    def binding() -> JobsBinding:
+        """
+        Make a binding of the open runtime, to use it from where the scope is not in effect.
+
+        Request handlers of a server often run outside of the context of its lifespan, which
+        opened ``Jobs.scope``. Make the binding inside the scope, keep it, and enter it
+        around the handler with ``with binding:``: ``Jobs.spawn``, ``Jobs.handle``,
+        ``Jobs.query`` and ``Jobs.cancel`` work inside. It can be entered any number of
+        times, nested and by many tasks at once.
+
+        Returns
+        -------
+        JobsBinding
+            The binding, opaque. Entering it after the scope ended raises ``JobsMissing``.
+
+        Raises
+        ------
+        JobsMissing
+            When used outside of any ``Jobs.scope``.
+        """
+        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+        if runtime is None:
+            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+
+        return JobsBinding(runtime)
+
+    @staticmethod
     async def query(
         *,
+        identifiers: Collection[UUID] | None = None,
         names: Collection[str] | None = None,
         statuses: Collection[JobStatus] | None = None,
         pagination: Pagination,
@@ -325,11 +431,13 @@ class Jobs:
         is derived by the local clock. A job listed as claimed can therefore report pending
         when the deadline of its claim falls between the two clocks.
 
-        Every given condition has to be met at once. An empty ``names`` or ``statuses``
-        collection matches no job.
+        Every given condition has to be met at once. An empty ``identifiers``, ``names`` or
+        ``statuses`` collection matches no job.
 
         Parameters
         ----------
+        identifiers : Collection[UUID] | None, default=None
+            Identifiers, any of. Every job by default.
         names : Collection[str] | None, default=None
             Registered names, any of. Every name by default. Not a ``str``.
         statuses : Collection[JobStatus] | None, default=None
@@ -347,18 +455,22 @@ class Jobs:
         JobsMissing
             When used outside of any ``Jobs.scope``.
         TypeError
-            When ``names`` or ``statuses`` is a single ``str`` instead of a collection.
+            When ``identifiers``, ``names`` or ``statuses`` is a single ``str`` instead of a
+            collection.
         ValueError
             When the store rejects the pagination, passed on unchanged.
         """
-        if isinstance(names, str) or isinstance(statuses, str):
-            raise TypeError("Jobs query names and statuses have to be collections, not a str")
+        if isinstance(identifiers, str) or isinstance(names, str) or isinstance(statuses, str):
+            raise TypeError(
+                "Jobs query identifiers, names and statuses have to be collections, not a str"
+            )
 
         runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
         if runtime is None:
             raise JobsMissing("Jobs are not available outside of Jobs.scope")
 
         return await runtime.query(
+            identifiers=None if identifiers is None else frozenset(identifiers),
             names=None if names is None else frozenset(names),
             statuses=None if statuses is None else frozenset(statuses),
             pagination=pagination,

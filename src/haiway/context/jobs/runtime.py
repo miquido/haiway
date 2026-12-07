@@ -1,6 +1,6 @@
-from collections.abc import Generator, Set
-from contextlib import contextmanager
+from collections.abc import Set
 from contextvars import ContextVar, Token
+from types import TracebackType
 from typing import Any, ClassVar, Self, final
 from uuid import UUID
 
@@ -9,6 +9,8 @@ from haiway.context.jobs.executor import JobsExecutor
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
 from haiway.context.jobs.types import (
+    JobCancel,
+    JobCancelled,
     JobError,
     JobFetch,
     JobFetchOutcome,
@@ -20,12 +22,13 @@ from haiway.context.jobs.types import (
     JobSummary,
 )
 from haiway.context.observability import ObservabilityLink
-from haiway.context.types import ContextMissing, JobDecodeFailure
+from haiway.context.types import ContextMissing, JobDecodeFailure, JobsMissing
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
 
 __all__ = (
     "Job",
+    "JobsBinding",
     "JobsRuntime",
 )
 
@@ -42,10 +45,16 @@ class JobsRuntime:
     ) -> None:
         self._store_session: JobsStoreSession = store
         self._executor: JobsExecutor = executor
+        self._closed: bool = False
+        executor._runtime = self  # pyright: ignore[reportPrivateUsage]
 
     @classmethod
     def current(cls) -> JobsRuntime | None:
         return cls._context.get(None)
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise JobsMissing("Jobs are not available after the end of Jobs.scope")
 
     async def spawn[Argument: State, Result: State](
         self,
@@ -53,6 +62,7 @@ class JobsRuntime:
         argument: Argument,
         /,
     ) -> Job[Result]:
+        self._ensure_open()
         # refused right here rather than by the run, which would never accept it - what
         # is stored is the argument as given, the run validates it again
         job._validated_argument(argument)  # pyright: ignore[reportPrivateUsage]
@@ -80,6 +90,7 @@ class JobsRuntime:
         identifier: UUID,
         /,
     ) -> JobFetchOutcome:
+        self._ensure_open()
         return await self._store_session.fetch(JobFetch(identifier=identifier))
 
     async def handle(
@@ -87,8 +98,14 @@ class JobsRuntime:
         identifier: UUID,
         /,
     ) -> Job[State] | Missing:
+        self._ensure_open()
         match await self._store_session.fetch(JobFetch(identifier=identifier)):
-            case JobResult(name=name) | JobError(name=name) | JobPending(name=name):
+            case (
+                JobResult(name=name)
+                | JobError(name=name)
+                | JobCancelled(name=name)
+                | JobPending(name=name)
+            ):
                 return Job(
                     identifier=identifier,
                     name=name,
@@ -98,15 +115,35 @@ class JobsRuntime:
             case _:  # the store does not hold the job
                 return Missing
 
+    async def cancel(
+        self,
+        identifier: UUID,
+        /,
+    ) -> JobSummary | Missing:
+        self._ensure_open()
+        return await self._store_session.cancel(JobCancel(identifier=identifier))
+
+    async def cancel_requested(
+        self,
+        identifier: UUID,
+        /,
+    ) -> bool:
+        # a job the store does not hold any more has nothing to take its result either
+        outcome: JobFetchOutcome = await self.fetch(identifier)
+        return outcome is Missing or isinstance(outcome, JobCancelled)
+
     async def query(
         self,
         *,
+        identifiers: Set[UUID] | None,
         names: Set[str] | None,
         statuses: Set[JobStatus] | None,
         pagination: Pagination,
     ) -> Paginated[JobSummary]:
+        self._ensure_open()
         return await self._store_session.query(
             JobQuery(
+                identifiers=identifiers,
                 names=names,
                 statuses=statuses,
                 pagination=pagination,
@@ -119,15 +156,66 @@ class JobsRuntime:
     async def _shutdown(self) -> None:
         await self._executor.shutdown()
 
-    @contextmanager
-    def binding(self) -> Generator[None]:
-        # a token of its own for each use, so one runtime binds concurrent request scopes
-        token: Token[JobsRuntime] = JobsRuntime._context.set(self)
-        try:
-            yield
+    def close(self) -> None:
+        self._closed = True
 
-        finally:
-            JobsRuntime._context.reset(token)
+    def bind(self) -> Token[JobsRuntime]:
+        if self._closed:
+            raise JobsMissing("Jobs are not available after the end of Jobs.scope")
+
+        return JobsRuntime._context.set(self)
+
+
+@final
+class JobsBinding:
+    """
+    Binds the runtime of an open ``Jobs.scope`` to the current context.
+
+    Made by ``Jobs.binding``. It is a synchronous context manager: inside ``with binding:``
+    the jobs interface - ``Jobs.spawn``, ``Jobs.handle``, ``Jobs.query``, ``Jobs.cancel`` - is
+    available as inside the scope which made it, and the previous state of the context is
+    restored on exit. It holds the runtime and shows nothing of it. It can be entered any
+    number of times, nested and by many tasks at once, each use restores exactly what it
+    replaced.
+
+    Entering it after the ``Jobs.scope`` which made it ended raises ``JobsMissing``.
+    """
+
+    _tokens: ClassVar[ContextVar[tuple[Token[JobsRuntime], ...]]] = ContextVar(
+        "JobsBinding",
+        default=(),
+    )
+
+    __slots__ = ("_runtime",)
+
+    def __init__(
+        self,
+        runtime: JobsRuntime,
+        /,
+    ) -> None:
+        self._runtime: JobsRuntime = runtime
+
+    def __enter__(self) -> None:
+        # the tokens of the uses entered in this context, the last one is the innermost
+        JobsBinding._tokens.set((*JobsBinding._tokens.get(), self._runtime.bind()))
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        tokens: tuple[Token[JobsRuntime], ...] = JobsBinding._tokens.get()
+        if not tokens:
+            raise RuntimeError("JobsBinding exited in a context it was not entered in")
+
+        try:
+            JobsRuntime._context.reset(tokens[-1])  # pyright: ignore[reportPrivateUsage]
+
+        except ValueError as exc:  # a token of another context
+            raise RuntimeError("JobsBinding exited in a context it was not entered in") from exc
+
+        JobsBinding._tokens.set(tokens[:-1])
 
 
 @final
@@ -170,6 +258,8 @@ class Job[Result: State = State](State, serializable=False):
         JobException
             When the job failed, with the qualified name of the exception type which failed it
             as its ``detail``.
+        JobCancelledException
+            When the job was cancelled.
         JobDecodeFailure
             When the stored result does not decode as the result type, for example after
             the result type changed.
@@ -192,6 +282,9 @@ class Job[Result: State = State](State, serializable=False):
 
             case JobError() as error:
                 raise error.exception()
+
+            case JobCancelled() as cancelled:
+                raise cancelled.exception()
 
             case _:
                 return Missing

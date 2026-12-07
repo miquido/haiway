@@ -612,9 +612,11 @@ async def test_migrate_runs_unrecorded_versions_under_a_lock(monkeypatch: Monkey
     assert calls[1][1] == (jobs_module.JOBS_MIGRATIONS_ADVISORY_LOCK_KEY,)
     assert jobs_module.JOBS_MIGRATIONS_TABLE_CREATE_STATEMENT.strip() in statements
     assert jobs_module.JOBS_SCHEMA_VERSION_1.strip() in statements
-    assert (jobs_module.JOBS_MIGRATION_COMPLETION_STATEMENT.strip(), (1,)) in [
-        (statement.strip(), args) for statement, args in calls
-    ]
+    assert jobs_module.JOBS_SCHEMA_VERSION_2.strip() in statements
+    for version in (1, 2):
+        assert (jobs_module.JOBS_MIGRATION_COMPLETION_STATEMENT.strip(), (version,)) in [
+            (statement.strip(), args) for statement, args in calls
+        ]
     assert "BEGIN" in statements
     assert statements[-3] == "COMMIT"
     assert calls[-2][1] == (jobs_module.JOBS_MIGRATIONS_ADVISORY_LOCK_KEY,)
@@ -682,6 +684,12 @@ def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
         assert dropped not in jobs_module.JOBS_SCHEMA_VERSION_1
     for column in ("ended TIMESTAMPTZ", "outcome TEXT", "detail TEXT", "retry TIMESTAMPTZ"):
         assert column in jobs_module.JOBS_SCHEMA_VERSION_1
+
+
+def test_schema_version_2_adds_the_cancelled_status_and_time() -> None:
+    assert jobs_module.JOBS_LATEST_VERSION == 2
+    assert "ADD COLUMN cancelled TIMESTAMPTZ" in jobs_module.JOBS_SCHEMA_VERSION_2
+    assert "'cancelled'" in jobs_module.JOBS_SCHEMA_VERSION_2
 
 
 @pytest.mark.asyncio

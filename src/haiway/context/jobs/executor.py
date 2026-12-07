@@ -10,8 +10,8 @@ from asyncio import (
     timeout_at,
     wait,
 )
-from contextvars import copy_context
-from typing import Any, Final, final
+from contextvars import ContextVar, Token, copy_context
+from typing import TYPE_CHECKING, Any, ClassVar, Final, final
 from uuid import UUID, uuid7
 
 from haiway.attributes import State
@@ -33,6 +33,9 @@ from haiway.context.jobs.types import (
 from haiway.context.tasks import ContextTaskGroup
 from haiway.types import Missing
 
+if TYPE_CHECKING:
+    from haiway.context.jobs.runtime import JobsRuntime
+
 __all__ = ("JobsExecutor",)
 
 # seconds an idle worker waits before claiming again, doubled after every empty claim
@@ -42,6 +45,10 @@ _IDLE_DELAY_MAX: Final[float] = 2.0
 
 @final
 class JobsExecutor:
+    # the identifier of the job the current try runs and the runtime which runs it, set for the
+    # scope of the try
+    _current: ClassVar[ContextVar[tuple[UUID, JobsRuntime]]] = ContextVar("JobsExecutor.current")
+
     def __init__(
         self,
         *,
@@ -51,6 +58,8 @@ class JobsExecutor:
         self._store_session: JobsStoreSession = store
         self._concurrency_limit: int = concurrency_limit
         self._executor: Task[None] | None = None
+        # the runtime this executor belongs to, attached by it right after its construction
+        self._runtime: JobsRuntime | None = None
         self._idle_delay: float = _IDLE_DELAY_MIN
         # releases and claims in flight, awaited by the shutdown before the session closes
         self._releases: set[Task[None]] = set()
@@ -291,6 +300,10 @@ class JobsExecutor:
             return JobFail(detail=exc.__class__.__qualname__)
 
         limit: Timeout = timeout_at(claimed + job._time_limit)  # pyright: ignore[reportPrivateUsage]
+        assert self._runtime is not None  # nosec: B101
+        current: Token[tuple[UUID, JobsRuntime]] = JobsExecutor._current.set(
+            (request.identifier, self._runtime)
+        )
         try:
             async with limit:
                 # a scope of its own for each try, which logs its failure and holds the
@@ -314,6 +327,9 @@ class JobsExecutor:
                 exception=exc,
                 expired=limit.expired(),
             )
+
+        finally:
+            JobsExecutor._current.reset(current)
 
         return self._finished(
             job,

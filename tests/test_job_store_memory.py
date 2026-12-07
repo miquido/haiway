@@ -17,6 +17,8 @@ from haiway.context.jobs.types import (
     JobAttemptFailed,
     JobAttemptFinished,
     JobAttemptRetried,
+    JobCancel,
+    JobCancelled,
     JobClaim,
     JobError,
     JobFail,
@@ -508,7 +510,10 @@ async def test_query_accepts_the_limits_of_its_range(
     await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
 
 
-@pytest.mark.parametrize("token", ["not a token", 5])
+@pytest.mark.parametrize(
+    "token",
+    ["not a token", 5, "", " 5", "+5", "-1", "1_0", "5.0", "\uff15", "9" * 5000, str(uuid4())],
+)
 async def test_query_refuses_a_foreign_token(
     session: JobsStoreSession,
     token: Any,
@@ -666,3 +671,48 @@ async def test_query_pagination_survives_the_removal_of_the_last_job_listed(
     second = await session.query(JobQuery(pagination=Pagination.of(limit=2, token=first.token)))
 
     assert [item.identifier for item in second.items] == identifiers[2:4]
+
+
+async def test_identifiers_are_random_uuid4(session: JobsStoreSession) -> None:
+    identifiers: list[UUID] = [
+        await session.record(JobSpawn(name="a", argument="1")) for _ in range(5)
+    ]
+
+    assert {identifier.version for identifier in identifiers} == {4}
+    assert len(set(identifiers)) == 5
+
+
+async def test_query_pages_keep_the_recording_order_whatever_the_identifiers(
+    session: JobsStoreSession,
+) -> None:
+    identifiers: list[UUID] = [
+        await session.record(JobSpawn(name="a", argument="1")) for _ in range(7)
+    ]
+
+    listed: list[UUID] = []
+    pagination: Pagination = Pagination.of(limit=3)
+    while True:
+        page = await session.query(JobQuery(pagination=pagination))
+        listed.extend(item.identifier for item in page.items)
+        if page.pagination.token is None:
+            break
+
+        pagination = page.pagination
+
+    assert listed == identifiers
+
+
+async def test_cancelled_jobs_count_as_settled_for_the_eviction(
+    session: JobsStoreSession,
+) -> None:
+    first: UUID = await session.record(JobSpawn(name="a", argument="1"))
+    await session.cancel(JobCancel(identifier=first))
+    assert await session.fetch(JobFetch(identifier=first)) == JobCancelled(
+        name="a", identifier=first
+    )
+
+    for _ in range(256):  # the 257th settled job removes the oldest settled
+        identifier: UUID = await session.record(JobSpawn(name="a", argument="1"))
+        await session.cancel(JobCancel(identifier=identifier))
+
+    assert await session.fetch(JobFetch(identifier=first)) is Missing

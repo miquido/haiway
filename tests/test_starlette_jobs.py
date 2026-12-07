@@ -219,12 +219,12 @@ async def test_the_request_state_does_not_carry_the_jobs() -> None:
 @mark.asyncio
 async def test_the_jobs_runtime_is_available_only_while_the_lifespan_lasts() -> None:
     context = ServerContext(jobs_store=JobsStore(opening=MemoryStore().open))
-    assert context._jobs_runtime is None  # pyright: ignore[reportPrivateUsage]
+    assert context._jobs_binding is None  # pyright: ignore[reportPrivateUsage]
 
     async with context.lifespan():
-        assert context._jobs_runtime is not None  # pyright: ignore[reportPrivateUsage]
+        assert context._jobs_binding is not None  # pyright: ignore[reportPrivateUsage]
 
-    assert context._jobs_runtime is None  # pyright: ignore[reportPrivateUsage]
+    assert context._jobs_binding is None  # pyright: ignore[reportPrivateUsage]
 
 
 @mark.asyncio

@@ -15,6 +15,9 @@ __all__ = (
     "JobAttemptFinished",
     "JobAttemptRetried",
     "JobAttemptReturned",
+    "JobCancel",
+    "JobCancelled",
+    "JobCancelledException",
     "JobClaim",
     "JobContentRejected",
     "JobError",
@@ -37,7 +40,7 @@ __all__ = (
 )
 
 
-type JobStatus = Literal["pending", "claimed", "failed", "finished"]
+type JobStatus = Literal["pending", "claimed", "failed", "finished", "cancelled"]
 
 
 @final
@@ -73,6 +76,33 @@ class JobException(Exception):
             return f"Job {self.name} {self.identifier} failed"
 
         return f"Job {self.name} {self.identifier} failed with {self.detail}"
+
+
+@final
+class JobCancelledException(Exception):
+    """
+    Raised by ``Job.result`` for a job which was cancelled.
+
+    Attributes
+    ----------
+    name : str
+        The registered name of the job.
+    identifier : UUID
+        The identifier of the job.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        identifier: UUID,
+        /,
+    ) -> None:
+        super().__init__(name, identifier)
+        self.name: str = name
+        self.identifier: UUID = identifier
+
+    def __str__(self) -> str:
+        return f"Job {self.name} {self.identifier} was cancelled"
 
 
 @final
@@ -117,6 +147,34 @@ class JobError(State):
             The exception naming the job and carrying the detail.
         """
         return JobException(self.name, self.identifier, self.detail)
+
+
+@final
+class JobCancelled(State):
+    """
+    The cancelled outcome of a job.
+
+    Attributes
+    ----------
+    name : str
+        The registered name of the job.
+    identifier : UUID
+        The identifier of the job.
+    """
+
+    name: str
+    identifier: UUID
+
+    def exception(self) -> JobCancelledException:
+        """
+        Make the exception ``Job.result`` raises for this outcome.
+
+        Returns
+        -------
+        JobCancelledException
+            The exception naming the job.
+        """
+        return JobCancelledException(self.name, self.identifier)
 
 
 @final
@@ -322,6 +380,20 @@ class JobRelease(State):
 
 
 @final
+class JobCancel(State):
+    """
+    A request to cancel a job.
+
+    Attributes
+    ----------
+    identifier : UUID
+        The identifier of the job.
+    """
+
+    identifier: UUID
+
+
+@final
 class JobFetch(State):
     """
     A request for the outcome of a job.
@@ -335,7 +407,7 @@ class JobFetch(State):
     identifier: UUID
 
 
-type JobFetchOutcome = JobResult | JobError | JobPending | Missing
+type JobFetchOutcome = JobResult | JobError | JobCancelled | JobPending | Missing
 
 
 @final
@@ -485,21 +557,48 @@ class JobSummary(State):
         The claims of the job, oldest first.
     created : datetime
         When the job was recorded, by the clock of the store.
+    cancelled : datetime | Missing
+        When the job was cancelled, by the clock of the store, ``Missing`` when it was not.
     status : JobStatus
-        Derived from the last attempt: ``"pending"`` without attempts, ``"claimed"`` while
+        ``"cancelled"`` when the job was cancelled, otherwise derived from the last attempt:
+        ``"pending"`` without attempts, ``"claimed"`` while
         the last attempt has no end and its deadline has not passed by the local clock, and
         ``"pending"`` once
         it has, ``"finished"`` when it ended finished, ``"failed"`` when it ended failed and
         ``"pending"`` when it ended retried or returned.
+    updated : datetime
+        When the job last changed state, by the clock of the store, derived and never stored:
+        the time it was cancelled when it was, otherwise for the last attempt the time it
+        ended, or its deadline when it has no end and the deadline has passed by the local
+        clock - as ``status`` reads it - or the time it started, and the creation time of the
+        job without attempts.
     """
 
     name: str
     identifier: UUID
     attempts: Sequence[JobAttempt]
     created: datetime
+    cancelled: datetime | Missing = Missing
+
+    @property
+    def updated(self) -> datetime:
+        if self.cancelled is not Missing:
+            return self.cancelled
+
+        if not self.attempts:
+            return self.created
+
+        attempt: JobAttempt = self.attempts[-1]
+        if attempt.end is not Missing:
+            return attempt.end.ended
+
+        return attempt.deadline if attempt.deadline <= datetime.now(UTC) else attempt.started
 
     @property
     def status(self) -> JobStatus:
+        if self.cancelled is not Missing:
+            return "cancelled"
+
         if not self.attempts:
             return "pending"
 

@@ -33,6 +33,8 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobAttemptReturned,
+    JobCancel,
+    JobCancelled,
     JobClaim,
     JobContentRejected,
     JobError,
@@ -693,6 +695,15 @@ async def make_failed(session: JobsStoreSession) -> UUID:
     return request.identifier
 
 
+async def make_returned(session: JobsStoreSession) -> UUID:
+    runner: UUID = uuid4()
+    request: JobRequest = await claimed(session, runner)
+    await session.release(
+        JobRelease(runner=runner, identifier=request.identifier, outcome=JobReturn())
+    )
+    return request.identifier
+
+
 async def make_expired(session: JobsStoreSession) -> UUID:
     request: JobRequest = await claimed(session, uuid4(), limit=SHORT)
     await asyncio.sleep(EXPIRED)
@@ -719,6 +730,7 @@ MAKERS: dict[str, tuple[Callable[[JobsStoreSession], Awaitable[UUID]], JobStatus
     "retried": (make_retried, "pending"),
     "finished": (make_finished, "finished"),
     "failed": (make_failed, "failed"),
+    "returned": (make_returned, "pending"),
 }
 
 
@@ -1401,3 +1413,156 @@ async def test_a_result_the_store_cannot_hold_fails_the_job_once_through_the_run
     assert len(found.attempts) == 1  # run once, never retried
     assert isinstance(found.attempts[0].end, JobAttemptFailed)
     assert found.attempts[0].end.detail == "JobContentRejected"
+
+
+# cancel
+
+
+async def cancel(
+    session: JobsStoreSession,
+    identifier: UUID,
+) -> JobSummary | Missing:
+    return await session.cancel(JobCancel(identifier=identifier))
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_pending_job_settles_it_and_it_is_never_claimed(
+    session: JobsStoreSession,
+) -> None:
+    identifier: UUID = await record(session)
+
+    cancelled = await cancel(session, identifier)
+
+    assert isinstance(cancelled, JobSummary)
+    assert cancelled.status == "cancelled"
+    assert cancelled.identifier == identifier
+    assert cancelled.cancelled is not Missing
+    assert await claim(session) is None
+    assert await session.fetch(JobFetch(identifier=identifier)) == JobCancelled(
+        name=NAME, identifier=identifier
+    )
+    assert (await summary(session, identifier)).status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_cancel_is_idempotent_and_keeps_the_time_of_the_first(
+    session: JobsStoreSession,
+) -> None:
+    identifier: UUID = await record(session)
+    first = await cancel(session, identifier)
+    await asyncio.sleep(0.05)
+
+    second = await cancel(session, identifier)
+
+    assert isinstance(first, JobSummary)
+    assert isinstance(second, JobSummary)
+    assert first.cancelled is not Missing
+    assert second.cancelled == first.cancelled
+    assert second.status == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        JobFinish(content=CONTENT),
+        JobFail(detail="ValueError"),
+        JobRetry(delay=0.0, detail="ValueError"),
+        JobReturn(),
+    ],
+    ids=["finish", "fail", "retry", "return"],
+)
+async def test_release_of_a_cancelled_job_is_ignored(
+    session: JobsStoreSession,
+    outcome: JobFinish | JobFail | JobRetry | JobReturn,
+) -> None:
+    runner: UUID = uuid4()
+    request: JobRequest = await claimed(session, runner)
+    await cancel(session, request.identifier)
+
+    await session.release(JobRelease(runner=runner, identifier=request.identifier, outcome=outcome))
+
+    found: JobSummary = await summary(session, request.identifier)
+    assert found.status == "cancelled"
+    assert found.attempts[-1].end is Missing
+    assert isinstance(
+        await session.fetch(JobFetch(identifier=request.identifier)),
+        JobCancelled,
+    )
+    assert await claim(session) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle", [make_finished, make_failed], ids=["finished", "failed"])
+async def test_cancel_of_a_settled_job_leaves_it_unchanged(
+    session: JobsStoreSession,
+    settle: Callable[[JobsStoreSession], Awaitable[UUID]],
+) -> None:
+    identifier: UUID = await settle(session)
+    before: JobSummary = await summary(session, identifier)
+
+    after = await cancel(session, identifier)
+
+    assert after == before
+    assert isinstance(after, JobSummary)
+    assert after.cancelled is Missing
+    assert after.status in ("finished", "failed")
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_an_unknown_job_is_missing(session: JobsStoreSession) -> None:
+    assert await cancel(session, uuid4()) is Missing
+
+
+@pytest.mark.asyncio
+async def test_query_filters_by_the_cancelled_status(session: JobsStoreSession) -> None:
+    kept: UUID = await record(session)
+    dropped: UUID = await record(session)
+    await cancel(session, dropped)
+
+    assert await listed(session, statuses={"cancelled"}) == [dropped]
+    assert await listed(session, statuses={"pending"}) == [kept]
+    assert await listed(session, identifiers={kept, dropped}) == [kept, dropped]
+    assert await listed(session, identifiers={dropped}) == [dropped]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    ["pending", "claimed", "expired", "retried", "finished", "failed", "returned"],
+)
+async def test_updated_of_each_state(
+    session: JobsStoreSession,
+    state: str,
+) -> None:
+    make, _ = MAKERS[state]
+
+    found: JobSummary = await summary(session, await make(session))
+
+    if state == "pending":
+        assert found.updated == found.created
+
+    elif state == "claimed":
+        assert found.updated == found.attempts[-1].started
+
+    elif state == "expired":
+        assert found.updated == found.attempts[-1].deadline
+
+    else:
+        end = found.attempts[-1].end
+        assert isinstance(
+            end,
+            JobAttemptFinished | JobAttemptRetried | JobAttemptFailed | JobAttemptReturned,
+        )
+        assert found.updated == end.ended
+
+
+@pytest.mark.asyncio
+async def test_updated_of_a_cancelled_job_is_the_time_of_its_cancellation(
+    session: JobsStoreSession,
+) -> None:
+    cancelled = await cancel(session, await make_claimed(session))
+
+    assert isinstance(cancelled, JobSummary)
+    assert cancelled.cancelled is not Missing
+    assert cancelled.updated == cancelled.cancelled
