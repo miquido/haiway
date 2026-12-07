@@ -86,12 +86,15 @@ CREATE TABLE haiway_jobs (
     argument JSONB NOT NULL,
     -- where the job was spawned from, only to link the scopes of its tries
     origin JSONB CHECK (jsonb_typeof(origin) = 'object'),
-    -- only the filter of the claim index: 'pending' until a release finishes or fails the job,
-    -- the status listed is derived from the last attempt
-    status TEXT NOT NULL CHECK (status IN ('pending', 'failed', 'finished')),
+    -- only the filter of the claim index: 'pending' until a release finishes or fails the job
+    -- or it is cancelled, the status listed is derived from the last attempt unless cancelled
+    status TEXT NOT NULL CHECK (status IN ('pending', 'failed', 'finished', 'cancelled')),
     result JSONB,
     created TIMESTAMPTZ NOT NULL,
-    CHECK ((status = 'finished') = (result IS NOT NULL))
+    -- when the job was cancelled, set exactly for the status 'cancelled'
+    cancelled TIMESTAMPTZ,
+    CHECK ((status = 'finished') = (result IS NOT NULL)),
+    CONSTRAINT haiway_jobs_cancelled_check CHECK ((status = 'cancelled') = (cancelled IS NOT NULL))
 );
 
 CREATE INDEX haiway_jobs_claim ON haiway_jobs (name, created, identifier)
@@ -119,27 +122,8 @@ CREATE TABLE haiway_job_attempts (
 );\
 """
 
-# a cancelled job is stored with the status 'cancelled' and the time of its cancellation: every
-# 'pending' filter of the claim and the release leaves it out, and a runtime of version 1 reads its
-# status as one it does not know.
-# Both checks are added NOT VALID so no scan of the table runs under the lock of the statement: the
-# rows of version 1 satisfy them by construction - the column is NULL and the status is never
-# 'cancelled' - and the rows written from now on are checked
-JOBS_SCHEMA_VERSION_2: Final[str] = """\
-ALTER TABLE haiway_jobs
-    DROP CONSTRAINT haiway_jobs_status_check,
-    ADD CONSTRAINT haiway_jobs_status_check
-        CHECK (status IN ('pending', 'failed', 'finished', 'cancelled')) NOT VALID,
-    ADD COLUMN cancelled TIMESTAMPTZ,
-    ADD CONSTRAINT haiway_jobs_cancelled_check
-        CHECK ((status = 'cancelled') = (cancelled IS NOT NULL)) NOT VALID;\
-"""
-
 # every schema version by number, the latest one is the highest
-JOBS_MIGRATIONS: Final[Mapping[int, str]] = {
-    1: JOBS_SCHEMA_VERSION_1,
-    2: JOBS_SCHEMA_VERSION_2,
-}
+JOBS_MIGRATIONS: Final[Mapping[int, str]] = {1: JOBS_SCHEMA_VERSION_1}
 JOBS_LATEST_VERSION: Final[int] = max(JOBS_MIGRATIONS)
 
 # the database clock is the only clock: every time is a statement time of the server
@@ -966,14 +950,9 @@ def PostgresJobStore(
     ``"pending"`` after a deadline included by the clock of the database, and ``"cancelled"``
     for a cancelled job. A cancellation sets the stored status of a pending job to
     ``'cancelled'`` and records its time in one statement, so claims and releases, which take
-    pending jobs only, leave it alone. A store opens a schema of a higher version than its
-    own. PostgreSQL 16 is the minimum verified version.
-
-    Schema version 2 works with runtimes of version 1 until the first cancellation. Upgrade in
-    this order: migrate the schema, roll out every runtime, and only then call ``Jobs.cancel``.
-    A runtime of version 1 meeting a cancelled job fails ``Job.result`` and ``Jobs.handle``
-    with ``PostgresException`` naming the status it does not know, and lists the job through
-    ``Jobs.query`` as pending or claimed, silently.
+    pending jobs only, leave it alone. Later schema
+    versions are additive and compatible with stores of earlier versions: a store opens a
+    schema of a higher version than its own. PostgreSQL 16 is the minimum verified version.
 
     A row holding a status or an attempt outcome which a newer version wrote and this one does
     not know raises ``PostgresException`` naming the value when it is read.

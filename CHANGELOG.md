@@ -37,12 +37,9 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - **Breaking:** the jobs operations of a closed runtime - `Jobs.spawn`, `Jobs.handle`,
   `Jobs.query`, `Jobs.cancel`, `Job.result()` - raise `JobsMissing` instead of reaching a closed
   store.
-- **Breaking:** Postgres job store schema version 2 adds the `cancelled` column and the status
-  `cancelled` to `haiway_jobs`; the store refuses to open a schema older than 2. Upgrade in this
-  order: run `migrate_postgres_jobs`, which runs without a table scan and works with runtimes of
-  the previous release, roll out every runtime, and only then call `Jobs.cancel`. A runtime of the
-  previous release meeting a cancelled job raises `PostgresException` from `Job.result()` and
-  `Jobs.handle`, and lists it as pending or claimed from `Jobs.query`.
+- **Breaking:** the Postgres job store schema, version 1, gains the `cancelled` column and the
+  status `cancelled` in `haiway_jobs`. It is edited in place, with no migration, since no database
+  holding jobs existed before; databases created by 0.68 or 0.69 have to be recreated.
 
 ## 0.69.0
 

@@ -31,7 +31,6 @@ from haiway.context.jobs.types import (
     JobAttemptFailed,
     JobAttemptFinished,
     JobAttemptRetried,
-    JobCancel,
     JobClaim,
     JobContentRejected,
     JobError,
@@ -48,7 +47,6 @@ from haiway.context.jobs.types import (
     JobReturn,
     JobSpawn,
     JobStatus,
-    JobSummary,
 )
 from haiway.postgres import (
     PostgresConnectionPool,
@@ -56,7 +54,6 @@ from haiway.postgres import (
     PostgresJobStore,
     migrate_postgres_jobs,
 )
-from haiway.postgres.jobs import JOBS_MIGRATIONS_TABLE_CREATE_STATEMENT, JOBS_SCHEMA_VERSION_1
 from haiway.types import Missing
 
 DSN: str | None = os.environ.get("HAIWAY_TEST_POSTGRES_DSN")
@@ -214,7 +211,7 @@ def summarize(page: Sequence[object]) -> list[object]:
 async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None:
     await blank.migrate()
     await blank.migrate()
-    assert await blank.versions() == [1, 2]
+    assert await blank.versions() == [1]
     tables = {
         row["tablename"]
         for row in await blank.admin.fetch(
@@ -239,7 +236,7 @@ async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None
 @pytest.mark.asyncio
 async def test_concurrent_migrations_record_each_version_once(blank: Database) -> None:
     await gather(blank.migrate(), blank.migrate())
-    assert await blank.versions() == [1, 2]
+    assert await blank.versions() == [1]
 
 
 @pytest.mark.asyncio
@@ -249,32 +246,7 @@ async def test_migrate_on_an_open_store_raises_and_changes_nothing(database: Dat
         with pytest.raises(PostgresException):
             await migrate_postgres_jobs(pool)
 
-    assert await database.versions() == [1, 2]
-
-
-@pytest.mark.asyncio
-async def test_migrate_upgrades_a_version_1_schema_keeping_its_jobs(blank: Database) -> None:
-    await blank.admin.execute(JOBS_MIGRATIONS_TABLE_CREATE_STATEMENT)
-    await blank.admin.execute(JOBS_SCHEMA_VERSION_1)
-    await blank.admin.execute("INSERT INTO haiway_jobs_migrations (version) VALUES (1)")
-    identifier = uuid4()
-    await blank.admin.execute(
-        "INSERT INTO haiway_jobs (identifier, name, argument, status, created)"
-        " VALUES ($1, 'job', '{}', 'pending', now())",
-        identifier,
-    )
-    with pytest.raises(PostgresException):
-        async with blank.store().open():
-            pass
-
-    await blank.migrate()
-
-    assert await blank.versions() == [1, 2]
-    async with blank.store().open() as session:
-        cancelled = await session.cancel(JobCancel(identifier=identifier))
-        assert isinstance(cancelled, JobSummary)
-        assert cancelled.status == "cancelled"
-        assert await claim(session) is None
+    assert await database.versions() == [1]
 
 
 @pytest.mark.asyncio
@@ -288,7 +260,7 @@ async def test_open_checks_the_schema_version(blank: Database) -> None:
     async with store.open():
         pass
 
-    await blank.admin.execute("INSERT INTO haiway_jobs_migrations (version) VALUES (3)")
+    await blank.admin.execute("INSERT INTO haiway_jobs_migrations (version) VALUES (2)")
     async with store.open():
         pass
 
