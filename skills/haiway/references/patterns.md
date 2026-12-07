@@ -83,6 +83,9 @@ class Invoice(State):
   which raise `TypeError`. Items Haiway does not read are extras, returned by
   `Invoice.attribute_annotations("customer", Kind)` (declared field name, not the alias). See
   `docs/guides/annotations.md`.
+- An optional attribute with a validator or verifier keeps `Missing` in the union under the
+  `Annotated`: `Annotated[int | Missing, Verifier(f)] = Missing`. `Missing` is never validated or
+  verified (default, omitted or passed); `Annotated[int, Verifier(f)] = Missing` is refused.
 - States cannot be pickled (use `to_json` or `to_basic_object`) and the class cannot be patched
   after creation.
 - `case Missing:` captures; use `case haiway.Missing:` or `is Missing`.

@@ -55,6 +55,12 @@ except TypeError as exc:
     print(exc.__notes__)  # ["in field 'value' of Counter"]
 ```
 
+An optional attribute with validators or verifiers keeps `Missing` in the union under the
+`Annotated`: `Annotated[int | Missing, Verifier(positive)] = Missing`. `Missing` is "not provided"
+and is never validated or verified, with the default, when omitted and when passed explicitly, on a
+`State` attribute, a `TypedDict` value and a `Function` parameter alike; any other value goes
+through every validator and verifier.
+
 A `TypeError` raised while the annotation of a `State` field, a `TypedDict` key, a generic type
 argument or a `Function` parameter or return is resolved carries notes (`__notes__`), innermost
 first, naming where it was found. The error itself is a plain `TypeError`. A few errors of a

@@ -162,6 +162,13 @@ with a `TypeError` on an attribute of a State itself, which has no default - val
 require the value, so the annotation would promise what the class does not do. Give the attribute a
 default, or accept `Missing` (`int | Missing`), to make it optional.
 
+An optional attribute may carry validators and verifiers: put `Missing` in the union under the
+`Annotated` and default to it, `Annotated[int | Missing, Verifier(positive)] = Missing`. `Missing`
+means "not provided", so it is never validated or verified - omitting the attribute, defaulting to
+`Missing` and passing it explicitly all give `Missing` without calling the `Validator` or the
+`Verifier`, while every other value goes through them. Without `Missing` in the union, a default of
+`Missing` is refused with a `TypeError`, as the attribute would be required all the same.
+
 `typing.ReadOnly` (PEP 705) is accepted in a `TypedDict` and on an attribute and is resolved as the
 type it qualifies - it only matters to a type checker, as State attributes are immutable anyway.
 
@@ -689,8 +696,9 @@ enum lists its values alone. What it leaves unsaid is on purpose:
   value - a State holding one can't be used where every object has to be closed.
 - An attribute is `required` when it can't be left out: it has no default and doesn't accept
   `Missing`. An attribute annotated `Any`, `object` or `X | Missing` can be omitted from the input,
-  and is not listed - unless a `Validator` or a `Verifier` is declared on it, which may refuse
-  `Missing`.
+  and is not listed - unless a `Validator` or a `Verifier` is declared on it and `Missing` is not an
+  alternative of its union (`Annotated[int | Missing, Verifier(f)]` is not listed,
+  `Annotated[Any, Verifier(f)]` is), as they would be run on `Missing`.
 - `Missing` has no JSON value, so it is not an alternative of a union - `int | Missing` is an
   integer, which may be left out of the object.
 - A `format` is only claimed when everything written fits it - not for `datetime` and `time`, which

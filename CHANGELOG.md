@@ -2,6 +2,18 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.70.1
+
+### Fixed
+
+- An optional attribute with validators or verifiers is accepted again:
+  `Annotated[int | Missing, Verifier(f)] = Missing` no longer fails with "defaults to Missing, which
+  its annotation does not accept". When the union under the `Annotated` has `Missing` as an
+  alternative, `Missing` is accepted as the default, when left out and when passed, and is never
+  given to a `Validator` or a `Verifier`; every other value goes through them as before. A
+  `TypedDict` value and a `Function` parameter follow the same rule. The JSON schema is that of
+  `int | Missing`. Without `Missing` in the union a default of `Missing` is still refused.
+
 ## 0.70.0
 
 ### Added
