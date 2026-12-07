@@ -22,7 +22,7 @@ from haiway.context import (
 from haiway.context.access import ctx
 from haiway.context.jobs.access import Jobs
 from haiway.context.jobs.memory import InMemoryJobsStore
-from haiway.context.jobs.runtime import JobsRuntime
+from haiway.context.jobs.runtime import JobsBinding
 from haiway.context.jobs.store import JobsStore
 from haiway.context.observability import LoggerObservability
 from haiway.starlette.trace import request_trace_context
@@ -125,8 +125,8 @@ class ServerContext:
 
     __slots__ = (
         "_disposables",
+        "_jobs_binding",
         "_jobs_concurrency_limit",
-        "_jobs_runtime",
         "_jobs_store",
         "_observability",
         "_state",
@@ -150,7 +150,7 @@ class ServerContext:
         self._observability: Observability | Logger | ObservabilityPreparing = observability
         self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
         self._jobs_concurrency_limit: int = jobs_concurrency_limit
-        self._jobs_runtime: JobsRuntime | None = None
+        self._jobs_binding: JobsBinding | None = None
 
     def lifespan(
         self,
@@ -211,13 +211,13 @@ class ServerContext:
                             store=self._jobs_store,
                             concurrency_limit=self._jobs_concurrency_limit,
                         ):
-                            self._jobs_runtime = JobsRuntime.current()
+                            self._jobs_binding = Jobs.binding()
                             try:
                                 DEFAULT_LOGGER.info("...server state initialized...")
                                 yield  # suspend until shutdown
 
                             finally:
-                                self._jobs_runtime = None
+                                self._jobs_binding = None
 
                 finally:
                     DEFAULT_LOGGER.info("...closing server...")
@@ -270,10 +270,10 @@ class ServerContext:
             Context manager binding the runtime for as long as it is entered, or doing
             nothing while the lifespan is not running.
         """
-        if self._jobs_runtime is None:
+        if self._jobs_binding is None:
             return nullcontext()
 
-        return self._jobs_runtime.binding()
+        return self._jobs_binding
 
     def request_observability(
         self,

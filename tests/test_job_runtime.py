@@ -22,7 +22,7 @@ from haiway.context.jobs import (
     JobSummary,
 )
 from haiway.context.jobs.memory import InMemoryJobsStore
-from haiway.context.jobs.runtime import JobsRuntime
+from haiway.context.jobs.runtime import JobsBinding, JobsRuntime
 from haiway.context.jobs.types import (
     JobFetch,
     JobPending,
@@ -372,7 +372,7 @@ async def test_runtime_binding_makes_jobs_available_where_the_scope_is_not_enter
             with raises(JobsMissing):
                 await Jobs.handle(uuid4())
 
-            with runtime.binding():
+            with JobsBinding(runtime):
                 return await Jobs.spawn(double, Request(n=1))
 
         spawned: Job[Output] = await asyncio.create_task(
@@ -388,8 +388,8 @@ async def test_runtime_binding_makes_jobs_available_where_the_scope_is_not_enter
 async def test_nested_bindings_of_one_runtime_restore_each_other() -> None:
     async with Jobs.scope(store=opening(MemoryStore())):
         runtime: JobsRuntime = JobsRuntime._context.get()  # pyright: ignore[reportPrivateUsage]
-        with runtime.binding():
-            with runtime.binding():
+        with JobsBinding(runtime):
+            with JobsBinding(runtime):
                 assert JobsRuntime._context.get() is runtime  # pyright: ignore[reportPrivateUsage]
 
             assert JobsRuntime._context.get() is runtime  # pyright: ignore[reportPrivateUsage]

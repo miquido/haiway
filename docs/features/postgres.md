@@ -413,10 +413,13 @@ registration gives. Every attempt records how it ended, in `ended`, `outcome` (`
 message). A failed try which is retried gives the job back: the attempt ends as `retried` with a
 `retry` time, and the job is claimable again, by any runtime, once that time came. A try cut off by
 the shutdown of its runtime ends as `returned`: the job is claimable again at once, and the attempt
-is not counted as a try. The status of a job is derived from its last attempt only. The `status`
-column of `haiway_jobs` is just the filter of the claim index: `pending` until a release finishes or
-fails the job. The schema is still version 1: it was edited in place while the jobs are unreleased,
-so a database migrated by an earlier build has to be recreated.
+is not counted as a try. The status of a job is derived from its last attempt only, unless it was
+cancelled. The `status` column of `haiway_jobs` is just the filter of the claim index: `pending`
+until a release finishes or fails the job, or `cancelled` once `Jobs.cancel(...)` cancelled it. A
+cancellation is one `UPDATE` which sets the status and the `cancelled` time of a pending job: claims
+and releases take pending jobs only, so a cancelled job is never claimed again and the release of a
+try running meanwhile is ignored. The schema is still version 1: it was edited in place while the
+jobs are unreleased, so a database migrated by an earlier build has to be recreated.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool, and claims and the polls of `Job.result()` share

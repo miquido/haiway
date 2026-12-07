@@ -4,6 +4,7 @@ from uuid import UUID
 
 from haiway.attributes import State
 from haiway.context.jobs.types import (
+    JobCancel,
     JobClaim,
     JobFetch,
     JobFetchOutcome,
@@ -14,9 +15,11 @@ from haiway.context.jobs.types import (
     JobSummary,
 )
 from haiway.helpers.statemethods import statemethod
+from haiway.types import Missing
 from haiway.utils.pagination import Paginated
 
 __all__ = (
+    "JobCancelling",
     "JobClaiming",
     "JobFetching",
     "JobQuerying",
@@ -68,6 +71,16 @@ class JobQuerying(Protocol):
     ) -> Paginated[JobSummary]: ...
 
 
+class JobCancelling(Protocol):
+    """Cancels a job which is not settled, returns its summary, ``Missing`` if unknown."""
+
+    async def __call__(
+        self,
+        cancel: JobCancel,
+        /,
+    ) -> JobSummary | Missing: ...
+
+
 class JobFetching(Protocol):
     """Returns the outcome of a job, ``JobPending`` while not settled, ``Missing`` if unknown."""
 
@@ -86,7 +99,8 @@ class JobsStoreSession(State):
     Stores hold arguments and results as JSON text and never decode them: the text read back is
     equivalent to the one given, a store may normalize it. The origin of a job is kept with it
     and handed out with its request. A job is ``"pending"`` from its recording until a release
-    fixes its outcome. Every operation takes one record, so a field with a default can
+    fixes its outcome or it is cancelled. Cancelled, finished and failed jobs are settled.
+    Every operation takes one record, so a field with a default can
     be added to a record later without breaking a store. A time limit and a retry delay are at
     most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days.
 
@@ -99,11 +113,11 @@ class JobsStoreSession(State):
     claiming : JobClaiming
         Hands out the oldest claimable pending job of any of the names given, or ``None`` when
         there is none, without waiting. An empty mapping matches nothing. A job is claimable
-        when it has no claim yet, its last claim passed its deadline, its last claim gave it
-        back and the time of its retry passed, or its last claim was returned. The claim is
-        appended to its attempts with the deadline its time limit gives: the seconds mapped to
-        its name added to the time of the claim, by the clock of the store. The request carries
-        the number of tries of the job, this claim included: claims
+        when it is not cancelled and has no claim yet, its last claim passed its deadline, its
+        last claim gave it back and the time of its retry passed, or its last claim was
+        returned. The claim is appended to its attempts with the deadline its time limit gives:
+        the seconds mapped to its name added to the time of the claim, by the clock of the store.
+        The request carries the number of tries of the job, this claim included: claims
         which ended returned are not counted. It raises ``ValueError`` for a time limit which is
         not finite, above 0 and at most ``MAXIMUM_TIME_LIMIT``.
     releasing : JobReleasing
@@ -119,20 +133,29 @@ class JobsStoreSession(State):
         finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT``.
     fetching : JobFetching
         Returns the outcome of a job: a ``JobResult`` when it finished, a ``JobError`` when it
-        failed, and a ``JobPending`` while the store holds it and it is not settled. ``Missing``
-        when the store does not hold it.
+        failed, a ``JobCancelled`` when it was cancelled, and a ``JobPending`` while the store
+        holds it and it is not settled. ``Missing`` when the store does not hold it.
+    cancelling : JobCancelling
+        Cancels a job which is not settled: it records the time of the cancellation, by the
+        clock of the store, atomically with the check that the job is not settled yet, and
+        returns the summary of the job after the operation. A cancelled job is settled: it is
+        never claimed again and the releases of its claims are ignored, a claim running is not
+        interrupted. A job already settled - finished, failed or cancelled - is left unchanged,
+        the time of an earlier cancellation does not move. It returns ``Missing`` when the store
+        does not hold the job.
     querying : JobQuerying
         Lists jobs matching every given filter, oldest first. ``None`` does not filter, an empty
         set matches nothing. Pagination tokens are made by the store and opaque to callers. It
         raises ``ValueError`` for a malformed token or a limit it does not accept: the
         runtime passes it on to the caller. An attempt which ended returned makes the status
-        ``"pending"``.
+        ``"pending"``, a cancelled job has the status ``"cancelled"`` whatever its attempts.
     """
 
     recording: JobRecording
     claiming: JobClaiming
     releasing: JobReleasing
     fetching: JobFetching
+    cancelling: JobCancelling
     querying: JobQuerying
 
     @statemethod
@@ -170,6 +193,15 @@ class JobsStoreSession(State):
     ) -> JobFetchOutcome:
         """Return the outcome of the job, ``JobPending`` while not settled, ``Missing`` if none."""
         return await self.fetching(fetch)
+
+    @statemethod
+    async def cancel(
+        self,
+        cancel: JobCancel,
+        /,
+    ) -> JobSummary | Missing:
+        """Cancel the job unless settled, return its summary, ``Missing`` if unknown."""
+        return await self.cancelling(cancel)
 
     @statemethod
     async def query(

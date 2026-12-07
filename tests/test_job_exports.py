@@ -16,6 +16,7 @@ INTERFACE_NAMES = (
     "JobAttemptFinished",
     "JobAttemptRetried",
     "JobAttemptReturned",
+    "JobCancelledException",
     "JobContentRejected",
     "JobDecodeFailure",
     "JobException",
@@ -23,11 +24,15 @@ INTERFACE_NAMES = (
     "JobStatus",
     "JobSummary",
     "Jobs",
+    "JobsBinding",
     "JobsMissing",
     "JobsStore",
 )
 
 STORE_NAMES = (
+    "JobCancel",
+    "JobCancelled",
+    "JobCancelling",
     "JobClaim",
     "JobClaiming",
     "JobError",
@@ -71,7 +76,6 @@ REMOVED_NAMES = (
     "JobTimeLimitExceeded",
     "RegisteredJob",
     "job",
-    "JobCancelled",
     "JobUnsupported",
     "ManagedTasks",
     "ManagedTasksMissing",

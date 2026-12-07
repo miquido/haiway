@@ -650,8 +650,8 @@ only. Anything exposed beyond them maps jobs to identifiers of the application's
 The lifespan opens the runtime after the disposables are prepared and closes it before they are
 released. Jobs run in a context built from the state of the disposables and the declared state. The
 runtime is bound around every request scope, not added to its state, and `ServerContext` does not
-expose it, so routes use `Jobs.spawn(...)`, `Jobs.handle(...)` and `Jobs.query(...)`. Where the
-lifespan is not running, they raise `JobsMissing`.
+expose it, so routes use `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)` and
+`Jobs.cancel(...)`. Where the lifespan is not running, they raise `JobsMissing`.
 
 - **Entering starts executing stored jobs.** Pending jobs of a store which keeps them start as the
   lifespan is entered, before the first request is served, see

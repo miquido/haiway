@@ -5,7 +5,7 @@ from datetime import datetime
 from json import dumps, loads
 from math import ceil, isfinite
 from typing import Final, Literal, final, get_args
-from uuid import UUID, uuid4
+from uuid import UUID, uuid7
 
 from haiway.context import ctx
 from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
@@ -17,6 +17,8 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobAttemptReturned,
+    JobCancel,
+    JobCancelled,
     JobClaim,
     JobContentRejected,
     JobError,
@@ -84,12 +86,15 @@ CREATE TABLE haiway_jobs (
     argument JSONB NOT NULL,
     -- where the job was spawned from, only to link the scopes of its tries
     origin JSONB CHECK (jsonb_typeof(origin) = 'object'),
-    -- only the filter of the claim index: 'pending' until a release finishes or fails the job,
-    -- the status listed is derived from the last attempt
-    status TEXT NOT NULL CHECK (status IN ('pending', 'failed', 'finished')),
+    -- only the filter of the claim index: 'pending' until a release finishes or fails the job
+    -- or it is cancelled, the status listed is derived from the last attempt unless cancelled
+    status TEXT NOT NULL CHECK (status IN ('pending', 'failed', 'finished', 'cancelled')),
     result JSONB,
     created TIMESTAMPTZ NOT NULL,
-    CHECK ((status = 'finished') = (result IS NOT NULL))
+    -- when the job was cancelled, set exactly for the status 'cancelled'
+    cancelled TIMESTAMPTZ,
+    CHECK ((status = 'finished') = (result IS NOT NULL)),
+    CONSTRAINT haiway_jobs_cancelled_check CHECK ((status = 'cancelled') = (cancelled IS NOT NULL))
 );
 
 CREATE INDEX haiway_jobs_claim ON haiway_jobs (name, created, identifier)
@@ -261,6 +266,16 @@ WHERE j.identifier = attempt.job
   AND j.status = 'pending';\
 """
 
+# $1 identifier. Cancels the job unless it is settled or cancelled already, the status is the fence
+# of every claim and release which follow
+JOB_CANCEL_STATEMENT: Final[str] = """\
+UPDATE haiway_jobs
+SET status = 'cancelled',
+    cancelled = statement_timestamp()
+WHERE identifier = $1::UUID
+  AND status = 'pending';\
+"""
+
 # $1 identifier
 JOB_RESULT_STATEMENT: Final[str] = """\
 SELECT j.name, j.status, j.result::TEXT AS result,
@@ -277,6 +292,7 @@ WHERE j.identifier = $1::UUID;\
 # the status of a job as JobSummary derives it, by the clock of the database
 JOB_STATUS_EXPRESSION: Final[str] = """\
 CASE
+    WHEN j.status = 'cancelled' THEN 'cancelled'
     WHEN last.started IS NULL THEN 'pending'
     WHEN last.outcome IS NULL THEN
         CASE WHEN last.deadline > statement_timestamp() THEN 'claimed' ELSE 'pending' END
@@ -288,7 +304,7 @@ END\
 # the page is cut before its attempts are joined, one statement reads both
 JOB_QUERY_HEAD: Final[str] = """\
 WITH page AS (
-    SELECT j.identifier, j.name, j.created
+    SELECT j.identifier, j.name, j.created, j.cancelled
     FROM haiway_jobs AS j
     LEFT JOIN LATERAL (
         SELECT a.started, a.deadline, a.outcome FROM haiway_job_attempts AS a
@@ -299,7 +315,7 @@ WITH page AS (
 """
 JOB_QUERY_TAIL: Final[str] = """\
 )
-SELECT page.identifier, page.name, page.created,
+SELECT page.identifier, page.name, page.created, page.cancelled,
     a.runner AS attempt_runner, a.started AS attempt_started, a.deadline AS attempt_deadline,
     a.ended AS attempt_ended, a.outcome AS attempt_outcome, a.detail AS attempt_detail,
     a.retry AS attempt_retry
@@ -309,7 +325,7 @@ ORDER BY page.created, page.identifier, a.number;\
 """
 
 # the stored statuses, a job claimed is a pending one by the stored status
-type _StoredStatus = Literal["pending", "failed", "finished"]
+type _StoredStatus = Literal["pending", "failed", "finished", "cancelled"]
 _STORED_STATUSES: Final[tuple[_StoredStatus, ...]] = get_args(_StoredStatus.__value__)
 
 # the sqlstates of JSON text JSONB cannot hold: characters it refuses, text which is not JSON, and
@@ -376,7 +392,7 @@ def _stored_status(row: PostgresRow) -> _StoredStatus:
 def _outcome(
     identifier: UUID,
     row: PostgresRow,
-) -> JobResult | JobError | JobPending:
+) -> JobResult | JobError | JobCancelled | JobPending:
     name: str = row.get_str("name", required=True)
     match _stored_status(row):
         case "pending":
@@ -388,6 +404,9 @@ def _outcome(
                 identifier=identifier,
                 content=row.get_str("result", required=True),
             )
+
+        case "cancelled":
+            return JobCancelled(name=name, identifier=identifier)
 
         case "failed":
             detail: str | None = row.get_str("detail")
@@ -465,11 +484,13 @@ def _summary(
     row: PostgresRow,
     attempts: Sequence[JobAttempt],
 ) -> JobSummary:
+    cancelled: datetime | None = row.get_datetime("cancelled")
     return JobSummary(
         name=row.get_str("name", required=True),
         identifier=row.get_uuid("identifier", required=True),
         attempts=tuple(attempts),
         created=row.get_datetime("created", required=True),
+        cancelled=Missing if cancelled is None else cancelled,
     )
 
 
@@ -651,6 +672,7 @@ class _PostgresJobs:
                 releasing=self._release,
                 querying=self._query,
                 fetching=self._fetch,
+                cancelling=self._cancel,
             )
 
     async def _check_schema(self) -> None:
@@ -689,7 +711,7 @@ class _PostgresJobs:
         self,
         spawn: JobSpawn,
     ) -> UUID:
-        identifier: UUID = uuid4()
+        identifier: UUID = uuid7()
         with _rejecting("record"), _operation("record"):
             await self._run(
                 JOB_INSERT_STATEMENT,
@@ -798,6 +820,23 @@ class _PostgresJobs:
                         release.identifier,
                         *arguments,
                     )
+
+    async def _cancel(
+        self,
+        cancel: JobCancel,
+    ) -> JobSummary | Missing:
+        identifier: UUID = cancel.identifier
+        with _operation("cancel"):
+            await self._run(JOB_CANCEL_STATEMENT, identifier)
+
+        # a job is settled by now, whichever statement settled it, and no operation unsettles it
+        page: Paginated[JobSummary] = await self._query(
+            JobQuery(
+                identifiers=frozenset((identifier,)),
+                pagination=Pagination.of(limit=1),
+            )
+        )
+        return page[0] if page else Missing
 
     async def _query(
         self,
@@ -908,7 +947,10 @@ def PostgresJobStore(
     claimable again once it came. A returned attempt leaves the job claimable at once and is
     not counted in the ``attempt`` of the next request. The status listed is derived from the
     last attempt, ``"claimed"`` and
-    ``"pending"`` after a deadline included by the clock of the database. Later schema
+    ``"pending"`` after a deadline included by the clock of the database, and ``"cancelled"``
+    for a cancelled job. A cancellation sets the stored status of a pending job to
+    ``'cancelled'`` and records its time in one statement, so claims and releases, which take
+    pending jobs only, leave it alone. Later schema
     versions are additive and compatible with stores of earlier versions: a store opens a
     schema of a higher version than its own. PostgreSQL 16 is the minimum verified version.
 

@@ -2,8 +2,9 @@ from haiway.context.jobs.access import Jobs
 from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.registration import JobFunction
-from haiway.context.jobs.runtime import Job
+from haiway.context.jobs.runtime import Job, JobsBinding
 from haiway.context.jobs.store import (
+    JobCancelling,
     JobClaiming,
     JobFetching,
     JobQuerying,
@@ -20,6 +21,9 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobAttemptReturned,
+    JobCancel,
+    JobCancelled,
+    JobCancelledException,
     JobClaim,
     JobContentRejected,
     JobError,
@@ -55,6 +59,10 @@ __all__ = (
     "JobAttemptFinished",
     "JobAttemptRetried",
     "JobAttemptReturned",
+    "JobCancel",
+    "JobCancelled",
+    "JobCancelledException",
+    "JobCancelling",
     "JobClaim",
     "JobClaiming",
     "JobContentRejected",
@@ -82,6 +90,7 @@ __all__ = (
     "JobStatus",
     "JobSummary",
     "Jobs",
+    "JobsBinding",
     "JobsMissing",
     "JobsStore",
     "JobsStoreOpening",

@@ -17,6 +17,8 @@ from haiway.context.jobs.types import (
     JobAttemptFailed,
     JobAttemptFinished,
     JobAttemptRetried,
+    JobCancel,
+    JobCancelled,
     JobClaim,
     JobError,
     JobFail,
@@ -666,3 +668,19 @@ async def test_query_pagination_survives_the_removal_of_the_last_job_listed(
     second = await session.query(JobQuery(pagination=Pagination.of(limit=2, token=first.token)))
 
     assert [item.identifier for item in second.items] == identifiers[2:4]
+
+
+async def test_cancelled_jobs_count_as_settled_for_the_eviction(
+    session: JobsStoreSession,
+) -> None:
+    first: UUID = await session.record(JobSpawn(name="a", argument="1"))
+    await session.cancel(JobCancel(identifier=first))
+    assert await session.fetch(JobFetch(identifier=first)) == JobCancelled(
+        name="a", identifier=first
+    )
+
+    for _ in range(256):  # the 257th settled job removes the oldest settled
+        identifier: UUID = await session.record(JobSpawn(name="a", argument="1"))
+        await session.cancel(JobCancel(identifier=identifier))
+
+    assert await session.fetch(JobFetch(identifier=first)) is Missing

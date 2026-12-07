@@ -12,6 +12,8 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobAttemptReturned,
+    JobCancel,
+    JobCancelled,
     JobClaim,
     JobError,
     JobFail,
@@ -44,6 +46,7 @@ class _Job:
     __slots__ = (
         "argument",
         "attempts",
+        "cancelled",
         "content",
         "created",
         "name",
@@ -62,20 +65,27 @@ class _Job:
         self.origin: ObservabilityLink | Missing = origin
         self.attempts: list[JobAttempt] = []
         self.created: datetime = now
+        self.cancelled: datetime | None = None
         # the result of a finished job
         self.content: str | None = None
 
     def settled(self) -> bool:
-        # its outcome is fixed: finished or failed
-        return bool(self.attempts) and isinstance(
-            self.attempts[-1].end,
-            JobAttemptFinished | JobAttemptFailed,
+        # its outcome is fixed: cancelled, finished or failed
+        return self.cancelled is not None or (
+            bool(self.attempts)
+            and isinstance(
+                self.attempts[-1].end,
+                JobAttemptFinished | JobAttemptFailed,
+            )
         )
 
     def claimable(
         self,
         now: datetime,
     ) -> bool:
+        if self.cancelled is not None:
+            return False
+
         if not self.attempts:
             return True
 
@@ -105,7 +115,8 @@ class _Job:
     ) -> bool:
         # claimed last by the runner, not ended by that claim
         return (
-            bool(self.attempts)
+            self.cancelled is None
+            and bool(self.attempts)
             and self.attempts[-1].runner == runner
             and self.attempts[-1].end is Missing
             and self.content is None
@@ -120,6 +131,7 @@ class _Job:
             identifier=identifier,
             attempts=tuple(self.attempts),
             created=self.created,
+            cancelled=Missing if self.cancelled is None else self.cancelled,
         )
 
 
@@ -141,6 +153,7 @@ class _InMemoryJobs:
             claiming=self._claim,
             releasing=self._release,
             fetching=self._fetch,
+            cancelling=self._cancel,
             querying=self._query,
         )
 
@@ -235,6 +248,21 @@ class _InMemoryJobs:
         if job.settled():
             self._keep_settled(release.identifier)
 
+    async def _cancel(
+        self,
+        cancel: JobCancel,
+    ) -> JobSummary | Missing:
+        identifier: UUID = cancel.identifier
+        job: _Job | None = self._jobs.get(identifier)
+        if job is None:
+            return Missing
+
+        if not job.settled():  # a settled job, cancelled included, is left as it is
+            job.cancelled = datetime.now(UTC)
+            self._keep_settled(identifier)
+
+        return job.summary(identifier)
+
     async def _fetch(
         self,
         fetch: JobFetch,
@@ -243,6 +271,9 @@ class _InMemoryJobs:
         job: _Job | None = self._jobs.get(identifier)
         if job is None:
             return Missing
+
+        if job.cancelled is not None:
+            return JobCancelled(name=job.name, identifier=identifier)
 
         if not job.attempts:
             return JobPending(name=job.name, identifier=identifier)
@@ -327,10 +358,10 @@ def InMemoryJobsStore() -> JobsStore:
     Jobs live as long as the returned store: every session opened from it shares them, and
     they are lost with the process. Only runtimes of this process can run them. Every time is
     read from the clock of the process. Pending jobs are all kept, settled jobs - finished,
-    failed - only the 256 which settled last: once one more settles, the one which settled
-    first is removed and the store does not hold it any more. It holds any content and never
-    raises ``JobContentRejected``. Use it for development, tests and applications whose jobs
-    may be lost on restart, and a persistent store, such as
+    failed or cancelled - only the 256 which settled last: once one more settles, the one
+    which settled first is removed and the store does not hold it any more. It holds any
+    content and never raises ``JobContentRejected``. Use it for development, tests and
+    applications whose jobs may be lost on restart, and a persistent store, such as
     ``PostgresJobStore``, otherwise.
 
     Returns

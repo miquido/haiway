@@ -685,6 +685,26 @@ def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
 
 
 @pytest.mark.asyncio
+async def test_record_generates_a_uuid7_identifier(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        identifier = await session.record(JobSpawn(name="job", argument="{}"))
+
+    assert identifier.version == 7
+    inserted = [
+        args for statement, args in pool.connection.calls if "INSERT INTO haiway_jobs" in statement
+    ]
+    assert inserted[0][0] == identifier
+
+
+def test_schema_holds_the_cancelled_status_and_time() -> None:
+    assert jobs_module.JOBS_LATEST_VERSION == 1
+    assert "cancelled TIMESTAMPTZ" in jobs_module.JOBS_SCHEMA_VERSION_1
+    assert "'cancelled'" in jobs_module.JOBS_SCHEMA_VERSION_1
+    assert "haiway_jobs_cancelled_check" in jobs_module.JOBS_SCHEMA_VERSION_1
+
+
+@pytest.mark.asyncio
 async def test_driver_errors_name_the_operation_and_keep_the_sqlstate(
     monkeypatch: MonkeyPatch,
 ) -> None:

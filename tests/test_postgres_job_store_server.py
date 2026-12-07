@@ -8,6 +8,7 @@ creates a schema of its own, points every connection at it through ``search_path
 it at the end, so nothing else in the database is touched.
 """
 
+import asyncio
 import json
 import os
 from asyncio import gather
@@ -24,7 +25,7 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 
 import asyncpg
 
-from haiway import ObservabilityLink, Pagination
+from haiway import JobCancelledException, Jobs, ObservabilityLink, Pagination, State
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttemptFailed,
@@ -1359,3 +1360,57 @@ async def test_unknown_outcome_raises_naming_the_value(
     )
     with pytest.raises(PostgresException, match="paused"):
         await session.query(JobQuery(pagination=Pagination.of(limit=10)))
+
+
+class CancelArgument(State):
+    n: int = 0
+
+
+class CancelResult(State):
+    n: int = 0
+
+
+@pytest.mark.asyncio
+async def test_runtime_cancel_during_a_running_attempt_discards_its_result(
+    database: Database,
+) -> None:
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+    observed: list[bool] = []
+
+    @Jobs.register(name="pg_cancel_running")
+    async def running(argument: CancelArgument) -> CancelResult:
+        observed.append(await Jobs.cancel_requested())
+        started.set()
+        await asyncio.wait_for(proceed.wait(), timeout=10)
+        observed.append(await Jobs.cancel_requested())
+        return CancelResult(n=argument.n)
+
+    async with Jobs.scope(store=database.store()):
+        job = await Jobs.spawn(running, CancelArgument(n=1))
+        await asyncio.wait_for(started.wait(), timeout=10)
+
+        summary = await Jobs.cancel(job.identifier)
+        assert summary is not Missing
+        assert summary.status == "cancelled"
+        assert summary.cancelled is not Missing
+
+        proceed.set()
+        async with asyncio.timeout(10):
+            while len(observed) < 2:
+                await asyncio.sleep(0.01)
+
+        await asyncio.sleep(0.2)  # the release of the finished attempt, ignored
+
+        with pytest.raises(JobCancelledException):
+            await job.result()
+
+        again = await Jobs.cancel(job.identifier)
+        assert again is not Missing
+        assert again.cancelled == summary.cancelled
+
+    assert observed == [False, True]
+    row = await database.job(job.identifier)
+    assert row["status"] == "cancelled"
+    assert row["result"] is None
+    assert (await database.attempts(job.identifier))[-1]["outcome"] is None

@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 from haiway import ObservabilityLink, State
 from haiway.context.jobs import (
     Job,
+    JobCancel,
     JobClaim,
     JobError,
     JobFail,
@@ -157,6 +158,12 @@ class MemoryStore:
     ) -> Paginated[JobSummary]:
         raise NotImplementedError("the tests do not list the jobs of this store")
 
+    async def cancel(
+        self,
+        cancel: JobCancel,
+    ) -> JobSummary | Missing:
+        raise NotImplementedError("the tests do not cancel the jobs of this store")
+
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
         yield JobsStoreSession(
@@ -164,6 +171,7 @@ class MemoryStore:
             claiming=self.claim,
             releasing=self.release,
             fetching=self.fetch,
+            cancelling=self.cancel,
             querying=self.query,
         )
 

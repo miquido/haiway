@@ -2,6 +2,43 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.70.0
+
+### Added
+
+- `Jobs.cancel(identifier)` cancels a job in the job store, from any process sharing it, and returns
+  the `JobSummary` of the job after the operation, `Missing` when the store does not hold it. A
+  cancelled job is settled: never claimed again, its status is `"cancelled"`, `Job.result()` raises
+  the new `JobCancelledException` and `Jobs.handle` still returns its handle. A running attempt is
+  not stopped, its release is ignored and its result discarded. Cancelling is idempotent and leaves
+  a finished or failed job unchanged.
+- `Jobs.cancel_requested()` is an opt-in checkpoint for a running job: one fetch of the job from the
+  store of the runtime running it, true when it was cancelled or the store no longer holds it.
+- `Jobs.binding()` returns a `JobsBinding`, an opaque, reusable, nestable context manager which
+  binds the runtime of an open `Jobs.scope` to the current context, for servers and tasks running
+  outside of it. Entering it, or using one already entered, after the scope exited raises
+  `JobsMissing`.
+- `Jobs.query(identifiers=...)` filters by job identifiers.
+- `JobSummary.cancelled` and the derived `JobSummary.updated`, the time of the last change of
+  state.
+- Store interface: `JobCancel`, `JobCancelling`, `JobCancelled`, `JobsStoreSession.cancelling` and
+  `JobsStoreSession.cancel`.
+
+### Changed
+
+- **Breaking:** `JobStatus` has the new value `"cancelled"`, which breaks exhaustive matches over
+  it, and `JobFetchOutcome` has the new member `JobCancelled`.
+- **Breaking:** `JobsStoreSession` has a new required field, `cancelling`. Custom job stores have
+  to implement it, skip cancelled jobs in `claiming` and ignore their releases in `releasing`.
+- The Postgres job store generates `uuid7` identifiers, as `InMemoryJobsStore` does.
+- Cancelled jobs count as settled for the limit of 256 settled jobs of `InMemoryJobsStore`.
+- **Breaking:** the jobs operations of a closed runtime - `Jobs.spawn`, `Jobs.handle`,
+  `Jobs.query`, `Jobs.cancel`, `Job.result()` - raise `JobsMissing` instead of reaching a closed
+  store.
+- **Breaking:** the Postgres job store schema, version 1, gains the `cancelled` column and the
+  status `cancelled` in `haiway_jobs`. It is edited in place, with no migration, since no database
+  holding jobs existed before; databases created by 0.68 or 0.69 have to be recreated.
+
 ## 0.69.0
 
 ### Changed
