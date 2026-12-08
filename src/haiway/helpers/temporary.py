@@ -1,4 +1,5 @@
 import os
+import sys
 from asyncio import (
     AbstractEventLoop,
     CancelledError,
@@ -17,7 +18,17 @@ from stat import S_IMODE, S_ISDIR, S_ISLNK, S_ISREG
 from tempfile import mkdtemp
 from time import monotonic
 from types import TracebackType
-from typing import Any, Final, Literal, NamedTuple, Protocol, final, overload, runtime_checkable
+from typing import (
+    Any,
+    Final,
+    Literal,
+    NamedTuple,
+    NoReturn,
+    Protocol,
+    final,
+    overload,
+    runtime_checkable,
+)
 
 from haiway.attributes import State
 from haiway.context import ctx
@@ -52,6 +63,10 @@ _READ_FLAGS: Final[int] = os.O_RDONLY | NO_FOLLOW | BINARY | getattr(os, "O_NONB
 _COPY_FILE_RANGE: Final[Callable[[int, int, int], int] | None] = getattr(
     os, "copy_file_range", None
 )
+
+
+def _unsupported_platform() -> NoReturn:
+    raise FileException("Temporary directories are not supported on this platform")
 
 
 @runtime_checkable
@@ -295,21 +310,25 @@ def _copy_contents(
     buffer: bytearray,
     /,
 ) -> None:
-    if _COPY_FILE_RANGE is not None:
-        try:
-            while _COPY_FILE_RANGE(source, target, _COPY_CHUNK):
-                pass
+    if sys.platform == "win32":
+        _unsupported_platform()
 
-            return
+    else:
+        if _COPY_FILE_RANGE is not None:
+            try:
+                while _COPY_FILE_RANGE(source, target, _COPY_CHUNK):
+                    pass
 
-        except OSError as exc:
-            if exc.errno not in (EXDEV, ENOSYS, EINVAL, EOPNOTSUPP):
-                raise
+                return
 
-            # not supported between these files - continues where it stopped
+            except OSError as exc:
+                if exc.errno not in (EXDEV, ENOSYS, EINVAL, EOPNOTSUPP):
+                    raise
 
-    while read := os.readv(source, [buffer]):
-        _write_all(target, memoryview(buffer)[:read])
+                # not supported between these files - continues where it stopped
+
+        while read := os.readv(source, [buffer]):
+            _write_all(target, memoryview(buffer)[:read])
 
 
 def _copy_file(
@@ -566,6 +585,9 @@ def _create_blocking(
     parent: Path | None,
     /,
 ) -> Path:
+    if sys.platform == "win32":
+        _unsupported_platform()
+
     # a separator would let the name leave the parent
     if os.sep in prefix or "\0" in prefix:
         raise FileException(f"Invalid temporary directory prefix: {prefix!r}")
@@ -829,7 +851,7 @@ class TemporaryDirectory(State):
             on, or a file cannot be prepared. Windows is not supported.
         """
         if not DIRECTORY_HANDLES:
-            raise FileException("Temporary directories are not supported on this platform")
+            _unsupported_platform()
 
         return _TemporaryDirectoryScope(
             prefix,

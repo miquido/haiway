@@ -22,7 +22,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequenc
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import cache
 from pathlib import Path
-from typing import BinaryIO, Final, NamedTuple, final, overload
+from typing import BinaryIO, Final, NamedTuple, NoReturn, final, overload
 from uuid import uuid4
 
 from haiway.attributes import State
@@ -38,6 +38,10 @@ _MARKER: Final[str] = "HAIWAY_SUBPROCESS"
 
 class SubprocessException(Exception):
     """Subprocess startup, platform or lifecycle failure."""
+
+
+def _unsupported_platform() -> NoReturn:
+    raise SubprocessException("Subprocess requires POSIX")
 
 
 class _ProcessIdentity(NamedTuple):
@@ -205,6 +209,9 @@ def _fresh(
 
 
 def _ancestors() -> set[int]:
+    if sys.platform == "win32":
+        _unsupported_platform()
+
     # everything which must never be signalled: this process, its group and its ancestors
     found: set[int] = {os.getpid(), os.getpgrp()}
     pid: int = os.getppid()
@@ -228,6 +235,9 @@ def _hit(
     group: bool,
     /,
 ) -> bool:
+    if sys.platform == "win32":
+        _unsupported_platform()
+
     # verified by its start time right before the signal. where a process descriptor is
     # available it is opened first, so the process cannot be replaced after the check
     handle: int = -1
@@ -354,6 +364,9 @@ async def _open_pipe() -> tuple[ReadTransport, StreamReader, int]:
 
 @asynchronous
 def _signal_group(pid: int, reaped: bool, signum: int) -> bool:
+    if sys.platform == "win32":
+        _unsupported_platform()
+
     if reaped:
         try:
             os.getpgid(pid)
@@ -372,6 +385,9 @@ def _signal_group(pid: int, reaped: bool, signum: int) -> bool:
 
 
 async def _stop(process: Process, marker: str, grace: float) -> None:
+    if sys.platform == "win32":
+        _unsupported_platform()
+
     # Snapshot before closing stdin: descendants can otherwise be orphaned first.
     known = await _scan(process.pid, process.returncode is not None) if _INSPECTABLE else ()
     if process.stdin is not None:
@@ -533,7 +549,7 @@ class Subprocess(State):
         not a sandbox for hostile programs.
         """
         if os.name != "posix":
-            raise SubprocessException("Subprocess requires POSIX")
+            _unsupported_platform()
         if not math.isfinite(grace) or grace <= 0:
             raise SubprocessException("Subprocess grace must be finite and positive")
 
