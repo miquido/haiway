@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from typing import Annotated, Any, Literal, TypedDict
 
 import pytest
@@ -27,6 +28,15 @@ class _Validated:
         return cls()
 
 
+class _MissingMatchingMeta(type):
+    def __instancecheck__(cls, instance: object) -> bool:
+        return instance is Missing
+
+
+class _Custom(metaclass=_MissingMatchingMeta):
+    pass
+
+
 class _Holder(State):
     anything: Any
     anything_object: object
@@ -37,6 +47,7 @@ class _Holder(State):
     recursive: _Recursive
     literal: Literal[1, 2]
     literal_missing: Literal[1, Missing]
+    custom: _Custom | None
     plain: _Plain
     plain_optional: _Plain | Missing
     validating: _Validating
@@ -49,6 +60,14 @@ class _Holder(State):
     verified_alias: Annotated[_Alias, Verifier(lambda value: value)]
     validated_any: Annotated[Any, Validator(lambda value: value)]
     verified_any: Annotated[Any, Verifier(lambda value: value)]
+    verified_any_nullable: Annotated[Any | None, Verifier(lambda value: value)]
+    verified_int_any: Annotated[int | Any, Verifier(lambda value: value)]
+    verified_literal_missing: Annotated[Literal[1, Missing], Verifier(lambda value: value)]
+    verified_literals: Annotated[
+        Literal[1] | Literal[Missing],
+        Verifier(lambda value: value),
+    ]
+    verified_custom: Annotated[_Custom | None, Verifier(lambda value: value)]
 
 
 OMITTABLE: frozenset[str] = frozenset(
@@ -60,6 +79,7 @@ OMITTABLE: frozenset[str] = frozenset(
         "alias",
         "recursive",
         "literal_missing",
+        "custom",
         "validator",
         "verifier",
         "verified_alias",
@@ -76,6 +96,89 @@ def test_an_attribute_is_omittable_when_its_spec_accepts_missing(name: str) -> N
 
     assert field.required is (name not in OMITTABLE)
     assert nstruct.accepts_missing(field.spec) is (name in OMITTABLE)
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    (Any | None, int | Any, Literal[1, Missing], Literal[1] | Literal[Missing], _Custom | None),
+)
+@pytest.mark.parametrize("source", ("explicit", "omitted", "mapping", "json"))
+@pytest.mark.parametrize("reject", (False, True))
+def test_missing_runs_the_verifier_without_an_explicit_missing_alternative(
+    annotation: Any,
+    source: Literal["explicit", "omitted", "mapping", "json"],
+    reject: bool,
+) -> None:
+    seen: list[Any] = []
+
+    def verify(value: Any) -> Any:
+        seen.append(value)
+        if reject:
+            raise ValueError("Missing refused by verifier")
+
+        return value
+
+    config: type[State] = type(
+        "Checked",
+        (State,),
+        {"__annotations__": {"value": Annotated[annotation, Verifier(verify)]}},
+    )
+
+    assert config.__FIELDS__[0].required
+
+    def construct() -> State:
+        match source:
+            case "explicit":
+                return config(value=Missing)
+            case "omitted":
+                return config()
+            case "mapping":
+                return config.from_mapping({})
+            case "json":
+                return config.from_json("{}")
+
+    if reject:
+        error = ValueError if source == "json" else ValidationError
+        with pytest.raises(error, match="Missing refused by verifier"):
+            construct()
+
+    else:
+        construct()
+
+    assert seen == [Missing]
+
+
+@pytest.mark.parametrize("source", ("explicit", "omitted", "mapping", "json"))
+def test_a_validator_can_replace_missing_without_an_explicit_missing_alternative(
+    source: Literal["explicit", "omitted", "mapping", "json"],
+) -> None:
+    validated: list[Any] = []
+    verified: list[int] = []
+
+    def validate(value: Any) -> int:
+        validated.append(value)
+        return 7 if value is Missing else int(value)
+
+    def verify(value: int) -> int:
+        verified.append(value)
+        return value
+
+    class Config(State):
+        value: Annotated[int, Validator(validate), Verifier(verify)]
+
+    match source:
+        case "explicit":
+            result = Config(value=Missing)
+        case "omitted":
+            result = Config()
+        case "mapping":
+            result = Config.from_mapping({})
+        case "json":
+            result = Config.from_json("{}")
+
+    assert result.value == 7
+    assert validated == [Missing]
+    assert verified == [7]
 
 
 class _Described(State):
@@ -199,6 +302,36 @@ def test_an_alias_of_a_union_with_missing_is_accepted_under_a_verifier() -> None
     assert Config().max_turns is Missing
     assert seen == []
     assert Config(max_turns=2).max_turns == 2
+    assert seen == [2]
+    with pytest.raises(ValidationError):
+        Config(max_turns=0)
+
+
+def test_a_validator_mapping_to_missing_skips_the_verifier() -> None:
+    seen: list[Any] = []
+
+    class Config(State):
+        max_turns: Annotated[
+            int | Missing,
+            Validator(lambda value: Missing if value == "none" else int(value)),
+            Verifier(_checked(seen)),
+        ] = Missing
+
+    assert Config(max_turns="none").max_turns is Missing
+    assert seen == []
+    assert Config(max_turns="5").max_turns == 5
+    assert seen == [5]
+
+
+def test_an_empty_input_gives_missing_without_the_verifier() -> None:
+    seen: list[Any] = []
+
+    class Config(State):
+        max_turns: Annotated[int | Missing, Verifier(_checked(seen))] = Missing
+
+    assert Config.from_json("{}").max_turns is Missing
+    assert Config.from_mapping({}).max_turns is Missing
+    assert seen == []
 
 
 def test_the_schema_of_an_optional_attribute_is_the_same_with_a_verifier() -> None:
@@ -232,6 +365,53 @@ def test_a_default_of_missing_is_refused_without_missing_in_the_union() -> None:
 
         class Nullable(State):
             value: Annotated[int | None, Verifier(_positive)] = Missing
+
+    with pytest.raises(TypeError, match="defaults to Missing"):
+
+        class NullableAnything(State):
+            value: Annotated[Any | None, Verifier(_positive)] = Missing
+
+    with pytest.raises(TypeError, match="defaults to Missing"):
+
+        class AnythingAlternative(State):
+            value: Annotated[int | Any, Verifier(_positive)] = Missing
+
+    with pytest.raises(TypeError, match="defaults to Missing"):
+
+        class LiteralWithMissing(State):
+            value: Annotated[Literal[1, Missing], Verifier(_positive)] = Missing
+
+    with pytest.raises(TypeError, match="defaults to Missing"):
+
+        class LiteralAlternatives(State):
+            value: Annotated[Literal[1] | Literal[Missing], Verifier(_positive)] = Missing
+
+    with pytest.raises(TypeError, match="defaults to Missing"):
+
+        class NullableCustom(State):
+            value: Annotated[_Custom | None, Verifier(_positive)] = Missing
+
+
+def test_the_hint_of_a_refused_default_names_the_place_of_missing() -> None:
+    with pytest.raises(TypeError, match=r"inside `Annotated` when present"):
+
+        class Verified(State):
+            value: Annotated[int, Verifier(_positive)] = Missing
+
+    with pytest.raises(TypeError, match=r"add `\| Missing` to its type"):
+
+        class Plain(State):
+            value: int = Missing
+
+    with pytest.raises(TypeError, match=r"inside `Annotated` when present"):
+
+        class Validated(State):
+            value: Annotated[int, Validator(_positive)] = Missing
+
+    with pytest.raises(TypeError, match=r"add `\| Missing` to its type"):
+
+        class PlainIterable(State):
+            value: Iterable[int] = Missing
 
 
 def test_a_none_default_runs_the_verifier_like_any_value() -> None:

@@ -55,11 +55,23 @@ except TypeError as exc:
     print(exc.__notes__)  # ["in field 'value' of Counter"]
 ```
 
-An optional attribute with validators or verifiers keeps `Missing` in the union under the
-`Annotated`: `Annotated[int | Missing, Verifier(positive)] = Missing`. `Missing` is "not provided"
-and is never validated or verified, with the default, when omitted and when passed explicitly, on a
-`State` attribute, a `TypedDict` value and a `Function` parameter alike; any other value goes
-through every validator and verifier.
+An attribute with validators or verifiers accepts `Missing` as "not provided" when its union under
+`Annotated` has an explicit `Missing` alternative:
+`Annotated[int | Missing, Verifier(positive)] = Missing`. The alternative may be reached through a
+type alias. `Any`, a custom class, a protocol or a `Literal` containing `Missing` do not count. With
+that alternative, `Missing` reaches neither the validators nor the verifiers. Other inputs go
+through the validators, base validation and verifiers in order. If the last validator returns
+`Missing`, the verifiers are skipped. Any failure stops validation.
+
+Without an explicit `Missing` alternative, an omitted `State` attribute with no default supplies
+`Missing` to ordinary validation and verification, just like an explicit `Missing` input. Its
+validators and verifiers may accept, replace or reject that value.
+
+A `State` attribute with that alternative may be omitted even without a default. A `TypedDict` key
+must still be declared non-required, using `NotRequired` or `total=False`, to be omitted. A
+non-variadic `Function` parameter still needs a default. The checks skip `Missing` on these values
+alike when it reaches the annotation; for a `Function` parameter, passing `Missing` first selects
+its declared default, if present, before validation.
 
 A `TypeError` raised while the annotation of a `State` field, a `TypedDict` key, a generic type
 argument or a `Function` parameter or return is resolved carries notes (`__notes__`), innermost

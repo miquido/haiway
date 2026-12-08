@@ -2,6 +2,24 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.70.2
+
+### Fixed
+
+- A field with validators or verifiers accepts a default of `Missing` and skips checks for it
+  only with an explicit `Missing` union alternative, directly or through a type alias.
+  0.70.1 also allowed this when another alternative matched `Missing`, including `Any`, custom
+  classes and literals. Checked fields with `Any | None`, `int | Any`, `Literal[1, Missing]` or
+  `Literal[1] | Literal[Missing]` are marked required in signatures without a default, and refuse
+  a default of `Missing`. Omitting such a State field supplies `Missing` to ordinary validation
+  and verification, which may accept, replace or reject it. Fields without validators or
+  verifiers are unchanged.
+
+**Breaking change since 0.70.1:** an existing `Annotated[int | Missing, Verifier(f)]` without a
+default was marked required before 0.70.1. Since 0.70.1 it is optional, and its verifier no longer
+sees `Missing`. 0.70.2 keeps that behavior. When the last validator maps a real input to `Missing`,
+the verifiers are also skipped if the union explicitly includes `Missing`.
+
 ## 0.70.1
 
 ### Fixed
@@ -10,9 +28,12 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   `Annotated[int | Missing, Verifier(f)] = Missing` no longer fails with "defaults to Missing, which
   its annotation does not accept". When the union under the `Annotated` has `Missing` as an
   alternative, `Missing` is accepted as the default, when left out and when passed, and is never
-  given to a `Validator` or a `Verifier`; every other value goes through them as before. A
-  `TypedDict` value and a `Function` parameter follow the same rule. The JSON schema is that of
-  `int | Missing`. Without `Missing` in the union a default of `Missing` is still refused.
+  given to a `Validator` or a `Verifier`. The last validator's result of `Missing` also skips the
+  verifiers. A `TypedDict` value follows the same rule; omitting a key still requires it to be
+  non-required (`NotRequired` or `total=False`). A non-variadic `Function` parameter needs a
+  default to be omitted; passing `Missing` selects a declared default, if present, before
+  validation. The JSON schema is that of `int | Missing`. See 0.70.2 for the correction to which
+  alternatives count.
 
 ## 0.70.0
 
