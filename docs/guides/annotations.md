@@ -195,9 +195,10 @@ parameter, as no keyword could reach it. The name of a positional-only parameter
 - On a `State` attribute it replaces the value in `str()`, `repr()` and `format_str` with its text,
   `<redacted>` or the one given to `Sensitive(redaction=...)`. The text prints as it is, without
   quotes.
-- On a key of a `TypedDict` it hides that key wherever the `TypedDict` sits in the attribute:
-  directly, in a union, a tuple, a sequence, a mapping value or another `TypedDict`. In a union, a
-  key of the same name in a value of another alternative is hidden too, which errs on the safe side.
+- On a key of a `TypedDict` it redacts the whole containing attribute wherever the `TypedDict` sits:
+  directly, in a union, a tuple, a sequence, a set, a mapping key or value, or another `TypedDict`.
+  It uses `<redacted>` unless the attribute has its own `Sensitive` marker. The entire attribute is
+  withheld even when its current value takes a union alternative without sensitive keys.
 - A nested `State` is not looked into by the attribute holding it: it hides its own sensitive
   attributes when rendered.
 

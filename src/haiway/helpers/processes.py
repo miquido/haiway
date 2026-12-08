@@ -354,10 +354,15 @@ async def _open_pipe() -> tuple[ReadTransport, StreamReader, int]:
 
 @asynchronous
 def _signal_group(pid: int, reaped: bool, signum: int) -> bool:
-    # Inspecting /proc must stay off the event loop, like descendant scans.
-    leader = _entry(pid) if _INSPECTABLE else None
-    if reaped and (not _INSPECTABLE or leader is not None):
-        return False
+    if reaped:
+        try:
+            os.getpgid(pid)
+        except ProcessLookupError:
+            pass  # a surviving group reserves its leader's identifier
+        except PermissionError:
+            return False
+        else:
+            return False  # the leader's identifier has been reused
 
     try:
         os.killpg(pid, signum)
@@ -392,6 +397,13 @@ async def _stop(process: Process, marker: str, grace: float) -> None:
         await wait_for(process.wait(), grace)
     except TimeoutError:
         raise SubprocessException("Subprocess did not exit after SIGKILL") from None
+
+
+def _abort_stdin(process: Process | None) -> None:
+    if process is not None and process.stdin is not None:
+        transport = process.stdin.transport
+        if not transport.is_closing() or transport.get_write_buffer_size():
+            transport.abort()
 
 
 @asynccontextmanager
@@ -456,6 +468,7 @@ async def _running(
             if failure is None:
                 raise
         finally:
+            _abort_stdin(process)
             for descriptor in write_ends:
                 os.close(descriptor)
             for pipe in pipes:

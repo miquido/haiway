@@ -341,9 +341,10 @@ async def main() -> None:
   Inside a tree, symbolic links, sockets, fifos and devices are refused. Copied files keep their
   permission bits limited to the owner, directories are `0o700`, and the source is never modified.
   The destination (`name`, by default the final component of the source) must not exist. A directory
-  containing the temporary directory itself is refused. A failed `write` or `copy` leaves nothing
-  behind - what it created is removed, folders made for it included, and an entry created by another
-  call is never touched.
+  containing the destination is refused, including when copying within the temporary directory. A
+  failed `write` or `copy` attempts to remove its partial output and the folders it created.
+  Operations within a scope run one at a time through completion and rollback, so a failed call
+  cannot remove another call's output. External changes to the directory are not coordinated.
 - Removal is shielded: it runs to completion even when the exiting task is cancelled, then the
   cancellation propagates. Directories left without permissions are made owner-accessible first and
   links are never followed. A removal failure is logged and recorded as a

@@ -947,14 +947,16 @@ async def test_racing_copy_never_removes_the_winners_entry(
     async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
         winning = asyncio.create_task(tmp.copy(source, name="entry"))
         await asyncio.to_thread(started.wait, 1)
-        with pytest.raises(FileException, match="already exists"):
-            await tmp.copy(other, name="entry")
-
-        with pytest.raises(FileException, match="already exists"):
-            await tmp.write("entry", "loser")
-
+        copying = asyncio.create_task(tmp.copy(other, name="entry"))
+        writing = asyncio.create_task(tmp.write("entry", "loser"))
         release.set()
         await winning
+        with pytest.raises(FileException, match="already exists"):
+            await copying
+
+        with pytest.raises(FileException, match="already exists"):
+            await writing
+
         entry = tmp.path / "entry"
         assert (entry if kind == "file" else entry / "inner.txt").read_text() == "winner"
 
@@ -991,6 +993,192 @@ async def test_failed_write_leaves_no_folders_behind(
         assert not (tmp.path / "nested").exists()
         assert not (tmp.path / "existing" / "f.txt").exists()
         assert (tmp.path / "existing" / "keep.txt").exists()
+
+
+@pytest.mark.parametrize("kind", ["write", "file-copy", "directory-copy"])
+@pytest.mark.asyncio
+async def test_failed_operation_preserves_concurrent_write_in_shared_folder(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+
+    def failing(handle: int, content: bytes | memoryview, /) -> None:
+        if bytes(content) == b"fail":
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("concurrent write did not finish")
+            raise OSError(28, "no space")
+
+        original(handle, content)
+
+    def failing_copy(source: int, target: int, buffer: bytearray, /) -> None:
+        failing(target, b"fail")
+
+    monkeypatch.setattr(temporary_module, "_write_all", failing)
+    monkeypatch.setattr(temporary_module, "_copy_contents", failing_copy)
+    source = tmp_path / "source"
+    if kind == "directory-copy":
+        source.mkdir()
+        (source / "fail.txt").write_text("fail")
+
+    else:
+        source.write_text("fail")
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        operation = asyncio.create_task(
+            tmp.write("shared/deep/fail.txt", "fail")
+            if kind == "write"
+            else tmp.copy(source, name="shared/deep/fail.txt")
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            writing = asyncio.create_task(
+                tmp.write(
+                    (
+                        "shared/deep/fail.txt/keep.txt"
+                        if kind == "directory-copy"
+                        else "shared/keep.txt"
+                    ),
+                    "keep",
+                )
+            )
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            with pytest.raises(FileException):
+                await operation
+
+        written = await writing
+        assert written.read_text() == "keep"
+        if kind != "directory-copy":
+            assert not (tmp.path / "shared" / "deep").exists()
+
+
+@pytest.mark.parametrize("name", ["input/copy", "input/nested/copy"])
+@pytest.mark.asyncio
+async def test_copy_into_source_is_refused_before_traversing(
+    name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_copy(*arguments: Any, **options: Any) -> int:
+        pytest.fail("copy traversed a source containing its destination")
+
+    monkeypatch.setattr(temporary_module, "_copy_tree", unexpected_copy)
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        original = await tmp.write("input/keep.txt", "keep")
+        with pytest.raises(FileException, match="contains"):
+            await tmp.copy(tmp.path / "input", name=name)
+
+        assert original.read_text() == "keep"
+        assert list(original.parent.iterdir()) == [original]
+
+
+@pytest.mark.asyncio
+async def test_copy_directory_to_long_relative_destination(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "keep.txt").write_text("keep")
+    name = "/".join(["d" * 220] * 20 + ["copied"])
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        copied = await tmp.copy(source, name=name)
+        handle = os.open(tmp.path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in copied.relative_to(tmp.path).parts:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=handle)
+                os.close(handle)
+                handle = child
+
+            content = os.open("keep.txt", os.O_RDONLY, dir_fd=handle)
+            try:
+                assert os.read(content, 4) == b"keep"
+
+            finally:
+                os.close(content)
+
+        finally:
+            os.close(handle)
+
+
+@pytest.mark.asyncio
+async def test_copy_checks_the_opened_source_after_a_rename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_open = temporary_module.open_directory
+    original_copy = temporary_module._copy_tree  # pyright: ignore[reportPrivateUsage]
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        await tmp.write("input/original.txt", "original")
+        await tmp.write("dest/replacement.txt", "replacement")
+
+        def swapping_open(name: str, *, path: Path, directory_handle: int) -> int:
+            if path == tmp.path / "input":
+                path.rename(tmp.path / "original")
+                (tmp.path / "dest").rename(path)
+
+            return original_open(name, path=path, directory_handle=directory_handle)
+
+        def checked_copy(source: int, target: int, buffer: bytearray, *, shown: str) -> int:
+            try:
+                child = os.stat("out", dir_fd=source)
+
+            except FileNotFoundError:
+                pass
+
+            else:
+                target_info = os.fstat(target)
+                assert (child.st_dev, child.st_ino) != (target_info.st_dev, target_info.st_ino)
+
+            return original_copy(source, target, buffer, shown=shown)
+
+        monkeypatch.setattr(temporary_module, "open_directory", swapping_open)
+        monkeypatch.setattr(temporary_module, "_copy_tree", checked_copy)
+        copied = await tmp.copy(tmp.path / "input", name="dest/out")
+        assert (copied / "replacement.txt").read_text() == "replacement"
+        assert (tmp.path / "original" / "original.txt").read_text() == "original"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_write_finishes_before_removal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    written: list[bytes] = []
+
+    def blocked(handle: int, content: bytes | memoryview, /) -> None:
+        if bytes(content) == b"first":
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("write was not released")
+
+        original(handle, content)
+        written.append(bytes(content))
+
+    monkeypatch.setattr(temporary_module, "_write_all", blocked)
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    tmp = await scope.__aenter__()
+    first = asyncio.create_task(tmp.write("first.txt", "first"))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        queued = asyncio.create_task(tmp.write("second.txt", "second"))
+        await asyncio.sleep(0)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+
+    finally:
+        release.set()
+        await first
+        await scope.__aexit__(None, None, None)
+
+    assert written == [b"first", b"second"]
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.asyncio

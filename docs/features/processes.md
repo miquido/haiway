@@ -48,10 +48,11 @@ caller without buffering a separate tail or redacting its contents.
 On exit, cleanup closes stdin, allows `grace` seconds (default 2) for exit, sends SIGTERM to the
 process group, then SIGKILL after another grace period. Linux and macOS also inspect descendants at
 shutdown; Linux finds orphaned descendants through an inherited `HAIWAY_SUBPROCESS` marker. Process
-identities are checked before killing discovered descendants to avoid reused PIDs. The output pipes
-close even if unread or inherited by a surviving child. Cleanup finishes before cancellation
-propagates; a process that fails to exit after SIGKILL raises `SubprocessException`. Cleanup
-failures are logged and preserve any exception already leaving the body.
+identities are checked before killing discovered descendants to avoid reused PIDs. At the end of
+cleanup, any remaining buffered stdin is discarded and the pipes close even if inherited by a
+surviving child. Cleanup finishes before cancellation propagates; a process that fails to exit after
+SIGKILL raises `SubprocessException`. Cleanup failures are logged and preserve any exception already
+leaving the body.
 
 A child that escapes its process group and becomes orphaned before inspection on macOS, or removes
 the marker on Linux, can survive. This helper manages cooperative programs; it does not sandbox

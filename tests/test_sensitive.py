@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from logging import DEBUG, Logger, LogRecord, getLogger
 from typing import Annotated, Any, NotRequired, TypedDict
 
@@ -267,6 +267,14 @@ class MappingKeys(State):
     value: Mapping[str, SensitiveKeys]
 
 
+class SetKeys(State):
+    value: Set[SensitiveKeys]
+
+
+class MappingKeyKeys(State):
+    value: Mapping[SensitiveKeys, str]
+
+
 class NestedKeys(State):
     value: SensitiveWrapper
 
@@ -405,6 +413,23 @@ def test_sensitive_typeddict_keys_keep_their_values_for_the_user() -> None:
     assert state.value["token"] == "SECRET"
     assert state.to_mapping() == {"value": {"name": "n", "token": "SECRET", "pin": "1234"}}
     assert json.loads(state.to_json()) == {"value": {"name": "n", "token": "SECRET", "pin": "1234"}}
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        SetKeys.validate({"value": [_keys()]}),
+        MappingKeyKeys.validate({"value": {Map(_keys()): "label"}}),
+    ],
+)
+def test_sensitive_typeddicts_in_sets_and_mapping_keys_are_redacted(
+    state: SetKeys | MappingKeyKeys,
+) -> None:
+    for rendered in (str(state), repr(state), format_str(state)):
+        assert "SECRET" not in rendered
+        assert DEFAULT_REDACTION in rendered
+
+    assert "SECRET" in str(state.value)
 
 
 def test_nested_state_redacts_itself_within_a_typeddict_state() -> None:

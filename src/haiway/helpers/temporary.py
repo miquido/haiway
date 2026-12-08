@@ -2,6 +2,7 @@ import os
 from asyncio import (
     AbstractEventLoop,
     CancelledError,
+    Lock,
     Task,
     create_task,
     get_running_loop,
@@ -202,11 +203,16 @@ def _target(
     root: Path,
     parts: tuple[str, ...],
     /,
+    *,
+    refusing: os.stat_result | None = None,
 ) -> Generator[int]:
-    # Track the topmost directory created here for rollback on failure.
+    # Scope operations are serialized, so rollback cannot remove another call's output.
     handle: int = os.open(root, DIRECTORY_FLAGS)
-    made: tuple[str, int] | None = None  # that folder and the directory holding it
+    made: tuple[str, int] | None = None  # the first new folder and its holder
     try:
+        if refusing is not None and _contains(refusing, root):
+            raise FileException("Source directory contains the temporary directory")
+
         for index, part in enumerate(parts):
             created: bool = True
             try:
@@ -215,16 +221,20 @@ def _target(
             except FileExistsError:
                 created = False  # not ours, even if it is the very same name
 
+            if created and made is None:
+                made = (part, os.dup(handle))
+
             entered: int = open_directory(
                 part,
                 path=Path(*parts[: index + 1]),
                 directory_handle=handle,
             )
-            if created and made is None:
-                made = (part, os.dup(handle))
-
             os.close(handle)
             handle = entered
+            if refusing is not None:
+                info = os.fstat(handle)
+                if (info.st_dev, info.st_ino) == (refusing.st_dev, refusing.st_ino):
+                    raise FileException("Source directory contains the copy destination")
 
         yield handle
 
@@ -409,7 +419,7 @@ def _contains(
     root: Path,
     /,
 ) -> bool:
-    # copying the directory the temporary one lives in would copy its own output
+    # The root is a resolved mkdtemp path; longer destinations are walked by descriptor.
     return any(
         (directory.st_dev, directory.st_ino) == (info.st_dev, info.st_ino)
         for info in map(os.stat, (root, *root.parents))
@@ -440,14 +450,11 @@ def _copy_blocking(
             if S_ISLNK(info.st_mode):
                 raise FileException(f"Symbolic link refused: {shown}")
 
-            elif S_ISDIR(info.st_mode) and _contains(info, root):
-                raise FileException(f"Directory contains the temporary directory: {shown}")
-
             elif not S_ISDIR(info.st_mode) and not S_ISREG(info.st_mode):
                 raise FileException(f"Neither a file nor a directory, refused: {shown}")
 
-            with _target(root, parts[:-1]) as directory:
-                if S_ISREG(info.st_mode):
+            if S_ISREG(info.st_mode):
+                with _target(root, parts[:-1]) as directory:
                     _copy_file(
                         source_path.name,
                         source_directory,
@@ -456,24 +463,17 @@ def _copy_blocking(
                         buffer,
                         shown=shown,
                     )
-                    count: int = 1
+                count: int = 1
 
-                else:
-                    # an entry which is already there fails here - none of ours to remove
-                    os.mkdir(parts[-1], _OWNER_ONLY, dir_fd=directory)
-                    try:
-                        count = 1 + _copy_directory(
-                            source_path.name,
-                            source_directory,
-                            parts[-1],
-                            directory,
-                            buffer,
-                            shown=shown,
-                        )
+            else:
+                source_handle = open_directory(
+                    source_path.name, path=source_path, directory_handle=source_directory
+                )
+                try:
+                    count = _copy_directory(source_handle, root, parts, buffer, shown=shown)
 
-                    except BaseException:
-                        _discard_entry(parts[-1], directory)
-                        raise
+                finally:
+                    os.close(source_handle)
 
         finally:
             os.close(source_directory)
@@ -490,26 +490,28 @@ def _copy_blocking(
 
 
 def _copy_directory(
-    source_name: str,
-    source_handle: int,
-    target_name: str,
-    target_handle: int,
+    source: int,
+    root: Path,
+    parts: tuple[str, ...],
     buffer: bytearray,
     /,
     *,
     shown: str,
 ) -> int:
-    source: int = open_directory(source_name, path=Path(shown), directory_handle=source_handle)
-    try:
-        target: int = os.open(target_name, DIRECTORY_FLAGS, dir_fd=target_handle)
+    with _target(root, parts[:-1], refusing=os.fstat(source)) as directory:
+        # an entry which is already there fails here - none of ours to remove
+        os.mkdir(parts[-1], _OWNER_ONLY, dir_fd=directory)
         try:
-            return _copy_tree(source, target, buffer, shown=shown)
+            target = os.open(parts[-1], DIRECTORY_FLAGS, dir_fd=directory)
+            try:
+                return 1 + _copy_tree(source, target, buffer, shown=shown)
 
-        finally:
-            os.close(target)
+            finally:
+                os.close(target)
 
-    finally:
-        os.close(source)
+        except BaseException:
+            _discard_entry(parts[-1], directory)
+            raise
 
 
 async def _copied(
@@ -652,6 +654,7 @@ class _TemporaryDirectoryScope:
     # callers included, are waited for before the directory is removed.
     __slots__ = (
         "_content",
+        "_operations",
         "_parent",
         "_prefix",
         "_running",
@@ -669,6 +672,7 @@ class _TemporaryDirectoryScope:
         self._content: tuple[tuple[str, str | bytes], ...] = content
         self._state: _ScopeState = "idle"
         self._running: set[Task[Path]] = set()
+        self._operations: Lock = Lock()
 
     async def __aenter__(self) -> TemporaryDirectory:
         if self._state != "idle":
@@ -733,7 +737,15 @@ class _TemporaryDirectoryScope:
             operation.close()
             raise FileException("Temporary directory is closed or used from a different event loop")
 
-        running: Task[Path] = create_task(operation)
+        async def execute() -> Path:
+            try:
+                async with self._operations:
+                    return await operation
+
+            finally:
+                operation.close()
+
+        running: Task[Path] = create_task(execute())
         self._running.add(running)
         running.add_done_callback(self._finished)
         return await shield(running)
@@ -772,7 +784,8 @@ class TemporaryDirectory(State):
     Private temporary directory bound to a scope, available on POSIX platforms.
 
     Entries are created exclusively under relative names without following links.
-    Permissions are limited to the owner, and failed operations are rolled back.
+    Permissions are limited to the owner. Operations run one at a time, including
+    best-effort rollback on failure, so they cannot remove another call's output.
     The directory and its contents are removed when the scope exits, including on
     error or cancellation. See ``prepared`` for the scope lifecycle.
     """
@@ -911,7 +924,8 @@ class TemporaryDirectory(State):
 
         Copied files keep their permission bits limited to the owner, directories
         are owner-only. The source is never modified. Whatever the copy created is
-        removed when it fails.
+        removed on a best-effort basis when it fails. A source containing the
+        destination is refused before creating entries inside it.
 
         Parameters
         ----------

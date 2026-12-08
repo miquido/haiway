@@ -332,3 +332,80 @@ def test_marked_processes_get_no_group_and_known_leaders_do(hits: list[tuple[int
     other = os.getpid() + 100_000
     processes_module._kill_verified([identity(other)], [identity(other + 1)])
     assert hits == [(other, True), (other + 1, False)]
+
+
+@inspectable
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leader_exits", [True, False])
+async def test_uninspectable_group_is_stopped_after_leader_exit(
+    monkeypatch: pytest.MonkeyPatch, leader_exits: bool
+) -> None:
+    monkeypatch.setattr(processes_module, "_INSPECTABLE", False)
+    code = """
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, '-c',
+    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+    'print("ready", flush=True); time.sleep(60)'])
+print(child.pid, flush=True)
+""" + ("" if leader_exits else "time.sleep(60)\n")
+    child: int | None = None
+    try:
+        async with python(code, grace=0.1) as process:
+            ready = False
+            for _ in range(2):
+                record = await process.stdout.readline()
+                if record == b"ready\n":
+                    ready = True
+                else:
+                    child = int(record)
+            assert ready and child is not None
+            if leader_exits:
+                async with asyncio.timeout(5):
+                    assert await process.wait() == 0
+        assert await gone(child, timeout=1)
+    finally:
+        if child is not None and alive(child):
+            os.kill(child, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permission", [False, True])
+async def test_uninspectable_reaped_reused_pid_is_not_signalled(
+    monkeypatch: pytest.MonkeyPatch, permission: bool
+) -> None:
+    monkeypatch.setattr(processes_module, "_INSPECTABLE", False)
+
+    def getpgid(pid: int) -> int:
+        if permission:
+            raise PermissionError
+        return pid
+
+    monkeypatch.setattr(processes_module.os, "getpgid", getpgid)
+    signals: list[int] = []
+    monkeypatch.setattr(processes_module.os, "killpg", lambda pid, sig: signals.append(pid))
+    assert not await processes_module._signal_group(12345, True, signal.SIGKILL)
+    assert not signals
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_stdin_buffer_is_discarded_when_escaped_child_holds_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(processes_module, "_INSPECTABLE", False)
+    code = GRANDCHILD.format(after="pass")
+    child: int | None = None
+    try:
+        async with python(code, grace=0.05) as process:
+            child = int(await process.stdout.readline())
+            process.stdin.write(b"x" * (1024 * 1024))
+            assert process.stdin.transport.get_write_buffer_size() > 0
+            async with asyncio.timeout(5):
+                while process.returncode is None:
+                    await asyncio.sleep(0.01)
+        assert process.stdin.transport.get_write_buffer_size() == 0
+        async with asyncio.timeout(1):
+            await process.stdin.wait_closed()
+    finally:
+        if child is not None and alive(child):
+            os.kill(child, signal.SIGKILL)

@@ -3309,6 +3309,7 @@ _KEYS_HOLDERS: Final = (
     TupleAttribute,
     OpenTupleAttribute,
     SequenceAttribute,
+    SetAttribute,
     MappingAttribute,
     TypedDictAttribute,
 )
@@ -3387,14 +3388,16 @@ def _has_sensitive_keys(  # noqa: PLR0911
                 _has_sensitive_keys(element, visited, cuts) for element in _tuple_elements(elements)
             )
 
-        case SequenceAttribute() | MappingAttribute() as container:
-            return _has_sensitive_keys(container.values, visited, cuts)
+        case SequenceAttribute() | SetAttribute() | MappingAttribute() as container:
+            contained: tuple[AttributeAnnotation, ...] = (
+                (container.keys, container.values)
+                if isinstance(container, MappingAttribute)
+                else (container.values,)
+            )
+            return any(_has_sensitive_keys(element, visited, cuts) for element in contained)
 
         case TypedDictAttribute() as typed_dict:
             return _typed_dict_has_sensitive_keys(typed_dict, visited, cuts)
-
-        case _:
-            return False  # the other holders of a key are matched above
 
 
 def _typed_dict_has_sensitive_keys(
