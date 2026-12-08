@@ -48,7 +48,7 @@ _OWNER_ONLY: Final[int] = 0o700
 _COPY_CHUNK: Final[int] = 1024 * 1024
 _CREATE_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | NO_FOLLOW | BINARY
 # a fifo swapped in after it was described must not block the open - it is refused afterwards
-_READ_FLAGS: Final[int] = os.O_RDONLY | NO_FOLLOW | BINARY | os.O_NONBLOCK
+_READ_FLAGS: Final[int] = os.O_RDONLY | NO_FOLLOW | BINARY | getattr(os, "O_NONBLOCK", 0)
 _COPY_FILE_RANGE: Final[Callable[[int, int, int], int] | None] = getattr(
     os, "copy_file_range", None
 )

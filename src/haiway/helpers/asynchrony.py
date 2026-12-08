@@ -1,7 +1,7 @@
 from asyncio import AbstractEventLoop, get_running_loop
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Executor
-from contextvars import copy_context
+from contextvars import Context
 from functools import partial, update_wrapper
 from inspect import iscoroutinefunction
 from typing import overload
@@ -81,7 +81,10 @@ def asynchronous[**Args, Result](
     Notes
     -----
     The function preserves the original function's signature, docstring, and other attributes.
-    Context variables from the calling context are preserved when executing in the executor.
+    The calling context is not propagated to the executor. Pass required state as
+    explicit arguments. Each call runs in an empty context. Submission also uses
+    an empty context, preventing threads started by this submission from
+    inheriting the caller's scope when thread context inheritance is enabled.
 
     Examples
     --------
@@ -96,9 +99,9 @@ def asynchronous[**Args, Result](
 
     With custom executor:
 
-    >>> @asynchronous(executor=process_pool)
-    ... def cpu_intensive_task(data):
-    ...     return process_data(data)
+    >>> absolute = asynchronous(abs, executor=process_pool)
+    >>> await absolute(-7)
+    7
     """
 
     def wrap(
@@ -110,10 +113,10 @@ def asynchronous[**Args, Result](
             *args: Args.args,
             **kwargs: Args.kwargs,
         ) -> Result:
-            return await copy_context().run(
+            return await Context().run(
                 (loop or get_running_loop()).run_in_executor,
                 None if executor is Missing else executor,
-                partial(wrapped, *args, **kwargs),
+                partial(_call_without_context, partial(wrapped, *args, **kwargs)),
             )
 
         # the attributes of the function, its annotations evaluated only once read - they may
@@ -126,3 +129,10 @@ def asynchronous[**Args, Result](
 
     else:
         return wrap
+
+
+def _call_without_context[Result](
+    function: Callable[[], Result],
+    /,
+) -> Result:
+    return Context().run(function)

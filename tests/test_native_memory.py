@@ -847,8 +847,26 @@ def _same(left: State | None, right: State | None) -> bool:
     if left is None or right is None:
         return left is right
 
-    # NaN is not equal to itself - the spelling of both is what has to match
-    return type(left) is type(right) and left.to_json() == right.to_json()
+    # NaN is not equal to itself, so compare spellings. This oracle permits NaN and
+    # infinities for comparison even though the production JSON encoder rejects them.
+    return type(left) is type(right) and json.dumps(
+        left.to_basic_object(), allow_nan=True
+    ) == json.dumps(right.to_basic_object(), allow_nan=True)
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        (float("inf"), float("inf"), True),
+        (float("-inf"), float("-inf"), True),
+        (float("nan"), float("nan"), True),
+        (float("inf"), float("-inf"), False),
+        (float("nan"), float("inf"), False),
+        (float("inf"), 1.0, False),
+    ],
+)
+def test_same_compares_non_finite_state_values(left: float, right: float, expected: bool) -> None:
+    assert _same(Other(kind="other", ratio=left), Other(kind="other", ratio=right)) is expected
 
 
 def _oracle(cls: type[State], document: str | bytes) -> State | None:
