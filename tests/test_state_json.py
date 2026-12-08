@@ -360,7 +360,8 @@ def test_numbers_are_read_as_json_loads_reads_them(number: str) -> None:
     assert type(decoded) is type(expected)
 
 
-_NON_FINITE = ["NaN", "Infinity", "-Infinity", "1e400", "-1e400"]
+_NON_FINITE = ["NaN", "Infinity", "-Infinity"]
+_OVERFLOWING = [("1e400", float("inf")), ("-1e400", float("-inf"))]
 
 
 class _NonFiniteHolder(State):
@@ -387,7 +388,7 @@ class _NonFiniteReading(json.JSONDecoder):
         '{{"nested": [{{"key": {literal}}}]}}',
     ],
 )
-def test_documents_with_non_finite_numbers_are_refused(literal: str, template: str) -> None:
+def test_documents_with_non_finite_tokens_are_refused(literal: str, template: str) -> None:
     document: str = template.format(literal=literal)
 
     with pytest.raises(ValueError, match="Failed to decode _NonFiniteHolder from json"):
@@ -405,7 +406,7 @@ def test_documents_with_non_finite_numbers_are_refused(literal: str, template: s
 
 @pytest.mark.parametrize("literal", _NON_FINITE)
 @pytest.mark.parametrize("ignore_extra", [True, False])
-def test_non_finite_numbers_are_refused_in_skipped_attributes(
+def test_non_finite_tokens_are_refused_in_skipped_attributes(
     literal: str,
     ignore_extra: bool,
 ) -> None:
@@ -419,6 +420,39 @@ def test_non_finite_numbers_are_refused_in_skipped_attributes(
 
     with pytest.raises(ValueError, match="Failed to decode _NonFinitePlain from json"):
         _NonFinitePlain.from_json_array(f"[{skipped}]", ignore_extra=ignore_extra)
+
+
+@pytest.mark.parametrize(("literal", "expected"), _OVERFLOWING)
+@pytest.mark.parametrize(
+    ("template", "read"),
+    [
+        ('{{"value": {literal}}}', lambda holder: holder.value),
+        ('{{"anything": {literal}}}', lambda holder: holder.anything),
+        ('{{"anything": [1, {{"deep": {literal}}}]}}', lambda holder: holder.anything[1]["deep"]),
+        ('{{"nested": [{{"key": {literal}}}]}}', lambda holder: holder.nested[0]["key"]),
+    ],
+)
+def test_documents_with_overflowing_numbers_are_read_as_infinity(
+    literal: str,
+    expected: float,
+    template: str,
+    read: Callable[[_NonFiniteHolder], Any],
+) -> None:
+    document: str = template.format(literal=literal)
+
+    assert read(_NonFiniteHolder.from_json(document)) == expected
+    assert read(_NonFiniteHolder.from_json(document, _NonFiniteReading)) == expected
+    assert read(_NonFiniteHolder.from_json_array(f"[{document}]")[0]) == expected
+    assert read(_NonFiniteHolder.from_json_array(f"[{document}]", _NonFiniteReading)[0]) == expected
+
+
+@pytest.mark.parametrize("literal", [literal for literal, _ in _OVERFLOWING])
+def test_overflowing_numbers_are_accepted_in_skipped_attributes(literal: str) -> None:
+    skipped: str = f'{{"value": 1, "extra": {literal}}}'
+
+    assert _NonFinitePlain.from_json(skipped, ignore_extra=True).value == 1
+    assert _NonFinitePlain.from_json(skipped, _NonFiniteReading, ignore_extra=True).value == 1
+    assert _NonFinitePlain.from_json_array(f"[{skipped}]", ignore_extra=True)[0].value == 1
 
 
 def test_integer_is_read_as_a_float_for_a_float_attribute() -> None:

@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 from haiway import Alias, Default, Description, Missing, Sensitive, Specification
+from haiway.attributes.attribute import declared_default
 from haiway.types.default import DefaultValue
 
 
@@ -37,16 +38,19 @@ def test_missing_renders_by_name() -> None:
     assert repr(Missing) == "Missing"
 
 
-def test_default_value_resolves_lazily_and_reports_availability() -> None:
+def test_default_value_resolves_lazily_and_reports_constancy() -> None:
     constant: Any = Default(5)
     factory: Any = Default(factory=list)
     unset: Any = Default(Missing)
 
     assert constant() == 5
-    assert constant.available is True
+    assert constant.constant is True
+    assert declared_default(constant) is constant
     assert factory() == []
+    assert factory.constant is False
     assert factory() is not factory()
-    assert unset.available is False
+    assert unset.constant is True
+    assert declared_default(unset) is None
     assert unset() is Missing
 
 

@@ -10,12 +10,13 @@ from haiway import (
     State,
     ValidationError,
 )
+from haiway.attributes.attribute import declared_default
 
 
 def test_defaultvalue_resolves_a_literal() -> None:
     default_value = Default(123)
 
-    assert default_value.available
+    assert default_value.constant
     assert default_value() == 123
 
 
@@ -29,16 +30,17 @@ def test_defaultvalue_resolves_a_factory_on_every_call() -> None:
 
     default_value = Default(factory=factory)
 
-    assert default_value.available
+    assert not default_value.constant
     assert default_value() == 1
     assert default_value() == 2
 
 
-def test_defaultvalue_without_a_source_is_unavailable() -> None:
+def test_defaultvalue_without_a_source_declares_no_default() -> None:
     default_value = Default(Missing)
 
-    assert not default_value.available
+    assert default_value.constant
     assert default_value() is Missing
+    assert declared_default(default_value) is None
 
 
 def test_default_resolves_a_literal() -> None:
@@ -209,16 +211,16 @@ def test_default_environment_required_with_mapping_reports_unset(
     assert "HAIWAY_TEST_DEFAULT" in str(exception.value)
 
 
-def test_default_value_without_a_source_is_constant_and_resolves_missing() -> None:
+def test_default_value_without_a_source_is_constant_and_declares_no_default() -> None:
     default_value = Default(Missing)
 
     assert default_value() is Missing
-    assert not default_value.available
     assert default_value.constant
+    assert declared_default(default_value) is None
 
 
 def test_default_value_of_a_factory_is_not_constant() -> None:
     default_value = Default(factory=list)
 
-    assert default_value.available
     assert not default_value.constant
+    assert declared_default(default_value) is default_value

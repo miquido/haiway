@@ -290,6 +290,76 @@ async def test_file_processing():
 `FileWriting` from `haiway.helpers.files` when you need to type them explicitly - which is what
 `Files.access(...)` injects for real files.
 
+## Temporary Directories
+
+`TemporaryDirectory` is a private directory bound to a scope: created when the scope is entered and
+removed, with everything inside, when it is left - on success, on error and on cancellation. It does
+three things: expose its `path`, `write` a new file and `copy` a file or a directory tree into it.
+Its immutable `State` exposes the directory path and operations. Optional initial content accepts a
+`Mapping[str, str | bytes]`.
+
+As a scope disposable, with the state available through the class:
+
+```python
+from pathlib import Path
+
+from haiway import TemporaryDirectory, ctx
+
+async def main() -> None:
+    async with ctx.scope(
+        "run",
+        disposables=(TemporaryDirectory.prepared({"conf/app.json": '{"debug": true}'}, prefix="run-"),),
+    ):
+        data = await TemporaryDirectory.copy(Path("fixtures/data"), name="input")
+        print(data)
+```
+
+Or on its own with `async with`:
+
+```python
+from haiway import TemporaryDirectory
+
+async def main() -> None:
+    async with TemporaryDirectory.prepared(prefix="run-", parent=None) as tmp:
+        path = await tmp.write("payload.bin", b"\x00\x01", mode=0o400)
+        print(tmp.path, path)
+```
+
+- The directory is created owner-only (`0o700`) by `tempfile.mkdtemp` semantics, in the system
+  temporary directory unless `parent` is given. Missing levels of `parent` are created owner-only,
+  existing ones are never modified. The resulting `path` is resolved.
+- `prepared` accepts an optional mapping of relative names to text or bytes. It snapshots the
+  mapping when called and writes its files before entering the scope. A failed or cancelled
+  preparation removes the directory and any files already written.
+- Names passed to `write` and `copy` are relative to the directory. Empty names, absolute paths,
+  `..` components and NUL are refused with `FileException`. Missing folders on the way are created
+  owner-only, and a symbolic link met in any component is refused rather than followed.
+- `write` creates the file exclusively, so an existing name fails. Text is encoded as UTF-8. The
+  file receives `mode` (default `0o600`, masked to the owner bits and narrowed by the umask) and its
+  absolute path is returned.
+- `copy` accepts a regular file or a directory tree and refuses a source which is a symbolic link.
+  Inside a tree, symbolic links, sockets, fifos and devices are refused. Copied files keep their
+  permission bits limited to the owner, directories are `0o700`, and the source is never modified.
+  The destination (`name`, by default the final component of the source) must not exist. A directory
+  containing the temporary directory itself is refused. A failed `write` or `copy` leaves nothing
+  behind - what it created is removed, folders made for it included, and an entry created by another
+  call is never touched.
+- Removal is shielded: it runs to completion even when the exiting task is cancelled, then the
+  cancellation propagates. Directories left without permissions are made owner-accessible first and
+  links are never followed. A removal failure is logged and recorded as a
+  `temporary_directory.removal_failed` event, and never raised, so it cannot mask the exception the
+  body ended with, and a successful body is not failed by it either.
+- Secure by default: the directory is checked to be a real directory owned by the current user,
+  requested modes are masked to the owner bits (no group, other, setuid, setgid or sticky bit),
+  nothing is overwritten, no symbolic link is followed - including a copy source and anything inside
+  a copied tree - special files are refused, descriptors are not inherited by child processes, and
+  errors and logs carry paths only, never contents.
+- POSIX only: `TemporaryDirectory.prepared` raises `FileException` where the platform lacks
+  descriptor-relative directory access (Windows).
+- A `write` or `copy` which its caller stopped waiting for still runs to completion, and leaving the
+  scope waits for it before removing the directory. Once the scope is being left, new operations
+  fail with `FileException`. The scope is bound to the event loop which entered it.
+
 ## Best Practices
 
 1. **Always use as disposable**: Ensures file handles are properly closed

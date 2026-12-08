@@ -8,6 +8,8 @@ from typing import (
     runtime_checkable,
 )
 
+from haiway.types import assign
+
 __all__ = (
     "Validating",
     "ValidationError",

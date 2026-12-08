@@ -998,12 +998,25 @@ def test_native_json_skips_what_the_standard_library_reads(seed: int) -> None:
         assert _same(read, expected), document
 
 
-@pytest.mark.parametrize("ratio", ["NaN", "Infinity", "-Infinity", "1e400", "-1e400"])
-def test_non_finite_numbers_are_not_read_natively(ratio: str) -> None:
+@pytest.mark.parametrize("ratio", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_tokens_are_not_read_natively(ratio: str) -> None:
     document: str = '{"kind": "other", "ratio": ' + ratio + "}"
     assert nstruct.from_json(Other, document, False, False) is None
     with pytest.raises(ValueError):
         Other.from_json(document)
+
+
+@pytest.mark.parametrize(
+    ("ratio", "expected"),
+    [("1e400", float("inf")), ("-1e400", float("-inf"))],
+)
+def test_overflowing_numbers_are_not_read_natively_but_accepted(
+    ratio: str,
+    expected: float,
+) -> None:
+    document: str = '{"kind": "other", "ratio": ' + ratio + "}"
+    assert nstruct.from_json(Other, document, False, False) is None
+    assert Other.from_json(document).ratio == expected
 
 
 def test_validation_errors_keep_their_position_natively() -> None:

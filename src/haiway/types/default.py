@@ -86,7 +86,10 @@ def Default[Value](
     if factory is Missing:
         return cast(
             Value,
-            DefaultValue(lambda: default),
+            DefaultValue(
+                lambda: default,
+                constant=True,
+            ),
         )
 
     else:
@@ -94,7 +97,10 @@ def Default[Value](
 
         return cast(
             Value,
-            DefaultValue(factory),
+            DefaultValue(
+                factory,
+                constant=False,
+            ),
         )
 
 
@@ -132,6 +138,7 @@ def DefaultFactory[**Args, Value](
         Value,
         DefaultValue(
             partial(factory, *args, **kwargs) if args or kwargs else factory,
+            constant=False,
         ),
     )
 
@@ -242,5 +249,8 @@ def DefaultEnv[Value = str, Fallback = None](
 
     return cast(
         Value | Fallback,
-        DefaultValue(resolve),
+        DefaultValue(
+            resolve,
+            constant=False,
+        ),
     )

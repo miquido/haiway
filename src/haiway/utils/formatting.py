@@ -285,9 +285,13 @@ def _object_str(
 
         # a redaction rendered as it is, single line values are indented by the
         # attribute renderer
-        value_string: str = format_str(
-            value if redaction is None else redaction,
-            indent=indent + 2,
+        value_string: str = (
+            format_str(
+                value,
+                indent=indent + 2,
+            )
+            if redaction is None
+            else escape_controls(redaction)
         )
 
         if value_string:

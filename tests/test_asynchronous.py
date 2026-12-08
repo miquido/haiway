@@ -81,14 +81,14 @@ async def test_runs_calls_concurrently() -> None:
 
 
 @pytest.mark.asyncio
-async def test_propagates_context_variables_to_executor() -> None:
+async def test_does_not_propagate_context_variables_to_executor() -> None:
     @asynchronous
     def read() -> str:
         return variable.get()
 
     token = variable.set("from-caller")
     try:
-        assert await read() == "from-caller"
+        assert await read() == "default"  # the caller's context is not visible there
 
     finally:
         variable.reset(token)

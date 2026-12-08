@@ -2,6 +2,17 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Added
+
+- [Temporary directories](docs/features/file-access.md#temporary-directories) bound to a scope, with
+  optional initial text or binary files, exclusive writes and copies, and cleanup on failure or
+  cancellation.
+- [Subprocesses](docs/features/processes.md) bound to a scope, exposing asyncio stdin, stdout and
+  stderr streams with explicit environment and descriptor inheritance. Scope exit stops the process
+  group and discovered descendants, including on cancellation. Both helpers require POSIX.
+
 ## 0.70.2
 
 ### Fixed

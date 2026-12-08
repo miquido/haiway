@@ -67,6 +67,7 @@ from haiway.types import (
     same_copy,
     same_deepcopy,
 )
+from haiway.types.sensitive import DEFAULT_REDACTION
 
 __all__ = (
     "AliasAttribute",
@@ -105,6 +106,7 @@ __all__ = (
     "UUIDAttribute",
     "UnionAttribute",
     "ValidableAttribute",
+    "attribute_redaction",
     "is_annotated",
     "refuse_nested_annotated",
     "resolve_annotation_attribute",
@@ -3310,6 +3312,109 @@ _KEYS_HOLDERS: Final = (
     MappingAttribute,
     TypedDictAttribute,
 )
+
+
+def attribute_redaction(
+    annotation: AttributeAnnotation,
+    /,
+) -> str | None:
+    """Resolve what an attribute is rendered as instead of its value.
+
+    Parameters
+    ----------
+    annotation : AttributeAnnotation
+        Annotation to inspect.
+
+    Returns
+    -------
+    str | None
+        The redaction of the annotation when it was marked with ``Sensitive``. When it
+        was not, but a ``TypedDict`` within it has a key which was, the default redaction -
+        the value is withheld as a whole. ``None`` when nothing is sensitive.
+
+    Notes
+    -----
+    ``Annotated`` is allowed only as the outermost annotation of an attribute, so a
+    marker can only stand on the annotation itself or on a key of a ``TypedDict`` -
+    annotations wrapping another one (validators, verifiers, aliases of types) hold the
+    marker of what they wrap. A nested ``State`` is not looked into, it redacts itself.
+    """
+    if (text := annotation.metadata.redaction) is not None:
+        return text
+
+    # a leaf holds no key, which is what almost every attribute is - not worth the walk
+    if isinstance(annotation, _KEYS_HOLDERS) and _has_sensitive_keys(annotation, set(), [0]):
+        return DEFAULT_REDACTION
+
+    return None
+
+
+def _has_sensitive_keys(  # noqa: PLR0911
+    annotation: AttributeAnnotation,
+    /,
+    visited: set[int],
+    cuts: list[int],
+) -> bool:
+    # `cuts` counts where the walk stopped short - a node already being looked through,
+    # an alias not resolved yet. what is found short of it may be more, so a `TypedDict`
+    # keeps its answer only when it is the whole one
+    if not isinstance(annotation, _KEYS_HOLDERS):
+        return False  # a leaf holds no key, and is shared by whatever it is
+
+    if id(annotation) in visited:
+        cuts[0] += 1
+        return False  # already being looked through, whatever it leads to is found there
+
+    visited.add(id(annotation))
+    match annotation:
+        case ValidableAttribute() as validable:
+            return _has_sensitive_keys(validable.attribute, visited, cuts)
+
+        case AliasAttribute() as aliased:
+            if not aliased.is_resolved:
+                cuts[0] += 1
+                return False
+
+            return _has_sensitive_keys(aliased.resolved, visited, cuts)
+
+        case UnionAttribute() as union:
+            return any(
+                _has_sensitive_keys(element, visited, cuts) for element in union.alternatives
+            )
+
+        case TupleAttribute() | OpenTupleAttribute() as elements:
+            return any(
+                _has_sensitive_keys(element, visited, cuts) for element in _tuple_elements(elements)
+            )
+
+        case SequenceAttribute() | MappingAttribute() as container:
+            return _has_sensitive_keys(container.values, visited, cuts)
+
+        case TypedDictAttribute() as typed_dict:
+            return _typed_dict_has_sensitive_keys(typed_dict, visited, cuts)
+
+        case _:
+            return False  # the other holders of a key are matched above
+
+
+def _typed_dict_has_sensitive_keys(
+    typed_dict: TypedDictAttribute,
+    /,
+    visited: set[int],
+    cuts: list[int],
+) -> bool:
+    if (known := typed_dict.sensitive_keys) is not None:
+        return known
+
+    before: int = cuts[0]
+    found: bool = any(
+        key.metadata.redaction is not None or _has_sensitive_keys(key, visited, cuts)
+        for key in typed_dict.attributes.values()
+    )
+    if found or cuts[0] == before:
+        typed_dict.remember_sensitive_keys(found)
+
+    return found
 
 
 def resolve_annotation_attribute(

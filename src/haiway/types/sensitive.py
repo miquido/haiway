@@ -1,6 +1,12 @@
-from typing import final
+from typing import Final, final
 
-__all__ = ("Sensitive",)
+__all__ = (
+    "DEFAULT_REDACTION",
+    "Sensitive",
+)
+
+# what a sensitive value is rendered as unless its marker says otherwise
+DEFAULT_REDACTION: Final[str] = "<redacted>"
 
 
 @final
@@ -55,7 +61,7 @@ class Sensitive:
     def __init__(
         self,
         *,
-        redaction: str = "<redacted>",
+        redaction: str = DEFAULT_REDACTION,
     ) -> None:
         # not an assertion - an optimized build would strip the check and let an
         # empty redaction through, making the renderers omit the value entirely

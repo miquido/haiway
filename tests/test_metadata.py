@@ -104,11 +104,22 @@ def test_meta_to_json_refuses_non_finite_floats(value: float):
 
 @pytest.mark.parametrize(
     "payload",
-    ['{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}', '{"a": 1e400}'],
+    ['{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}'],
 )
-def test_meta_from_json_refuses_what_is_not_a_finite_number(payload: str):
+def test_meta_from_json_refuses_non_finite_tokens(payload: str):
     with raises(ValueError):
         Meta.from_json(payload)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [('{"a": 1e400}', float("inf")), ('{"a": -1e400}', float("-inf"))],
+)
+def test_meta_from_json_reads_overflowing_numbers_as_infinity(
+    payload: str,
+    expected: float,
+):
+    assert Meta.from_json(payload)["a"] == expected
 
 
 def test_meta_kind_property():

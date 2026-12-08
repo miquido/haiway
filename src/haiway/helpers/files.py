@@ -11,13 +11,23 @@ from asyncio import (
     wait,
 )
 from collections.abc import Awaitable, Callable, Coroutine, MutableSequence, Sequence
-from errno import ELOOP, EMLINK, ENOENT, ENOTDIR
+from errno import ENOENT
 from pathlib import Path
-from stat import S_ISLNK, S_ISREG
+from stat import S_ISREG
 from types import TracebackType
 from typing import Any, Final, NamedTuple, Protocol, final, overload, runtime_checkable
 
 from haiway.attributes import State
+from haiway.helpers._directories import (
+    BINARY,
+    DIRECTORY_FLAGS,
+    DIRECTORY_HANDLES,
+    NO_FOLLOW,
+    NO_FOLLOW_ERRORS,
+    FileException,
+    create_directory,
+    open_subdirectory,
+)
 from haiway.helpers.asynchrony import asynchronous
 from haiway.helpers.statemethods import statemethod
 
@@ -40,23 +50,7 @@ else:
         return None
 
 
-# O_NOFOLLOW is POSIX only - where it is missing the open follows a link like any
-# other path, so the entry has to be examined before it, see `_refused_link`
-NO_FOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
-# without it Windows translates line endings and stops reading at Ctrl-Z
-_BINARY: Final[int] = getattr(os, "O_BINARY", 0)
 _READ_CHUNK: Final[int] = 64 * 1024
-# platforms disagree on which error a refused symlink produces
-_NO_FOLLOW_ERRORS: Final[frozenset[int]] = frozenset((ELOOP, EMLINK))
-# flags for stepping into a single path component - the component has to be a
-# directory and must not be a link, so a planted link is refused instead of
-# silently redirecting everything below it
-_DIRECTORY_FLAGS: Final[int] = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | NO_FOLLOW | _BINARY
-# opening relative to a directory descriptor is POSIX only - without it each
-# path can only be resolved in full, leaving the ancestors up to the platform
-_DIRECTORY_HANDLES: Final[bool] = (
-    NO_FOLLOW != 0 and os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd
-)
 # waiting for a file lock is polled from the event loop, backing off between the
 # attempts - see `_lock_file_handle` for why it can't simply block
 _LOCK_RETRY_MIN: Final[float] = 0.005
@@ -91,15 +85,6 @@ class Paths(NamedTuple):
 
     files: Sequence[Path]
     directories: Sequence[Path]
-
-
-@final
-class FileException(Exception):
-    """
-    File operation failure.
-    Raised by file and directory helpers when opening, reading, writing,
-    traversing, or closing resources fails.
-    """
 
 
 @runtime_checkable
@@ -325,7 +310,7 @@ def _open_file_handle(
     try:
         # never traverse a symlink - a link planted at the target would otherwise
         # redirect reads and writes to a file chosen by whoever created it
-        flags: int = os.O_RDWR | NO_FOLLOW | _BINARY
+        flags: int = os.O_RDWR | NO_FOLLOW | BINARY
 
         if _refused_link(path):
             raise FileException(f"File is a symbolic link: {path}")
@@ -351,7 +336,7 @@ def _open_file_handle(
     except OSError as exc:
         if exc.errno == ENOENT and not create:
             raise FileException(f"File does not exist: {path}") from exc
-        if exc.errno in _NO_FOLLOW_ERRORS and path.is_symlink():
+        if exc.errno in NO_FOLLOW_ERRORS and path.is_symlink():
             raise FileException(f"File is a symbolic link: {path}") from exc
         raise FileException(f"Failed to open file: {path}") from exc
 
@@ -428,9 +413,9 @@ def _open_file(
     # directories carry the executable bit of the requested file mode, so they
     # stay traversable for exactly the same principals
     directory_mode: int = _directory_mode(mode)
-    if not _DIRECTORY_HANDLES:
+    if not DIRECTORY_HANDLES:
         if create:
-            _create_directory(
+            create_directory(
                 path.parent,
                 mode=directory_mode,
             )
@@ -497,11 +482,11 @@ def _open_directory_handle(
     # system reports already resolved - the walk can start at the anchor itself
     absolute: Path = path if path.is_absolute() else Path(os.getcwd(), path)
     traversed: Path = Path(absolute.anchor)
-    handle: int = os.open(traversed, _DIRECTORY_FLAGS)
+    handle: int = os.open(traversed, DIRECTORY_FLAGS)
     try:
         for part in absolute.parts[1:]:
             traversed = traversed / part
-            next_handle: int = _open_subdirectory(
+            next_handle: int = open_subdirectory(
                 part,
                 path=traversed,
                 directory_handle=handle,
@@ -515,66 +500,6 @@ def _open_directory_handle(
 
     except BaseException:
         os.close(handle)
-        raise
-
-
-def _open_subdirectory(
-    name: str,
-    /,
-    *,
-    path: Path,
-    directory_handle: int,
-    create: bool,
-    mode: int,
-) -> int:
-    try:
-        return _open_directory(
-            name,
-            path=path,
-            directory_handle=directory_handle,
-        )
-
-    except OSError as exc:
-        # a link pointing nowhere is refused as a link, never treated as missing
-        if exc.errno != ENOENT or not create:
-            raise
-
-    try:
-        os.mkdir(name, mode, dir_fd=directory_handle)
-
-    except FileExistsError:
-        pass  # created concurrently - its mode is up to whoever won
-
-    return _open_directory(
-        name,
-        path=path,
-        directory_handle=directory_handle,
-    )
-
-
-def _open_directory(
-    name: str,
-    /,
-    *,
-    path: Path,
-    directory_handle: int,
-) -> int:
-    try:
-        return os.open(name, _DIRECTORY_FLAGS, dir_fd=directory_handle)
-
-    except OSError as exc:
-        # asking for a directory makes some platforms report a refused link as
-        # "not a directory" instead - the entry itself tells the two apart, and
-        # the refusal already happened, this only explains it
-        if exc.errno in _NO_FOLLOW_ERRORS or (
-            exc.errno == ENOTDIR
-            and _is_link(
-                name,
-                directory_handle=directory_handle,
-            )
-        ):
-            raise FileException(f"Directory is a symbolic link: {path}") from exc
-
         raise
 
 
@@ -593,47 +518,6 @@ def _refused_link(
 
     except OSError:
         return False  # unreadable - the open reports what is wrong with it
-
-
-def _is_link(
-    name: str,
-    /,
-    *,
-    directory_handle: int,
-) -> bool:
-    try:
-        return S_ISLNK(os.lstat(name, dir_fd=directory_handle).st_mode)
-
-    except OSError:
-        return False  # gone already - it can no longer be described
-
-
-def _create_directory(
-    path: Path,
-    /,
-    *,
-    mode: int,
-) -> None:
-    # used where opening relative to a directory descriptor is unavailable -
-    # `Path.mkdir(parents=True)` creates the missing ancestors without passing
-    # the mode on, leaving them at the process umask default - each level is
-    # created on its own instead, so the whole chain is restricted alike
-    missing: list[Path] = []
-    current: Path = path
-    while not current.exists():
-        missing.append(current)
-        parent: Path = current.parent
-        if parent == current:
-            break  # reached the anchor - nothing above it can be created
-
-        current = parent
-
-    for directory in reversed(missing):
-        try:
-            directory.mkdir(mode=mode)
-
-        except FileExistsError:
-            pass  # created concurrently - its mode is up to whoever won
 
 
 def _directory_mode(

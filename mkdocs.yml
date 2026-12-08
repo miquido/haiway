@@ -109,6 +109,7 @@ nav:
       - Starlette: features/starlette.md
       - FastAPI: features/fastapi.md
       - File Access: features/file-access.md
+      - Subprocesses: features/processes.md
       - Event Bus: features/event-bus.md
       - State Methods: features/state-methods.md
       - Context Presets: features/context-presets.md
