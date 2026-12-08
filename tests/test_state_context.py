@@ -16,7 +16,7 @@ from haiway import (
     ctx,
     statemethod,
 )
-from haiway.types.frozen import refuse_assignment, refuse_deletion
+from haiway.types import refuse_assignment, refuse_deletion
 
 # How a State behaves once handed to the context - stored as the very instance it is,
 # found by its exact type, inherited by the scopes and tasks within, and replaced only

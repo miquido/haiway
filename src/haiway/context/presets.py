@@ -19,6 +19,7 @@ from typing import (
 
 from haiway.attributes import State
 from haiway.context.disposables import Disposable, Disposables, DisposableState
+from haiway.types import assign
 
 __all__ = (
     "ContextPresets",
@@ -135,19 +136,19 @@ class ContextPresets:
         static_state: Sequence[State] = (),
     ) -> None:
         self.name: str
-        object.__setattr__(
+        assign(
             self,
             "name",
             name,
         )
         self._disposables: Collection[ContextPresetsDisposablePreparing]
-        object.__setattr__(
+        assign(
             self,
             "_disposables",
             disposables,
         )
         self._static_state: Sequence[State]
-        object.__setattr__(
+        assign(
             self,
             "_static_state",
             static_state,

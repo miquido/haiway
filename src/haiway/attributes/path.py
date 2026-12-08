@@ -23,7 +23,7 @@ from typing import (
 
 from haiway.attributes.annotations import AttributeAnnotation, ObjectAttribute
 from haiway.attributes.validation import ValidationError
-from haiway.types import Missing
+from haiway.types import Missing, assign
 
 __all__ = ("AttributePath",)
 
@@ -184,25 +184,25 @@ class PropertyAttributePathComponent:
             return updated
 
         self._access: Callable[[Any], Any]
-        object.__setattr__(
+        assign(
             self,
             "_access",
             access,
         )
         self._assigning: Callable[[Any, Any], Any]
-        object.__setattr__(
+        assign(
             self,
             "_assigning",
             assigning,
         )
         self._name: str
-        object.__setattr__(
+        assign(
             self,
             "_name",
             name,
         )
         self._key: str
-        object.__setattr__(
+        assign(
             self,
             "_key",
             name if key is None else key,
@@ -355,19 +355,19 @@ class SequenceItemAttributePathComponent:
             return subject.__class__(temp_list)  # pyright: ignore[reportCallIssue]
 
         self._access: Callable[[Any], Any]
-        object.__setattr__(
+        assign(
             self,
             "_access",
             access,
         )
         self._assigning: Callable[[Any, Any], Any]
-        object.__setattr__(
+        assign(
             self,
             "_assigning",
             assigning,
         )
         self._index: Any
-        object.__setattr__(
+        assign(
             self,
             "_index",
             index,
@@ -514,19 +514,19 @@ class MappingItemAttributePathComponent:
             return subject.__class__(temp_dict)  # pyright: ignore[reportCallIssue]
 
         self._access: Callable[[Any], Any]
-        object.__setattr__(
+        assign(
             self,
             "_access",
             access,
         )
         self._assigning: Callable[[Any, Any], Any]
-        object.__setattr__(
+        assign(
             self,
             "_assigning",
             assigning,
         )
         self._key: Any
-        object.__setattr__(
+        assign(
             self,
             "_key",
             key,
@@ -715,19 +715,19 @@ class AttributePath[Root, Attribute]:
     ) -> None:
         assert components or root == attribute  # nosec: B101
         self.__root__: type[Root]
-        object.__setattr__(
+        assign(
             self,
             "__root__",
             root,
         )
         self.__attribute__: type[Attribute]
-        object.__setattr__(
+        assign(
             self,
             "__attribute__",
             attribute,
         )
         self.__components__: Sequence[AttributePathComponent]
-        object.__setattr__(
+        assign(
             self,
             "__components__",
             components,
@@ -735,7 +735,7 @@ class AttributePath[Root, Attribute]:
         # a path is immutable, so the one reached by an attribute or an item is always the
         # same - it is made once and kept, instead of resolving its annotation again
         self.__children__: MutableMapping[Any, AttributePath[Root, Any]]
-        object.__setattr__(
+        assign(
             self,
             "__children__",
             {},

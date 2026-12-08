@@ -24,7 +24,6 @@ def loop_safe[Owner: LoopBound, **Args](
         *args: Args.args,
         **kwargs: Args.kwargs,
     ) -> None:
-        required: AbstractEventLoop = owner._loop  # pyright: ignore[reportPrivateUsage]
         running: AbstractEventLoop | None
         try:
             running = get_running_loop()
@@ -33,6 +32,7 @@ def loop_safe[Owner: LoopBound, **Args](
             # no loop running within this thread at all
             running = None
 
+        required: AbstractEventLoop = owner._loop  # pyright: ignore[reportPrivateUsage]
         if running is not required:
             required.call_soon_threadsafe(
                 partial(

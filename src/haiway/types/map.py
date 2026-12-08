@@ -5,7 +5,7 @@ from typing import Any, NoReturn, Self, final
 
 from haiway.types.guards import is_mapping
 from haiway.types.mapping_base import MapBase, plain_repr
-from haiway.types.strict_json import finite_float, refused_constant
+from haiway.types.strict_json import refused_constant
 
 __all__ = ("Map",)
 
@@ -51,7 +51,6 @@ class Map[Key, Element](MapBase[Key, Element]):
         match json.loads(
             value,
             parse_constant=refused_constant,
-            parse_float=finite_float,
         ):
             case {**values}:
                 return cls(values)

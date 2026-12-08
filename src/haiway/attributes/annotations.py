@@ -61,9 +61,12 @@ from haiway.types import (
     Sensitive,
     Specification,
     TypeSpecification,
+    assign,
+    refuse_assignment,
+    refuse_deletion,
+    same_copy,
+    same_deepcopy,
 )
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
-from haiway.types.sensitive import Redacted
 
 __all__ = (
     "AliasAttribute",
@@ -81,7 +84,6 @@ __all__ = (
     "FunctionSignature",
     "IntEnumAttribute",
     "IntegerAttribute",
-    "KeysRedaction",
     "LiteralAttribute",
     "MappingAttribute",
     "MetaAttribute",
@@ -92,12 +94,10 @@ __all__ = (
     "OpenTupleAttribute",
     "PathAttribute",
     "ProtocolSignature",
-    "Redaction",
     "SequenceAttribute",
     "SetAttribute",
     "StrEnumAttribute",
     "StringAttribute",
-    "TextRedaction",
     "TimeAttribute",
     "TimedeltaAttribute",
     "TupleAttribute",
@@ -270,7 +270,7 @@ class _Composition:
         steps: tuple[Validating[Any], ...],
         /,
     ) -> None:
-        object.__setattr__(self, "steps", steps)
+        assign(self, "steps", steps)
 
     def __call__(
         self,
@@ -365,16 +365,16 @@ class AttributeMetadata:
         redaction: str | None = None,
         extras: tuple[Any, ...] = (),
     ) -> None:
-        object.__setattr__(self, "alias", alias)
-        object.__setattr__(self, "description", description)
-        object.__setattr__(self, "verifying", verifying)
-        object.__setattr__(self, "required", required)
-        object.__setattr__(self, "specification", specification)
-        object.__setattr__(self, "meta", meta)
-        object.__setattr__(self, "redaction", redaction)
+        assign(self, "alias", alias)
+        assign(self, "description", description)
+        assign(self, "verifying", verifying)
+        assign(self, "required", required)
+        assign(self, "specification", specification)
+        assign(self, "meta", meta)
+        assign(self, "redaction", redaction)
         # not rendered by the text of the record - recursion keys are made of it, and what
         # an extra renders as is up to its owner
-        object.__setattr__(self, "_extras", extras)
+        assign(self, "_extras", extras)
 
     @property
     def extras(self) -> tuple[Any, ...]:
@@ -535,7 +535,7 @@ class _MetadataAnnotation:
         cls: type[Any] = type(self)
         annotation: Any = object.__new__(cls)
         for slot in _slot_names(self):
-            object.__setattr__(
+            assign(
                 annotation,
                 slot,
                 metadata if slot == "metadata" else getattr(self, slot),
@@ -570,8 +570,8 @@ class AnyAttribute(_MetadataAnnotation):
         type_name: Literal["Any"] = "Any",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> Any:
@@ -613,10 +613,10 @@ class AliasAttribute:
         annotations: Sequence[Annotation] = (),
         _target: _AliasTarget | None = None,
     ) -> None:
-        object.__setattr__(self, "type_alias", type_alias)
-        object.__setattr__(self, "module", module)
-        object.__setattr__(self, "annotations", annotations)
-        object.__setattr__(self, "_target", _AliasTarget() if _target is None else _target)
+        assign(self, "type_alias", type_alias)
+        assign(self, "module", module)
+        assign(self, "annotations", annotations)
+        assign(self, "_target", _AliasTarget() if _target is None else _target)
 
     @property
     def _resolved(self) -> AttributeAnnotation | None:
@@ -722,8 +722,8 @@ class MissingAttribute(_MetadataAnnotation):
         type_name: Literal["Missing"] = "Missing",
         metadata: AttributeMetadata = _MISSING_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> Any:  # the sentinel - it is its own type
@@ -745,8 +745,8 @@ class NoneAttribute(_MetadataAnnotation):
         type_name: Literal["None"] = "None",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> None:
@@ -771,9 +771,9 @@ class LiteralAttribute(_MetadataAnnotation):
         values: Sequence[Any],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "values", values)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "base", base)
+        assign(self, "values", values)
+        assign(self, "metadata", metadata)
 
     @property
     def type_name(self) -> str:
@@ -795,8 +795,8 @@ class BoolAttribute(_MetadataAnnotation):
         type_name: Literal["bool"] = "bool",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[bool]:
@@ -818,8 +818,8 @@ class IntegerAttribute(_MetadataAnnotation):
         type_name: Literal["int"] = "int",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[int]:
@@ -841,8 +841,8 @@ class FloatAttribute(_MetadataAnnotation):
         type_name: Literal["float"] = "float",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[float]:
@@ -864,8 +864,8 @@ class BytesAttribute(_MetadataAnnotation):
         type_name: Literal["bytes"] = "bytes",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[bytes]:
@@ -887,8 +887,8 @@ class UUIDAttribute(_MetadataAnnotation):
         type_name: Literal["UUID"] = "UUID",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[uuid.UUID]:
@@ -910,8 +910,8 @@ class StringAttribute(_MetadataAnnotation):
         type_name: Literal["str"] = "str",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[str]:
@@ -933,8 +933,8 @@ class DatetimeAttribute(_MetadataAnnotation):
         type_name: Literal["datetime"] = "datetime",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[datetime.datetime]:
@@ -956,8 +956,8 @@ class DateAttribute(_MetadataAnnotation):
         type_name: Literal["date"] = "date",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[datetime.date]:
@@ -979,8 +979,8 @@ class TimedeltaAttribute(_MetadataAnnotation):
         type_name: Literal["timedelta"] = "timedelta",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[datetime.timedelta]:
@@ -1002,8 +1002,8 @@ class TimeAttribute(_MetadataAnnotation):
         type_name: Literal["time"] = "time",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[datetime.time]:
@@ -1025,8 +1025,8 @@ class PathAttribute(_MetadataAnnotation):
         type_name: Literal["Path"] = "Path",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[pathlib.Path]:
@@ -1054,10 +1054,10 @@ class TupleAttribute(_MetadataAnnotation):
         values: Sequence[AttributeAnnotation],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "values", values)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "base", base)
+        assign(self, "values", values)
+        assign(self, "metadata", metadata)
 
 
 @final
@@ -1087,12 +1087,12 @@ class OpenTupleAttribute(_MetadataAnnotation):
         trailing: Sequence[AttributeAnnotation],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "leading", leading)
-        object.__setattr__(self, "variadic", variadic)
-        object.__setattr__(self, "trailing", trailing)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "base", base)
+        assign(self, "leading", leading)
+        assign(self, "variadic", variadic)
+        assign(self, "trailing", trailing)
+        assign(self, "metadata", metadata)
 
 
 @final
@@ -1116,10 +1116,10 @@ class SequenceAttribute(_MetadataAnnotation):
         values: AttributeAnnotation,
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "values", values)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "base", base)
+        assign(self, "values", values)
+        assign(self, "metadata", metadata)
 
 
 @final
@@ -1143,10 +1143,10 @@ class SetAttribute(_MetadataAnnotation):
         values: AttributeAnnotation,
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "values", values)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "base", base)
+        assign(self, "values", values)
+        assign(self, "metadata", metadata)
 
 
 @final
@@ -1173,11 +1173,11 @@ class MappingAttribute(_MetadataAnnotation):
         values: AttributeAnnotation,
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "keys", keys)
-        object.__setattr__(self, "values", values)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "base", base)
+        assign(self, "keys", keys)
+        assign(self, "values", values)
+        assign(self, "metadata", metadata)
 
 
 @final
@@ -1195,8 +1195,8 @@ class MetaAttribute(_MetadataAnnotation):
         type_name: Literal["Meta"] = "Meta",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "type_name", type_name)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
 
     @property
     def base(self) -> type[haiway_types.Meta]:
@@ -1222,8 +1222,8 @@ class ValidableAttribute:
         attribute: AttributeAnnotation,
         validating: Validating[Any],
     ) -> None:
-        object.__setattr__(self, "attribute", attribute)
-        object.__setattr__(self, "validating", validating)
+        assign(self, "attribute", attribute)
+        assign(self, "validating", validating)
 
     @property
     def type_name(self) -> str:
@@ -1278,363 +1278,6 @@ class ValidableAttribute:
         return self
 
 
-@final
-class TextRedaction:
-    """
-    Redaction hiding a value as a whole.
-
-    Attributes
-    ----------
-    text : str
-        Text rendered instead of the value.
-    """
-
-    text: str
-    __slots__ = ("text",)
-
-    def __init__(
-        self,
-        text: str,
-        /,
-    ) -> None:
-        object.__setattr__(self, "text", text)
-
-    def render(
-        self,
-        value: Any,
-        /,
-    ) -> Redacted:
-        """
-        Make what to render instead of a value.
-
-        Parameters
-        ----------
-        value : Any
-            Value of the attribute, never looked at.
-
-        Returns
-        -------
-        Redacted
-            The text standing for the value.
-        """
-        return Redacted(self.text)
-
-    def __eq__(
-        self,
-        other: object,
-        /,
-    ) -> bool:
-        return isinstance(other, TextRedaction) and other.text == self.text
-
-    def __hash__(self) -> int:
-        return hash(self.text)
-
-    def __repr__(self) -> str:
-        return f"TextRedaction({self.text!r})"
-
-    __copy__ = same_copy
-    __deepcopy__ = same_deepcopy
-    __setattr__ = refuse_assignment
-    __delattr__ = refuse_deletion
-
-
-@final
-class KeysRedaction:
-    """
-    Redaction hiding the sensitive keys of the ``TypedDict`` an attribute holds.
-
-    Attributes
-    ----------
-    annotation : AttributeAnnotation
-        Annotation of the attribute, which tells where the sensitive keys are.
-    """
-
-    annotation: AttributeAnnotation
-    __slots__ = ("annotation",)
-
-    def __init__(
-        self,
-        annotation: AttributeAnnotation,
-        /,
-    ) -> None:
-        object.__setattr__(self, "annotation", annotation)
-
-    def render(
-        self,
-        value: Any,
-        /,
-    ) -> Any:
-        """
-        Make what to render instead of a value.
-
-        Parameters
-        ----------
-        value : Any
-            Value of the attribute.
-
-        Returns
-        -------
-        Any
-            A copy of the value with the text standing where the sensitive keys are, the
-            rest of it as it is.
-        """
-        return _redacted_value(self.annotation, value)
-
-    def __repr__(self) -> str:
-        return f"KeysRedaction({self.annotation})"
-
-    __copy__ = same_copy
-    __deepcopy__ = same_deepcopy
-    __setattr__ = refuse_assignment
-    __delattr__ = refuse_deletion
-
-
-type Redaction = TextRedaction | KeysRedaction
-
-
-def attribute_redaction(
-    annotation: AttributeAnnotation,
-    /,
-) -> Redaction | None:
-    """Resolve the redaction of an attribute annotation.
-
-    Parameters
-    ----------
-    annotation : AttributeAnnotation
-        Annotation to inspect.
-
-    Returns
-    -------
-    Redaction | None
-        The text to render instead of the value when the annotation was marked with
-        ``Sensitive``. When it is not, but a ``TypedDict`` within it has a key which is,
-        the redaction of those keys. ``None`` when nothing is sensitive.
-
-    Notes
-    -----
-    ``Annotated`` is allowed only as the outermost annotation of an attribute, so a
-    marker can only stand on the annotation itself or on a key of a ``TypedDict`` -
-    annotations wrapping another one (validators, verifiers, aliases of types) hold the
-    marker of what they wrap. A nested ``State`` is not looked into, it redacts itself.
-    """
-    if (text := annotation.metadata.redaction) is not None:
-        return TextRedaction(text)
-
-    # a leaf holds no key, which is what almost every attribute is - not worth the walk
-    if isinstance(annotation, _KEYS_HOLDERS) and _has_sensitive_keys(annotation, set(), [0]):
-        return KeysRedaction(annotation)
-
-    return None
-
-
-def _has_sensitive_keys(  # noqa: PLR0911
-    annotation: AttributeAnnotation,
-    /,
-    visited: set[int],
-    cuts: list[int],
-) -> bool:
-    # `cuts` counts where the walk stopped short - a node already being looked through,
-    # an alias not resolved yet. what is found short of it may be more, so a `TypedDict`
-    # keeps its answer only when it is the whole one
-    if not isinstance(annotation, _KEYS_HOLDERS):
-        return False  # a leaf holds no key, and is shared by whatever it is
-
-    if id(annotation) in visited:
-        cuts[0] += 1
-        return False  # already being looked through, whatever it leads to is found there
-
-    visited.add(id(annotation))
-    match annotation:
-        case ValidableAttribute() as validable:
-            return _has_sensitive_keys(validable.attribute, visited, cuts)
-
-        case AliasAttribute() as aliased:
-            if not aliased.is_resolved:
-                cuts[0] += 1
-                return False
-
-            return _has_sensitive_keys(aliased.resolved, visited, cuts)
-
-        case UnionAttribute() as union:
-            return any(
-                _has_sensitive_keys(element, visited, cuts) for element in union.alternatives
-            )
-
-        case TupleAttribute() | OpenTupleAttribute() as elements:
-            return any(
-                _has_sensitive_keys(element, visited, cuts) for element in _tuple_elements(elements)
-            )
-
-        case SequenceAttribute() | MappingAttribute() as container:
-            return _has_sensitive_keys(container.values, visited, cuts)
-
-        case TypedDictAttribute() as typed_dict:
-            return _typed_dict_has_sensitive_keys(typed_dict, visited, cuts)
-
-        case _:
-            return False  # the other holders of a key are matched above
-
-
-def _typed_dict_has_sensitive_keys(
-    typed_dict: TypedDictAttribute,
-    /,
-    visited: set[int],
-    cuts: list[int],
-) -> bool:
-    if (known := typed_dict.sensitive_keys) is not None:
-        return known
-
-    before: int = cuts[0]
-    found: bool = any(
-        key.metadata.redaction is not None or _has_sensitive_keys(key, visited, cuts)
-        for key in typed_dict.attributes.values()
-    )
-    if found or cuts[0] == before:
-        typed_dict.remember_sensitive_keys(found)
-
-    return found
-
-
-def _redacted_value(
-    annotation: AttributeAnnotation,
-    value: Any,
-    /,
-    active: set[tuple[int, int]] | None = None,
-) -> Any:
-    # a container which is met again while it is being redacted is a cycle of the value,
-    # which has no end to be redacted to - it is cut where it comes back
-    if not isinstance(value, Mapping | tuple):
-        return _redacted_content(annotation, value, active if active is not None else set())
-
-    visiting: set[tuple[int, int]] = active if active is not None else set()
-    marker: tuple[int, int] = (id(annotation), id(cast(object, value)))
-    if marker in visiting:
-        return Redacted("...")
-
-    visiting.add(marker)
-    try:
-        return _redacted_content(annotation, value, visiting)
-
-    finally:
-        visiting.discard(marker)
-
-
-def _redacted_content(  # noqa: C901, PLR0911, PLR0912
-    annotation: AttributeAnnotation,
-    value: Any,
-    /,
-    active: set[tuple[int, int]],
-) -> Any:
-    # a copy of the value to render, which is never the value itself - the text of the
-    # redaction stands where a sensitive key was. what is not what the annotation says is
-    # left as it is, there is nothing to be told about it
-    match annotation:
-        case ValidableAttribute() as validable:
-            return _redacted_value(validable.attribute, value, active)
-
-        case AliasAttribute() as aliased:
-            if aliased.is_resolved:
-                return _redacted_value(aliased.resolved, value, active)
-
-            return value
-
-        case UnionAttribute() as union:
-            # which of the alternatives the value is of is not told, each one hides its own
-            for alternative in union.alternatives:
-                value = _redacted_value(alternative, value, active)
-
-            return value
-
-        case TupleAttribute() as elements:
-            items: tuple[Any, ...] | None = _tuple_items(value)
-            if items is None or len(items) != len(elements.values):
-                return value
-
-            return _redacted_items(elements.values, items, active)
-
-        case OpenTupleAttribute() as open_elements:
-            items = _tuple_items(value)
-            leading: int = len(open_elements.leading)
-            trailing: int = len(open_elements.trailing)
-            if items is None or len(items) < leading + trailing:
-                return value
-
-            return _redacted_items(
-                (
-                    *open_elements.leading,
-                    *(open_elements.variadic,) * (len(items) - leading - trailing),
-                    *open_elements.trailing,
-                ),
-                items,
-                active,
-            )
-
-        case SequenceAttribute() as sequence:
-            items = _tuple_items(value)
-            if items is None:
-                return value
-
-            return _redacted_items((sequence.values,) * len(items), items, active)
-
-        case MappingAttribute() as mapping:
-            if not isinstance(value, Mapping):
-                return value
-
-            return {
-                key: _redacted_value(mapping.values, item, active)
-                for key, item in cast(Mapping[Any, Any], value).items()
-            }
-
-        case TypedDictAttribute() as typed_dict:
-            if not isinstance(value, Mapping):
-                return value
-
-            return {
-                key: _redacted_key(typed_dict.attributes.get(key), item, active)
-                for key, item in cast(Mapping[str, Any], value).items()
-            }
-
-        case _:
-            return value
-
-
-def _tuple_items(
-    value: Any,
-    /,
-) -> tuple[Any, ...] | None:
-    if isinstance(value, tuple):
-        return cast(tuple[Any, ...], value)
-
-    return None
-
-
-def _redacted_items(
-    annotations: Sequence[AttributeAnnotation],
-    items: tuple[Any, ...],
-    active: set[tuple[int, int]],
-    /,
-) -> tuple[Any, ...]:
-    return tuple(
-        _redacted_value(annotation, item, active)
-        for annotation, item in zip(annotations, items, strict=True)
-    )
-
-
-def _redacted_key(
-    annotation: AttributeAnnotation | None,
-    value: Any,
-    active: set[tuple[int, int]],
-    /,
-) -> Any:
-    if annotation is None:
-        return value  # not a key the TypedDict declares
-
-    if (text := annotation.metadata.redaction) is not None:
-        return Redacted(text)
-
-    return _redacted_value(annotation, value, active)
-
-
 def _tuple_elements(
     attribute: TupleAttribute | OpenTupleAttribute,
     /,
@@ -1666,10 +1309,10 @@ class ObjectAttribute(_MetadataAnnotation):
         attributes: Mapping[str, AttributeAnnotation],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "parameters", parameters)
-        object.__setattr__(self, "attributes", attributes)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "base", base)
+        assign(self, "parameters", parameters)
+        assign(self, "attributes", attributes)
+        assign(self, "metadata", metadata)
 
     @property
     def type_name(self) -> str:
@@ -1701,11 +1344,11 @@ class TypedDictAttribute(_MetadataAnnotation):
         attributes: Mapping[str, AttributeAnnotation],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "parameters", parameters)
-        object.__setattr__(self, "attributes", attributes)
-        object.__setattr__(self, "metadata", metadata)
-        object.__setattr__(self, "_sensitive_keys", None)
+        assign(self, "base", base)
+        assign(self, "parameters", parameters)
+        assign(self, "attributes", attributes)
+        assign(self, "metadata", metadata)
+        assign(self, "_sensitive_keys", None)
 
     @property
     def type_name(self) -> str:
@@ -1721,7 +1364,7 @@ class TypedDictAttribute(_MetadataAnnotation):
         /,
     ) -> None:
         # published whole, whichever thread works it out gets the same answer
-        object.__setattr__(self, "_sensitive_keys", found)
+        assign(self, "_sensitive_keys", found)
 
 
 @final
@@ -1739,8 +1382,8 @@ class FunctionAttribute(_MetadataAnnotation):
         base: Any,
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "base", base)
+        assign(self, "metadata", metadata)
 
     @property
     def type_name(self) -> str:
@@ -1791,8 +1434,8 @@ class CallableSignature:
         arguments: int,
         extensible: bool,
     ) -> None:
-        object.__setattr__(self, "arguments", arguments)
-        object.__setattr__(self, "extensible", extensible)
+        assign(self, "arguments", arguments)
+        assign(self, "extensible", extensible)
 
 
 @final
@@ -1829,9 +1472,9 @@ class ProtocolSignature:
         parameters: Sequence[inspect.Parameter],
         extensible: bool,
     ) -> None:
-        object.__setattr__(self, "protocol", protocol)
-        object.__setattr__(self, "parameters", parameters)
-        object.__setattr__(self, "extensible", extensible)
+        assign(self, "protocol", protocol)
+        assign(self, "parameters", parameters)
+        assign(self, "extensible", extensible)
 
 
 type FunctionSignature = CallableSignature | ProtocolSignature
@@ -1956,9 +1599,9 @@ class UnionAttribute(_MetadataAnnotation):
         alternatives: Sequence[AttributeAnnotation] = (),
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "alternatives", alternatives)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "base", base)
+        assign(self, "alternatives", alternatives)
+        assign(self, "metadata", metadata)
 
     @property
     def type_name(self) -> str:
@@ -1983,9 +1626,9 @@ class CustomAttribute(_MetadataAnnotation):
         parameters: Sequence[AttributeAnnotation] = (),
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "parameters", parameters)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "base", base)
+        assign(self, "parameters", parameters)
+        assign(self, "metadata", metadata)
 
     @property
     def type_name(self) -> str:
@@ -2007,8 +1650,8 @@ class StrEnumAttribute(_MetadataAnnotation):
         base: type[enum.StrEnum],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "base", base)
+        assign(self, "metadata", metadata)
 
     @property
     def type_name(self) -> str:
@@ -2030,8 +1673,8 @@ class IntEnumAttribute(_MetadataAnnotation):
         base: type[enum.IntEnum],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        object.__setattr__(self, "base", base)
-        object.__setattr__(self, "metadata", metadata)
+        assign(self, "base", base)
+        assign(self, "metadata", metadata)
 
     @property
     def type_name(self) -> str:

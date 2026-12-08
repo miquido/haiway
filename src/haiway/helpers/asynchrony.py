@@ -1,7 +1,7 @@
 from asyncio import AbstractEventLoop, get_running_loop
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Executor
-from contextvars import Context, copy_context
+from contextvars import copy_context
 from functools import partial, update_wrapper
 from inspect import iscoroutinefunction
 from typing import overload
@@ -110,15 +110,9 @@ def asynchronous[**Args, Result](
             *args: Args.args,
             **kwargs: Args.kwargs,
         ) -> Result:
-            context: Context = copy_context()
-            # submitted from an empty context - a thread the executor starts for it would
-            # otherwise inherit the context of the caller (the default without the GIL),
-            # keeping its state alive for as long as the thread lives. the call itself runs
-            # within the copy of the caller's context, as ever
-            return await Context().run(
+            return await copy_context().run(
                 (loop or get_running_loop()).run_in_executor,
                 None if executor is Missing else executor,
-                context.run,
                 partial(wrapped, *args, **kwargs),
             )
 

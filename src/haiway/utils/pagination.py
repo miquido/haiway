@@ -3,8 +3,16 @@ from typing import Self, final, overload
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.types import BasicObject, BasicValue
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+from haiway.types import (
+    BasicObject,
+    BasicValue,
+    assign,
+    refuse_assignment,
+    refuse_deletion,
+    same_copy,
+    same_deepcopy,
+)
+from haiway.utils.collections import as_tuple
 
 __all__ = (
     "Paginated",
@@ -170,14 +178,13 @@ class Paginated[Element](Sequence[Element]):
             Pagination metadata associated with ``items``.
         """
         self.items: Sequence[Element]
-        object.__setattr__(
+        assign(
             self,
             "items",
-            # a tuple subclass may compute its elements - only a plain tuple is kept as is
-            items if type(items) is tuple else tuple(items),
+            as_tuple(items),
         )
         self.pagination: Pagination
-        object.__setattr__(
+        assign(
             self,
             "pagination",
             pagination,

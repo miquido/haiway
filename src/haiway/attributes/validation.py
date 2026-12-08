@@ -179,7 +179,7 @@ class Validator[Type]:
         /,
     ) -> None:
         self.validator: Validating[Type]
-        object.__setattr__(
+        assign(
             self,
             "validator",
             validator,
@@ -216,7 +216,7 @@ class Verifier[Type]:
         /,
     ) -> None:
         self.verifier: Verifying[Type]
-        object.__setattr__(
+        assign(
             self,
             "verifier",
             verifier,

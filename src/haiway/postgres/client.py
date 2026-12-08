@@ -41,7 +41,7 @@ from haiway.postgres.types import (
     PostgresTransactionIsolation,
     PostgresValue,
 )
-from haiway.types import Missing
+from haiway.types import Missing, assign
 from haiway.utils import getenv_float, getenv_int, getenv_str
 
 __all__ = ("PostgresConnectionPool",)
@@ -361,11 +361,11 @@ class PostgresConnectionPool:
             async with timeout(resolved_close_timeout or None):
                 await pool.close()
 
-        object.__setattr__(self, "_connection_limit", resolved_connection_limit)
-        object.__setattr__(self, "_pool", None)
-        object.__setattr__(self, "_prepare_pool", prepare_pool)
-        object.__setattr__(self, "_prepare_connection_context", prepare_connection_context)
-        object.__setattr__(self, "_close_pool", close_pool)
+        assign(self, "_connection_limit", resolved_connection_limit)
+        assign(self, "_pool", None)
+        assign(self, "_prepare_pool", prepare_pool)
+        assign(self, "_prepare_connection_context", prepare_connection_context)
+        assign(self, "_close_pool", close_pool)
 
     @property
     def connection_limit(self) -> int:
@@ -394,11 +394,11 @@ class PostgresConnectionPool:
         pool: Pool | None = None
         try:
             pool = self._prepare_pool()
-            object.__setattr__(self, "_pool", pool)
+            assign(self, "_pool", pool)
             await pool
 
         except BaseException as exc:
-            object.__setattr__(self, "_pool", None)
+            assign(self, "_pool", None)
             if pool is not None:
                 # asyncpg does not clean up after a failed initialization, so
                 # connections opened before the failing one have to be dropped
@@ -442,7 +442,7 @@ class PostgresConnectionPool:
         nothing to act on.
         """
         pool: Pool | None = self._pool
-        object.__setattr__(self, "_pool", None)
+        assign(self, "_pool", None)
         if pool is None:
             return  # never entered or already closed
 
@@ -503,7 +503,7 @@ class _TransactionContext:
     async def __aenter__(self) -> None:
         try:
             await self._transaction_context.__aenter__()
-            object.__setattr__(self, "_entered_at", monotonic())
+            assign(self, "_entered_at", monotonic())
 
         except Exception as exc:
             raise PostgresException(
@@ -683,7 +683,7 @@ class _ConnectionContext:
                 sqlstate=_sqlstate(exc),
             ) from exc
 
-        object.__setattr__(self, "_pool_context", pool_context)
+        assign(self, "_pool_context", pool_context)
         self._record_acquired(started)
         return acquired_connection  # pyright: ignore[reportUnknownVariableType]
 
@@ -758,7 +758,7 @@ class _ConnectionContext:
         exc_tb: TracebackType | None,
     ) -> None:
         pool_context: PoolAcquireContext | None = self._pool_context
-        object.__setattr__(self, "_pool_context", None)
+        assign(self, "_pool_context", None)
         if pool_context is None:
             return  # nothing was ever acquired
 

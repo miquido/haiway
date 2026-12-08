@@ -54,7 +54,7 @@ from haiway.attributes.annotations import (
     ValidableAttribute,
 )
 from haiway.attributes.attribute import Attribute
-from haiway.types.frozen import same_copy, same_deepcopy
+from haiway.types import same_copy, same_deepcopy
 
 __all__ = (
     "ConversionHooks",

@@ -83,7 +83,7 @@ from haiway.types.basic import (
     spelled_once,
 )
 from haiway.types.guards import is_iterable, is_mapping
-from haiway.types.strict_json import finite_float, refused_constant
+from haiway.types.strict_json import refused_constant
 
 __all__ = ("State",)
 
@@ -1468,7 +1468,6 @@ class State(nstruct.Struct, metaclass=StateMeta):
                     value,
                     cls=decoder,
                     parse_constant=refused_constant,
-                    parse_float=finite_float,
                 ),
                 ignore_extra,
             )
@@ -1527,7 +1526,6 @@ class State(nstruct.Struct, metaclass=StateMeta):
                 value,
                 cls=decoder,
                 parse_constant=refused_constant,
-                parse_float=finite_float,
             )
 
         except ValidationError as exc:
@@ -1699,11 +1697,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
         """
         attributes: str = ", ".join(
             f"{field.key}:"
-            f" {
-                getattr(self, field.name)
-                if field.redaction is None
-                else field.redaction.render(getattr(self, field.name))
-            }"
+            f" {getattr(self, field.name) if field.redaction is None else field.redaction}"
             for field in self.__FIELDS__
         )
         return f"{self.__class__.__name__}({attributes})"
@@ -1721,11 +1715,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
         """
         attributes: str = ", ".join(
             f"{field.key}:"
-            f" {
-                repr(getattr(self, field.name))
-                if field.redaction is None
-                else repr(field.redaction.render(getattr(self, field.name)))
-            }"
+            f" {repr(getattr(self, field.name)) if field.redaction is None else field.redaction}"
             for field in self.__FIELDS__
         )
         return f"{self.__class__.__name__}({attributes})"

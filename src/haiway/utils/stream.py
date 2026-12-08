@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator
 from types import TracebackType
 from typing import Any, NoReturn, final
 
+from haiway.types import assign
 from haiway.utils.exceptions import thrown_exception
 from haiway.utils.loops import loop_safe
 
@@ -53,31 +54,31 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             Event loop to use for async operations. If None, the running loop is used.
         """
         self._loop: AbstractEventLoop
-        object.__setattr__(
+        assign(
             self,
             "_loop",
             loop or get_running_loop(),
         )
         self._pending: deque[tuple[Future[None], Element]]
-        object.__setattr__(
+        assign(
             self,
             "_pending",
             deque(),
         )
         self._waiting: Future[Element] | None
-        object.__setattr__(
+        assign(
             self,
             "_waiting",
             None,
         )
         self._finish_reason: BaseException | None
-        object.__setattr__(
+        assign(
             self,
             "_finish_reason",
             None,
         )
         self._finish_traceback: TracebackType | None
-        object.__setattr__(
+        assign(
             self,
             "_finish_traceback",
             None,
@@ -184,12 +185,12 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             return  # already finished, ignore
 
         reason: BaseException = exception if exception is not None else StopAsyncIteration()
-        object.__setattr__(
+        assign(
             self,
             "_finish_traceback",
             reason.__traceback__,
         )
-        object.__setattr__(
+        assign(
             self,
             "_finish_reason",
             reason,
@@ -254,7 +255,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
 
         try:
             waiting: Future[Element] = self._loop.create_future()
-            object.__setattr__(
+            assign(
                 self,
                 "_waiting",
                 waiting,
@@ -268,7 +269,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
 
         finally:
             # cleanup waiting future
-            object.__setattr__(
+            assign(
                 self,
                 "_waiting",
                 None,

@@ -1,19 +1,20 @@
 from typing import Any, final
 
 from haiway._native import nstruct
-from haiway.attributes.annotations import AttributeAnnotation, Redaction, attribute_redaction
+from haiway.attributes.annotations import AttributeAnnotation
 from haiway.attributes.specification import type_specification
 from haiway.types import (
     DefaultValue,
     Missing,
     TypeSpecification,
+    assign,
+    refuse_assignment,
+    refuse_deletion,
+    same_copy,
+    same_deepcopy,
 )
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
 __all__ = ("Attribute",)
-
-# bound once, the attributes are made for each of the attributes of each class
-_bind = object.__setattr__
 
 
 @final
@@ -46,7 +47,7 @@ class Attribute:
     annotation: AttributeAnnotation
     default: DefaultValue
     spec: Any
-    redaction: Redaction | None
+    redaction: str | None
     alias: str | None
     key: str
     __slots__ = (
@@ -67,17 +68,17 @@ class Attribute:
         default: DefaultValue,
         spec: Any,
     ) -> None:
-        _bind(self, "name", name)
-        _bind(self, "annotation", annotation)
-        _bind(self, "default", default)
-        _bind(self, "spec", spec)
-        _bind(self, "redaction", attribute_redaction(annotation))
+        assign(self, "name", name)
+        assign(self, "annotation", annotation)
+        assign(self, "default", default)
+        assign(self, "spec", spec)
+        assign(self, "redaction", annotation.redaction)
         # read for each rendering and whenever the class is worked with - held, not asked
         # of the annotation each time. the key is the name this attribute is rendered or
         # serialized under: the alias when one was declared, the declared name otherwise
         alias: str | None = annotation.alias
-        _bind(self, "alias", alias)
-        _bind(self, "key", alias if alias is not None else name)
+        assign(self, "alias", alias)
+        assign(self, "key", alias if alias is not None else name)
 
     @property
     def description(self) -> str | None:
