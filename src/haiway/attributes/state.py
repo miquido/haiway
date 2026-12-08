@@ -762,7 +762,8 @@ def _declared_fields(
             if field.name in defaults:
                 raise TypeError(
                     f"{name}.{field.name} defaults to Missing, which its annotation does not"
-                    " accept - annotate it with `| Missing` to make it optional"
+                    " accept - add `| Missing` to its type (inside `Annotated` when present)"
+                    " to make it optional"
                 )
 
             raise TypeError(

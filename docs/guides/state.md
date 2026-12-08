@@ -163,11 +163,9 @@ require the value, so the annotation would promise what the class does not do. G
 default, or accept `Missing` (`int | Missing`), to make it optional.
 
 An optional attribute may carry validators and verifiers: put `Missing` in the union under the
-`Annotated` and default to it, `Annotated[int | Missing, Verifier(positive)] = Missing`. `Missing`
-means "not provided", so it is never validated or verified - omitting the attribute, defaulting to
-`Missing` and passing it explicitly all give `Missing` without calling the `Validator` or the
-`Verifier`, while every other value goes through them. Without `Missing` in the union, a default of
-`Missing` is refused with a `TypeError`, as the attribute would be required all the same.
+`Annotated` and default to it, `Annotated[int | Missing, Verifier(positive)] = Missing`. This also
+allows omission without a default. See [Annotations](annotations.md#the-annotated-rule) for how
+`Missing` skips the checks, including when a validator returns it.
 
 `typing.ReadOnly` (PEP 705) is accepted in a `TypedDict` and on an attribute and is resolved as the
 type it qualifies - it only matters to a type checker, as State attributes are immutable anyway.
