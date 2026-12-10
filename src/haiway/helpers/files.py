@@ -11,22 +11,24 @@ from asyncio import (
     wait,
 )
 from collections.abc import Awaitable, Callable, Coroutine, MutableSequence, Sequence
-from errno import ENOENT
 from pathlib import Path
-from stat import S_ISREG
 from types import TracebackType
-from typing import Any, Final, Protocol, final, overload, runtime_checkable
+from typing import Any, Final, Literal, Protocol, final, overload, runtime_checkable
 
 from haiway.attributes import State
 from haiway.helpers._directories import (
-    BINARY,
     DIRECTORY_FLAGS,
     DIRECTORY_HANDLES,
+    FILE_FLAGS,
     NO_FOLLOW,
     NO_FOLLOW_ERRORS,
     FileException,
+    close_abandoned,
     create_directory,
-    open_subdirectory,
+    open_failures,
+    open_file,
+    regular_file,
+    relative_parts,
 )
 from haiway.helpers.asynchrony import asynchronous
 from haiway.helpers.statemethods import statemethod
@@ -331,52 +333,28 @@ def _open_file_handle(
     path: Path,
     *,
     create: bool,
-    exclusive: bool,
     mode: int = 0o600,
 ) -> int:
-    if exclusive and sys.platform == "win32":
-        raise FileException("exclusive file locking is not supported on Windows")
     if not path.name:
         raise FileException(f"Not a file path: {path}")
-    try:
-        # never traverse a symlink - a link planted at the target would otherwise
-        # redirect reads and writes to a file chosen by whoever created it
-        flags: int = os.O_RDWR | NO_FOLLOW | BINARY
-
-        if _refused_link(path):
-            raise FileException(f"File is a symbolic link: {path}")
-
-        file_handle: int = _open_file(
+    if not DIRECTORY_HANDLES:
+        return _open_file_path(
             path,
-            flags=flags,
             create=create,
             mode=mode,
         )
-        try:
-            # O_NOFOLLOW refuses a link and nothing else - a fifo or a device
-            # planted at the target would still be opened, and read unbounded
-            if not S_ISREG(os.fstat(file_handle).st_mode):
-                raise FileException(f"Not a regular file: {path}")
 
-        except BaseException:
-            os.close(file_handle)
-            raise
-
-        return file_handle
-
-    except OSError as exc:
-        if exc.errno == ENOENT and not create:
-            raise FileException(f"File does not exist: {path}") from exc
-        if exc.errno in NO_FOLLOW_ERRORS and path.is_symlink():
-            raise FileException(f"File is a symbolic link: {path}") from exc
-        raise FileException(f"Failed to open file: {path}") from exc
+    return _open_file(
+        path,
+        create=create,
+        mode=mode,
+    )
 
 
 async def _opened_file_handle(
     path: Path,
     *,
     create: bool,
-    exclusive: bool,
     mode: int,
 ) -> int:
     # the descriptor is produced in an executor thread which cancellation cannot
@@ -386,7 +364,6 @@ async def _opened_file_handle(
         _open_file_handle(
             path,
             create=create,
-            exclusive=exclusive,
             mode=mode,
         )
     )
@@ -405,11 +382,7 @@ def _discard_file_handle(
     if opening.cancelled() or opening.exception() is not None:
         return  # nothing was opened
 
-    try:
-        os.close(opening.result())
-
-    except OSError:
-        pass  # abandoned already, there is nobody left to tell it failed
+    close_abandoned(opening.result())
 
 
 async def _lock_file_handle(
@@ -437,101 +410,66 @@ def _open_file(
     path: Path,
     /,
     *,
-    flags: int,
     create: bool,
     mode: int,
 ) -> int:
-    # directories carry the executable bit of the requested file mode, so they
-    # stay traversable for exactly the same principals
-    directory_mode: int = _directory_mode(mode)
-    if not DIRECTORY_HANDLES:
-        if create:
-            create_directory(
-                path.parent,
-                mode=directory_mode,
-            )
+    with open_failures(path, create=create):
+        # a relative path is anchored at the working directory, which the operating
+        # system reports already resolved - the walk can start at the anchor itself
+        absolute: Path = path if path.is_absolute() else Path(os.getcwd(), path)
+        anchor: int = os.open(absolute.anchor, DIRECTORY_FLAGS)
 
-        # no directory handle to sync here, so a freshly created entry is left
-        # exactly as durable as the platform chooses to make it
-        return os.open(path, flags | os.O_CREAT if create else flags, mode)
-
-    # the parent chain is walked one component at a time, so the file is opened
-    # relative to a directory reached without traversing a single link
-    directory_handle: int = _open_directory_handle(
-        path.parent,
-        create=create,
-        mode=directory_mode,
-    )
     try:
-        if not create:
-            return os.open(path.name, flags, dir_fd=directory_handle)
-
-        # an existing file is opened as it is - only an entry created here has
-        # to be made durable, so the directory is not synced on every open
-        try:
-            return os.open(path.name, flags, mode, dir_fd=directory_handle)
-
-        except FileNotFoundError:
-            pass  # a link pointing nowhere fails differently, and is refused
-
-        try:
-            file_handle: int = os.open(
-                path.name,
-                flags | os.O_CREAT | os.O_EXCL,
-                mode,
-                dir_fd=directory_handle,
-            )
-
-        except FileExistsError:
-            # created concurrently, or a link planted in the meantime - opening
-            # it as an existing entry applies the very same checks
-            return os.open(path.name, flags, mode, dir_fd=directory_handle)
-
-        try:
-            # syncing the contents of a new file does not make the entry
-            # pointing at it outlive a crash - the directory holds that
-            os.fsync(directory_handle)
-
-        except OSError:
-            os.close(file_handle)
-            raise
-
-        return file_handle
+        # the parent chain is walked one component at a time, so the file is opened
+        # relative to a directory reached without traversing a single link
+        return open_file(
+            anchor,
+            absolute.parts[1:],
+            directory=Path(absolute.anchor),
+            path=path,
+            create=create,
+            mode=mode,
+            # directories carry the executable bit of the requested file mode, so
+            # they stay traversable for exactly the same principals
+            directory_mode=_directory_mode(mode),
+        )
 
     finally:
-        os.close(directory_handle)
+        os.close(anchor)
 
 
-def _open_directory_handle(
+def _open_file_path(
     path: Path,
     /,
     *,
     create: bool,
     mode: int,
 ) -> int:
-    # a relative path is anchored at the working directory, which the operating
-    # system reports already resolved - the walk can start at the anchor itself
-    absolute: Path = path if path.is_absolute() else Path(os.getcwd(), path)
-    traversed: Path = Path(absolute.anchor)
-    handle: int = os.open(traversed, DIRECTORY_FLAGS)
-    try:
-        for part in absolute.parts[1:]:
-            traversed = traversed / part
-            next_handle: int = open_subdirectory(
-                part,
-                path=traversed,
-                directory_handle=handle,
-                create=create,
-                mode=mode,
+    # used where opening relative to a directory handle is unavailable - each path
+    # is resolved in full, leaving its ancestors up to the platform
+    with open_failures(path, create=create):
+        try:
+            if _refused_link(path):
+                raise FileException(f"File is a symbolic link: {path}")
+
+            if create:
+                create_directory(
+                    path.parent,
+                    mode=_directory_mode(mode),
+                )
+
+            # no directory handle to sync here, so a freshly created entry is left
+            # exactly as durable as the platform chooses to make it
+            return regular_file(
+                os.open(path, FILE_FLAGS | os.O_CREAT if create else FILE_FLAGS, mode),
+                path=path,
             )
-            os.close(handle)
-            handle = next_handle
 
-        return handle
+        except OSError as exc:
+            if exc.errno in NO_FOLLOW_ERRORS and path.is_symlink():
+                raise FileException(f"File is a symbolic link: {path}") from exc
 
-    except BaseException:
-        os.close(handle)
-        raise
+            raise
 
 
 def _refused_link(
@@ -721,37 +659,47 @@ class FileAccessContext:
     # ordered on the loop rather than locked, including those abandoned by their
     # callers, which keep running in their executor threads.
     __slots__ = (
-        "_create",
         "_entry",
         "_exclusive",
-        "_mode",
+        "_opening",
         "path",
     )
 
     def __init__(
         self,
-        path: Path | str,
-        create: bool,
+        path: Path,
+        opening: Callable[[], Awaitable[int]],
+        /,
+        *,
         exclusive: bool,
-        mode: int = 0o600,
     ) -> None:
-        self.path: Path = Path(path)
-        self._create: bool = create
+        # The descriptor the opening returns is owned by the context from then on. An
+        # opening whose caller stops waiting for it (cancellation) must close whatever
+        # it opens itself - the context never sees it.
+        self.path: Path = path
+        self._opening: Callable[[], Awaitable[int]] = opening
         self._exclusive: bool = exclusive
-        self._mode: int = mode
-        self._entry: _FileEntry | None = None
+        self._entry: _FileEntry | Literal["opening"] | None = None
 
     async def __aenter__(self) -> File:
         if self._entry is not None:
             raise FileException(f"File is already open: {self.path}")
 
+        # refused before opening, which could create the file only to drop it again
+        if self._exclusive and sys.platform == "win32":
+            raise FileException("exclusive file locking is not supported on Windows")
+
         loop: AbstractEventLoop = get_running_loop()
-        file_handle: int = await _opened_file_handle(
-            self.path,
-            create=self._create,
-            exclusive=self._exclusive,
-            mode=self._mode,
-        )
+        # claimed before the first suspension, so that entering it meanwhile is refused
+        # instead of opening a second descriptor, which one of the two would leak
+        self._entry = "opening"
+        try:
+            file_handle: int = await self._opening()
+
+        except BaseException:
+            self._entry = None
+            raise
+
         try:
             if self._exclusive:
                 await _lock_file_handle(file_handle)
@@ -759,6 +707,7 @@ class FileAccessContext:
         except BaseException:
             # cancellation included - waiting for the lock is meant to be given
             # up on, the descriptor opened for it is not meant to be left behind
+            self._entry = None
             _close_file_handle(file_handle, exclusive=False)
             raise
 
@@ -818,8 +767,8 @@ class FileAccessContext:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        entry: _FileEntry | None = self._entry
-        if entry is None:
+        entry: _FileEntry | Literal["opening"] | None = self._entry
+        if not isinstance(entry, _FileEntry):
             raise FileException(f"File is closed: {self.path}")
 
         if get_running_loop() is not entry.loop:
@@ -848,6 +797,24 @@ class FileAccessContext:
             entry.file_handle,
             exclusive=self._exclusive,
         )
+
+
+def _file_access(
+    path: Path | str,
+    create: bool,
+    exclusive: bool,
+    mode: int,
+) -> FileAccessContext:
+    file_path: Path = Path(path)
+    return FileAccessContext(
+        file_path,
+        lambda: _opened_file_handle(
+            file_path,
+            create=create,
+            mode=mode,
+        ),
+        exclusive=exclusive,
+    )
 
 
 async def _after_previous[Result](
@@ -921,8 +888,9 @@ def _traverse_path_contents(
 class Directory(State):
     """
     State container for traversing a single directory root.
-    The instance stores a root path and exposes `Directory.traverse()` as a
-    context-aware statemethod so callers can list files and directories using
+    The instance stores a root path and exposes `Directory.traverse()` and
+    `Directory.access()` as context-aware statemethods so callers can list files
+    and directories, and open files by their names within the directory, using
     the active Haiway scope. Both implementations are carried over to every
     nested directory, so a custom backend stays in use across a whole subtree.
     """
@@ -963,6 +931,88 @@ class Directory(State):
             accessing=self._accessing,
         )
 
+    @overload
+    @classmethod
+    def access(  # pyright: ignore[reportInconsistentOverload]
+        cls,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess: ...
+    @overload
+    def access(
+        self,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess: ...
+    @statemethod
+    def access(
+        self,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess:
+        """
+        Prepare access to a file in the directory for reading and writing.
+
+        The name is checked to stay within the directory, joined with its path and
+        opened through the configured file access implementation, exactly as
+        ``Files.access`` opens a path. The directory holds no descriptor - its path
+        is walked component by component when the access is entered, refusing a
+        symbolic link at any of them on POSIX platforms, as ``Files.access`` does.
+        On Windows only the final component is checked for a link, and the name
+        check does not cover reserved device names (``CON``, ``NUL``, ``COM1`` and
+        the like) or alternate data streams (``name:stream``).
+
+        Parameters
+        ----------
+        name : str
+            Relative name of the file within the directory, split on the path
+            separators of the platform and joined with the path of the directory
+            as given - an empty component, or one made of dots and spaces alone
+            (``"."``, ``".."``, ``"..."``), is refused rather than dropped.
+        create : bool, optional
+            If True, create the file and parent directories if they don't exist.
+            If False, raise FileException for missing files. Default is False
+        exclusive : bool, optional
+            If True, acquire an exclusive advisory ``flock`` for the duration of the
+            context, waiting for a conflicting holder to release it. Unavailable on
+            Windows. Default is False
+        mode : int, optional
+            Permission bits applied to a file created by this call, as in
+            ``Files.access``. Default is ``0o600``
+
+        Returns
+        -------
+        FileAccess
+            A file access context manager providing the file through ``File``.
+
+        Raises
+        ------
+        FileException
+            At call time, if the name is absolute, carries a drive or a root in
+            any component, or has an empty component or one made of dots and spaces
+            alone. On entering, as ``Files.access`` does, a name the platform
+            refuses (NUL) included.
+        ContextMissing
+            If called on the class outside of any context scope.
+        ContextStateMissing
+            If called on the class in a scope with no directory.
+        """
+        return self._accessing(
+            self.path.joinpath(*relative_parts(name)),
+            create=create,
+            exclusive=exclusive,
+            mode=mode,
+        )
+
     path: Path
     _traversing: PathTraversing
     _accessing: FileAccessing
@@ -971,7 +1021,7 @@ class Directory(State):
         self,
         path: Path | str,
         traversing: PathTraversing = _traverse_path_contents,
-        accessing: FileAccessing = FileAccessContext,
+        accessing: FileAccessing = _file_access,
     ) -> None:
         super().__init__(
             path=Path(path),
@@ -1139,7 +1189,7 @@ class Files(State):
     def __init__(
         self,
         traversing: PathTraversing = _traverse_path_contents,
-        accessing: FileAccessing = FileAccessContext,
+        accessing: FileAccessing = _file_access,
     ) -> None:
         super().__init__(
             _traversing=traversing,

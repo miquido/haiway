@@ -64,6 +64,7 @@ from haiway.helpers.processes import Subprocess, SubprocessException
 from haiway.helpers.retries import retry
 from haiway.helpers.statemethods import statemethod
 from haiway.helpers.temporary import (
+    TemporaryAccessing,
     TemporaryCopying,
     TemporaryDirectory,
     TemporaryWriting,
@@ -114,6 +115,7 @@ __all__ = (
     "Paths",
     "Subprocess",
     "SubprocessException",
+    "TemporaryAccessing",
     "TemporaryCopying",
     "TemporaryDirectory",
     "TemporaryWriting",

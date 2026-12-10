@@ -30,6 +30,7 @@ from haiway.context import (
     ObservabilityMetricKind,
 )
 from haiway.helpers import FileException
+from haiway.helpers import files as files_module
 from haiway.helpers import temporary as temporary_module
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX directory handles")
@@ -1638,9 +1639,9 @@ async def test_copy_source_without_a_name_needs_an_explicit_one(
     source: str,
     tmp_path: Path,
 ) -> None:
-    # the empty name derived from it is refused by the system, or the source first
+    # the empty name derived from it is refused before the source is looked at
     async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
-        with pytest.raises(FileException):
+        with pytest.raises(FileException, match="no empty or dot-only component"):
             await tmp.copy(source)
 
         assert list(tmp.path.iterdir()) == []
@@ -2280,44 +2281,26 @@ async def test_removal_never_returns_into_a_folder_moved_away(
     assert (outside / "b").is_dir()
 
 
-@pytest.mark.parametrize("name", ["a/", "a/.", "a//b"])
+@pytest.mark.parametrize(
+    "name",
+    ["a/", "a/.", "a//b", "a/./b", "./a", ".", "...", ".. ", "a/... /b"],
+)
 @pytest.mark.asyncio
-async def test_names_with_empty_or_dot_components_reach_the_system(
+async def test_names_with_empty_or_dot_only_components_are_refused(
     name: str,
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "source.txt"
     source.write_text("x")
     async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
-        with pytest.raises(FileException):
+        with pytest.raises(FileException, match="no empty or dot-only component"):
             await tmp.write(name, "x")
 
-        with pytest.raises(FileException):
+        with pytest.raises(FileException, match="no empty or dot-only component"):
             await tmp.copy(source, name=name)
 
-        assert list(tmp.path.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_intermediate_dot_component_names_the_folder_itself(tmp_path: Path) -> None:
-    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
-        written = await tmp.write("a/./b.txt", "x")
-        assert written == tmp.path / "a" / "b.txt"
-        assert written.read_text() == "x"
-
-
-@pytest.mark.asyncio
-async def test_failed_write_through_a_dot_component_rolls_back_its_folders(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def failing(handle: int, content: bytes | memoryview, /) -> None:
-        raise OSError(errno.ENOSPC, "No space left on device")
-
-    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
-        monkeypatch.setattr(temporary_module, "_write_all", failing)
-        with pytest.raises(FileException):
-            await tmp.write("a/./b/c.txt", "x")
+        with pytest.raises(FileException, match="no empty or dot-only component"):
+            tmp.access(name, create=True)
 
         assert list(tmp.path.iterdir()) == []
 
@@ -2801,3 +2784,579 @@ async def test_parent_refused_by_the_platform_is_named(tmp_path: Path) -> None:
             pass
 
     assert list(tmp_path.iterdir()) == []
+
+
+def open_descriptors() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def descriptor_is_open(file_handle: int) -> bool:
+    try:
+        os.fstat(file_handle)
+
+    except OSError:
+        return False
+
+    return True
+
+
+def entered_state(scope: object) -> Any:
+    state = scope._state  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    assert isinstance(state, temporary_module._Entered)  # pyright: ignore[reportPrivateUsage]
+    return state
+
+
+class BlockedOpen(NamedTuple):
+    opened: threading.Event
+    release: threading.Event
+    handles: list[int]
+
+
+def blocked_open(monkeypatch: pytest.MonkeyPatch) -> BlockedOpen:
+    # holds the thread of the opening once the file is open, past any cancellation
+    blocked = BlockedOpen(threading.Event(), threading.Event(), [])
+    original = temporary_module.open_file
+
+    def opening(directory_handle: int, parts: tuple[str, ...], /, **keywords: Any) -> int:
+        file_handle: int = original(directory_handle, parts, **keywords)
+        blocked.handles.append(file_handle)
+        blocked.opened.set()
+        if not blocked.release.wait(5):
+            raise TimeoutError("opening was not released")
+
+        return file_handle
+
+    monkeypatch.setattr(temporary_module, "open_file", opening)
+    return blocked
+
+
+async def settled_descriptors(expected: int) -> None:
+    async with asyncio.timeout(2):
+        while open_descriptors() != expected:
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_access_creates_reads_and_writes_a_file_by_name(tmp_path: Path) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        access = tmp.access("data.bin", create=True)
+        assert access.path == tmp.path / "data.bin"
+        async with access as file:
+            assert file.path == tmp.path / "data.bin"
+            assert await file.read() == b""
+            await file.write(b"0123456789")
+            assert await file.read() == b"0123456789"
+            assert await file.read(start=3) == b"3456789"
+            assert await file.read(length=4) == b"0123"
+            assert await file.read(start=2, length=5) == b"23456"
+            assert await file.read(start=20, length=5) == b""
+
+        assert (tmp.path / "data.bin").read_bytes() == b"0123456789"
+        # an existing file, opened again by the same access
+        async with access as file:
+            assert await file.read() == b"0123456789"
+
+        async with tmp.access("data.bin") as file:
+            await file.write(b"new")
+
+        assert (tmp.path / "data.bin").read_bytes() == b"new"
+
+
+@pytest.mark.asyncio
+async def test_access_through_the_context(tmp_path: Path) -> None:
+    async with ctx.scope(
+        "access",
+        disposables=(TemporaryDirectory.prepared(parent=tmp_path),),
+    ):
+        root = ctx.state(TemporaryDirectory).path
+        async with TemporaryDirectory.access("a/b.txt", create=True) as file:
+            await file.write(b"through the context")
+
+        await TemporaryDirectory.write("c.txt", "written")
+        async with TemporaryDirectory.access("c.txt") as file:
+            assert await file.read() == b"written"
+
+        assert (root / "a" / "b.txt").read_bytes() == b"through the context"
+
+    assert not root.exists()
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [(0o600, 0o600), (0o400, 0o400), (0o777, 0o700), (0o4755, 0o700), (0o1666, 0o600)],
+)
+@pytest.mark.asyncio
+async def test_access_creates_owner_only_folders_and_masks_the_file_mode(
+    mode: int,
+    expected: int,
+    pinned_umask: None,
+    tmp_path: Path,
+) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        async with tmp.access("a/b/c.bin", create=True, mode=mode):
+            pass
+
+        assert permissions(tmp.path / "a") == 0o700
+        assert permissions(tmp.path / "a" / "b") == 0o700
+        assert permissions(tmp.path / "a" / "b" / "c.bin") == expected
+
+
+@pytest.mark.asyncio
+async def test_access_keeps_the_mode_of_an_existing_file(
+    pinned_umask: None,
+    tmp_path: Path,
+) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        written = await tmp.write("kept.txt", "x", mode=0o400)
+        with pytest.raises(FileException, match="Failed to open file"):
+            async with tmp.access("kept.txt", create=True, mode=0o600):
+                pass  # read only for its owner, opened for writing as well
+
+        assert permissions(written) == 0o400
+        os.chmod(written, 0o640)
+        async with tmp.access("kept.txt", create=True, mode=0o600) as file:
+            assert await file.read() == b"x"
+
+        assert permissions(written) == 0o640
+
+
+@pytest.mark.parametrize("name", ["missing.bin", "missing/file.bin", "a/missing.bin"])
+@pytest.mark.asyncio
+async def test_access_without_create_creates_nothing(name: str, tmp_path: Path) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        (tmp.path / "a").mkdir()
+        with pytest.raises(FileException, match="File does not exist"):
+            async with tmp.access(name):
+                pass
+
+        assert [entry.name for entry in tmp.path.iterdir()] == ["a"]
+        assert list((tmp.path / "a").iterdir()) == []
+
+
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.asyncio
+async def test_access_refuses_symbolic_links(create: bool, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    planted = outside / "planted.txt"
+    planted.write_text("outside")
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        (tmp.path / "dir").symlink_to(outside)
+        (tmp.path / "file").symlink_to(planted)
+        (tmp.path / "dangling").symlink_to(outside / "absent.txt")
+        (tmp.path / "a").mkdir()
+        (tmp.path / "a" / "dir").symlink_to(outside)
+        for name, refused in (
+            ("dir/planted.txt", "Directory is a symbolic link"),
+            ("dir/new.txt", "Directory is a symbolic link"),
+            ("a/dir/planted.txt", "Directory is a symbolic link"),
+            ("file", "File is a symbolic link"),
+            ("dangling", "File is a symbolic link"),
+        ):
+            with pytest.raises(FileException, match=refused):
+                async with tmp.access(name, create=create) as file:
+                    await file.write(b"redirected")
+
+    assert sorted(entry.name for entry in outside.iterdir()) == ["planted.txt"]
+    assert planted.read_text() == "outside"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "/etc/passwd",
+        "//etc/passwd",
+        "../x",
+        "a/../b",
+        "a/..",
+        "..",
+        "",
+        "a/",
+        "a//b",
+        ".",
+        "./x",
+        "a/./b",
+        "...",
+        ".. ",
+    ],
+)
+@pytest.mark.asyncio
+async def test_access_refuses_names_leaving_the_directory_when_called(
+    name: str,
+    tmp_path: Path,
+) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        with pytest.raises(FileException, match="expected a relative path"):
+            tmp.access(name, create=True)
+
+        assert list(tmp.path.iterdir()) == []
+
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["work"]
+
+
+@pytest.mark.parametrize("name", ["a\0b", "a\0b/c", "\ud800"])
+@pytest.mark.asyncio
+async def test_access_names_refused_by_the_platform_fail_on_entering(
+    name: str,
+    tmp_path: Path,
+) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        access = tmp.access(name, create=True)
+        with pytest.raises(FileException, match="Invalid file path") as raised:
+            async with access:
+                pass
+
+        assert isinstance(raised.value.__cause__, ValueError)
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_access_opens_inside_the_directory_after_it_was_moved(tmp_path: Path) -> None:
+    moved = tmp_path / "moved"
+    recorder = Recorder()
+    async with ctx.scope("moved", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            tmp.path.rename(moved)
+            tmp.path.mkdir()  # an impostor under its old path
+            async with tmp.access("nested/file.bin", create=True) as file:
+                await file.write(b"ours")
+
+            assert (moved / "nested" / "file.bin").read_bytes() == b"ours"
+            assert list(tmp.path.iterdir()) == []
+            (tmp.path / "planted.bin").write_bytes(b"impostor")
+            with pytest.raises(FileException, match="File does not exist"):
+                async with tmp.access("planted.bin"):
+                    pass
+
+    assert (tmp.path / "planted.bin").read_bytes() == b"impostor"
+    assert list(moved.iterdir()) == []
+    (failed,) = removal_failures(recorder)
+    assert failed.attributes == {"path": str(tmp.path), "error.type": "FileException"}
+
+
+@pytest.mark.asyncio
+async def test_access_explains_a_refused_link_through_the_directory_held(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside")
+    moved = tmp_path / "moved"
+    async with ctx.scope("explained", observability=Recorder().observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            tmp.path.rename(moved)
+            tmp.path.mkdir()
+            (tmp.path / "link").write_text("impostor")  # no link under the old path
+            (moved / "link").symlink_to(outside)
+            with pytest.raises(FileException, match="File is a symbolic link"):
+                async with tmp.access("link"):
+                    pass
+
+    assert outside.read_text() == "outside"
+
+
+@pytest.mark.asyncio
+async def test_access_opens_through_a_duplicate_of_the_directory_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    received: list[tuple[int, os.stat_result]] = []
+    original = temporary_module.open_file
+
+    def recording(directory_handle: int, parts: tuple[str, ...], /, **keywords: Any) -> int:
+        received.append((directory_handle, os.fstat(directory_handle)))
+        return original(directory_handle, parts, **keywords)
+
+    monkeypatch.setattr(temporary_module, "open_file", recording)
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    async with scope as tmp:
+        root: int = entered_state(scope).handle
+        for name in ("single.bin", "nested/file.bin"):
+            async with tmp.access(name, create=True) as file:
+                await file.write(b"x")
+                handle, identity = received[-1]
+                # its own duplicate of the directory, owned and closed by the opening
+                assert handle != root
+                assert os.path.samestat(identity, os.fstat(root))
+                assert not descriptor_is_open(handle)
+
+        assert descriptor_is_open(root)
+
+    assert len(received) == 2
+
+
+@pytest.mark.asyncio
+async def test_access_left_open_past_the_exit_keeps_working_on_its_file(
+    tmp_path: Path,
+) -> None:
+    opened = open_descriptors()
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    tmp = await scope.__aenter__()
+    root: int = entered_state(scope).handle
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async with tmp.access("open.bin", create=True) as file:
+            await file.write(b"before")
+            # opened while the directory handle is, so that its number differs
+            other: int = os.open(tmp_path, os.O_RDONLY)
+            # not waited for - the directory goes, the open file stays usable
+            await asyncio.wait_for(scope.__aexit__(None, None, None), 2)
+            assert not tmp.path.exists()
+            assert not descriptor_is_open(root)
+            # whatever takes the number of the directory handle now is not reached
+            reused: int = os.dup2(other, root)
+            os.close(other)
+            try:
+                assert reused == root
+                await file.write(b"after the exit")
+                assert await file.read() == b"after the exit"
+                assert await file.read(start=6, length=3) == b"the"
+                assert os.listdir(reused) == []
+
+            finally:
+                os.close(reused)
+
+        gc.collect()
+
+    assert [warning for warning in caught if issubclass(warning.category, ResourceWarning)] == []
+    assert open_descriptors() == opened
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_access_after_the_exit_is_refused(tmp_path: Path) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        prepared = tmp.access("late.bin", create=True)
+
+    with pytest.raises(FileException, match="closed"):
+        tmp.access("late.bin", create=True)
+
+    with pytest.raises(FileException, match="closed"):
+        async with prepared:
+            pass
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_access_entered_from_a_different_event_loop_is_refused(tmp_path: Path) -> None:
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    tmp = asyncio.run(scope.__aenter__())
+    access = tmp.access("foreign.bin", create=True)
+
+    async def use() -> None:
+        with pytest.raises(FileException, match="different event loop"):
+            async with access:
+                pass
+
+    asyncio.run(use())
+    assert list(tmp.path.iterdir()) == []
+    # exited only from its own loop, which is closed - released by hand
+    os.close(entered_state(scope).handle)
+
+
+@pytest.mark.asyncio
+async def test_access_queued_behind_a_write_is_stopped_by_the_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+
+    def blocked(handle: int, content: bytes | memoryview, /) -> None:
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("write was not released")
+
+        original(handle, content)
+
+    monkeypatch.setattr(temporary_module, "_write_all", blocked)
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    tmp = await scope.__aenter__()
+    writing = asyncio.create_task(tmp.write("first.txt", "first"))
+    assert await asyncio.to_thread(started.wait, 2)
+    entering = asyncio.create_task(tmp.access("queued.bin", create=True).__aenter__())
+    await asyncio.sleep(0.01)
+    assert not entering.done()  # serialized behind the write
+    exiting = asyncio.create_task(scope.__aexit__(None, None, None))
+    await asyncio.sleep(0.01)
+    release.set()
+    await exiting
+    assert await writing == tmp.path / "first.txt"
+    with pytest.raises(FileException, match="closed before the operation finished"):
+        await entering
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_access_opening_when_the_scope_exits_completes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked = blocked_open(monkeypatch)
+    opened = open_descriptors()
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    tmp = await scope.__aenter__()
+    access = tmp.access("running.bin", create=True)
+    entering = asyncio.create_task(access.__aenter__())
+    assert await asyncio.to_thread(blocked.opened.wait, 2)
+    exiting = asyncio.create_task(scope.__aexit__(None, None, None))
+    await asyncio.sleep(0.01)
+    assert not exiting.done()  # waits for the opening running in its thread
+    blocked.release.set()
+    file = await asyncio.wait_for(entering, 2)
+    await asyncio.wait_for(exiting, 2)
+    assert not tmp.path.exists()  # the file removed with the directory
+    await file.write(b"kept open")
+    assert await file.read() == b"kept open"
+    await access.__aexit__(None, None, None)
+    (file_handle,) = blocked.handles
+    assert not descriptor_is_open(file_handle)
+    assert open_descriptors() == opened
+
+
+@pytest.mark.asyncio
+async def test_access_finished_as_its_caller_is_cancelled_closes_the_file(
+    tmp_path: Path,
+) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        opened = open_descriptors()
+        known = asyncio.all_tasks()
+        entering = asyncio.create_task(tmp.access("raced.bin", create=True).__aenter__())
+        await asyncio.sleep(0)
+        (operation,) = asyncio.all_tasks() - known - {entering}
+        # runs right after the caller was woken with the result, before it resumes
+        operation.add_done_callback(lambda _: entering.cancel())
+        with pytest.raises(asyncio.CancelledError):
+            await entering
+
+        assert not descriptor_is_open(operation.result())
+        assert open_descriptors() == opened
+
+
+@pytest.mark.asyncio
+async def test_access_abandoned_while_opening_closes_the_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked = blocked_open(monkeypatch)
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        opened = open_descriptors()
+        entering = asyncio.create_task(tmp.access("abandoned.bin", create=True).__aenter__())
+        assert await asyncio.to_thread(blocked.opened.wait, 2)
+        entering.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await entering
+
+        blocked.release.set()
+        await settled_descriptors(opened)
+        (file_handle,) = blocked.handles
+        assert not descriptor_is_open(file_handle)
+        # a following operation is not held up by it
+        await asyncio.wait_for(tmp.write("next.txt", "x"), 2)
+
+
+@pytest.mark.asyncio
+async def test_access_whose_operation_is_cancelled_while_opening_closes_the_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked = blocked_open(monkeypatch)
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        opened = open_descriptors()
+        known = asyncio.all_tasks()
+        entering = asyncio.create_task(tmp.access("shutdown.bin", create=True).__aenter__())
+        assert await asyncio.to_thread(blocked.opened.wait, 2)
+        (operation,) = asyncio.all_tasks() - known - {entering}
+        # the operation itself, as a loop shutting down does - its thread is waited for
+        operation.cancel()
+        await asyncio.sleep(0.01)
+        assert not operation.done()
+        blocked.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await entering
+
+        assert operation.cancelled()
+        (file_handle,) = blocked.handles
+        assert not descriptor_is_open(file_handle)
+        assert open_descriptors() == opened
+
+
+@pytest.mark.asyncio
+async def test_access_exclusive_waits_outside_of_the_serialization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acquired: list[str] = []
+    blocked = asyncio.Event()
+    flock = files_module.flock
+
+    def observed_flock(file_handle: int, operation: int, /) -> None:
+        try:
+            flock(file_handle, operation)
+
+        except BlockingIOError:
+            blocked.set()  # held by the other access - waited for from here on
+            raise
+
+    monkeypatch.setattr(files_module, "flock", observed_flock)
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+
+        async def second() -> None:
+            async with tmp.access("locked.bin", create=True, exclusive=True) as file:
+                acquired.append("second")
+                assert await file.read() == b"first"
+
+        async with tmp.access("locked.bin", create=True, exclusive=True) as file:
+            waiting = asyncio.create_task(second())
+            # opened, and waiting for the lock
+            await asyncio.wait_for(blocked.wait(), 2)
+            assert acquired == []
+            # the waiter holds no lock of the directory - other operations go on
+            await asyncio.wait_for(tmp.write("other.txt", "x"), 1)
+            async with asyncio.timeout(1):
+                async with tmp.access("other.txt") as other:
+                    assert await other.read() == b"x"
+
+            await file.write(b"first")
+            acquired.append("first")
+
+        await asyncio.wait_for(waiting, 1)
+
+    assert acquired == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_access_cancelled_while_waiting_for_the_lock_closes_the_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked = asyncio.Event()
+    flock = files_module.flock
+
+    def observed_flock(file_handle: int, operation: int, /) -> None:
+        try:
+            flock(file_handle, operation)
+
+        except BlockingIOError:
+            blocked.set()  # held by the other access - waited for from here on
+            raise
+
+    monkeypatch.setattr(files_module, "flock", observed_flock)
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        async with tmp.access("locked.bin", create=True, exclusive=True):
+            opened = open_descriptors()
+            waiting = asyncio.create_task(tmp.access("locked.bin", exclusive=True).__aenter__())
+            # opened, and waiting for the lock - the cancellation lands in that wait
+            await asyncio.wait_for(blocked.wait(), 2)
+            assert not waiting.done()
+            assert open_descriptors() == opened + 1
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+
+            assert open_descriptors() == opened
+
+        async with asyncio.timeout(1):
+            async with tmp.access("locked.bin", exclusive=True):
+                pass

@@ -1,18 +1,20 @@
 import asyncio
 import json
+import ntpath
 import os
 import stat
 import sys
 import threading
 import time
 from collections.abc import Generator
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from haiway import Directory, File, Files, ctx
+from haiway.helpers import _directories as directories_module
 from haiway.helpers import files as files_module
 from haiway.helpers.files import FileAccess, FileException
 
@@ -37,6 +39,21 @@ class OSModuleStub:
         name: str,
     ) -> Any:
         return getattr(os, name)
+
+
+def file_access(
+    path: Path | str,
+    *,
+    create: bool,
+    exclusive: bool,
+) -> files_module.FileAccessContext:
+    # the default file access of `Files` and `Directory`, with its default mode
+    return files_module._file_access(  # pyright: ignore[reportPrivateUsage]
+        path,
+        create=create,
+        exclusive=exclusive,
+        mode=0o600,
+    )
 
 
 @pytest.fixture
@@ -109,15 +126,18 @@ async def test_file_access_export_alias(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_open_file_handle_rejects_exclusive_on_windows(
+async def test_file_access_rejects_exclusive_on_windows_before_opening(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     file_path = tmp_path / "locked.bin"
     monkeypatch.setattr(files_module, "sys", SimpleNamespace(platform="win32"))
 
+    access = file_access(file_path, create=True, exclusive=True)
     with pytest.raises(FileException, match="exclusive file locking is not supported on Windows"):
-        await files_module._open_file_handle(file_path, create=True, exclusive=True)
+        await access.__aenter__()
+
+    assert not file_path.exists()  # refused before the opening could create it
 
 
 @pytest.mark.asyncio
@@ -203,7 +223,7 @@ async def test_file_handle_is_cleared_even_if_close_fails(
         raise FileException("closing failed")
 
     monkeypatch.setattr(files_module, "_close_file_handle", failing_close)
-    context = files_module.FileAccessContext(
+    context = file_access(
         tmp_path / "resource.bin",
         create=True,
         exclusive=False,
@@ -425,7 +445,10 @@ async def test_file_access_abandoned_open_releases_descriptor(
         os.close(file_handle)
 
     monkeypatch.setattr(files_module, "_open_file", slow_open_file)
-    monkeypatch.setattr(files_module, "os", OSModuleStub(close=recording_close))
+    recording = OSModuleStub(close=recording_close)
+    monkeypatch.setattr(files_module, "os", recording)
+    # the abandoned descriptor is closed by the shared helper of `_directories`
+    monkeypatch.setattr(directories_module, "os", recording)
     files_access = Files()
 
     async def abandoned() -> None:
@@ -606,7 +629,7 @@ async def test_file_access_refuses_symbolic_link_parent_of_existing_file(tmp_pat
 
 @pytest.mark.asyncio
 async def test_file_access_context_can_be_reused(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "reused.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "reused.bin", create=True, exclusive=False)
     async with access as file:
         await file.write(b"first")
 
@@ -617,7 +640,7 @@ async def test_file_access_context_can_be_reused(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_file_is_unusable_after_its_context_exits(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "closed.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "closed.bin", create=True, exclusive=False)
     async with access as file:
         pass
 
@@ -627,7 +650,7 @@ async def test_file_is_unusable_after_its_context_exits(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_file_of_earlier_entry_cannot_reach_a_later_one(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "stale.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "stale.bin", create=True, exclusive=False)
     async with access as stale:
         await stale.write(b"first")
 
@@ -643,7 +666,7 @@ async def test_file_of_earlier_entry_cannot_reach_a_later_one(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_file_access_is_bound_to_its_event_loop(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "bound.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "bound.bin", create=True, exclusive=False)
     async with access as file:
         failure: list[BaseException] = []
 
@@ -683,9 +706,7 @@ async def test_file_access_exit_waits_for_abandoned_operation(
 
     monkeypatch.setattr(files_module, "_write_file_contents", files_module.asynchronous(slow_write))
     monkeypatch.setattr(files_module, "os", OSModuleStub(close=recording_close))
-    access = files_module.FileAccessContext(
-        tmp_path / "abandoned.bin", create=True, exclusive=False
-    )
+    access = file_access(tmp_path / "abandoned.bin", create=True, exclusive=False)
     async with access as file:
         writing = asyncio.create_task(file.write(b"data"))
         await asyncio.to_thread(started.wait, 1)
@@ -710,13 +731,13 @@ async def test_file_access_syncs_directory_only_for_created_file(
         synced.append(fd)
         os.fsync(fd)
 
-    monkeypatch.setattr(files_module, "os", OSModuleStub(fsync=recording_fsync))
+    monkeypatch.setattr(directories_module, "os", OSModuleStub(fsync=recording_fsync))
     path = tmp_path / "durable.bin"
-    async with files_module.FileAccessContext(path, create=True, exclusive=False):
+    async with file_access(path, create=True, exclusive=False):
         pass
 
     assert len(synced) == 1
-    async with files_module.FileAccessContext(path, create=True, exclusive=False):
+    async with file_access(path, create=True, exclusive=False):
         pass
 
     assert len(synced) == 1  # opening an existing file syncs nothing
@@ -725,9 +746,7 @@ async def test_file_access_syncs_directory_only_for_created_file(
 @pytest.mark.asyncio
 async def test_file_access_roundtrips_large_and_shrinking_content(tmp_path: Path) -> None:
     large: bytes = os.urandom(300_000)
-    async with files_module.FileAccessContext(
-        tmp_path / "large.bin", create=True, exclusive=False
-    ) as file:
+    async with file_access(tmp_path / "large.bin", create=True, exclusive=False) as file:
         await file.write(large)
         assert await file.read() == large
         await file.write(b"short")
@@ -757,9 +776,7 @@ def _descriptor_is_open(file_handle: int) -> bool:
 @pytest.mark.asyncio
 async def test_file_access_concurrent_writes_and_reads_do_not_interleave(tmp_path: Path) -> None:
     contents: list[bytes] = [bytes([index]) * (200_000 - index * 1000) for index in range(8)]
-    async with files_module.FileAccessContext(
-        tmp_path / "interleaved.bin", create=True, exclusive=False
-    ) as file:
+    async with file_access(tmp_path / "interleaved.bin", create=True, exclusive=False) as file:
         results = await asyncio.gather(
             *(operation for content in contents for operation in (file.write(content), file.read()))
         )
@@ -771,9 +788,7 @@ async def test_file_access_concurrent_writes_and_reads_do_not_interleave(tmp_pat
 @pytest.mark.asyncio
 async def test_file_access_concurrent_reads_return_complete_content(tmp_path: Path) -> None:
     content: bytes = os.urandom(200_000)
-    async with files_module.FileAccessContext(
-        tmp_path / "concurrent.bin", create=True, exclusive=False
-    ) as file:
+    async with file_access(tmp_path / "concurrent.bin", create=True, exclusive=False) as file:
         await file.write(content)
         results = await asyncio.gather(*(file.read() for _ in range(16)))
 
@@ -782,7 +797,7 @@ async def test_file_access_concurrent_reads_return_complete_content(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_file_access_tracks_running_operations_until_done(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "tracked.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "tracked.bin", create=True, exclusive=False)
     async with access as file:
         await file.write(b"data")
         await file.read()
@@ -792,7 +807,7 @@ async def test_file_access_tracks_running_operations_until_done(tmp_path: Path) 
 
 @pytest.mark.asyncio
 async def test_file_access_closes_descriptor_when_body_raises(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "raising.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "raising.bin", create=True, exclusive=False)
     with pytest.raises(RuntimeError, match="body failed"):
         async with access:
             file_handle: int = _open_handle(access)
@@ -803,7 +818,7 @@ async def test_file_access_closes_descriptor_when_body_raises(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_file_access_rejects_second_enter_while_open(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "twice.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "twice.bin", create=True, exclusive=False)
     async with access:
         with pytest.raises(FileException, match="already open"):
             await access.__aenter__()
@@ -815,7 +830,7 @@ async def test_file_access_rejects_second_enter_while_open(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 async def test_file_access_exit_without_enter_fails(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "never.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "never.bin", create=True, exclusive=False)
     with pytest.raises(FileException, match="File is closed"):
         await access.__aexit__(None, None, None)
 
@@ -824,7 +839,7 @@ async def test_file_access_exit_without_enter_fails(tmp_path: Path) -> None:
 async def test_file_access_exit_from_different_loop_fails_and_keeps_descriptor(
     tmp_path: Path,
 ) -> None:
-    access = files_module.FileAccessContext(tmp_path / "foreign.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "foreign.bin", create=True, exclusive=False)
     await access.__aenter__()
     file_handle: int = _open_handle(access)
     failure: list[BaseException] = []
@@ -846,7 +861,7 @@ async def test_file_access_exit_from_different_loop_fails_and_keeps_descriptor(
 
 
 def test_file_access_can_be_entered_on_another_loop_after_exit(tmp_path: Path) -> None:
-    access = files_module.FileAccessContext(tmp_path / "moving.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "moving.bin", create=True, exclusive=False)
 
     async def use(content: bytes) -> bytes:
         async with access as file:
@@ -876,9 +891,7 @@ async def test_cancelled_exit_postpones_close_until_operation_completes(
         "_write_file_contents",
         files_module.asynchronous(blocked_write),
     )
-    access = files_module.FileAccessContext(
-        tmp_path / "postponed.bin", create=True, exclusive=False
-    )
+    access = file_access(tmp_path / "postponed.bin", create=True, exclusive=False)
     file = await access.__aenter__()
     file_handle: int = _open_handle(access)
     writing = asyncio.create_task(file.write(b"payload"))
@@ -924,9 +937,7 @@ async def test_retry_after_abandoned_write_runs_after_it(
         "_write_file_contents",
         files_module.asynchronous(first_blocked_write),
     )
-    async with files_module.FileAccessContext(
-        tmp_path / "retried.bin", create=True, exclusive=False
-    ) as file:
+    async with file_access(tmp_path / "retried.bin", create=True, exclusive=False) as file:
         abandoned = asyncio.create_task(file.write(b"a" * 100_000))
         await asyncio.to_thread(started.wait, 1)
         abandoned.cancel()
@@ -961,7 +972,7 @@ async def test_reentry_does_not_wait_for_abandoned_operations_of_earlier_entry(
         "_write_file_contents",
         files_module.asynchronous(blocked_write),
     )
-    access = files_module.FileAccessContext(tmp_path / "drained.bin", create=True, exclusive=False)
+    access = file_access(tmp_path / "drained.bin", create=True, exclusive=False)
     file = await access.__aenter__()
     earlier_handle: int = _open_handle(access)
     writing = asyncio.create_task(file.write(b"payload"))
@@ -1009,7 +1020,7 @@ async def test_postponed_close_releases_exclusive_lock(
         files_module.asynchronous(blocked_write),
     )
     path = tmp_path / "locked.bin"
-    access = files_module.FileAccessContext(path, create=True, exclusive=True)
+    access = file_access(path, create=True, exclusive=True)
     file = await access.__aenter__()
     writing = asyncio.create_task(file.write(b"x"))
     await asyncio.to_thread(started.wait, 1)
@@ -1026,7 +1037,7 @@ async def test_postponed_close_releases_exclusive_lock(
 
     # whoever waits for the lock gets it once the postponed close has run
     async with asyncio.timeout(2):
-        async with files_module.FileAccessContext(path, create=False, exclusive=True):
+        async with file_access(path, create=False, exclusive=True):
             pass
 
 
@@ -1051,9 +1062,7 @@ async def test_write_continues_after_partial_writes(
         return real_write(fd, bytes(data[:7]))
 
     monkeypatch.setattr(files_module, "os", OSModuleStub(write=stingy_write))
-    async with files_module.FileAccessContext(
-        tmp_path / "partial.bin", create=True, exclusive=False
-    ) as file:
+    async with file_access(tmp_path / "partial.bin", create=True, exclusive=False) as file:
         await file.write(content)
         assert await file.read() == content
 
@@ -1068,9 +1077,7 @@ async def test_write_fails_when_nothing_gets_written(
         "os",
         OSModuleStub(write=lambda fd, data: 0),
     )
-    async with files_module.FileAccessContext(
-        tmp_path / "stuck.bin", create=True, exclusive=False
-    ) as file:
+    async with file_access(tmp_path / "stuck.bin", create=True, exclusive=False) as file:
         with pytest.raises(FileException, match="Failed to write file content"):
             await file.write(b"abc")
 
@@ -1093,7 +1100,7 @@ async def test_read_assembles_content_from_short_reads(
     path = tmp_path / "short.bin"
     path.write_bytes(content)
     monkeypatch.setattr(files_module, "os", OSModuleStub(read=short_read, pread=short_pread))
-    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+    async with file_access(path, create=False, exclusive=False) as file:
         assert await file.read() == content
         # a range is assembled from short reads as well, and ends where it is due
         assert await file.read(start=500, length=3000) == content[500:3500]
@@ -1130,9 +1137,7 @@ async def test_read_returns_content_of_file_which_changed_size(
 @pytest.mark.asyncio
 async def test_file_access_roundtrips_from_the_beginning_each_time(tmp_path: Path) -> None:
     content: bytes = os.urandom(150_000)
-    async with files_module.FileAccessContext(
-        tmp_path / "seeking.bin", create=True, exclusive=False
-    ) as file:
+    async with file_access(tmp_path / "seeking.bin", create=True, exclusive=False) as file:
         await file.write(content)
         assert await file.read() == content
         await file.write(b"tiny")
@@ -1144,9 +1149,7 @@ async def test_file_access_roundtrips_from_the_beginning_each_time(tmp_path: Pat
 @pytest.mark.asyncio
 async def test_file_access_missing_file_without_create_fails(tmp_path: Path) -> None:
     with pytest.raises(FileException, match="File does not exist"):
-        await files_module.FileAccessContext(
-            tmp_path / "absent.bin", create=False, exclusive=False
-        ).__aenter__()
+        await file_access(tmp_path / "absent.bin", create=False, exclusive=False).__aenter__()
 
     assert not (tmp_path / "absent.bin").exists()
 
@@ -1154,7 +1157,7 @@ async def test_file_access_missing_file_without_create_fails(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_file_access_missing_directory_without_create_fails(tmp_path: Path) -> None:
     with pytest.raises(FileException, match="File does not exist"):
-        await files_module.FileAccessContext(
+        await file_access(
             tmp_path / "missing" / "absent.bin", create=False, exclusive=False
         ).__aenter__()
 
@@ -1165,7 +1168,7 @@ async def test_file_access_missing_directory_without_create_fails(tmp_path: Path
 async def test_file_access_create_keeps_existing_content(tmp_path: Path) -> None:
     path = tmp_path / "existing.bin"
     path.write_bytes(b"kept")
-    async with files_module.FileAccessContext(path, create=True, exclusive=False) as file:
+    async with file_access(path, create=True, exclusive=False) as file:
         assert await file.read() == b"kept"
 
 
@@ -1185,8 +1188,8 @@ async def test_file_access_create_opens_file_created_concurrently(
 
         return real_open(name, flags, *arguments, **keywords)
 
-    monkeypatch.setattr(files_module, "os", OSModuleStub(open=racing_open))
-    async with files_module.FileAccessContext(path, create=True, exclusive=False) as file:
+    monkeypatch.setattr(directories_module, "os", OSModuleStub(open=racing_open))
+    async with file_access(path, create=True, exclusive=False) as file:
         assert await file.read() == b"winner"
 
 
@@ -1206,7 +1209,7 @@ async def test_file_access_refuses_symlink_target(
     link = tmp_path / "link.bin"
     link.symlink_to(real)
     with pytest.raises(FileException, match="symbolic link"):
-        await files_module.FileAccessContext(link, create=create, exclusive=False).__aenter__()
+        await file_access(link, create=create, exclusive=False).__aenter__()
 
     # nothing was created or written through the link
     assert real.read_bytes() == b"secret" if not dangling else not real.exists()
@@ -1219,7 +1222,7 @@ async def test_file_access_refuses_symlinked_parent(tmp_path: Path) -> None:
     target.mkdir()
     (tmp_path / "linked").symlink_to(target)
     with pytest.raises(FileException, match="symbolic link"):
-        await files_module.FileAccessContext(
+        await file_access(
             tmp_path / "linked" / "file.bin", create=True, exclusive=False
         ).__aenter__()
 
@@ -1230,11 +1233,11 @@ async def test_file_access_refuses_symlinked_parent(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_file_access_exclusive_lock_released_on_exit(tmp_path: Path) -> None:
     path = tmp_path / "released.bin"
-    async with files_module.FileAccessContext(path, create=True, exclusive=True):
+    async with file_access(path, create=True, exclusive=True):
         pass
 
     async with asyncio.timeout(1):
-        async with files_module.FileAccessContext(path, create=False, exclusive=True):
+        async with file_access(path, create=False, exclusive=True):
             pass
 
 
@@ -1329,7 +1332,7 @@ async def test_file_read_start_only_and_length_only(tmp_path: Path) -> None:
     content: bytes = os.urandom(200_000)
     path = tmp_path / "large-range.bin"
     path.write_bytes(content)
-    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+    async with file_access(path, create=False, exclusive=False) as file:
         assert await file.read(start=150_000) == content[150_000:]
         assert await file.read(length=100_000) == content[:100_000]
         # spanning more than a single chunk
@@ -1353,7 +1356,7 @@ async def test_file_read_translates_invalid_start(
 ) -> None:
     path = tmp_path / "invalid-start.bin"
     path.write_bytes(b"content")
-    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+    async with file_access(path, create=False, exclusive=False) as file:
         with pytest.raises(FileException, match="Failed to read file content") as exc_info:
             await file.read(start=start)
 
@@ -1370,7 +1373,7 @@ async def test_file_read_translates_negative_length(
 ) -> None:
     path = tmp_path / "negative-length.bin"
     path.write_bytes(b"content")
-    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+    async with file_access(path, create=False, exclusive=False) as file:
         with pytest.raises(FileException, match="Failed to read file content") as exc_info:
             await file.read(start=2, length=length)
 
@@ -1380,9 +1383,7 @@ async def test_file_read_translates_negative_length(
 @pytest.mark.asyncio
 async def test_file_read_ranges_interleaved_with_writes(tmp_path: Path) -> None:
     contents: list[bytes] = [bytes([index]) * (1000 + index * 70_000) for index in range(6)]
-    async with files_module.FileAccessContext(
-        tmp_path / "interleaved.bin", create=True, exclusive=False
-    ) as file:
+    async with file_access(tmp_path / "interleaved.bin", create=True, exclusive=False) as file:
         results = await asyncio.gather(
             *(
                 operation
@@ -1414,7 +1415,7 @@ async def test_file_read_range_without_pread(
     content: bytes = os.urandom(150_000)
     path = tmp_path / "seeking-range.bin"
     path.write_bytes(content)
-    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+    async with file_access(path, create=False, exclusive=False) as file:
         monkeypatch.setattr(files_module, "sys", SimpleNamespace(platform="win32"))
         monkeypatch.setattr(files_module, "os", OSModuleStub(pread=unavailable_pread))
         assert await file.read(start=100, length=50) == content[100:150]
@@ -1493,3 +1494,406 @@ async def test_read_of_large_file_requests_at_most_int_max_bytes_at_once(
 
     assert content == b"content"
     assert requested[0] == 2**31 - 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX directory handles")
+@pytest.mark.parametrize(
+    ("create", "message"),
+    [(False, "File does not exist"), (True, "Failed to open file")],
+)
+@pytest.mark.asyncio
+async def test_file_access_translates_a_missing_working_directory(
+    create: bool,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def removed_getcwd() -> str:
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(files_module, "os", OSModuleStub(getcwd=removed_getcwd))
+    with pytest.raises(FileException, match=message) as caught:
+        async with file_access("relative.bin", create=create, exclusive=False):
+            pass
+
+    assert isinstance(caught.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.asyncio
+async def test_directory_access_creates_reads_and_writes_a_file_by_name(tmp_path: Path) -> None:
+    directory = Directory(tmp_path)
+    access = directory.access("data.bin", create=True)
+    assert access.path == tmp_path / "data.bin"
+    async with access as file:
+        assert file.path == tmp_path / "data.bin"
+        await file.write(b"0123456789")
+        assert await file.read() == b"0123456789"
+        assert await file.read(start=3) == b"3456789"
+        assert await file.read(length=4) == b"0123"
+        assert await file.read(start=2, length=5) == b"23456"
+
+    async with directory.access("data.bin") as file:
+        await file.write(b"new")
+
+    assert (tmp_path / "data.bin").read_bytes() == b"new"
+
+
+@pytest.mark.asyncio
+async def test_directory_access_through_the_context(tmp_path: Path) -> None:
+    async with ctx.scope("directory-access", Directory(tmp_path)):
+        async with Directory.access("nested/data.bin", create=True) as file:
+            await file.write(b"through the context")
+
+        async with Directory.access("nested/data.bin") as file:
+            assert await file.read() == b"through the context"
+            assert await file.read(start=8) == b"the context"
+
+    assert (tmp_path / "nested" / "data.bin").read_bytes() == b"through the context"
+
+
+@pytest.mark.asyncio
+async def test_directory_access_creates_parents_with_the_requested_mode(
+    pinned_umask: None,
+    tmp_path: Path,
+) -> None:
+    async with Directory(tmp_path).access("a/b/c.bin", create=True, mode=0o640) as file:
+        await file.write(b"x")
+
+    assert_permissions(tmp_path / "a" / "b" / "c.bin", 0o640)
+    if sys.platform != "win32":
+        assert_permissions(tmp_path / "a", 0o750)
+        assert_permissions(tmp_path / "a" / "b", 0o750)
+
+
+@pytest.mark.parametrize("name", ["missing.bin", "missing/file.bin"])
+@pytest.mark.asyncio
+async def test_directory_access_without_create_creates_nothing(name: str, tmp_path: Path) -> None:
+    with pytest.raises(FileException, match="File does not exist"):
+        async with Directory(tmp_path).access(name):
+            pass
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlinks")
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.asyncio
+async def test_directory_access_refuses_symbolic_links(create: bool, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    planted = outside / "planted.txt"
+    planted.write_text("outside")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "dir").symlink_to(outside)
+    (root / "file").symlink_to(planted)
+    directory = Directory(root)
+    for name, refused in (
+        ("dir/planted.txt", "Directory is a symbolic link"),
+        ("dir/new.txt", "Directory is a symbolic link"),
+        ("file", "File is a symbolic link"),
+    ):
+        with pytest.raises(FileException, match=refused):
+            async with directory.access(name, create=create) as file:
+                await file.write(b"redirected")
+
+    # the path of the directory itself is walked the same way
+    (tmp_path / "linked").symlink_to(root)
+    with pytest.raises(FileException, match="Directory is a symbolic link"):
+        async with Directory(tmp_path / "linked").access("new.txt", create=create):
+            pass
+
+    assert sorted(entry.name for entry in outside.iterdir()) == ["planted.txt"]
+    assert planted.read_text() == "outside"
+    assert sorted(entry.name for entry in root.iterdir()) == ["dir", "file"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../x",
+        "a/../../x",
+        "a/..",
+        "..",
+        "/etc/passwd",
+        "//x",
+        "",
+        "a/",
+        "./x",
+        "a//b",
+        "a/./b",
+        ".",
+        "...",
+        ".. ",
+    ],
+)
+def test_directory_access_refuses_names_leaving_the_directory_when_called(
+    name: str,
+    tmp_path: Path,
+) -> None:
+    accessed: list[Path | str] = []
+
+    def accessing(path: Path | str, create: bool, exclusive: bool, mode: int) -> FileAccess:
+        accessed.append(path)
+        raise AssertionError("never reached")
+
+    with pytest.raises(FileException, match="expected a relative path"):
+        Directory(tmp_path, accessing=accessing).access(name, create=True)
+
+    assert accessed == []
+
+
+@pytest.mark.asyncio
+async def test_directory_access_name_refused_by_the_platform_fails_on_entering(
+    tmp_path: Path,
+) -> None:
+    access = Directory(tmp_path).access("x\0y", create=True)
+    with pytest.raises(FileException, match="Invalid file path") as raised:
+        async with access:
+            pass
+
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["x\0y", "x\0y/file", "\ud800"])
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.parametrize("handles", [True, False])
+@pytest.mark.asyncio
+async def test_file_access_path_refused_by_the_platform_is_a_file_exception(
+    name: str,
+    create: bool,
+    handles: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # with directory handles, and through the path as where they are unavailable
+    monkeypatch.setattr(files_module, "DIRECTORY_HANDLES", handles)
+    with pytest.raises(FileException, match="Invalid file path") as raised:
+        async with Files().access(tmp_path / name, create=create):
+            pass
+
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="counts descriptors through /dev/fd")
+@pytest.mark.asyncio
+async def test_file_access_entered_concurrently_opens_once(tmp_path: Path) -> None:
+    access = file_access(tmp_path / "raced.bin", create=True, exclusive=False)
+    opened = len(os.listdir("/dev/fd"))
+    first, second = await asyncio.gather(
+        access.__aenter__(),
+        access.__aenter__(),
+        return_exceptions=True,
+    )
+    assert isinstance(first, File)
+    assert isinstance(second, FileException)
+    assert "already open" in str(second)
+    file_handle: int = _open_handle(access)
+    await access.__aexit__(None, None, None)
+    assert not _descriptor_is_open(file_handle)
+    assert len(os.listdir("/dev/fd")) == opened
+
+
+@pytest.mark.parametrize("failure", ["missing", "cancelled"])
+@pytest.mark.asyncio
+async def test_file_access_failed_entering_releases_its_claim(
+    failure: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "late.bin"
+    access = file_access(path, create=False, exclusive=False)
+    if failure == "missing":
+        with pytest.raises(FileException, match="File does not exist"):
+            await access.__aenter__()
+
+    else:
+        started = threading.Event()
+        release = threading.Event()
+        open_file = files_module._open_file  # pyright: ignore[reportPrivateUsage]
+
+        def blocked_open_file(path: Path, /, **arguments: Any) -> int:
+            started.set()
+            release.wait(5)
+            return open_file(path, **arguments)
+
+        monkeypatch.setattr(files_module, "_open_file", blocked_open_file)
+        path.write_bytes(b"")
+        entering = asyncio.create_task(access.__aenter__())
+        assert await asyncio.to_thread(started.wait, 2)
+        entering.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await entering
+
+        release.set()
+        monkeypatch.undo()
+
+    path.write_bytes(b"present")
+    async with asyncio.timeout(2):
+        async with access as file:
+            assert await file.read() == b"present"
+
+
+def test_directory_access_passes_the_joined_path_to_its_backend(tmp_path: Path) -> None:
+    accessed: list[tuple[Path | str, bool, bool, int]] = []
+    opened = file_access(tmp_path / "unused", create=False, exclusive=False)
+
+    def accessing(path: Path | str, create: bool, exclusive: bool, mode: int) -> FileAccess:
+        accessed.append((path, create, exclusive, mode))
+        return opened
+
+    directory = Directory(tmp_path, accessing=accessing)
+    assert directory.access("a/b.bin") is opened
+    assert directory.access("c.bin", create=True, exclusive=True, mode=0o640) is opened
+    assert accessed == [
+        (tmp_path / "a" / "b.bin", False, False, 0o600),
+        (tmp_path / "c.bin", True, True, 0o640),
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX file locking")
+@pytest.mark.asyncio
+async def test_directory_access_exclusive_lock_waits_for_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = Directory(tmp_path)
+    acquired: list[str] = []
+    blocked = asyncio.Event()
+    flock = files_module.flock
+
+    def observed_flock(file_handle: int, operation: int, /) -> None:
+        try:
+            flock(file_handle, operation)
+
+        except BlockingIOError:
+            blocked.set()  # held by the other access - waited for from here on
+            raise
+
+    monkeypatch.setattr(files_module, "flock", observed_flock)
+
+    async def second() -> None:
+        async with directory.access("locked.bin", create=True, exclusive=True):
+            acquired.append("second")
+
+    async with directory.access("locked.bin", create=True, exclusive=True):
+        waiting = asyncio.create_task(second())
+        # opened, and waiting for the lock
+        await asyncio.wait_for(blocked.wait(), 2)
+        assert acquired == []
+        acquired.append("first")
+
+    await asyncio.wait_for(waiting, 1)
+    assert acquired == ["first", "second"]
+
+
+@pytest.mark.parametrize(
+    ("name", "parts"),
+    [
+        ("a", ("a",)),
+        ("a/b/c", ("a", "b", "c")),
+        ("a\\b", ("a\\b",)),
+        ("a..b", ("a..b",)),
+        (".a", (".a",)),
+        ("a.", ("a.",)),
+        ("a /b", ("a ", "b")),
+    ],
+)
+def test_relative_parts_split_on_the_separator_as_given(name: str, parts: tuple[str, ...]) -> None:
+    assert directories_module.relative_parts(name) == parts
+
+
+@pytest.mark.parametrize("name", ["/a", "//a", "///a", "..", "../a", "a/..", "a/../b"])
+def test_relative_parts_refuse_names_leaving_the_directory(name: str) -> None:
+    with pytest.raises(FileException, match="expected a relative path"):
+        directories_module.relative_parts(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "a/", "a//b", "./a", "a/./b", "a/.", ".", "...", ".. ", " ", "a/ ./b", "a/.. /b"],
+)
+def test_relative_parts_refuse_empty_and_dot_only_components(name: str) -> None:
+    with pytest.raises(FileException, match="no empty or dot-only component") as raised:
+        directories_module.relative_parts(name)
+
+    assert repr(name) in str(raised.value)
+
+
+def windows_relative_parts(
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[str, ...]:
+    with monkeypatch.context() as patched:
+        patched.setattr(directories_module, "os", OSModuleStub(sep="\\", altsep="/", path=ntpath))
+        return directories_module.relative_parts(name)
+
+
+@pytest.mark.parametrize(
+    ("name", "parts"),
+    [
+        ("a", ("a",)),
+        ("a\\b/c", ("a", "b", "c")),
+        ("a/b", ("a", "b")),
+        ("a.b\\c d", ("a.b", "c d")),
+        ("a..b/.c", ("a..b", ".c")),
+    ],
+)
+@pytest.mark.parametrize("base", ["data", "C:\\base", "C:base", "\\\\server\\share\\base"])
+def test_relative_parts_split_on_every_windows_separator_and_stay_within(
+    name: str,
+    parts: tuple[str, ...],
+    base: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted = windows_relative_parts(name, monkeypatch)
+    assert accepted == parts
+    # joined as Directory.access joins it - every part one more component of the base
+    joined = PureWindowsPath(base).joinpath(*accepted)
+    assert joined.is_relative_to(PureWindowsPath(base))
+    assert joined.parts == (*PureWindowsPath(base).parts, *parts)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "C:x",
+        "C:\\x",
+        "C:/x",
+        "c:",
+        "\\x",
+        "/x",
+        "\\\\server\\share\\x",
+        "//server/share/x",
+        "\\\\?\\C:\\x",
+        "..",
+        "..\\x",
+        "a\\..",
+        "a/..\\b",
+        "a\\../b",
+        "x/C:y",
+        "x\\C:\\y",
+        "x/C:secrets.env",
+        "a/b:stream",
+        "./C:/o",
+    ],
+)
+def test_relative_parts_refuse_windows_drives_roots_and_parents(
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(FileException, match="expected a relative path"):
+        windows_relative_parts(name, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["a\\\\b", "a/", "a\\", ".. ", "...", ". ", "a/./b", "a\\.\\b", "a//b", ".\\x", "a/... /b"],
+)
+def test_relative_parts_refuse_windows_empty_and_dot_only_components(
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(FileException, match="no empty or dot-only component"):
+        windows_relative_parts(name, monkeypatch)

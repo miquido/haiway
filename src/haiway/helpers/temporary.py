@@ -39,13 +39,18 @@ from haiway.helpers._directories import (
     DIRECTORY_HANDLES,
     NO_FOLLOW,
     FileException,
+    close_abandoned,
     create_directory,
     open_directory,
+    open_file,
+    relative_parts,
 )
+from haiway.helpers.files import FileAccess, FileAccessContext
 from haiway.helpers.statemethods import statemethod
 from haiway.utils.completion import completed
 
 __all__ = (
+    "TemporaryAccessing",
     "TemporaryCopying",
     "TemporaryDirectory",
     "TemporaryWriting",
@@ -133,20 +138,36 @@ class TemporaryCopying(Protocol):
     ) -> Awaitable[Path]: ...
 
 
-def _relative_parts(
-    name: str,
-    /,
-) -> tuple[str, ...]:
-    # split as given, not normalized - an empty or "." component reaches the system,
-    # which refuses it where it cannot name what is asked for
-    parts: tuple[str, ...] = tuple(name.split(os.sep))
-    # containment - an absolute name ignores the directory handle and ".." leaves it
-    if os.path.isabs(name) or ".." in parts:
-        raise FileException(
-            f"Invalid temporary directory entry name, expected a relative path: {name!r}"
-        )
+@runtime_checkable
+class TemporaryAccessing(Protocol):
+    """
+    Protocol for opening a file in a temporary directory for reading and writing.
 
-    return parts
+    Implementations return a ``FileAccess`` context which opens the file when it is
+    entered. The name is relative to the directory and must never lead out of it,
+    the file is never reached through a symbolic link, and a file or folders
+    created on the way to it are limited to the owner bits.
+
+    Raises
+    ------
+    FileException
+        If the name is invalid or the directory is closed, when called. When the
+        returned context is entered, if the directory is closed or used from
+        another event loop, the file does not exist and is not created, a symbolic
+        link is met, the file is not a regular one, or opening fails.
+    """
+
+    # the name is keyword only, so that an opener of paths - `FileAccessing`, whose
+    # path is positional - is not mistaken for one: it would open the name relative
+    # to the working directory instead of the temporary directory
+    def __call__(
+        self,
+        *,
+        name: str,
+        create: bool,
+        exclusive: bool,
+        mode: int,
+    ) -> FileAccess: ...
 
 
 def _error_type(
@@ -402,10 +423,6 @@ def _rolled_back(
     try:
         for index in reversed(made):
             while len(left) > index:
-                if len(left) > 1 and os.path.samestat(os.fstat(handle), left[-1]):
-                    left.pop()  # entered through ".", the very folder it was left
-                    continue
-
                 parent: int = root if len(left) == 1 else _parent(handle, left[-1])
                 os.close(handle)
                 handle = parent
@@ -490,7 +507,7 @@ def _write_blocking(
         raise FileException(f"Content is not text encodable as UTF-8: {name!r}")
 
     try:
-        parts: tuple[str, ...] = _relative_parts(name)
+        parts: tuple[str, ...] = relative_parts(name)
         with _target(root, parts[:-1]) as directory:
             file_handle: int = os.open(
                 parts[-1], _CREATE_FLAGS, mode & _OWNER_ONLY, dir_fd=directory
@@ -774,7 +791,7 @@ def _copy_blocking(
     shown: str = str(source_path)
     entry_name: str = source_path.name if name is None else name
     try:
-        parts: tuple[str, ...] = _relative_parts(entry_name)
+        parts: tuple[str, ...] = relative_parts(entry_name)
         buffer: bytearray = bytearray(_COPY_CHUNK)
         # Classified without following it, so that nothing but a file or a folder is
         # opened - silent wrong behavior otherwise, since opening a device or a fifo has
@@ -865,9 +882,13 @@ async def _finished[Result](
     work: Callable[[int], Result],
     root: int,
     /,
+    *,
+    abandoning: Callable[[Result], None],
 ) -> Result:
     # The work gets a duplicate of the directory handle and closes it itself, so that
-    # a thread outliving its waiter never works through a number closed meanwhile.
+    # a thread outliving its waiter never works through a number closed meanwhile. A
+    # result made after its waiter got cancelled is handed to `abandoning`, since
+    # nobody takes it any more.
     try:
         handle: int = os.dup(root)
 
@@ -880,7 +901,10 @@ async def _finished[Result](
         raise cancellation or done
 
     if cancellation is not None:
-        done.exception()  # dropped with the result, yet retrieved - nobody else reads it
+        # retrieved, a failure as well - nobody else reads it
+        if done.exception() is None:
+            abandoning(done.result())
+
         raise cancellation
 
     return done.result()
@@ -919,11 +943,16 @@ async def _copied(
     source: Path | str,
     name: str | None,
     stop: Event,
+    abandoning: Callable[[Path], None],
     /,
 ) -> Path:
     copied, count = await _timed(
         _COPY_DURATION_METRIC,
-        _finished(lambda handle: _copy_blocking(handle, path, source, name, stop), root),
+        _finished(
+            lambda handle: _copy_blocking(handle, path, source, name, stop),
+            root,
+            abandoning=lambda abandoned: abandoning(abandoned[0]),
+        ),
     )
     ctx.record_debug(metric=_COPIED_ENTRIES_METRIC, value=count, unit="{entry}", kind="counter")
     return copied
@@ -1011,7 +1040,7 @@ def _create_blocking(
 async def _removed(
     path: Path,
     handle: int,
-    running: tuple[Task[Path], ...],
+    running: tuple[Task[object], ...],
     /,
 ) -> None:
     # Operations not finished yet, stopped already, are waited for first - and with
@@ -1069,27 +1098,43 @@ class _Entered(NamedTuple):
     # of the scope which entered the directory, alive until its exit is done
     context: Context
     # operations not finished yet, abandoned ones included, each with its stop
-    running: dict[Task[Path], Event]
+    running: dict[Task[object], Event]
     serializing: Lock
 
 
 def _retrieved(
-    running: Task[Path],
+    running: Task[object],
     /,
 ) -> None:
     if not running.cancelled():
         running.exception()  # nobody may be left to retrieve it
 
 
-def _report_abandoned(
-    running: Task[Path],
+def _kept(
+    result: object,
     /,
 ) -> None:
-    # its caller is gone - the failure is recorded instead, and logged since nothing
-    # records without a scope, both only by its type so that no name or content leaks
-    failure: BaseException | None = None if running.cancelled() else running.exception()
+    pass  # an entry made in the directory stays, removed with it
+
+
+def _report_abandoned[Result](
+    abandoning: Callable[[Result], None],
+    running: Task[Result],
+    /,
+) -> None:
+    # its caller is gone - a result it made is handed to `abandoning`, a failure is
+    # recorded instead, and logged since nothing records without a scope, both only
+    # by its type so that no name or content leaks
+    if running.cancelled():
+        return  # a result made meanwhile was handed to `abandoning` by `_finished`
+
+    failure: BaseException | None = running.exception()
+    if failure is None:
+        abandoning(running.result())
+        return
+
     # stopped as its caller abandoned it, or as the scope exited - not a failure
-    if failure is None or isinstance(failure, _Stopped):
+    if isinstance(failure, _Stopped):
         return
 
     reason: str = _error_type(failure)
@@ -1154,13 +1199,15 @@ class _TemporaryDirectoryScope:
             mode: int,
         ) -> Path:
             return await self._operation(
-                lambda root, path, stop: _timed(
+                lambda root, path, stop, abandoning: _timed(
                     _WRITE_DURATION_METRIC,
                     _finished(
                         lambda handle: _write_blocking(handle, path, name, content, mode=mode),
                         root,
+                        abandoning=abandoning,
                     ),
-                )
+                ),
+                abandoning=_kept,
             )
 
         async def copy(
@@ -1169,10 +1216,13 @@ class _TemporaryDirectoryScope:
             /,
         ) -> Path:
             return await self._operation(
-                lambda root, path, stop: _copied(root, path, source, name, stop)
+                lambda root, path, stop, abandoning: _copied(
+                    root, path, source, name, stop, abandoning
+                ),
+                abandoning=_kept,
             )
 
-        directory = TemporaryDirectory(path, writing=write, copying=copy)
+        directory = TemporaryDirectory(path, writing=write, copying=copy, accessing=self._access)
         try:
             for name, content in idle.content:
                 await directory.write(name, content)
@@ -1183,11 +1233,67 @@ class _TemporaryDirectoryScope:
 
         return directory
 
-    async def _operation(
+    def _access(
         self,
-        operation: Callable[[int, Path, Event], Awaitable[Path]],
+        *,
+        name: str,
+        create: bool,
+        exclusive: bool,
+        mode: int,
+    ) -> FileAccess:
+        state: _ScopeState = self._state
+        # security - once exited, the number of the closed handle may name another
+        # descriptor. Checked again on entering, the scope may exit meanwhile
+        if not isinstance(state, _Entered):
+            raise FileException("Temporary directory is closed")
+
+        parts: tuple[str, ...] = relative_parts(name)
+        file_path: Path = state.path.joinpath(*parts)
+        # Opened as any other operation - serialized with them, refused once the
+        # scope exits, waited for before removal. Its walk gets a duplicate of the
+        # directory handle of its own, so that a thread outliving its waiter never
+        # works through a number closed and reused meanwhile. The file descriptor
+        # does not depend on the directory once open - an access left open past
+        # the exit keeps working on its file. Waiting for the lock of an exclusive
+        # access follows in the context, outside of the serialization.
+        # Unlike `write` and `copy`, the folders created on the way are never rolled
+        # back: they are owner-only folders inside the private directory, removed with
+        # it when the scope exits. The walk is the one of `Files.access`, which keeps
+        # what it created, and once the opening returns the serialization is released -
+        # a failure after it, such as of the lock wait, could otherwise remove folders
+        # which operations run meanwhile have put entries into.
+        return FileAccessContext(
+            file_path,
+            lambda: self._operation(
+                lambda root, directory, stop, abandoning: _finished(
+                    lambda handle: open_file(
+                        handle,
+                        parts,
+                        directory=directory,
+                        path=file_path,
+                        create=create,
+                        # as written - the file limited to the owner bits, and every
+                        # folder made on the way to it owner-only
+                        mode=mode & _OWNER_ONLY,
+                        directory_mode=_OWNER_ONLY,
+                    ),
+                    root,
+                    abandoning=abandoning,
+                ),
+                abandoning=close_abandoned,
+            ),
+            exclusive=exclusive,
+        )
+
+    async def _operation[Result](
+        self,
+        operation: Callable[[int, Path, Event, Callable[[Result], None]], Awaitable[Result]],
         /,
-    ) -> Path:
+        *,
+        abandoning: Callable[[Result], None],
+    ) -> Result:
+        # `abandoning` takes a result nobody waits for any more - handed to the operation
+        # as well, for a result its executor work makes after the operation got cancelled
         state: _ScopeState = self._state
         # security - once exited, the number of the closed handle may name another
         # descriptor. Silent wrong behavior - an operation started from another loop
@@ -1198,16 +1304,16 @@ class _TemporaryDirectoryScope:
         # set from the loop, read from the thread of the operation as well
         stop: Event = Event()
 
-        async def execute() -> Path:
+        async def execute() -> Result:
             async with state.serializing:
                 # never started once stopped while queued
                 if stop.is_set():
                     raise _Stopped
 
                 # made only here, so that nothing is left unawaited if it never starts
-                return await operation(state.handle, state.path, stop)
+                return await operation(state.handle, state.path, stop, abandoning)
 
-        running: Task[Path] = create_task(execute())
+        running: Task[Result] = create_task(execute())
         state.running[running] = stop
         running.add_done_callback(state.running.pop)
         running.add_done_callback(_retrieved)
@@ -1222,15 +1328,19 @@ class _TemporaryDirectoryScope:
 
         except CancelledError:
             # its caller is gone - stopped, since nobody takes its result any more. A
-            # result it got already stays. A failure of its own is reported in the
-            # scope which entered the directory, which its exit keeps alive until the
-            # operation is done, since the scope of the caller may end before
+            # result it got already is handed to `abandoning`. A failure of its own is
+            # reported in the scope which entered the directory, which its exit keeps
+            # alive until the operation is done, since the scope of the caller may end
+            # before
             stop.set()
             if running.done():  # finished as its caller got cancelled, unretrieved
-                state.context.run(_report_abandoned, running)
+                state.context.run(_report_abandoned, abandoning, running)
 
             else:
-                running.add_done_callback(_report_abandoned, context=state.context)
+                running.add_done_callback(
+                    lambda done: _report_abandoned(abandoning, done),
+                    context=state.context,
+                )
 
             raise
 
@@ -1270,14 +1380,18 @@ class TemporaryDirectory(State):
 
     The directory is created owner-only (``0o700``), in the current working
     directory unless a parent is given, and is held open by descriptor until it
-    is removed. Entries are created exclusively under relative names and are never
-    reached through a symbolic link: not the copy source itself, not entries in a
-    copied tree, not anything created in the directory. Links in the ancestors of
-    a copy source, in the parent and in the working directory are followed, and
-    the path of the directory is resolved. Operations run one at a time, including
-    best-effort rollback on failure, so they cannot remove another call's output.
-    A rollback removes the folders its call created only while they are empty, so
-    an entry put into one meanwhile through the path keeps it.
+    is removed. Entries are named relative to it, by names whose components are
+    never empty or made of dots and spaces alone. ``write`` and ``copy`` create
+    their entries exclusively, ``access`` opens an existing file or creates it.
+    Entries are never reached through a symbolic link: not the copy source itself,
+    not entries in a copied tree, not anything created in the directory, not a
+    file opened with ``access``, which is reached from the directory held. Links
+    in the ancestors of a copy source, in the parent and in the working directory
+    are followed, and the path of the directory is resolved. Operations run one at
+    a time, including best-effort rollback on failure, so they cannot remove
+    another call's output. A rollback removes the folders its call created only
+    while they are empty, so an entry put into one meanwhile through the path
+    keeps it.
     The directory and its contents are removed when the scope exits, including on
     error or cancellation. See ``prepared`` for the scope lifecycle.
 
@@ -1410,9 +1524,9 @@ class TemporaryDirectory(State):
         Parameters
         ----------
         name : str
-            Relative name of the file, split on ``/`` as given - no component is
-            dropped, so the system refuses an empty one, and reports a final
-            ``"."`` as existing. Missing folders on the way are created owner-only.
+            Relative name of the file, split on ``/`` and never normalized - an
+            empty component, or one made of dots and spaces alone (``"."``,
+            ``".."``), is refused. Missing folders on the way are created owner-only.
         content : str | bytes
             Content of the file, text is encoded as UTF-8.
         mode : int, optional
@@ -1427,12 +1541,11 @@ class TemporaryDirectory(State):
         Raises
         ------
         FileException
-            If the name is absolute or contains a ``..`` component, the system
-            refuses it (empty, an empty component, NUL), the file already exists -
-            reported for a final ``"."`` as well, which names the folder holding
-            it - a symbolic link is met on the way, the content is
-            not encodable as UTF-8 (raised without a cause, so that the content is
-            not reachable from the error), the scope is closed (also when it exits
+            If the name is absolute or has an empty component or one made of dots
+            and spaces alone, the system refuses it (NUL), the file already exists,
+            a symbolic link is met on the way, the content is not encodable as
+            UTF-8 (raised without a cause, so that the content is not reachable
+            from the error), the scope is closed (also when it exits
             before the write ran) or the call is made from another event loop than
             the one which entered it, or writing fails.
         ContextMissing
@@ -1496,8 +1609,7 @@ class TemporaryDirectory(State):
             Relative name of the copy, the final component of ``source`` when None,
             split as ``write`` splits it. It must not exist yet. A source without a
             final component (``"/"``, ``"."``) needs a name, otherwise the copy
-            fails - its empty name is refused by the system, unless the source is
-            refused first as containing the temporary directory.
+            fails - an empty name, or one made of dots and spaces alone, is refused.
 
         Returns
         -------
@@ -1519,6 +1631,105 @@ class TemporaryDirectory(State):
         """
         return await self._copying(source, name)
 
+    @overload
+    @classmethod
+    def access(  # pyright: ignore[reportInconsistentOverload]
+        cls,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess: ...
+    @overload
+    def access(
+        self,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess: ...
+    @statemethod
+    def access(
+        self,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess:
+        """
+        Prepare access to a file in the directory for reading and writing.
+
+        Entering the returned context opens the file and yields a ``File`` reading
+        and writing it, as ``Files.access`` does. The file is reached from the
+        directory held open, one component at a time, and never through a
+        symbolic link - not the file itself, not a folder on the way to it - so it
+        is opened inside the directory wherever it is now, even after it was moved
+        away and something else was put under its path. Only a regular file is
+        opened. Opening runs as any other operation of the directory: one at a
+        time with writes and copies, never started when its caller stops waiting
+        for it while queued or the scope exits first, and waited for before the
+        directory is removed. Waiting for the lock of an exclusive access follows
+        the opening, not holding up other operations.
+
+        When the scope exits, an opening already running completes - its caller
+        gets the ``File``, and the file is removed with the directory - while one
+        still queued never starts and fails with ``FileException``. An opening
+        whose caller is cancelled closes the descriptor it opens. An access still
+        open when the scope exits keeps working on its open file - the scope does
+        not wait for it, and the removal of the directory removes the file under
+        it.
+
+        Parameters
+        ----------
+        name : str
+            Relative name of the file, split as ``write`` splits it - an empty
+            component, or one made of dots and spaces alone, is refused.
+        create : bool, optional
+            If True, create the file and missing folders on the way to it. Folders
+            created here are owner-only and stay when opening fails, until the
+            directory is removed. If False, nothing is created and a missing file
+            or folder fails the opening. Default is False
+        exclusive : bool, optional
+            If True, acquire an exclusive advisory ``flock`` for the duration of the
+            context, waiting for a conflicting holder to release it. Default is False
+        mode : int, optional
+            Permission bits of a file created by this call, masked to the owner bits
+            (``0o700``) and narrowed by the process umask. Ignored for a file which
+            already exists. Default is ``0o600``
+
+        Returns
+        -------
+        FileAccess
+            A file access context manager providing the file through ``File``. Its
+            path is the path of the directory joined with the name. It may be
+            entered again once exited, each time opening the file anew.
+
+        Raises
+        ------
+        FileException
+            At call time, if the name is absolute or has an empty component or one
+            made of dots and spaces alone, or the scope is closed. On entering, if the context is
+            open already, the scope is closed (also when it exits before the
+            opening ran) or it is entered from another event loop than the one
+            which entered the scope, the default executor is unavailable (shut
+            down), the file does not exist without ``create``, a symbolic link is
+            met on the way, the file is not a regular one, the system refuses the
+            name (NUL), opening fails, or acquiring the exclusive lock fails.
+        ContextMissing
+            If called on the class outside of any context scope.
+        ContextStateMissing
+            If called on the class in a scope with no temporary directory.
+        """
+        return self._accessing(
+            name=name,
+            create=create,
+            exclusive=exclusive,
+            mode=mode,
+        )
+
     @property
     def path(self) -> Path:
         """
@@ -1529,15 +1740,18 @@ class TemporaryDirectory(State):
     _path: Path
     _writing: TemporaryWriting
     _copying: TemporaryCopying
+    _accessing: TemporaryAccessing
 
     def __init__(
         self,
         path: Path,
         writing: TemporaryWriting,
         copying: TemporaryCopying,
+        accessing: TemporaryAccessing,
     ) -> None:
         super().__init__(
             _path=path,
             _writing=writing,
             _copying=copying,
+            _accessing=accessing,
         )
