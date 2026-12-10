@@ -456,6 +456,7 @@ async def test_exhausted_pool_records_a_timeout() -> None:
     context = _ConnectionContext(
         _pool=_TimingOutPool(),  # pyright: ignore[reportArgumentType]
         _acquire_timeout=0.01,
+        _cancelled_fetch="release",
     )
 
     async with ctx.scope("test", observability=recorder.observability()):

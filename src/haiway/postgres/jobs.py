@@ -483,7 +483,9 @@ class _PostgresJobs:
         names: Sequence[str] = sorted(limits)
         with _operation("claim"):
             connection: PostgresConnection
-            async with self._pool.acquire_connection() as connection:
+            # the candidate query runs outside of a transaction block, so nothing else bounds
+            # its cancellation on a connection the server no longer answers
+            async with self._pool._acquire_connection("terminate") as connection:  # pyright: ignore[reportPrivateUsage]
                 # the keyset of the last candidate looked at, in the order of the claim index
                 claimable: datetime | None = None
                 identifier: UUID | None = None

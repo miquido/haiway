@@ -129,6 +129,7 @@ def _pool_connection_context(
     return _PoolConnectionContext(
         _pool=_FakePool(*pool_contexts),
         _acquire_timeout=None,
+        _cancelled_fetch="release",
     )
 
 
