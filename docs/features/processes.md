@@ -174,8 +174,9 @@ the processes are killed before the cancellation goes on.
 - by `running()`: on Windows, or when `grace` is not finite or not positive
 - on entry: when the process fails to start, or the pipes fail to open, or when the manager was
   already entered (`Subprocess can be started only once`)
-- on exit: when the process does not exit after the stop, or the descendants could not be stopped,
-  or when the manager is not running (`Subprocess is not running`)
+- on exit: when the process does not exit after the stop, or the descendants could not be stopped
+  (also when the system refuses SIGKILL, with EPERM, to a member of the tree which still runs), or
+  when the manager is not running (`Subprocess is not running`)
 
 A start failure is reported as `Failed to start subprocess: <ERRNO> (<strerror>)`, followed by "of
 the executable" or "of the working directory" when that is what failed. Its cause is a fresh
@@ -195,6 +196,9 @@ The stop failure messages are:
 - `Subprocess did not exit, its process group could not be signalled`
 - `Failed to stop descendants of subprocess` - the verified kill raised or timed out; it does not
   mean that survivors were detected
+- `Failed to stop descendants of subprocess, N refused SIGKILL` - the system refused SIGKILL (EPERM)
+  to N verified members of the tree, for example setuid programs, which still run afterwards. A
+  member which is gone or a zombie by then is not counted
 
 The traceback of a stop failure reaches the `Subprocess` object, which holds the program arguments
 (not the environment).
@@ -206,8 +210,9 @@ exception type name - is recorded.
 
 `subprocess.started` and `subprocess.stopped` are recorded as debug events. `subprocess.stopped` is
 recorded only when the stop succeeded, not when it failed or the exit was cancelled. A start
-cancelled after the process was created records started and then stopped. Events and logs go through
-the haiway context: outside of a `ctx.scope` events are not recorded and logs go to the root logger.
+cancelled after the process was created records started and then stopped, or
+`subprocess.stop_failed` when cleanup fails. Events and logs go through the haiway context: outside
+of a `ctx.scope` events are not recorded and logs go to the root logger.
 
 An incomplete discovery or kill step logs a warning `Subprocess <pid> cleanup was incomplete: ...`
 with the process identifier and these notes only, each at most once:
@@ -218,6 +223,8 @@ with the process identifier and these notes only, each at most once:
 - `process table of another PID namespace` - on Linux, a `/proc` of another namespace is never
   trusted
 - `descendants <Type>` - the verified kill failed while the stop was being cancelled
+- `N refused SIGKILL` - the system refused SIGKILL (EPERM) to N running members of the tree while
+  the stop was being cancelled
 
 Processes this user may not read are skipped and only counted in a debug log. A defect in discovery
 is logged as an error with its traceback and the cleanup goes on.

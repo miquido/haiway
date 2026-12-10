@@ -72,6 +72,8 @@ if sys.platform != "win32":
     class _Entry(NamedTuple):
         ppid: int
         identity: _ProcessIdentity
+        # exited, waiting for its parent to collect it - it can no longer be stopped
+        zombie: bool
 
     # "denied" exists but may not be read by this user; _entry raises OSError or ValueError for
     # what fails to be read otherwise
@@ -98,6 +100,7 @@ if sys.platform != "win32":
 
     if sys.platform == "darwin":
         _PROC_PIDTBSDINFO: Final[int] = 3  # <sys/proc_info.h>
+        _SZOMB: Final[int] = 5  # <sys/proc.h>
 
         class _ProcBsdInfo(ctypes.Structure):
             # struct proc_bsdinfo of <sys/proc_info.h>, PROC_PIDTBSDINFO
@@ -179,6 +182,7 @@ if sys.platform != "win32":
                     pgid=info.pbi_pgid,
                     started=info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
                 ),
+                zombie=info.pbi_status == _SZOMB,
             )
 
         def _pids() -> Sequence[int]:
@@ -224,6 +228,7 @@ if sys.platform != "win32":
                     identity=_ProcessIdentity(
                         pid=pid, pgid=int(fields[2]), started=int(fields[19])
                     ),
+                    zombie=fields[0] == "Z",
                 )
 
             except IndexError as exc:
@@ -397,36 +402,60 @@ if sys.platform != "win32":
             case _:
                 return None
 
+    def _running(
+        identity: _ProcessIdentity,
+        /,
+    ) -> bool:
+        # whether the process found before still runs: neither gone, replaced nor a zombie. one
+        # which may no longer be read is taken for running
+        match _entry(identity.pid):
+            case _Entry(identity=current, zombie=zombie):
+                return current.started == identity.started and not zombie
+
+            case "denied":
+                return True
+
+            case "gone":
+                return False
+
     def _kill_process(
         identity: _ProcessIdentity,
         /,
-    ) -> None:
+    ) -> bool:
         # SIGKILL to the process alone, verified by its start time right before. On Linux a
         # descriptor of the process is opened first, so the signal sent through it cannot
-        # reach a process which took over the identifier after the check
+        # reach a process which took over the identifier after the check. Returns whether the
+        # system refused it while the process still runs
         handle: int | None = None
         if sys.platform == "linux":
             try:
                 handle = os.pidfd_open(identity.pid)
 
             except ProcessLookupError:
-                return  # gone
+                return False  # gone
 
             except OSError:
                 pass  # ENOSYS without kernel support, or out of descriptors - the check has to do
 
         try:
             if _fresh(identity) is None:
-                return
+                return False
 
-            if sys.platform == "linux" and handle is not None:
-                signal.pidfd_send_signal(handle, signal.SIGKILL)
+            try:
+                if sys.platform == "linux" and handle is not None:
+                    signal.pidfd_send_signal(handle, signal.SIGKILL)
 
-            else:
-                os.kill(identity.pid, signal.SIGKILL)
+                else:
+                    os.kill(identity.pid, signal.SIGKILL)
 
-        except ProcessLookupError, PermissionError:
-            return  # gone, or not ours to stop
+            except ProcessLookupError:
+                return False  # gone
+
+            except PermissionError:
+                # setuid, or of another user by now - nothing is lost if it is gone or a zombie
+                return _running(identity)
+
+            return False
 
         finally:
             if handle is not None:
@@ -435,35 +464,49 @@ if sys.platform != "win32":
     def _kill_group(
         identity: _ProcessIdentity,
         /,
-    ) -> None:
+    ) -> bool:
         # SIGKILL to the group the process leads, verified by its start time right before, or
         # to the process alone once it left the group. No descriptor pins a group identifier,
-        # it is reserved only while the group has members
+        # it is reserved only while the group has members. Returns whether the system refused
+        # it while the leader still runs
         current: _ProcessIdentity | None = _fresh(identity)
         if current is None:
-            return
+            return False
 
         if current.pgid != identity.pgid:
-            _kill_process(identity)
-            return
+            return _kill_process(identity)
 
         try:
             os.killpg(identity.pgid, signal.SIGKILL)
 
-        except ProcessLookupError, PermissionError:
-            return  # emptied meanwhile, or not ours to stop
+        except ProcessLookupError:
+            return False  # emptied meanwhile
+
+        except PermissionError:
+            # no member was signalled: none may be by this user, or all are zombies (macOS
+            # refuses those). the leader killed alone tells which, its members found are
+            # killed alone anyway
+            return _kill_process(identity)
+
+        return False
+
+    class _Kills(NamedTuple):
+        # processes left alone since their identity could not be checked
+        unverified: int
+        # processes still running after the system refused their SIGKILL
+        refused: int
 
     def _kill_verified(
         known: Iterable[_ProcessIdentity],
         marked: Iterable[_ProcessIdentity],
         /,
-    ) -> int:
+    ) -> _Kills:
         # A known process which leads a group of its own takes the group with it, a marked one
-        # never does. A process listed more than once is handled once, as first listed. Returns
-        # the number of processes left alone since their identity could not be checked.
+        # never does. A process listed more than once is handled once, as first listed.
         protected: set[int] = _ancestors()
         handled: set[tuple[int, int]] = set()
         unverified: int = 0
+        refused: int = 0
         for identity, kill in (
             *((item, _kill_group if item.pgid == item.pid else _kill_process) for item in known),
             *((item, _kill_process) for item in marked),
@@ -479,12 +522,13 @@ if sys.platform != "win32":
 
             handled.add((identity.pid, identity.started))
             try:
-                kill(identity)
+                if kill(identity):
+                    refused += 1
 
             except OSError, ValueError:
                 unverified += 1
 
-        return unverified
+        return _Kills(unverified=unverified, refused=refused)
 
     async def _open_pipe() -> tuple[ReadTransport, StreamReader, int]:
         read_fd, write_fd = os.pipe()
@@ -710,6 +754,7 @@ if sys.platform != "win32":
         subprocess: Subprocess,
         signalled: signal.Signals | None,
         reaping: Exception | None,
+        refused: int,
         grace: float,
         /,
     ) -> None:
@@ -726,6 +771,11 @@ if sys.platform != "win32":
         if reaping is not None:
             raise SubprocessException("Failed to stop descendants of subprocess") from reaping
 
+        if refused:
+            raise SubprocessException(
+                f"Failed to stop descendants of subprocess, {refused} refused SIGKILL"
+            )
+
     class _Running(NamedTuple):
         subprocess: Subprocess
         pipes: tuple[ReadTransport, ReadTransport]
@@ -737,7 +787,7 @@ if sys.platform != "win32":
         marked: tuple[_ProcessIdentity, ...],
         grace: float,
         /,
-    ) -> int:
+    ) -> _Kills:
         try:
             return await wait_for(
                 get_running_loop().run_in_executor(
@@ -751,6 +801,26 @@ if sys.platform != "win32":
             # here instead, its reads blocking the loop briefly
             return _kill_verified(known, marked)
 
+    def _killed_when_cancelled(
+        known: Iterable[_ProcessIdentity],
+        marked: Iterable[_ProcessIdentity],
+        issues: list[str],
+        /,
+    ) -> _Kills:
+        # what the kill could not do is noted, never raised instead of the cancellation - a
+        # refusal included, which the stop raises otherwise
+        try:
+            kills: _Kills = _kill_verified(known, marked)
+
+        except (OSError, ValueError) as exc:
+            issues.append(f"descendants {type(exc).__name__}")
+            return _Kills(unverified=0, refused=0)
+
+        if kills.refused:
+            issues.append(f"{kills.refused} refused SIGKILL")
+
+        return kills
+
     async def _stop(
         running: _Running,
         /,
@@ -762,7 +832,7 @@ if sys.platform != "win32":
         issues: list[str] = []
         known: list[_ProcessIdentity] = []
         marked: tuple[_ProcessIdentity, ...] = ()
-        unverified: int = 0
+        kills: _Kills = _Kills(unverified=0, refused=0)
         try:
             signalled: signal.Signals | None = await _terminated(subprocess, known, grace, issues)
             if sys.platform == "linux":
@@ -773,13 +843,13 @@ if sys.platform != "win32":
             reaping: Exception | None = None
             if known or marked:
                 try:
-                    unverified = await _killed_verified(tuple(known), marked, grace)
+                    kills = await _killed_verified(tuple(known), marked, grace)
 
                 except Exception as exc:
                     # raised as the cause of the failure, once the process was waited for
                     reaping = exc
 
-            await _exited(subprocess, signalled, reaping, grace)
+            await _exited(subprocess, signalled, reaping, kills.refused, grace)
 
         except CancelledError:
             # what can be killed is, before the cancellation goes on - so the verified kill runs
@@ -787,18 +857,13 @@ if sys.platform != "win32":
 
             _signal_group(subprocess, signal.SIGKILL)
             if known or marked:
-                try:
-                    unverified = _kill_verified(known, marked)
-
-                except (OSError, ValueError) as exc:
-                    # never instead of the cancellation
-                    issues.append(f"descendants {type(exc).__name__}")
+                kills = _killed_when_cancelled(known, marked, issues)
 
             raise
 
         finally:
-            if unverified:
-                issues.append(f"{unverified} unverifiable processes")
+            if kills.unverified:
+                issues.append(f"{kills.unverified} unverifiable processes")
 
             if issues:
                 ctx.log_warning(

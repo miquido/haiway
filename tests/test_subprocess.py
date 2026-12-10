@@ -374,9 +374,9 @@ async def test_reused_identifier_is_never_signalled() -> None:
         assert isinstance(entry, processes_module._Entry)
         stale = entry.identity._replace(started=entry.identity.started + 1)
         verified = processes_module._kill_verified
-        assert verified([stale], [stale]) == 0
+        assert verified([stale], [stale]) == processes_module._Kills(unverified=0, refused=0)
         assert victim.poll() is None
-        assert verified([entry.identity], []) == 0
+        assert verified([entry.identity], []) == processes_module._Kills(unverified=0, refused=0)
         assert victim.wait(timeout=5) == -signal.SIGKILL
 
     finally:
@@ -449,7 +449,9 @@ def test_own_group_is_never_signalled_for_a_process_in_it(
         assert entry.identity.pgid == os.getpgrp()
         found = entry.identity._replace(pgid=child.pid) if leaves else entry.identity
         sent = group_signals(monkeypatch)
-        assert processes_module._kill_verified([found], []) == 0
+        assert processes_module._kill_verified([found], []) == processes_module._Kills(
+            unverified=0, refused=0
+        )
         assert child.wait(timeout=5) == -signal.SIGKILL
         assert sent == []
 
@@ -899,6 +901,196 @@ async def test_denied_group_signal_still_stops_what_it_can(
             await process.wait()
 
 
+def refusing(monkeypatch: pytest.MonkeyPatch, denied: set[int]) -> None:
+    # SIGKILL to these processes, or to the groups they lead, is refused as for a setuid helper
+    original_kill = os.kill
+    original_killpg = os.killpg
+
+    def kill_process(pid: int, signum: int) -> None:
+        if pid in denied and signum != 0:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        original_kill(pid, signum)
+
+    def killpg(pgid: int, signum: int) -> None:
+        if pgid in denied and signum != 0:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        original_killpg(pgid, signum)
+
+    monkeypatch.setattr(processes_module.os, "kill", kill_process)
+    monkeypatch.setattr(processes_module.os, "killpg", killpg)
+    if sys.platform == "linux":
+        # the process each descriptor was opened for
+        opened: dict[int, int] = {}
+        original_open = os.pidfd_open
+        original_send = signal.pidfd_send_signal
+
+        def pidfd_open(pid: int, *args: Any) -> int:
+            handle = original_open(pid, *args)
+            opened[handle] = pid
+            return handle
+
+        def pidfd_send_signal(handle: int, signum: int, *args: Any) -> None:
+            if opened.get(handle) in denied:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            original_send(handle, signum, *args)
+
+        monkeypatch.setattr(processes_module.os, "pidfd_open", pidfd_open)
+        monkeypatch.setattr(processes_module.signal, "pidfd_send_signal", pidfd_send_signal)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_refused_kill_of_running_descendant_fails_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    denied: set[int] = set()
+    refusing(monkeypatch, denied)
+    events: list[tuple[str, dict[str, Any]]] = []
+    child: int | None = None
+    try:
+        async with ctx.scope("test", observability=recording(events, [])):
+            with pytest.raises(SubprocessException, match="1 refused SIGKILL"):
+                async with python(GRANDCHILD.format(after=SLEEPING), grace=GRACE) as process:
+                    child = int(await process.stdout.readline())
+                    denied.add(child)
+
+        assert child is not None
+        assert alive(child)
+        assert [event for event, _ in events] == ["subprocess.started", "subprocess.stop_failed"]
+        assert events[1][1]["error.type"] == "SubprocessException"
+
+    finally:
+        monkeypatch.undo()
+        if child is not None:
+            kill(child)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_refused_kill_under_cancellation_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    denied: set[int] = set()
+    refusing(monkeypatch, denied)
+    ready = asyncio.Event()
+
+    async def run() -> None:
+        async with python(GRANDCHILD.format(after=SLEEPING), grace=GRACE) as process:
+            denied.add(int(await process.stdout.readline()))
+            ready.set()
+            await asyncio.sleep(60)
+
+    task = asyncio.create_task(run())
+    try:
+        with caplog.at_level(logging.ERROR):
+            await ready.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert "Failed to stop subprocess" in caplog.text
+        assert "1 refused SIGKILL" in caplog.text
+
+    finally:
+        monkeypatch.undo()
+        for pid in denied:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_refused_kill_of_cancelled_stop_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    denied: set[int] = set()
+    refusing(monkeypatch, denied)
+    stopping = stops(monkeypatch)
+    scope = python(GRANDCHILD.format(after=SLEEPING), grace=30)
+    process = await scope.__aenter__()
+    child: int | None = None
+    try:
+        child = int(await process.stdout.readline())
+        denied.add(child)
+        with caplog.at_level(logging.WARNING):
+            exiting = asyncio.create_task(scope.__aexit__(None, None, None))
+            await stdin_closed(process)
+            (stop,) = stopping
+            stop.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await exiting
+
+        assert await gone(process.pid)
+        assert alive(child)
+        assert "1 refused SIGKILL" in caplog.text
+
+    finally:
+        monkeypatch.undo()
+        kill(process.pid)
+        if child is not None:
+            kill(child)
+
+
+@inspectable
+@pytest.mark.parametrize("refused", [True, False])
+@pytest.mark.parametrize("state", ["running", "zombie", "reaped"])
+def test_refused_kill_counts_only_running_processes(
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    refused: bool,
+) -> None:
+    # a leader alone in its group, killed after a refused SIGKILL is stubbed or for real: a
+    # zombie or reaped one is not left running (macOS refuses a group of zombies with EPERM)
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        start_new_session=True,
+    ) as child:
+        try:
+            entry = processes_module._entry(child.pid)
+            assert isinstance(entry, processes_module._Entry)
+            assert not entry.zombie
+            if state != "running":
+                assert child.stdin is not None
+                child.stdin.close()
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # exited, not reaped
+                # listed as a zombie on Linux, no longer listed on macOS
+                assert not processes_module._running(entry.identity)
+
+            if state == "reaped":
+                child.wait()
+
+            if refused:
+                refusing(monkeypatch, {child.pid})
+
+            assert processes_module._kill_verified([entry.identity], []) == processes_module._Kills(
+                unverified=0, refused=int(refused and state == "running")
+            )
+
+        finally:
+            monkeypatch.undo()
+            if child.poll() is None:
+                child.kill()
+
+
+@inspectable
+def test_group_left_with_zombies_only_is_not_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the leader exits right after it was checked: macOS refuses SIGKILL to its group with EPERM
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        start_new_session=True,
+    ) as child:
+        entry = processes_module._entry(child.pid)
+        assert isinstance(entry, processes_module._Entry)
+        assert child.stdin is not None
+        child.stdin.close()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # exited, not reaped
+        monkeypatch.setattr(processes_module, "_fresh", lambda identity: identity)
+        assert not processes_module._kill_group(entry.identity)
+
+
 def failing_discovery(*args: Any) -> Any:
     raise OSError(errno.EIO, "Input/output error")
 
@@ -1251,7 +1443,7 @@ def test_descendants_never_pass_through_protected_processes() -> None:
 
     processes = table(
         {
-            pid: processes_module._Entry(ppid=ppid, identity=identity(pid, pgid))
+            pid: processes_module._Entry(ppid=ppid, identity=identity(pid, pgid), zombie=False)
             for pid, (ppid, pgid) in entries.items()
         },
         protected=frozenset({102}),
@@ -1515,7 +1707,7 @@ async def test_one_marker_pass_answers_each_marker_and_counts_refusals(
     monkeypatch.setattr(
         processes_module,
         "_entry",
-        lambda pid: processes_module._Entry(ppid=1, identity=identity(pid)),
+        lambda pid: processes_module._Entry(ppid=1, identity=identity(pid), zombie=False),
     )
     monkeypatch.setattr(processes_module, "_carried", carried)
     read = processes_module._table(frozenset({"a", "b", "c"}))
@@ -1588,9 +1780,9 @@ async def test_members_of_reaped_program_group_are_not_adopted(
     member = identity(FREE_PID, process.pid)
     found_before = identity(FREE_PID + 2)
     entries = {
-        FREE_PID: processes_module._Entry(ppid=FREE_PID + 1, identity=member),
+        FREE_PID: processes_module._Entry(ppid=FREE_PID + 1, identity=member, zombie=False),
         # found again, and kept once
-        FREE_PID + 2: processes_module._Entry(ppid=1, identity=found_before),
+        FREE_PID + 2: processes_module._Entry(ppid=1, identity=found_before, zombie=False),
     }
 
     known: list[Any] = [found_before]
@@ -1784,7 +1976,7 @@ async def test_verified_kill_runs_off_the_loop(monkeypatch: pytest.MonkeyPatch) 
     threads: list[str] = []
     original = processes_module._kill_verified
 
-    def recorded(*args: Any) -> int:
+    def recorded(*args: Any) -> Any:
         threads.append(threading.current_thread().name)
         return original(*args)
 
@@ -1964,13 +2156,15 @@ async def test_kill_runs_on_the_loop_once_the_inspector_is_shut_down(
     monkeypatch.setattr(processes_module, "_inspector", lambda: executor)
     killed: list[tuple[Any, Any, int]] = []
 
-    def kill_verified(known: Any, marked: Any) -> int:
+    def kill_verified(known: Any, marked: Any) -> Any:
         killed.append((known, marked, threading.get_ident()))
-        return 1
+        return processes_module._Kills(unverified=1, refused=0)
 
     monkeypatch.setattr(processes_module, "_kill_verified", kill_verified)
     identity = processes_module._ProcessIdentity(pid=FREE_PID, pgid=FREE_PID, started=1)
-    assert await processes_module._killed_verified((identity,), (), 1.0) == 1
+    assert await processes_module._killed_verified((identity,), (), 1.0) == processes_module._Kills(
+        unverified=1, refused=0
+    )
     assert killed == [((identity,), (), threading.get_ident())]
 
 
