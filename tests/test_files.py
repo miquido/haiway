@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import stat
 import sys
@@ -127,12 +128,19 @@ async def test_read_file_contents_translates_os_error(
     def raising_read(fd: int, count: int, /) -> bytes:
         raise OSError("read failed")
 
-    monkeypatch.setattr(files_module, "os", OSModuleStub(read=raising_read))
+    def raising_pread(fd: int, count: int, offset: int, /) -> bytes:
+        raise OSError("read failed")
+
+    monkeypatch.setattr(
+        files_module,
+        "os",
+        OSModuleStub(read=raising_read, pread=raising_pread),
+    )
     # a real descriptor - the implementation inspects it before reading
     file_handle: int = os.open(tmp_path / "readable.bin", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         with pytest.raises(FileException, match="Failed to read file content") as exc_info:
-            await files_module._read_file_contents(file_handle)
+            await files_module._read_file_contents(file_handle, start=0, length=None)
 
     finally:
         os.close(file_handle)
@@ -1078,11 +1086,17 @@ async def test_read_assembles_content_from_short_reads(
     def short_read(fd: int, count: int, /) -> bytes:
         return real_read(fd, min(count, 999))
 
+    def short_pread(fd: int, count: int, offset: int, /) -> bytes:
+        # the module sees a stub, this is the real one
+        return os.pread(fd, min(count, 999), offset)
+
     path = tmp_path / "short.bin"
     path.write_bytes(content)
-    monkeypatch.setattr(files_module, "os", OSModuleStub(read=short_read))
+    monkeypatch.setattr(files_module, "os", OSModuleStub(read=short_read, pread=short_pread))
     async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
         assert await file.read() == content
+        # a range is assembled from short reads as well, and ends where it is due
+        assert await file.read(start=500, length=3000) == content[500:3500]
 
 
 @pytest.mark.asyncio
@@ -1104,7 +1118,7 @@ async def test_read_returns_content_of_file_which_changed_size(
     monkeypatch.setattr(files_module, "os", OSModuleStub(fstat=stale_fstat))
     handle: int = os.open(path, os.O_RDWR)
     try:
-        content: bytes = await files_module._read_file_contents(handle)  # pyright: ignore[reportPrivateUsage]
+        content: bytes = await files_module._read_file_contents(handle, start=0, length=None)  # pyright: ignore[reportPrivateUsage]
 
     finally:
         os.close(handle)
@@ -1277,3 +1291,205 @@ async def test_traversal_reports_unreadable_subtree(tmp_path: Path) -> None:
 
     finally:
         locked.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    ("start", "length", "expected"),
+    [
+        (3, 4, b"3456"),  # a range in the middle
+        (7, None, b"789"),  # to the end of the file
+        (0, 4, b"0123"),  # from the beginning
+        (8, 5, b"89"),  # the file ends before the range does
+        (10, None, b""),  # starting at the end
+        (25, 3, b""),  # starting past the end
+        (4, 0, b""),
+        (0, None, b"0123456789"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_file_read_returns_requested_range(
+    tmp_path: Path,
+    start: int,
+    length: int | None,
+    expected: bytes,
+) -> None:
+    path = tmp_path / "range.bin"
+    path.write_bytes(b"0123456789")
+    files_access = Files()
+    async with ctx.scope(
+        "file-range",
+        files_access,
+        disposables=(files_access.access(path),),
+    ):
+        assert await File.read(start=start, length=length) == expected
+
+
+@pytest.mark.asyncio
+async def test_file_read_start_only_and_length_only(tmp_path: Path) -> None:
+    content: bytes = os.urandom(200_000)
+    path = tmp_path / "large-range.bin"
+    path.write_bytes(content)
+    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+        assert await file.read(start=150_000) == content[150_000:]
+        assert await file.read(length=100_000) == content[:100_000]
+        # spanning more than a single chunk
+        assert await file.read(start=1, length=199_998) == content[1:199_999]
+
+
+@pytest.mark.parametrize(
+    ("start", "cause"),
+    [
+        (-1, OSError),
+        # far before the beginning - rejected without sizing a buffer by it
+        (-(10**15), OSError),
+        (2**64, OverflowError),
+    ],
+)
+@pytest.mark.asyncio
+async def test_file_read_translates_invalid_start(
+    tmp_path: Path,
+    start: int,
+    cause: type[Exception],
+) -> None:
+    path = tmp_path / "invalid-start.bin"
+    path.write_bytes(b"content")
+    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+        with pytest.raises(FileException, match="Failed to read file content") as exc_info:
+            await file.read(start=start)
+
+        assert type(exc_info.value.__cause__) is cause
+        # the file stays usable after a rejected range
+        assert await file.read() == b"content"
+
+
+@pytest.mark.parametrize("length", [-1, -(2**64)])
+@pytest.mark.asyncio
+async def test_file_read_translates_negative_length(
+    tmp_path: Path,
+    length: int,
+) -> None:
+    path = tmp_path / "negative-length.bin"
+    path.write_bytes(b"content")
+    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+        with pytest.raises(FileException, match="Failed to read file content") as exc_info:
+            await file.read(start=2, length=length)
+
+        assert isinstance(exc_info.value.__cause__, OSError | OverflowError)
+
+
+@pytest.mark.asyncio
+async def test_file_read_ranges_interleaved_with_writes(tmp_path: Path) -> None:
+    contents: list[bytes] = [bytes([index]) * (1000 + index * 70_000) for index in range(6)]
+    async with files_module.FileAccessContext(
+        tmp_path / "interleaved.bin", create=True, exclusive=False
+    ) as file:
+        results = await asyncio.gather(
+            *(
+                operation
+                for content in contents
+                for operation in (
+                    file.write(content),
+                    file.read(start=500, length=1000),
+                    file.read(start=len(content) - 10),
+                    file.read(),
+                )
+            )
+        )
+
+    for index, content in enumerate(contents):
+        _, middle, tail, whole = results[index * 4 : index * 4 + 4]
+        assert middle == content[500:1500]
+        assert tail == content[-10:]
+        assert whole == content
+
+
+@pytest.mark.asyncio
+async def test_file_read_range_without_pread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable_pread(fd: int, count: int, offset: int, /) -> bytes:
+        raise AssertionError("pread used where it is unavailable")
+
+    content: bytes = os.urandom(150_000)
+    path = tmp_path / "seeking-range.bin"
+    path.write_bytes(content)
+    async with files_module.FileAccessContext(path, create=False, exclusive=False) as file:
+        monkeypatch.setattr(files_module, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(files_module, "os", OSModuleStub(pread=unavailable_pread))
+        assert await file.read(start=100, length=50) == content[100:150]
+        assert await file.read(start=149_990) == content[149_990:]
+        assert await file.read(start=1, length=140_000) == content[1:140_001]
+        assert await file.read(start=200_000, length=5) == b""
+        assert await file.read(length=0) == b""
+        assert await file.read() == content
+        with pytest.raises(FileException, match="Failed to read file content"):
+            await file.read(start=-1)
+
+        with pytest.raises(FileException, match="Failed to read file content"):
+            await file.read(length=-1)
+
+
+def test_paths_is_state_of_path_tuples(tmp_path: Path) -> None:
+    first = tmp_path / "a.txt"
+    second = Path("relative") / "b.txt"
+    nested = tmp_path / "nested"
+    paths = files_module.Paths(
+        files=[first, second],
+        directories=[nested],
+    )
+
+    assert paths.files == (first, second)
+    assert paths.directories == (nested,)
+    assert json.loads(paths.to_json()) == {
+        "files": [str(first), str(second)],
+        "directories": [str(nested)],
+    }
+    assert files_module.Paths.from_json(paths.to_json()) == paths
+    assert files_module.Paths.from_mapping(paths.to_mapping()) == paths
+    assert paths.updating(files=()).files == ()
+
+
+@pytest.mark.asyncio
+async def test_traversal_returns_paths_state(tmp_path: Path) -> None:
+    (tmp_path / "file.txt").write_bytes(b"x")
+    (tmp_path / "dir").mkdir()
+    paths = await files_module._traverse_path_contents(tmp_path, False)  # pyright: ignore[reportPrivateUsage]
+
+    assert isinstance(paths, files_module.Paths)
+    assert paths.files == (tmp_path / "file.txt",)
+    assert paths.directories == (tmp_path / "dir",)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires pread")
+@pytest.mark.asyncio
+async def test_read_of_large_file_requests_at_most_int_max_bytes_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: list[int] = []
+
+    def large_fstat(fd: int, /) -> SimpleNamespace:
+        return SimpleNamespace(st_size=2**32)
+
+    def limited_pread(fd: int, count: int, offset: int, /) -> bytes:
+        # as on macOS, which rejects a count above INT_MAX instead of clamping it
+        if count > 2**31 - 1:
+            raise OSError(22, "Invalid argument")
+
+        requested.append(count)
+        # a short read - no buffer of the requested size is ever allocated
+        return os.pread(fd, min(count, 1024), offset)
+
+    path = tmp_path / "large.bin"
+    path.write_bytes(b"content")
+    monkeypatch.setattr(files_module, "os", OSModuleStub(fstat=large_fstat, pread=limited_pread))
+    handle: int = os.open(path, os.O_RDWR)
+    try:
+        content: bytes = await files_module._read_file_contents(handle, start=0, length=None)  # pyright: ignore[reportPrivateUsage]
+
+    finally:
+        os.close(handle)
+
+    assert content == b"content"
+    assert requested[0] == 2**31 - 1

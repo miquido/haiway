@@ -15,7 +15,7 @@ from errno import ENOENT
 from pathlib import Path
 from stat import S_ISREG
 from types import TracebackType
-from typing import Any, Final, NamedTuple, Protocol, final, overload, runtime_checkable
+from typing import Any, Final, Protocol, final, overload, runtime_checkable
 
 from haiway.attributes import State
 from haiway.helpers._directories import (
@@ -51,6 +51,9 @@ else:
 
 
 _READ_CHUNK: Final[int] = 64 * 1024
+# macOS rejects a pread of more than INT_MAX bytes, where os.read clamps the count
+# itself - a larger file is read in more than one call instead
+_READ_MAX: Final[int] = 2**31 - 1
 # waiting for a file lock is polled from the event loop, backing off between the
 # attempts - see `_lock_file_handle` for why it can't simply block
 _LOCK_RETRY_MIN: Final[float] = 0.005
@@ -72,7 +75,7 @@ __all__ = (
 
 
 @final
-class Paths(NamedTuple):
+class Paths(State):
     """
     Traversed filesystem entries grouped by type.
     Attributes
@@ -108,13 +111,18 @@ class PathTraversing(Protocol):
 class FileReading(Protocol):
     """
     Protocol for asynchronous file reading operations.
-    Implementations read the entire file contents and return them as bytes.
-    The file position is managed internally and reading always returns the
-    complete file contents from the beginning.
+    Implementations read the bytes of the file starting at the offset `start`,
+    at most `length` of them, or all of them up to the end of the file when
+    `length` is None. A range reaching past the end of the file returns only the
+    bytes the file has, none when it starts past the end. The file position is
+    managed internally, so every read depends only on its own range.
     """
 
     async def __call__(
         self,
+        *,
+        start: int,
+        length: int | None,
     ) -> bytes: ...
 
 
@@ -220,29 +228,52 @@ class File(State):
     @classmethod
     async def read(
         cls,
+        *,
+        start: int = 0,
+        length: int | None = None,
     ) -> bytes: ...
     @overload
     async def read(
         self,
+        *,
+        start: int = 0,
+        length: int | None = None,
     ) -> bytes: ...
     @statemethod
     async def read(
         self,
+        *,
+        start: int = 0,
+        length: int | None = None,
     ) -> bytes:
         """
-        Read the complete contents of the file.
+        Read the contents of the file, or a byte range of them.
+        Parameters
+        ----------
+        start : int, optional
+            Offset of the first byte to read. Default is 0, the beginning of
+            the file
+        length : int | None, optional
+            The number of bytes to read, or None to read up to the end of the
+            file. Default is None
         Returns
         -------
         bytes
-            The complete file contents as bytes
+            The bytes of the requested range - fewer than `length` when the
+            file ends before the range does, and empty when `start` is at or
+            past the end of the file
         Raises
         ------
         FileException
-            If reading the file fails
+            If reading the file fails, including a range the platform rejects,
+            such as a negative `start` or `length`
         ContextStateMissing
             If no file is currently open in the context
         """
-        return await self._reading()
+        return await self._reading(
+            start=start,
+            length=length,
+        )
 
     @overload
     @classmethod
@@ -536,27 +567,52 @@ def _directory_mode(
 @asynchronous
 def _read_file_contents(
     file_handle: int,
+    *,
+    start: int,
+    length: int | None,
 ) -> bytes:
     try:
-        # Read all bytes to EOF, avoiding TOCTOU on externally changing file size.
-        # The first chunk covers the whole file as it is now, plus the byte
-        # proving there is nothing more to read.
-        chunk_size: int = max(os.fstat(file_handle).st_size + 1, _READ_CHUNK)
+        # Read to EOF or to the end of the range, avoiding TOCTOU on externally
+        # changing file size. The first chunk covers the rest of the file as it
+        # is now, plus the byte proving there is nothing more to read - bounded
+        # by the whole file, so a bogus start can't inflate the buffer.
+        size: int = os.fstat(file_handle).st_size
+        chunk_size: int = min(max(min(size - start, size) + 1, _READ_CHUNK), _READ_MAX)
         chunks: MutableSequence[bytes] = []
-        # operations of a file run one at a time - the offset is this one's alone
-        os.lseek(file_handle, 0, os.SEEK_SET)
+        offset: int = start
+        remaining: int | None = length
+        if sys.platform == "win32":
+            # no pread - operations of a file run one at a time, so the offset
+            # of the descriptor is this one's alone
+            os.lseek(file_handle, start, os.SEEK_SET)
+
         while True:
-            chunk: bytes = os.read(file_handle, chunk_size)
+            # a negative length goes through as it is, the platform rejects it
+            requested: int = chunk_size if remaining is None else min(chunk_size, remaining)
+            chunk: bytes
+            if sys.platform == "win32":
+                chunk = os.read(file_handle, requested)
+
+            else:
+                chunk = os.pread(file_handle, requested, offset)
+
             if not chunk:
                 break
 
             chunks.append(chunk)
+            offset += len(chunk)
             chunk_size = _READ_CHUNK
+            if remaining is not None:
+                remaining -= len(chunk)
+                if remaining == 0:
+                    break
 
         return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
-    except OSError as exc:
-        raise FileException("Failed to read file content") from exc
+    except (OSError, OverflowError) as exc:
+        raise FileException(
+            f"Failed to read file content (start: {start}, length: {length})"
+        ) from exc
 
 
 @asynchronous
@@ -709,8 +765,19 @@ class FileAccessContext:
         entry: _FileEntry = _FileEntry(file_handle, loop)
         self._entry = entry
 
-        async def read_file() -> bytes:
-            return await self._operation(entry, _read_file_contents)
+        async def read_file(
+            *,
+            start: int,
+            length: int | None,
+        ) -> bytes:
+            return await self._operation(
+                entry,
+                lambda handle: _read_file_contents(
+                    handle,
+                    start=start,
+                    length=length,
+                ),
+            )
 
         async def write_file(content: bytes) -> None:
             await self._operation(
@@ -841,7 +908,10 @@ def _traverse_path_contents(
             if recursive:
                 pending.extend(reversed(found))
 
-        return Paths(tuple(files), tuple(directories))
+        return Paths(
+            files=files,
+            directories=directories,
+        )
 
     except OSError as exc:
         raise FileException(f"Failed to traverse directory: {root}") from exc
