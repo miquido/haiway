@@ -1659,9 +1659,32 @@ async def test_directory_access_name_refused_by_the_platform_fails_on_entering(
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("name", ["x\0y", "x\0y/file", "\ud800"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "x\0y",
+        "x\0y/file",
+        pytest.param(
+            "\ud800",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="a lone surrogate is a valid name on Windows"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("create", [False, True])
-@pytest.mark.parametrize("handles", [True, False])
+@pytest.mark.parametrize(
+    "handles",
+    [
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="Windows opens through the path alone"
+            ),
+        ),
+        False,
+    ],
+)
 @pytest.mark.asyncio
 async def test_file_access_path_refused_by_the_platform_is_a_file_exception(
     name: str,
@@ -1715,14 +1738,19 @@ async def test_file_access_failed_entering_releases_its_claim(
     else:
         started = threading.Event()
         release = threading.Event()
-        open_file = files_module._open_file  # pyright: ignore[reportPrivateUsage]
+        # the opener the platform uses, relative to directory handles or through the full path
+        open_file = (
+            files_module._open_file  # pyright: ignore[reportPrivateUsage]
+            if files_module.DIRECTORY_HANDLES
+            else files_module._open_file_path  # pyright: ignore[reportPrivateUsage]
+        )
 
         def blocked_open_file(path: Path, /, **arguments: Any) -> int:
             started.set()
             release.wait(5)
             return open_file(path, **arguments)
 
-        monkeypatch.setattr(files_module, "_open_file", blocked_open_file)
+        monkeypatch.setattr(files_module, open_file.__name__, blocked_open_file)
         path.write_bytes(b"")
         entering = asyncio.create_task(access.__aenter__())
         assert await asyncio.to_thread(started.wait, 2)
@@ -1797,7 +1825,8 @@ async def test_directory_access_exclusive_lock_waits_for_release(
     [
         ("a", ("a",)),
         ("a/b/c", ("a", "b", "c")),
-        ("a\\b", ("a\\b",)),
+        # a separator on Windows only
+        ("a\\b", ("a", "b") if sys.platform == "win32" else ("a\\b",)),
         ("a..b", ("a..b",)),
         (".a", (".a",)),
         ("a.", ("a.",)),
