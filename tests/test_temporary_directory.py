@@ -327,9 +327,8 @@ async def test_cancellation_during_creation_leaves_nothing(
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    async with asyncio.timeout(2):
-        while list(tmp_path.iterdir()):
-            await asyncio.sleep(0.02)
+    # undone before the cancellation is delivered, not after it
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.asyncio
@@ -744,9 +743,7 @@ async def test_exit_cancellation_reraised_after_removal(tmp_path: Path) -> None:
     with pytest.raises(asyncio.CancelledError):
         await exiting
 
-    async with asyncio.timeout(2):
-        while list(tmp_path.iterdir()):
-            await asyncio.sleep(0.02)
+    assert list(tmp_path.iterdir()) == []  # removed before the cancellation is delivered
 
 
 def test_used_from_different_event_loop_refused(tmp_path: Path) -> None:
@@ -1327,6 +1324,39 @@ async def test_copy_checks_the_opened_source_after_a_rename(
         monkeypatch.undo()
         assert (copied / "replacement.txt").read_text() == "replacement"
         assert (tmp.path / "original" / "original.txt").read_text() == "original"
+
+
+@pytest.mark.asyncio
+async def test_copy_into_the_source_swapped_in_after_describing_it_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_lstat = os.lstat
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        await tmp.write("input/original.txt", "original")
+        await tmp.write("dest/replacement.txt", "replacement")
+
+        def swapping_lstat(path: Any, **options: Any) -> os.stat_result:
+            described = original_lstat(path, **options)
+            if path == tmp.path / "input":  # between describing the source and opening it
+                path.rename(tmp.path / "original")
+                (tmp.path / "dest").rename(path)
+
+            return described
+
+        def endless_copy(
+            source: int, target: int, buffer: bytearray, stop: threading.Event, /, *, shown: str
+        ) -> int:
+            pytest.fail("the copy into its own source started, it would never end")
+
+        monkeypatch.setattr(temporary_module.os, "lstat", swapping_lstat)
+        monkeypatch.setattr(temporary_module, "_copy_tree", endless_copy)
+        # the destination is inside the source actually opened, found only by its identity
+        with pytest.raises(FileException, match="contains the copy destination"):
+            await tmp.copy(tmp.path / "input", name="input/out")
+
+        monkeypatch.undo()
+        assert sorted(entry.name for entry in (tmp.path / "input").iterdir()) == ["replacement.txt"]
 
 
 @pytest.mark.asyncio
@@ -2656,6 +2686,112 @@ async def test_removal_dropped_by_the_executor_is_recorded_and_releases_the_dire
     (failed,) = removal_failures(recorder)
     assert failed.attributes == {"path": str(tmp.path), "error.type": "FileException"}
     assert tmp.path.exists()  # left where it is, content included
+    shutil.rmtree(tmp.path)
+
+
+class QueuingFailingExecutor(ThreadPoolExecutor):
+    # queues the work, then fails to start a thread for it - as submit does when no
+    # thread can be created - leaving the work for a later thread to run
+    def __init__(self) -> None:
+        super().__init__(max_workers=1)
+        self.queued: list[Callable[[], object]] = []
+
+    def submit[**Args, Result](
+        self,
+        fn: Callable[Args, Result],
+        /,
+        *args: Args.args,
+        **kwargs: Args.kwargs,
+    ) -> Future[Result]:
+        self.queued.append(lambda: fn(*args, **kwargs))
+        raise RuntimeError("can't start new thread")
+
+
+def reusing(path: Path) -> int:
+    # the lowest free number - the one closed last when nothing opened meanwhile
+    return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+
+@pytest.mark.asyncio
+async def test_operation_reported_never_started_but_run_later_leaves_the_handle_alone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("source")
+    duplicated: list[int] = []
+    original_dup = os.dup
+
+    def recording_dup(handle: int, /) -> int:
+        duplicated.append(original_dup(handle))
+        return duplicated[-1]
+
+    scope = TemporaryDirectory.prepared(parent=tmp_path / "parent")
+    tmp = await scope.__aenter__()
+    executor = QueuingFailingExecutor()
+    asyncio.get_running_loop().set_default_executor(executor)
+    monkeypatch.setattr(os, "dup", recording_dup)
+    with pytest.raises(FileException, match="executor is unavailable"):
+        await tmp.copy(source)
+
+    monkeypatch.undo()
+    reused = reusing(tmp_path / "reused.txt")
+    try:
+        assert [reused] == duplicated  # the number the operation was given, closed since
+        (late,) = executor.queued
+        with pytest.raises(FileException, match="given up"):
+            late()
+
+        os.write(reused, b"intact")  # still open, never closed by the late work
+        assert (tmp_path / "reused.txt").read_bytes() == b"intact"
+        assert list(tmp.path.iterdir()) == []
+
+    finally:
+        os.close(reused)
+
+    await scope.__aexit__(None, None, None)  # its removal cannot start either, never raised
+    shutil.rmtree(tmp.path)
+
+
+@pytest.mark.asyncio
+async def test_removal_reported_never_started_but_run_later_leaves_the_handle_alone(
+    tmp_path: Path,
+) -> None:
+    loop = asyncio.get_running_loop()
+    working = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(working)
+    scope = TemporaryDirectory.prepared(parent=tmp_path / "parent")
+    tmp = await scope.__aenter__()
+    await tmp.write("a.txt", "x")
+    working.shutdown()
+    directory = os.stat(tmp.path)
+    held: list[int] = []
+    for entry in os.listdir("/dev/fd"):
+        try:
+            if os.path.samestat(os.fstat(int(entry)), directory):
+                held.append(int(entry))
+
+        except OSError:
+            pass  # the descriptor of the listing itself, closed already
+
+    executor = QueuingFailingExecutor()
+    loop.set_default_executor(executor)
+    await scope.__aexit__(None, None, None)  # never raised
+    reused = reusing(tmp_path / "reused.txt")
+    try:
+        assert [reused] == held  # the number the removal was given, closed since
+        (late,) = executor.queued
+        with pytest.raises(FileException, match="given up"):
+            late()
+
+        os.write(reused, b"intact")  # still open, never closed by the late work
+        assert (tmp_path / "reused.txt").read_bytes() == b"intact"
+        assert permissions(tmp_path / "reused.txt") == 0o600
+        assert (tmp.path / "a.txt").read_text() == "x"  # nothing removed by the late work
+
+    finally:
+        os.close(reused)
+
     shutil.rmtree(tmp.path)
 
 

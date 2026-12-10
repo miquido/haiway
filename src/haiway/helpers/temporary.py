@@ -18,6 +18,7 @@ from pathlib import Path
 from stat import S_IMODE, S_ISDIR, S_ISLNK, S_ISREG
 from tempfile import mkdtemp
 from threading import Event
+from threading import Lock as ThreadLock
 from time import monotonic
 from types import TracebackType
 from typing import (
@@ -834,8 +835,9 @@ async def _executed[Result](
 ) -> tuple[Future[Result] | FileException, CancelledError | None]:
     # The work done in the default executor, its result or failure read from the
     # future - or a FileException when the executor cannot take it or drops it, in
-    # which case it never started and whatever it would own stays the caller's - with
-    # a cancellation of the waiter to deliver once the caller is done
+    # which case it is not waited for, though an executor which queued it before failing
+    # may run it later or already be starting it - with a cancellation of the waiter to
+    # deliver once the caller is done
     loop: AbstractEventLoop = get_running_loop()
     cause: RuntimeError | None = None
     cancellation: CancelledError | None = None
@@ -866,11 +868,19 @@ async def _executed[Result](
     return unavailable, cancellation
 
 
-def _closing[Result](
+def _claimed[Result](
     work: Callable[[int], Result],
     handle: int,
+    claim: ThreadLock,
     /,
 ) -> Result:
+    # The handle is handed over through the claim - taken by whichever side acquires it
+    # first, and closed by that side alone. Given up by the caller first, the number may
+    # name another descriptor by now, so nothing is done with it - and nobody reads the
+    # failure, the caller having concluded the work never ran.
+    if not claim.acquire(blocking=False):
+        raise FileException("Temporary directory work started after it was given up")
+
     try:
         return work(handle)
 
@@ -895,9 +905,13 @@ async def _finished[Result](
     except OSError as exc:
         raise FileException("Failed to start temporary directory operation") from exc
 
-    done, cancellation = await _executed(partial(_closing, work, handle))
+    claim: ThreadLock = ThreadLock()
+    done, cancellation = await _executed(partial(_claimed, work, handle, claim))
     if isinstance(done, FileException):
-        os.close(handle)  # never started, so never taken by the work
+        # not waited for, so given up - closed here unless the work took it already
+        if claim.acquire(blocking=False):
+            os.close(handle)
+
         raise cancellation or done
 
     if cancellation is not None:
@@ -963,7 +977,6 @@ def _remove_blocking(
     handle: int,
     /,
 ) -> None:
-    # owns the handle - closed here, once nothing works through it any more
     try:
         # the contents through the handle held since its creation, so that they are
         # its own wherever the directory is now
@@ -989,9 +1002,6 @@ def _remove_blocking(
 
     except OSError as exc:
         raise FileException(f"Failed to remove temporary directory: {str(path)!r}") from exc
-
-    finally:
-        os.close(handle)
 
 
 def _create_blocking(
@@ -1048,17 +1058,23 @@ async def _removed(
     # Each waits for its own executor work the same way in turn - a loop shutting down
     # cancels every task, and one not waiting through that would let a thread outlive
     # the wait. Their outcomes are retrieved by their own callbacks.
-    # The removal owns the handle, closed here only when it never started.
+    # The handle is handed over to the removal, closed here only when it did not take it.
     cancellation: CancelledError | None = None
     for operation in running:
         settled: CancelledError | None = await completed(operation)
         cancellation = cancellation or settled
 
-    removal, settled = await _executed(partial(_remove_blocking, path, handle))
+    claim: ThreadLock = ThreadLock()
+    removal, settled = await _executed(
+        partial(_claimed, partial(_remove_blocking, path), handle, claim)
+    )
     cancellation = cancellation or settled
     failure: BaseException | None
     if isinstance(removal, FileException):
-        os.close(handle)  # never started, so never taken by the removal
+        # not waited for, so given up - closed here unless the removal took it already
+        if claim.acquire(blocking=False):
+            os.close(handle)
+
         failure = removal
 
     else:
