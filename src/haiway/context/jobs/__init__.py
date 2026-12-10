@@ -46,6 +46,7 @@ from haiway.context.jobs.types import (
 )
 from haiway.context.types import (
     JobDecodeFailure,
+    JobMissingException,
     JobsMissing,
 )
 
@@ -75,6 +76,7 @@ __all__ = (
     "JobFetching",
     "JobFinish",
     "JobFunction",
+    "JobMissingException",
     "JobPending",
     "JobQuery",
     "JobQuerying",

@@ -42,7 +42,7 @@ class JobRecording(Protocol):
 
 
 class JobClaiming(Protocol):
-    """Hands out the oldest claimable pending job of any of the names to the runner, or ``None``."""
+    """Hands out the job of any of the names claimable the longest to the runner, or ``None``."""
 
     async def __call__(
         self,
@@ -52,7 +52,7 @@ class JobClaiming(Protocol):
 
 
 class JobReleasing(Protocol):
-    """Ends the last claim of a pending job made by the runner, as its outcome tells."""
+    """Ends the claim of a job made by the runner, as its outcome tells, also when late."""
 
     async def __call__(
         self,
@@ -99,10 +99,14 @@ class JobsStoreSession(State):
     Stores hold arguments and results as JSON text and never decode them: the text read back is
     equivalent to the one given, a store may normalize it. The origin of a job is kept with it
     and handed out with its request. A job is ``"pending"`` from its recording until a release
-    fixes its outcome or it is cancelled. Cancelled, finished and failed jobs are settled.
-    Every operation takes one record, so a field with a default can
-    be added to a record later without breaking a store. A time limit and a retry delay are at
-    most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days.
+    fixes its outcome or it is cancelled. Cancelled, finished and failed jobs are settled, and a
+    settled job keeps its outcome: only late releases still end its attempts. A pending job is
+    claimable from one time, the ``claimable`` of its summary: its creation until its first
+    claim, then the deadline of each claim - its time limit added to the time of the claim -
+    unless a release before that deadline gives it back, to the time of its retry or of its
+    return. Each time is by the clock of the store. Every operation takes one record, so a field
+    with a default can be added to a record later without breaking a store. A time limit and a
+    retry delay are at most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days.
 
     Attributes
     ----------
@@ -111,26 +115,32 @@ class JobsStoreSession(State):
         returns its identifier. It raises ``JobContentRejected`` when the store cannot hold the
         argument.
     claiming : JobClaiming
-        Hands out the oldest claimable pending job of any of the names given, or ``None`` when
-        there is none, without waiting. An empty mapping matches nothing. A job is claimable
-        when it is not cancelled and has no claim yet, its last claim passed its deadline, its
-        last claim gave it back and the time of its retry passed, or its last claim was
-        returned. The claim is appended to its attempts with the deadline its time limit gives:
-        the seconds mapped to its name added to the time of the claim, by the clock of the store.
-        The request carries the number of tries of the job, this claim included: claims
+        Hands out the pending job of any of the names given whose claimable time passed, the
+        earliest claimable time first and the smallest identifier among equal times, or
+        ``None`` when there is none, without waiting. An empty mapping matches nothing. The
+        claim is appended to its attempts, and the claimable time of the job becomes the
+        deadline of the claim: the seconds mapped to its name added to the time of the claim.
+        A claim past its deadline counts as a try which timed out, and the job is claimable
+        again. The request carries the number of tries of the job, this claim included: claims
         which ended returned are not counted. It raises ``ValueError`` for a time limit which is
         not finite, above 0 and at most ``MAXIMUM_TIME_LIMIT``.
     releasing : JobReleasing
-        Ends the last claim of a pending job, made by the runner, also after its deadline. A
-        ``JobFinish`` fixes its outcome as finished with its content, a ``JobFail`` as failed. A
-        ``JobRetry`` gives it back: it sets the retry of the last attempt to its delay added to
-        the time of the release, by the clock of the store, and the job stays pending. A
-        ``JobReturn`` gives it back without a failure: the attempt ends as returned, the job
-        stays pending, is claimable at once and the attempt is not counted as a try. It is
-        ignored when the job is no longer pending - settled - another runner claimed it since
-        or the claim already ended. It raises ``JobContentRejected`` when the store cannot hold
-        the content of a ``JobFinish``, and ``ValueError`` for a retry delay which is not
-        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT``.
+        Ends the last claim of the job made by the runner, and is ignored when that claim has
+        an end already, the runner made none, or the store does not hold the job. Released
+        before its deadline, as the last claim of a pending job, its outcome applies: a
+        ``JobFinish`` finishes the job with its content, a ``JobFail`` fails it, a ``JobRetry``
+        ends the attempt as retried and makes the job claimable from its delay added to the time
+        of the release, and a ``JobReturn`` ends the attempt as returned, makes the job
+        claimable at once and the attempt is not counted as a try. Any other release is late
+        and ends its attempt only, except that a ``JobFinish`` finishes the job while it is
+        pending - a newer claim still running is not stopped. A late ``JobFinish`` ends the
+        attempt as finished unless the job failed, when nothing is recorded - a store has to
+        keep this, ``JobSummary.status`` lists a settled job with an attempt ended as finished
+        as finished; a late ``JobFail`` or ``JobRetry`` ends it as failed with its detail,
+        without a retry; a late ``JobReturn`` records nothing, the claim stays counted as a
+        try. It raises ``JobContentRejected`` when the store cannot hold the content of a
+        ``JobFinish``, and ``ValueError`` for a retry delay which is not finite, at least 0 and
+        at most ``MAXIMUM_TIME_LIMIT``.
     fetching : JobFetching
         Returns the outcome of a job: a ``JobResult`` when it finished, a ``JobError`` when it
         failed, a ``JobCancelled`` when it was cancelled, and a ``JobPending`` while the store
@@ -139,16 +149,16 @@ class JobsStoreSession(State):
         Cancels a job which is not settled: it records the time of the cancellation, by the
         clock of the store, atomically with the check that the job is not settled yet, and
         returns the summary of the job after the operation. A cancelled job is settled: it is
-        never claimed again and the releases of its claims are ignored, a claim running is not
-        interrupted. A job already settled - finished, failed or cancelled - is left unchanged,
-        the time of an earlier cancellation does not move. It returns ``Missing`` when the store
-        does not hold the job.
+        never claimed again and the releases of its claims end their attempts only, as late
+        ones, a claim running is not interrupted. A job already settled - finished, failed or
+        cancelled - is left unchanged, the time of an earlier cancellation does not move. It
+        returns ``Missing`` when the store does not hold the job.
     querying : JobQuerying
         Lists jobs matching every given filter, oldest first. ``None`` does not filter, an empty
         set matches nothing. Pagination tokens are made by the store and opaque to callers. It
         raises ``ValueError`` for a malformed token or a limit it does not accept: the
-        runtime passes it on to the caller. An attempt which ended returned makes the status
-        ``"pending"``, a cancelled job has the status ``"cancelled"`` whatever its attempts.
+        runtime passes it on to the caller. The statuses filtered are the ones
+        ``JobSummary.status`` derives, by the clock of the store.
     """
 
     recording: JobRecording
@@ -173,7 +183,7 @@ class JobsStoreSession(State):
         claim: JobClaim,
         /,
     ) -> JobRequest | None:
-        """Hand out the oldest claimable pending job of any of the names to the runner."""
+        """Hand out the job of any of the names claimable the longest to the runner."""
         return await self.claiming(claim)
 
     @statemethod
@@ -182,7 +192,7 @@ class JobsStoreSession(State):
         release: JobRelease,
         /,
     ) -> None:
-        """End the last claim of the pending job made by the runner."""
+        """End the claim of the job made by the runner, also when late."""
         return await self.releasing(release)
 
     @statemethod

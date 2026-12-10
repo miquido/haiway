@@ -21,6 +21,7 @@ INTERFACE_NAMES = (
     "JobDecodeFailure",
     "JobException",
     "JobFunction",
+    "JobMissingException",
     "JobStatus",
     "JobSummary",
     "Jobs",

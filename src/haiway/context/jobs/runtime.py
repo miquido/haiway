@@ -1,7 +1,8 @@
+from asyncio import Task, current_task
 from collections.abc import Set
 from contextvars import ContextVar, Token
 from types import TracebackType
-from typing import Any, ClassVar, Self, final
+from typing import Any, ClassVar, Literal, Self, final
 from uuid import UUID
 
 from haiway.attributes import State
@@ -22,7 +23,12 @@ from haiway.context.jobs.types import (
     JobSummary,
 )
 from haiway.context.observability import ObservabilityLink
-from haiway.context.types import ContextMissing, JobDecodeFailure, JobsMissing
+from haiway.context.types import (
+    ContextMissing,
+    JobDecodeFailure,
+    JobMissingException,
+    JobsMissing,
+)
 from haiway.types import Missing
 from haiway.utils.pagination import Paginated, Pagination
 
@@ -34,6 +40,36 @@ __all__ = (
 
 
 @final
+class _Stopping:
+    __slots__ = ("interruption",)
+
+    def __init__(
+        self,
+        interruption: KeyboardInterrupt | SystemExit | None,
+    ) -> None:
+        # the exit raised by a job, None when the scope ended otherwise
+        self.interruption: KeyboardInterrupt | SystemExit | None = interruption
+
+
+@final
+class _Closed:
+    __slots__ = ("interruption",)
+
+    def __init__(
+        self,
+        interruption: KeyboardInterrupt | SystemExit | None,
+    ) -> None:
+        # the exit raised by a job, raised by Jobs.scope once closed, None when none was raised
+        self.interruption: KeyboardInterrupt | SystemExit | None = interruption
+
+
+# open until Jobs.scope exits or a job raises an exit, stopping until its shutdown completes:
+# the store is open for the tries still running and the bindings entered already, no new binding
+# enters. Closed once the shutdown completed
+type _RuntimeState = Literal["open"] | _Stopping | _Closed
+
+
+@final
 class JobsRuntime:
     _context: ClassVar[ContextVar[Self]] = ContextVar("JobsRuntime")
 
@@ -41,19 +77,59 @@ class JobsRuntime:
         self,
         *,
         store: JobsStoreSession,
-        executor: JobsExecutor,
+        concurrency_limit: int,
     ) -> None:
         self._store_session: JobsStoreSession = store
-        self._executor: JobsExecutor = executor
-        self._closed: bool = False
-        executor._runtime = self  # pyright: ignore[reportPrivateUsage]
+        self._state: _RuntimeState = "open"
+        # the task which entered Jobs.scope, cancelled to end it when a job raises an exit
+        owner: Task[Any] | None = current_task()
+        assert owner is not None  # nosec: B101
+        self._owner: Task[Any] = owner
+        self._executor: JobsExecutor = JobsExecutor(
+            self,
+            store=store,
+            concurrency_limit=concurrency_limit,
+        )
 
-    @classmethod
-    def current(cls) -> JobsRuntime | None:
-        return cls._context.get(None)
+    @property
+    def open(self) -> bool:
+        return self._state == "open"
 
-    def _ensure_open(self) -> None:
-        if self._closed:
+    def interrupt(
+        self,
+        signal: KeyboardInterrupt | SystemExit,
+        /,
+    ) -> None:
+        # raised only by tries, which all end before the shutdown completes
+        assert not isinstance(self._state, _Closed)  # nosec: B101
+        match self._state:
+            case "open":
+                # stopping at once: nothing is claimed any more and the running tries are given
+                # back, also the ones ending before the shutdown begins
+                self._state = _Stopping(signal)
+                self._executor.stop()
+
+            case _Stopping(interruption=None):
+                self._state = _Stopping(signal)  # the shutdown stops the executor already
+
+            case _Stopping():
+                return  # the first one ends the scope
+
+        # cancelled also when the scope exits already, the cancellation is taken back when the
+        # signal is raised instead
+        self._owner.cancel()
+
+    def raise_interruption(self) -> None:
+        match self._state:
+            case _Closed(interruption=KeyboardInterrupt() | SystemExit() as interruption):
+                self._owner.uncancel()
+                raise interruption
+
+            case "open" | _Stopping() | _Closed():
+                return  # no job raised an exit
+
+    def _ensure_store_open(self) -> None:
+        if isinstance(self._state, _Closed):
             raise JobsMissing("Jobs are not available after the end of Jobs.scope")
 
     async def spawn[Argument: State, Result: State](
@@ -62,7 +138,11 @@ class JobsRuntime:
         argument: Argument,
         /,
     ) -> Job[Result]:
-        self._ensure_open()
+        self._ensure_store_open()
+        if not JobsRegistry.registered(job):
+            # its name would run the registered one, or nothing at all
+            raise ValueError(f"Job {job.name!r} is not the job registered under its name")
+
         # refused right here rather than by the run, which would never accept it - what
         # is stored is the argument as given, the run validates it again
         job._validated_argument(argument)  # pyright: ignore[reportPrivateUsage]
@@ -90,7 +170,7 @@ class JobsRuntime:
         identifier: UUID,
         /,
     ) -> JobFetchOutcome:
-        self._ensure_open()
+        self._ensure_store_open()
         return await self._store_session.fetch(JobFetch(identifier=identifier))
 
     async def handle(
@@ -98,7 +178,7 @@ class JobsRuntime:
         identifier: UUID,
         /,
     ) -> Job[State] | Missing:
-        self._ensure_open()
+        self._ensure_store_open()
         match await self._store_session.fetch(JobFetch(identifier=identifier)):
             case (
                 JobResult(name=name)
@@ -120,7 +200,7 @@ class JobsRuntime:
         identifier: UUID,
         /,
     ) -> JobSummary | Missing:
-        self._ensure_open()
+        self._ensure_store_open()
         return await self._store_session.cancel(JobCancel(identifier=identifier))
 
     async def cancel_requested(
@@ -140,7 +220,7 @@ class JobsRuntime:
         statuses: Set[JobStatus] | None,
         pagination: Pagination,
     ) -> Paginated[JobSummary]:
-        self._ensure_open()
+        self._ensure_store_open()
         return await self._store_session.query(
             JobQuery(
                 identifiers=identifiers,
@@ -154,13 +234,19 @@ class JobsRuntime:
         await self._executor.startup()
 
     async def _shutdown(self) -> None:
-        await self._executor.shutdown()
+        if self._state == "open":  # or stopping already for the exit a job raised
+            self._state = _Stopping(None)
 
-    def close(self) -> None:
-        self._closed = True
+        try:
+            await self._executor.shutdown()
+
+        finally:
+            # an exit raised by a job until now is kept for Jobs.scope to raise
+            assert isinstance(self._state, _Stopping)  # nosec: B101
+            self._state = _Closed(self._state.interruption)
 
     def bind(self) -> Token[JobsRuntime]:
-        if self._closed:
+        if not self.open:
             raise JobsMissing("Jobs are not available after the end of Jobs.scope")
 
         return JobsRuntime._context.set(self)
@@ -178,7 +264,8 @@ class JobsBinding:
     number of times, nested and by many tasks at once, each use restores exactly what it
     replaced.
 
-    Entering it after the ``Jobs.scope`` which made it ended raises ``JobsMissing``.
+    Entering it once the ``Jobs.scope`` which made it began to exit raises ``JobsMissing``, a
+    use entered before works until the shutdown of the scope completes.
     """
 
     _tokens: ClassVar[ContextVar[tuple[Token[JobsRuntime], ...]]] = ContextVar(
@@ -225,7 +312,8 @@ class Job[Result: State = State](State, serializable=False):
 
     The handle owns nothing: the job lives in the job store of the runtime which created the
     handle, and abandoning the handle never affects it. A store may remove settled jobs, as
-    ``InMemoryJobsStore`` removes all but the latest ones, after which the handle finds nothing.
+    ``InMemoryJobsStore`` removes all but the latest ones, after which ``result`` raises
+    ``JobMissingException``.
 
     Attributes
     ----------
@@ -251,10 +339,13 @@ class Job[Result: State = State](State, serializable=False):
         Result | Missing
             The result of the job, decoded with the result type of the job registered under
             its name in this process, or ``Missing`` when there is no outcome yet - the job is
-            pending - or the store does not hold the job.
+            pending.
 
         Raises
         ------
+        JobMissingException
+            When the store does not hold the job: it removed the settled job, or the handle
+            names a job of another store.
         JobException
             When the job failed, with the qualified name of the exception type which failed it
             as its ``detail``.
@@ -266,7 +357,11 @@ class Job[Result: State = State](State, serializable=False):
         RuntimeError
             When no job is registered under its name in this process.
         """
-        match await self._runtime.fetch(self.identifier):
+        outcome: JobFetchOutcome = await self._runtime.fetch(self.identifier)
+        if outcome is Missing:
+            raise JobMissingException(self.name, self.identifier)
+
+        match outcome:
             case JobResult(content=content):
                 job: JobFunction[Any, Result] = JobsRegistry.job(self.name)
                 try:
@@ -286,7 +381,7 @@ class Job[Result: State = State](State, serializable=False):
             case JobCancelled() as cancelled:
                 raise cancelled.exception()
 
-            case _:
+            case JobPending():
                 return Missing
 
     def typed[R: State](

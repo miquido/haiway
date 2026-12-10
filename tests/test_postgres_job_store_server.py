@@ -120,22 +120,25 @@ class Database:
         )
 
     async def expire(self, identifier: UUID) -> None:
-        # the last claim was made an hour ago and passed its deadline
+        # the last claim was made an hour ago and passed its deadline, the claimable time
         await self.admin.execute(
-            "UPDATE haiway_job_attempts"
-            " SET started = started - interval '1 hour',"
-            "     deadline = statement_timestamp() - interval '1 second'"
+            "UPDATE haiway_job_attempts SET started = started - interval '1 hour'"
             " WHERE job = $1 AND number = (SELECT max(number) FROM haiway_job_attempts"
             " WHERE job = $1)",
             identifier,
         )
+        await self.admin.execute(
+            "UPDATE haiway_jobs SET claimable = statement_timestamp() - interval '1 second'"
+            " WHERE identifier = $1",
+            identifier,
+        )
 
     async def give_back(self, identifier: UUID) -> None:
-        # the retry of the last attempt came
+        # the retry of the last attempt came: claimable since the attempt ended
         await self.admin.execute(
-            "UPDATE haiway_job_attempts SET retry = ended"
-            " WHERE job = $1 AND number = (SELECT max(number) FROM haiway_job_attempts"
-            " WHERE job = $1)",
+            "UPDATE haiway_jobs SET claimable = ("
+            "    SELECT ended FROM haiway_job_attempts WHERE job = $1 ORDER BY number DESC LIMIT 1"
+            ") WHERE identifier = $1",
             identifier,
         )
 
@@ -227,7 +230,12 @@ async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None
             blank.schema,
         )
     }
-    assert {"haiway_jobs_claim", "haiway_jobs_created", "haiway_jobs_names"} <= indexes
+    assert {
+        "haiway_jobs_claim",
+        "haiway_jobs_created",
+        "haiway_jobs_names",
+        "haiway_jobs_statuses",
+    } <= indexes
     # it never touches the table of execute_migrations
     legacy = await blank.admin.fetchval("SELECT to_regclass($1)", f"{blank.schema}.migrations")
     assert legacy is None
@@ -401,13 +409,13 @@ async def test_claim_appends_an_attempt_by_the_clock_of_the_database(
     (attempt,) = await database.attempts(identifier)
     assert attempt["number"] == 1
     assert attempt["runner"] == RUNNER
-    assert attempt["deadline"] - attempt["started"] == timedelta(seconds=12.5)
     assert attempt["started"] >= created
     assert attempt["ended"] is None
     assert attempt["outcome"] is None
-    assert attempt["retry"] is None
     row = await database.job(identifier)
     assert row["status"] == "pending"
+    # the deadline of the claim, from the one time of the statement
+    assert row["claimable"] - attempt["started"] == timedelta(seconds=12.5)
 
 
 @pytest.mark.asyncio
@@ -515,7 +523,8 @@ async def test_claim_gives_the_deadline_of_the_limit_of_the_name_claimed(
     assert (await session.claim(JobClaim(runner=RUNNER, limits=limits))) is not None
     for identifier, seconds in ((short, 5), (long, 600)):
         (attempt,) = await database.attempts(identifier)
-        assert attempt["deadline"] - attempt["started"] == timedelta(seconds=seconds)
+        claimable = (await database.job(identifier))["claimable"]
+        assert claimable - attempt["started"] == timedelta(seconds=seconds)
 
 
 @pytest.mark.asyncio
@@ -593,7 +602,7 @@ async def test_release_with_a_result_finishes_the_job(
     assert attempt["outcome"] == "finished"
     assert attempt["ended"] >= attempt["started"]
     assert attempt["detail"] is None
-    assert attempt["retry"] is None
+    assert row["claimable"] is None
     assert await session.fetch(JobFetch(identifier=identifier)) == JobResult(
         name="job", identifier=identifier, content='{"ok": true}'
     )
@@ -631,7 +640,7 @@ async def test_release_with_a_failure_fails_the_job(
     assert attempt["outcome"] == "failed"
     assert attempt["detail"] == detail
     assert attempt["ended"] >= attempt["started"]
-    assert attempt["retry"] is None
+    assert row["claimable"] is None
     assert await session.fetch(JobFetch(identifier=identifier)) == JobError(
         name="job", identifier=identifier, detail=detail
     )
@@ -681,7 +690,7 @@ async def test_release_of_an_unclaimed_or_unknown_job_is_ignored(
 
 
 @pytest.mark.asyncio
-async def test_release_by_a_runner_which_lost_the_job_to_a_reclaim_is_ignored(
+async def test_late_result_of_a_runner_which_lost_the_job_to_a_reclaim_finishes_it(
     database: Database,
     session: JobsStoreSession,
 ) -> None:
@@ -691,13 +700,64 @@ async def test_release_by_a_runner_which_lost_the_job_to_a_reclaim_is_ignored(
     await session.release(
         JobRelease(runner=RUNNER, identifier=identifier, outcome=JobFinish(content="1"))
     )
-    assert (await database.job(identifier))["status"] == "pending"
+    row = await database.job(identifier)
+    assert row["status"] == "finished"
+    assert row["result"] == "1"
+    assert row["claimable"] is None
+    assert [attempt["outcome"] for attempt in await database.attempts(identifier)] == [
+        "finished",
+        None,
+    ]
+    # the claim still running finds the job settled: its end is recorded, the result is not
     await session.release(
         JobRelease(runner=OTHER, identifier=identifier, outcome=JobFinish(content="2"))
     )
+    assert await database.job(identifier) == row
+    assert [attempt["outcome"] for attempt in await database.attempts(identifier)] == [
+        "finished",
+        "finished",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_late_failure_is_recorded_on_its_attempt_and_leaves_the_job_row_alone(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    identifier = await claimed(database, session)
+    await database.expire(identifier)
     row = await database.job(identifier)
-    assert row["status"] == "finished"
-    assert row["result"] == "2"
+    await session.release(
+        JobRelease(runner=RUNNER, identifier=identifier, outcome=JobRetry(delay=0, detail="E"))
+    )
+    assert await database.job(identifier) == row
+    (attempt,) = await database.attempts(identifier)
+    assert attempt["outcome"] == "failed"
+    assert attempt["detail"] == "E"
+    request = await claim(session, OTHER)
+    assert request is not None
+    assert request.attempt == 2
+
+
+@pytest.mark.asyncio
+async def test_late_result_for_a_failed_job_records_nothing(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    identifier = await claimed(database, session)
+    await database.expire(identifier)
+    assert await claim(session, OTHER) is not None
+    await session.release(
+        JobRelease(runner=OTHER, identifier=identifier, outcome=JobFail(detail="E"))
+    )
+    row = await database.job(identifier)
+    attempts = await database.attempts(identifier)
+    await session.release(
+        JobRelease(runner=RUNNER, identifier=identifier, outcome=JobFinish(content="1"))
+    )
+    assert await database.job(identifier) == row
+    assert await database.attempts(identifier) == attempts
+    assert row["status"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -731,7 +791,7 @@ async def test_released_job_is_not_claimed_again(
 
 
 @pytest.mark.asyncio
-async def test_release_racing_a_reclaim_never_overwrites_the_reclaimer(
+async def test_release_racing_a_reclaim_finishes_the_job_either_way(
     database: Database,
 ) -> None:
     async with database.store(connections=8).open() as session:
@@ -750,13 +810,14 @@ async def test_release_racing_a_reclaim_never_overwrites_the_reclaimer(
             )
             row = await database.job(identifier)
             attempts = await database.attempts(identifier)
-            # either the release won the lock and finished the job before the claim saw it,
-            # or the claim won and the release was fenced out
-            if row["status"] == "finished":
-                assert len(attempts) == 1
-            else:
-                assert row["status"] == "pending"
-                assert len(attempts) == 2
+            # either the release won the lock and finished the job before the claim saw it, or
+            # the claim won and the late result still finished it, the new claim left running
+            assert row["status"] == "finished"
+            assert row["result"] == "1"
+            assert row["claimable"] is None
+            assert attempts[0]["outcome"] == "finished"
+            assert len(attempts) in (1, 2)
+            assert [attempt["outcome"] for attempt in attempts[1:]] in ([], [None])
 
 
 # retry
@@ -791,16 +852,36 @@ async def test_retry_gives_the_job_back_and_keeps_it_pending(
     (attempt,) = await database.attempts(identifier)
     assert attempt["outcome"] == "retried"
     assert attempt["detail"] == "ValueError"
-    # the end and the retry are the time of one statement
-    assert attempt["retry"] - attempt["ended"] == timedelta(seconds=3600)
+    # the end and the claimable time are the time of one statement
+    assert row["claimable"] - attempt["ended"] == timedelta(seconds=3600)
     assert await session.fetch(JobFetch(identifier=identifier)) == JobPending(
         name="job", identifier=identifier
     )
     (summary,) = await session.query(JobQuery(pagination=Pagination.of(limit=10)))
     assert summary.status == "pending"
-    assert summary.attempts[0].end == JobAttemptRetried(
-        ended=attempt["ended"], detail="ValueError", retry=attempt["retry"]
-    )
+    assert summary.claimable == row["claimable"]
+    assert summary.attempts[0].end == JobAttemptRetried(ended=attempt["ended"], detail="ValueError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    (JobRetry(delay=0), JobReturn()),
+    ids=("retried", "returned"),
+)
+async def test_release_which_keeps_the_job_pending_makes_it_claimable_from_its_end(
+    database: Database,
+    session: JobsStoreSession,
+    outcome: JobReleaseOutcome,
+) -> None:
+    identifier = await claimed(database, session)
+    await session.release(JobRelease(runner=RUNNER, identifier=identifier, outcome=outcome))
+    (attempt,) = await database.attempts(identifier)
+    row = await database.job(identifier)
+    assert row["status"] == "pending"
+    assert row["result"] is None
+    # a delay of 0 and a return are claimable from the end, the time of the one statement
+    assert row["claimable"] == attempt["ended"]
 
 
 @pytest.mark.asyncio
@@ -827,8 +908,8 @@ async def test_job_given_back_is_claimable_once_its_retry_came(
     assert request.attempt == 2
     attempts = await database.attempts(identifier)
     assert [attempt["runner"] for attempt in attempts] == [RUNNER, OTHER]
-    assert attempts[0]["retry"] is not None
-    assert attempts[1]["retry"] is None
+    assert attempts[0]["outcome"] == "retried"
+    assert attempts[1]["outcome"] is None
     assert await claim(session, uuid4()) is None
 
 
@@ -845,18 +926,31 @@ async def test_job_given_back_without_a_delay_is_claimable_at_once(
 
 
 @pytest.mark.asyncio
-async def test_job_given_back_is_handed_out_in_its_place_of_creation(
+async def test_job_given_back_is_handed_out_by_the_time_it_became_claimable(
     database: Database,
     session: JobsStoreSession,
 ) -> None:
     first = await retried(database, session, 0)
     second = await session.record(JobSpawn(name="job", argument=ARGUMENT))
+    # claimable since its retry, before the creation of the second
     request = await claim(session, OTHER)
     assert request is not None
     assert request.identifier == first
     request = await claim(session, OTHER)
     assert request is not None
     assert request.identifier == second
+
+    third = await session.record(JobSpawn(name="job", argument=ARGUMENT))
+    assert await claim(session, RUNNER) is not None  # the third
+    await session.release(JobRelease(runner=RUNNER, identifier=third, outcome=JobReturn()))
+    fourth = await session.record(JobSpawn(name="job", argument=ARGUMENT))
+    # created after the third was returned, the fourth is claimable from its creation only
+    request = await claim(session, OTHER)
+    assert request is not None
+    assert request.identifier == third
+    request = await claim(session, OTHER)
+    assert request is not None
+    assert request.identifier == fourth
 
 
 @pytest.mark.asyncio
@@ -894,7 +988,7 @@ async def test_retry_of_an_unclaimed_unknown_or_settled_job_is_ignored(
     await session.release(JobRelease(runner=RUNNER, identifier=finished, outcome=JobRetry(delay=0)))
     assert await database.job(finished) == row
     (attempt,) = await database.attempts(finished)
-    assert attempt["retry"] is None
+    assert attempt["outcome"] == "finished"
 
 
 @pytest.mark.asyncio
@@ -943,15 +1037,20 @@ async def test_runner_which_lost_the_job_to_a_reclaim_cannot_retry_it(
     identifier = await claimed(database, session)
     await database.expire(identifier)
     assert await claim(session, OTHER) is not None
-    attempts = await database.attempts(identifier)
+    row = await database.job(identifier)
     await session.release(
         JobRelease(runner=RUNNER, identifier=identifier, outcome=JobRetry(delay=0))
     )
-    assert await database.attempts(identifier) == attempts
+    # recorded as a failure of its attempt, the job and the newer claim are left alone
+    assert await database.job(identifier) == row
+    attempts = await database.attempts(identifier)
+    assert [attempt["outcome"] for attempt in attempts] == ["failed", None]
     await session.release(
         JobRelease(runner=OTHER, identifier=identifier, outcome=JobRetry(delay=0))
     )
-    assert (await database.attempts(identifier))[1]["retry"] is not None
+    attempts = await database.attempts(identifier)
+    assert [attempt["outcome"] for attempt in attempts] == ["failed", "retried"]
+    assert (await database.job(identifier))["claimable"] == attempts[1]["ended"]
 
 
 @pytest.mark.asyncio
@@ -1223,6 +1322,9 @@ async def test_fetch_is_pending_for_pending_jobs_and_missing_for_unknown_ones(
         "status = 'failed', result = '1'",
         "result = '1'",
         "status = 'running'",
+        "claimable = NULL",  # pending without its claimable time
+        "status = 'finished', result = '1'",  # settled with a claimable time
+        "status = 'cancelled', cancelled = now()",
     ],
 )
 async def test_outcome_columns_are_kept_consistent_by_checks(
@@ -1246,10 +1348,12 @@ async def test_outcome_checks_accept_the_consistent_outcomes(
 ) -> None:
     done, failed = await recorded(session, 2)
     await database.admin.execute(
-        "UPDATE haiway_jobs SET status = 'finished', result = 'null' WHERE identifier = $1", done
+        "UPDATE haiway_jobs SET status = 'finished', result = 'null', claimable = NULL"
+        " WHERE identifier = $1",
+        done,
     )
     await database.admin.execute(
-        "UPDATE haiway_jobs SET status = 'failed' WHERE identifier = $1", failed
+        "UPDATE haiway_jobs SET status = 'failed', claimable = NULL WHERE identifier = $1", failed
     )
 
 
@@ -1258,15 +1362,14 @@ async def test_attempts_are_checked(database: Database, session: JobsStoreSessio
     identifier = await claimed(database, session)
     with pytest.raises(asyncpg.CheckViolationError):
         await database.admin.execute(
-            "UPDATE haiway_job_attempts SET deadline = started - interval '1 second'"
-            " WHERE job = $1",
+            "UPDATE haiway_job_attempts SET number = 0 WHERE job = $1",
             identifier,
         )
 
     with pytest.raises(asyncpg.UniqueViolationError):
         await database.admin.execute(
-            "INSERT INTO haiway_job_attempts (job, number, runner, started, deadline)"
-            " VALUES ($1, 1, $2, now(), now())",
+            "INSERT INTO haiway_job_attempts (job, number, runner, started)"
+            " VALUES ($1, 1, $2, now())",
             identifier,
             RUNNER,
         )
@@ -1280,14 +1383,9 @@ async def test_attempts_are_checked(database: Database, session: JobsStoreSessio
         "outcome = 'finished'",  # an outcome without an end
         "outcome = 'paused', ended = started",
         "ended = started - interval '1 second', outcome = 'finished'",
-        "ended = started, outcome = 'finished', retry = started",
-        "ended = started, outcome = 'failed', retry = started",
-        "ended = started, outcome = 'retried'",  # a retry without its time
         "ended = started, outcome = 'finished', detail = 'ValueError'",
-        "ended = started + interval '1 minute', outcome = 'retried',"
-        " retry = started + interval '1 second'",
+        "ended = started, outcome = 'returned', detail = 'ValueError'",
         "detail = 'ValueError'",
-        "retry = started",
     ],
 )
 async def test_attempt_end_columns_are_kept_consistent_by_checks(
@@ -1313,8 +1411,9 @@ async def test_attempt_end_columns_are_kept_consistent_by_checks(
         "ended = started, outcome = 'finished'",
         "ended = started, outcome = 'failed'",
         "ended = started, outcome = 'failed', detail = 'ValueError'",
-        "ended = started, outcome = 'retried', retry = started",
-        "ended = started, outcome = 'retried', detail = 'ValueError', retry = started",
+        "ended = started, outcome = 'retried'",
+        "ended = started, outcome = 'retried', detail = 'ValueError'",
+        "ended = started, outcome = 'returned'",
     ],
 )
 async def test_attempt_end_checks_accept_the_consistent_ends(
@@ -1371,7 +1470,7 @@ class CancelResult(State):
 
 
 @pytest.mark.asyncio
-async def test_runtime_cancel_during_a_running_attempt_discards_its_result(
+async def test_runtime_cancel_during_a_running_attempt_records_its_end_only(
     database: Database,
 ) -> None:
     started = asyncio.Event()
@@ -1400,7 +1499,7 @@ async def test_runtime_cancel_during_a_running_attempt_discards_its_result(
             while len(observed) < 2:
                 await asyncio.sleep(0.01)
 
-        await asyncio.sleep(0.2)  # the release of the finished attempt, ignored
+        await asyncio.sleep(0.2)  # the release of the finished attempt, recorded on it only
 
         with pytest.raises(JobCancelledException):
             await job.result()
@@ -1413,4 +1512,5 @@ async def test_runtime_cancel_during_a_running_attempt_discards_its_result(
     row = await database.job(job.identifier)
     assert row["status"] == "cancelled"
     assert row["result"] is None
-    assert (await database.attempts(job.identifier))[-1]["outcome"] is None
+    assert row["claimable"] is None
+    assert (await database.attempts(job.identifier))[-1]["outcome"] == "finished"

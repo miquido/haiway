@@ -86,10 +86,10 @@ async def test_a_failing_release_does_not_end_the_runtime() -> None:
     store: FailingOnce = FailingOnce("release")
     async with Jobs.scope(store=JobsStore(opening=store.open)):
         first: Job[Output] = await Jobs.spawn(double, Request(n=1))
-        await asyncio.sleep(0.1)  # the first release fails
+        await asyncio.sleep(0.1)  # the first release fails, and is retried
         assert store.failures == 1
         second: Job[Output] = await Jobs.spawn(double, Request(n=2))
         outcome: JobResult | JobError = await wait_for(settled(store, second.identifier), 1)
 
-    assert store.jobs[first.identifier].outcome is None
+    assert isinstance(store.jobs[first.identifier].outcome, JobResult)
     assert isinstance(outcome, JobResult)

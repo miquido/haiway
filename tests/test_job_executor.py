@@ -1,16 +1,18 @@
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from logging import getLogger
 from typing import Any
 from uuid import UUID, uuid4
 
-from pytest import mark, raises
+from pytest import LogCaptureFixture, MonkeyPatch, mark, raises
 
 from haiway import LoggerObservability, Observability, ObservabilityLink, State, ctx
 from haiway.context import ContextIdentifier, ScopeKind
 from haiway.context.jobs import (
     MAXIMUM_TIME_LIMIT,
+    Job,
     JobError,
     JobRequest,
     JobResult,
@@ -18,12 +20,16 @@ from haiway.context.jobs import (
     JobsStore,
     JobsStoreSession,
 )
+from haiway.context.jobs import executor as executor_module
 from haiway.context.jobs.executor import JobsExecutor
+from haiway.context.jobs.registration import JobFunction, JobsRegistry
+from haiway.context.jobs.runtime import JobsRuntime
 from haiway.context.jobs.types import (
     JobClaim,
     JobContentRejected,
     JobFinish,
     JobRelease,
+    JobReturn,
     JobSpawn,
 )
 from haiway.types import Missing
@@ -153,7 +159,7 @@ async def test_time_limit_turned_into_another_exception_still_fails_with_timeout
 
 
 @mark.asyncio
-async def test_result_past_the_time_limit_fails_with_timeout() -> None:
+async def test_result_past_the_time_limit_is_released_as_the_result() -> None:
     @Jobs.register(name="executor_ignores_timeout", time_limit=0.05)
     async def ignoring(request: Request) -> Output:
         try:
@@ -162,12 +168,13 @@ async def test_result_past_the_time_limit_fails_with_timeout() -> None:
         except asyncio.CancelledError:
             pass
 
-        return Output()
+        return Output(n=9)
 
-    _, _, outcome = await run_job(ignoring, Request())
+    _, stored, outcome = await run_job(ignoring, Request())
 
-    assert isinstance(outcome, JobError)
-    assert outcome.detail == "TimeoutError"
+    assert isinstance(outcome, JobResult)
+    assert Output.from_json(outcome.content) == Output(n=9)
+    assert stored.retries == []
 
 
 @mark.asyncio
@@ -602,17 +609,28 @@ class SlowClaim(MemoryStore):
 
 
 @mark.asyncio
-async def test_worker_cancelled_twice_during_a_claim_still_gives_the_request_back() -> None:
-    @Jobs.register(name="executor_cancelled_during_claim")
-    async def job(request: Request) -> Output:
+async def test_worker_cancelled_twice_during_a_claim_still_gives_the_request_back(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    async def finishes(request: Request) -> Output:
         return Output()
 
+    job: JobFunction[Request, Output] = JobFunction(
+        finishes,
+        name="executor_cancelled_during_claim",
+        time_limit=60,
+    )
+    # the only registered job, so the claim waits for the store up to its time limit
+    monkeypatch.setattr(JobsRegistry, "_registry", {job.name: job})
     store: SlowClaim = SlowClaim()
     identifier: UUID = await store.record(
         JobSpawn(name="executor_cancelled_during_claim", argument=Request().to_json())
     )
     async with store.open() as session:
-        executor: JobsExecutor = JobsExecutor(store=session, concurrency_limit=1)
+        executor: JobsExecutor = JobsRuntime(
+            store=session,
+            concurrency_limit=1,
+        )._executor  # pyright: ignore[reportPrivateUsage]
         worker: asyncio.Task[Any] = asyncio.create_task(
             executor._claim(uuid4())  # pyright: ignore[reportPrivateUsage]
         )
@@ -624,6 +642,11 @@ async def test_worker_cancelled_twice_during_a_claim_still_gives_the_request_bac
         with raises(asyncio.CancelledError):
             await worker
 
+        # the claim goes on without the worker, and gives back what it got
+        await asyncio.wait_for(
+            asyncio.gather(*executor._claims),  # pyright: ignore[reportPrivateUsage]
+            5,
+        )
         await asyncio.wait_for(
             asyncio.gather(*executor._releases),  # pyright: ignore[reportPrivateUsage]
             5,
@@ -656,3 +679,1077 @@ async def test_cancellation_raised_by_the_retry_delay_fails_the_job_without_runn
     assert runs == [1]
     assert stored.returns == 0
     assert len(stored.claims) == 1
+
+
+@mark.parametrize("operation", ("spawn", "handle", "result", "cancel_requested"))
+@mark.asyncio
+async def test_job_using_the_runtime_when_stopped_by_the_shutdown_is_given_back(
+    operation: str,
+) -> None:
+    started: asyncio.Event = asyncio.Event()
+    used: list[str] = []
+
+    @Jobs.register(name=f"executor_shutdown_child_{operation}")
+    async def child(request: Request) -> Output:
+        return Output()
+
+    @Jobs.register(name=f"executor_shutdown_using_{operation}")
+    async def using(request: Request) -> Output:
+        spawned: Job[Output] = await Jobs.spawn(child, Request())
+        started.set()
+        try:
+            await asyncio.sleep(10)
+
+        except asyncio.CancelledError:
+            match operation:
+                case "spawn":
+                    await Jobs.spawn(child, Request())
+
+                case "handle":
+                    await Jobs.handle(spawned.identifier)
+
+                case "result":
+                    await spawned.result()
+
+                case _:
+                    await Jobs.cancel_requested()
+
+            used.append(operation)
+            raise
+
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(using, Request())
+        await asyncio.wait_for(started.wait(), 5)
+
+    stored: Stored = store.jobs[spawned.identifier]
+    assert used == [operation]
+    assert stored.outcome is None  # given back, not failed
+    assert stored.returns == 1
+    assert [claim.returned for claim in stored.claims] == [True]
+
+
+@mark.parametrize("variant", ("cancel_then_sleep", "cancel_then_return", "raise_cancelled"))
+@mark.asyncio
+async def test_job_cancelling_its_own_task_fails_once_and_the_runtime_keeps_running(
+    variant: str,
+) -> None:
+    runs: list[str] = []
+
+    @Jobs.register(name=f"executor_self_cancelling_{variant}")
+    async def cancelling(request: Request) -> Output:
+        runs.append(variant)
+        task: asyncio.Task[Any] | None = asyncio.current_task()
+        assert task is not None
+        match variant:
+            case "cancel_then_sleep":
+                task.cancel()
+                await asyncio.sleep(0)
+
+            case "cancel_then_return":
+                task.cancel()
+
+            case _:
+                raise asyncio.CancelledError()
+
+        return Output()
+
+    @Jobs.register(name=f"executor_after_self_cancelling_{variant}")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+        cancelled = await Jobs.spawn(cancelling, Request())
+        failed: JobResult | JobError = await settled(store, cancelled.identifier)
+        following = await Jobs.spawn(finishes, Request(n=5))
+        finished: JobResult | JobError = await settled(store, following.identifier)
+
+    assert isinstance(failed, JobError)
+    assert failed.detail == "CancelledError"
+    assert runs == [variant]
+    assert len(store.jobs[cancelled.identifier].claims) == 1
+    assert store.jobs[cancelled.identifier].returns == 0
+    assert isinstance(finished, JobResult)
+
+
+class FailingRelease(MemoryStore):
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures: int = failures
+        self.attempts: list[float] = []
+
+    async def release(self, release: JobRelease) -> None:
+        self.attempts.append(asyncio.get_running_loop().time())
+        if len(self.attempts) <= self.failures:
+            raise ConnectionError("store unavailable")
+
+        await super().release(release)
+
+
+@mark.asyncio
+async def test_release_the_store_fails_is_retried_until_stored() -> None:
+    @Jobs.register(name="executor_release_retried")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: FailingRelease = FailingRelease(failures=2)
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(finishes, Request(n=4))
+        outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert Output.from_json(outcome.content) == Output(n=4)
+    assert len(store.attempts) == 3
+    assert len(store.jobs[spawned.identifier].claims) == 1
+
+
+@mark.asyncio
+async def test_release_is_retried_only_until_the_deadline_of_its_claim(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(executor_module, "_RELEASE_TIME_MIN", 0.0)
+
+    @Jobs.register(name="executor_release_until_deadline", time_limit=0.3)
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: FailingRelease = FailingRelease(failures=1_000)
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(finishes, Request(n=4))
+        async with asyncio.timeout(5):
+            while len(store.attempts) < 2:  # retried
+                await asyncio.sleep(0.005)
+
+        await asyncio.sleep(0.6)  # past the deadline of the claim
+        attempts: int = len(store.attempts)
+        await asyncio.sleep(0.3)
+        assert len(store.attempts) == attempts  # given up
+
+    assert store.attempts[-1] - store.attempts[0] < 0.3
+    assert store.jobs[spawned.identifier].outcome is None
+
+
+@mark.asyncio
+async def test_release_past_the_deadline_of_its_claim_is_retried_for_a_while(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(executor_module, "_RELEASE_TIME_MIN", 1.0)
+
+    @Jobs.register(name="executor_late_release_retried", time_limit=0.05)
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: FailingRelease = FailingRelease(failures=3)
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(finishes, Request(n=4))
+        outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert len(store.attempts) == 4
+    assert store.attempts[-1] - store.attempts[0] > 0.05  # past the deadline of the claim
+
+
+class SlowSucceedingRelease(MemoryStore):
+    async def release(self, release: JobRelease) -> None:
+        await asyncio.sleep(0.01)  # a store answering over a network
+        await super().release(release)
+
+
+@mark.asyncio
+async def test_release_of_a_try_past_its_time_limit_is_stored() -> None:
+    runs: list[int] = []
+
+    @Jobs.register(name="executor_timed_out_released", time_limit=0.05, retry_limit=1)
+    async def slow(request: Request) -> Output:
+        runs.append(1)
+        if len(runs) == 1:
+            await asyncio.sleep(10)
+
+        return Output(n=request.n)
+
+    store: SlowSucceedingRelease = SlowSucceedingRelease()
+    async with Jobs.scope(store=JobsStore(opening=store.open)):
+        spawned = await Jobs.spawn(slow, Request(n=6))
+        outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert [retry.detail for retry in store.jobs[spawned.identifier].retries] == ["TimeoutError"]
+    assert len(store.jobs[spawned.identifier].claims) == 2
+
+
+class StalledClaim(MemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: int = 0
+        self.stalled: asyncio.Event = asyncio.Event()
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        self.calls += 1
+        if self.calls == 1:
+            self.stalled.set()
+            await asyncio.Event().wait()  # never answers
+
+        return await super().claim(claim)
+
+
+@mark.asyncio
+async def test_shutdown_abandons_a_stalled_claim_after_a_short_wait(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(executor_module, "_SHUTDOWN_GRACE", 0.1, raising=False)
+
+    @Jobs.register(name="executor_stalled_claim_at_shutdown")  # something to claim
+    async def job(request: Request) -> Output:
+        return Output()
+
+    store: StalledClaim = StalledClaim()
+    async with asyncio.timeout(5):
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            await asyncio.wait_for(store.stalled.wait(), 5)
+
+    assert store.calls == 1
+
+
+class StalledRelease(MemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.releasing: asyncio.Event = asyncio.Event()
+
+    async def release(self, release: JobRelease) -> None:
+        self.releasing.set()
+        await asyncio.Event().wait()  # never answers
+
+
+@mark.asyncio
+async def test_shutdown_abandons_a_stalled_release_after_a_short_wait(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(executor_module, "_SHUTDOWN_GRACE", 0.1, raising=False)
+
+    @Jobs.register(name="executor_stalled_release")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: StalledRelease = StalledRelease()
+    async with asyncio.timeout(5):
+        async with Jobs.scope(store=JobsStore(opening=store.open)):
+            spawned = await Jobs.spawn(finishes, Request(n=1))
+            await asyncio.wait_for(store.releasing.wait(), 5)
+
+    assert store.jobs[spawned.identifier].outcome is None
+
+
+@mark.asyncio
+async def test_unexpected_end_of_the_executor_is_logged(
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    async def failing(self: JobsExecutor, runner: UUID) -> None:
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(JobsExecutor, "_claim", failing)
+    with caplog.at_level(logging.ERROR):
+        async with Jobs.scope(store=JobsStore(opening=MemoryStore().open)):
+            async with asyncio.timeout(5):
+                while "Jobs executor stopped unexpectedly" not in caplog.text:
+                    await asyncio.sleep(0.005)
+
+    assert "RuntimeError" in caplog.text
+
+
+class InterruptingStore(MemoryStore):
+    def __init__(self, signal: type[BaseException]) -> None:
+        super().__init__()
+        self.signal: type[BaseException] = signal
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        raise self.signal()
+
+    async def release(self, release: JobRelease) -> None:
+        raise self.signal()
+
+
+@mark.asyncio
+@mark.parametrize("signal", (KeyboardInterrupt, SystemExit, Interrupting))
+async def test_claiming_lets_an_interrupt_through(signal: type[BaseException]) -> None:
+    # only an Exception is a failure of the store, anything else is not caught
+    store: InterruptingStore = InterruptingStore(signal)
+    async with store.open() as session:
+        executor: JobsExecutor = JobsRuntime(
+            store=session,
+            concurrency_limit=1,
+        )._executor  # pyright: ignore[reportPrivateUsage]
+        with raises(signal):
+            await executor._claiming(  # pyright: ignore[reportPrivateUsage]
+                uuid4(),
+                {"executor_interrupted": 60.0},
+                claimed=asyncio.get_running_loop().time(),
+            )
+
+
+@mark.asyncio
+@mark.parametrize("signal", (KeyboardInterrupt, SystemExit, Interrupting))
+async def test_releasing_lets_an_interrupt_through(signal: type[BaseException]) -> None:
+    store: InterruptingStore = InterruptingStore(signal)
+    async with store.open() as session:
+        executor: JobsExecutor = JobsRuntime(
+            store=session,
+            concurrency_limit=1,
+        )._executor  # pyright: ignore[reportPrivateUsage]
+        with raises(signal):
+            await executor._releasing(  # pyright: ignore[reportPrivateUsage]
+                JobRelease(runner=uuid4(), identifier=uuid4(), outcome=JobReturn()),
+                deadline=asyncio.get_running_loop().time() + 60.0,
+            )
+
+
+@mark.asyncio
+async def test_shutdown_cancelled_meanwhile_raises_the_cancellation() -> None:
+    started: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name="executor_shutdown_cancelled")
+    async def lingering(request: Request) -> Output:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.1)  # winds down slowly
+            raise
+
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with store.open() as session:
+        runtime: JobsRuntime = JobsRuntime(
+            store=session,
+            concurrency_limit=1,
+        )
+        await runtime._startup()  # pyright: ignore[reportPrivateUsage]
+        spawned: Job[Output] = await runtime.spawn(lingering, Request())
+        await asyncio.wait_for(started.wait(), 5)
+        shutdown: asyncio.Task[None] = asyncio.create_task(
+            runtime._shutdown()  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.02)
+        shutdown.cancel()
+        with raises(asyncio.CancelledError):
+            await shutdown
+
+        async with asyncio.timeout(5):
+            while store.jobs[spawned.identifier].returns == 0:
+                await asyncio.sleep(0.005)
+
+
+def recording_sleep(
+    monkeypatch: MonkeyPatch,
+    delays: list[float],
+    *,
+    blocking_after: int,
+    on_delay: Any = None,
+) -> None:
+    # the backoff of the claimer as it is asked for, without waiting - past `blocking_after`
+    # delays it blocks until cancelled, so the list stays as recorded
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        if on_delay is not None:
+            await on_delay(len(delays))
+
+        if len(delays) >= blocking_after:
+            await asyncio.Event().wait()
+
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(executor_module, "sleep", sleep)
+
+
+@mark.asyncio
+async def test_claimer_backs_off_doubling_and_resets_once_it_gets_a_job(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    @Jobs.register(name="executor_backoff_reset")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: MemoryStore = MemoryStore()
+    delays: list[float] = []
+    spawned: list[UUID] = []
+
+    async def on_delay(count: int) -> None:
+        if count == 7:  # the next claim gets a job
+            spawned.append(
+                await store.record(JobSpawn(name=finishes.name, argument=Request(n=1).to_json()))
+            )
+
+    recording_sleep(monkeypatch, delays, blocking_after=9, on_delay=on_delay)
+    async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+        async with asyncio.timeout(5):
+            while len(delays) < 9:
+                await asyncio.sleep(0.001)
+
+    assert delays == [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 0.05, 0.1]
+    assert isinstance(store.jobs[spawned[0]].outcome, JobResult)
+
+
+class CancellingClaim(MemoryStore):
+    def __init__(self, cancellations: int) -> None:
+        super().__init__()
+        self.cancellations: int = cancellations
+        self.calls: int = 0
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        self.calls += 1
+        if self.calls <= self.cancellations:
+            raise asyncio.CancelledError()  # a breach of the contract of the store
+
+        return await super().claim(claim)
+
+
+@mark.asyncio
+async def test_store_raising_a_cancellation_from_a_claim_is_backed_off_like_a_failure(
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    @Jobs.register(name="executor_claim_cancelled_by_store")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: CancellingClaim = CancellingClaim(cancellations=3)
+    delays: list[float] = []
+    recording_sleep(monkeypatch, delays, blocking_after=1_000)
+    with caplog.at_level(logging.ERROR):
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            spawned = await Jobs.spawn(finishes, Request(n=2))
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert delays[:3] == [0.05, 0.1, 0.2]
+    assert caplog.text.count("Store raised a cancellation claiming jobs") == 3
+    assert "Jobs executor" not in caplog.text  # still running
+
+
+class UnrequestedName(MemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.unrequested: UUID = uuid4()
+        self.handing: asyncio.Event = asyncio.Event()
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        if self.handing.is_set():
+            return JobRequest(
+                name="executor_never_registered",
+                identifier=self.unrequested,
+                content=Request().to_json(),
+                attempt=1,
+            )
+
+        return await super().claim(claim)
+
+
+@mark.asyncio
+async def test_request_of_an_unrequested_name_stops_the_executor_naming_it(
+    caplog: LogCaptureFixture,
+) -> None:
+    started: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name="executor_running_at_unrequested")
+    async def blocking(request: Request) -> Output:
+        started.set()
+        await asyncio.sleep(10)
+        return Output()
+
+    store: UnrequestedName = UnrequestedName()
+    with caplog.at_level(logging.ERROR):
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=2):
+            spawned = await Jobs.spawn(blocking, Request())
+            await asyncio.wait_for(started.wait(), 5)
+            store.handing.set()
+            async with asyncio.timeout(5):
+                while "Jobs executor stopped unexpectedly" not in caplog.text:
+                    await asyncio.sleep(0.005)
+
+            # the try running when it stopped is given back, not failed
+            async with asyncio.timeout(5):
+                while store.jobs[spawned.identifier].returns == 0:
+                    await asyncio.sleep(0.005)
+
+    assert str(store.unrequested) in caplog.text
+    assert "executor_never_registered" in caplog.text
+    assert store.jobs[spawned.identifier].outcome is None
+
+
+@mark.asyncio
+async def test_stalled_claim_is_abandoned_after_the_shortest_time_limit(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    async def doubling(request: Request) -> Output:
+        return Output(n=request.n * 2)
+
+    job: JobFunction[Request, Output] = JobFunction(
+        doubling,
+        name="executor_stalled_claim_shortest",
+        time_limit=0.2,
+    )
+    longer: JobFunction[Request, Output] = JobFunction(
+        doubling,
+        name="executor_stalled_claim_longer",
+        time_limit=60,
+    )
+    monkeypatch.setattr(JobsRegistry, "_registry", {job.name: job, longer.name: longer})
+    store: StalledClaim = StalledClaim()
+    async with asyncio.timeout(5):
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            spawned = await Jobs.spawn(job, Request(n=3))
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert store.calls >= 2
+
+
+@mark.asyncio
+async def test_stalled_claim_is_abandoned_after_the_longest_claim_time(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(executor_module, "_CLAIM_TIME_MAX", 0.2)
+
+    async def doubling(request: Request) -> Output:
+        return Output(n=request.n * 2)
+
+    job: JobFunction[Request, Output] = JobFunction(
+        doubling,
+        name="executor_stalled_claim_capped",
+        time_limit=60,
+    )
+    monkeypatch.setattr(JobsRegistry, "_registry", {job.name: job})
+    store: StalledClaim = StalledClaim()
+    async with asyncio.timeout(5):
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            spawned = await Jobs.spawn(job, Request(n=3))
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert store.calls >= 2
+
+
+@mark.asyncio
+async def test_request_handed_out_by_a_claim_in_flight_at_shutdown_is_given_back() -> None:
+    @Jobs.register(name="executor_claim_in_flight_at_shutdown")
+    async def job(request: Request) -> Output:
+        return Output()
+
+    store: SlowClaim = SlowClaim()
+    identifier: UUID = await store.record(JobSpawn(name=job.name, argument=Request().to_json()))
+    async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+        await asyncio.wait_for(store.claimed.wait(), 5)
+
+    stored: Stored = store.jobs[identifier]
+    assert stored.outcome is None
+    assert [claim.returned for claim in stored.claims] == [True]
+
+
+@mark.asyncio
+async def test_release_failures_are_logged_first_and_on_giving_up_only(
+    caplog: LogCaptureFixture,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(executor_module, "_RELEASE_TIME_MIN", 0.0)
+
+    @Jobs.register(name="executor_release_logged", time_limit=0.3)
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: FailingRelease = FailingRelease(failures=1_000)
+    with caplog.at_level(logging.DEBUG):
+        async with Jobs.scope(store=JobsStore(opening=store.open)):
+            spawned = await Jobs.spawn(finishes, Request(n=4))
+            async with asyncio.timeout(5):
+                while "Releasing job" not in caplog.text or "gave up" not in caplog.text:
+                    await asyncio.sleep(0.005)
+
+    released: list[logging.LogRecord] = [
+        record for record in caplog.records if str(spawned.identifier) in record.getMessage()
+    ]
+    errors: list[str] = [
+        record.getMessage() for record in released if record.levelno >= logging.ERROR
+    ]
+    assert len(store.attempts) >= 3
+    assert len(errors) == 2
+    assert "ConnectionError" in errors[0]
+    assert "gave up" in errors[1]
+    assert "ConnectionError" in errors[1]
+    assert all("store unavailable" not in record.getMessage() for record in released)
+    assert sum(1 for record in released if record.levelno == logging.DEBUG) == (
+        len(store.attempts) - 2
+    )
+
+
+@mark.parametrize("signal", (KeyboardInterrupt, SystemExit))
+def test_exit_raised_by_a_job_ends_the_scope_and_counts_its_try(
+    signal: type[KeyboardInterrupt | SystemExit],
+) -> None:
+    other_started: asyncio.Event | None = None
+    body_cancelled: list[bool] = []
+
+    @Jobs.register(name=f"executor_exits_{signal.__name__}", retry_limit=3)
+    async def exiting(request: Request) -> Output:
+        assert other_started is not None
+        await other_started.wait()
+        raise signal()
+
+    @Jobs.register(name=f"executor_running_at_exit_{signal.__name__}", retry_limit=3)
+    async def running(request: Request) -> Output:
+        assert other_started is not None
+        other_started.set()
+        await asyncio.sleep(10)
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    spawned: list[UUID] = []
+
+    async def main() -> None:
+        nonlocal other_started
+        other_started = asyncio.Event()
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=2):
+            spawned.append((await Jobs.spawn(running, Request())).identifier)
+            spawned.append((await Jobs.spawn(exiting, Request())).identifier)
+            try:
+                await asyncio.sleep(10)
+
+            except asyncio.CancelledError:
+                body_cancelled.append(True)
+                raise
+
+    with raises(signal):
+        asyncio.run(asyncio.wait_for(main(), 5))
+
+    assert body_cancelled == [True]
+    running_job, exiting_job = (store.jobs[identifier] for identifier in spawned)
+    assert running_job.outcome is None  # pending again, given back by the shutdown
+    assert [claim.returned for claim in running_job.claims] == [True]
+    assert exiting_job.outcome is None  # tries left, retried
+    assert [claim.returned for claim in exiting_job.claims] == [False]
+    assert [(retry.delay, retry.detail) for retry in exiting_job.retries] == [
+        (0.0, signal.__qualname__)
+    ]
+
+
+@mark.parametrize("signal", (KeyboardInterrupt, SystemExit))
+def test_exit_raised_by_a_job_without_tries_left_fails_it(
+    signal: type[KeyboardInterrupt | SystemExit],
+) -> None:
+    @Jobs.register(name=f"executor_exits_finally_{signal.__name__}")
+    async def exiting(request: Request) -> Output:
+        raise signal()
+
+    store: MemoryStore = MemoryStore()
+    spawned: list[UUID] = []
+
+    async def main() -> None:
+        async with Jobs.scope(store=JobsStore(opening=store.open)):
+            spawned.append((await Jobs.spawn(exiting, Request())).identifier)
+            await asyncio.sleep(10)
+
+    with raises(signal):
+        asyncio.run(asyncio.wait_for(main(), 5))
+
+    stored: Stored = store.jobs[spawned[0]]
+    assert isinstance(stored.outcome, JobError)
+    assert stored.outcome.detail == signal.__qualname__
+    assert [claim.returned for claim in stored.claims] == [False]
+
+
+def test_exit_raised_by_a_job_stopped_by_the_shutdown_is_raised_by_the_scope() -> None:
+    started: asyncio.Event | None = None
+
+    @Jobs.register(name="executor_exits_at_shutdown")
+    async def exiting(request: Request) -> Output:
+        assert started is not None
+        started.set()
+        try:
+            await asyncio.sleep(10)
+
+        except asyncio.CancelledError:
+            raise KeyboardInterrupt() from None
+
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    spawned: list[UUID] = []
+    uncancelled: list[int] = []
+
+    async def main() -> None:
+        nonlocal started
+        started = asyncio.Event()
+        try:
+            async with Jobs.scope(store=JobsStore(opening=store.open)):
+                spawned.append((await Jobs.spawn(exiting, Request())).identifier)
+                await started.wait()
+
+        finally:
+            task: asyncio.Task[Any] | None = asyncio.current_task()
+            assert task is not None
+            uncancelled.append(task.cancelling())
+
+    with raises(KeyboardInterrupt):
+        asyncio.run(asyncio.wait_for(main(), 5))
+
+    assert uncancelled == [0]
+    stored: Stored = store.jobs[spawned[0]]
+    assert isinstance(stored.outcome, JobError)  # no tries left
+    assert stored.outcome.detail == KeyboardInterrupt.__qualname__
+    assert [claim.returned for claim in stored.claims] == [False]
+
+
+@mark.parametrize("signal", (KeyboardInterrupt, SystemExit))
+def test_exit_raised_by_a_job_stops_claiming_and_the_running_tries_at_once(
+    signal: type[KeyboardInterrupt | SystemExit],
+) -> None:
+    other_started: asyncio.Event | None = None
+    runs: list[str] = []
+    cancelled: list[str] = []
+    cancelled_while_unwinding: list[list[str]] = []
+
+    @Jobs.register(name=f"executor_exit_stops_at_once_{signal.__name__}", retry_limit=3)
+    async def exiting(request: Request) -> Output:
+        assert other_started is not None
+        runs.append("exiting")
+        await other_started.wait()
+        raise signal()
+
+    @Jobs.register(name=f"executor_running_at_exit_stopped_{signal.__name__}", retry_limit=3)
+    async def running(request: Request) -> Output:
+        assert other_started is not None
+        runs.append("running")
+        other_started.set()
+        try:
+            await asyncio.sleep(10)
+
+        except asyncio.CancelledError:
+            cancelled.append("running")
+            raise
+
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    spawned: list[UUID] = []
+
+    async def main() -> None:
+        nonlocal other_started
+        other_started = asyncio.Event()
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=2):
+            spawned.append((await Jobs.spawn(running, Request())).identifier)
+            spawned.append((await Jobs.spawn(exiting, Request())).identifier)
+            try:
+                await asyncio.sleep(10)
+
+            except asyncio.CancelledError:
+                # the body unwinds slowly, before the shutdown of the scope begins
+                await asyncio.sleep(0.3)
+                cancelled_while_unwinding.append(list(cancelled))
+                raise
+
+    with raises(signal):
+        asyncio.run(asyncio.wait_for(main(), 5))
+
+    assert sorted(runs) == ["exiting", "running"]  # nothing ran again
+    assert cancelled_while_unwinding == [["running"]]
+    running_job, exiting_job = (store.jobs[identifier] for identifier in spawned)
+    assert running_job.outcome is None
+    assert [claim.returned for claim in running_job.claims] == [True]
+    assert exiting_job.outcome is None
+    assert [retry.detail for retry in exiting_job.retries] == [signal.__qualname__]
+
+
+@mark.parametrize("signal", (KeyboardInterrupt, SystemExit))
+@mark.parametrize("setting", ("retry_delay", "retry_catching"))
+def test_exit_raised_by_a_retry_setting_ends_the_scope_and_counts_the_try(
+    signal: type[KeyboardInterrupt | SystemExit],
+    setting: str,
+) -> None:
+    def delay(attempt: int, exc: Exception) -> float:
+        raise signal()
+
+    def catching(exc: Exception) -> bool:
+        raise signal()
+
+    async def failing(request: Request) -> Output:
+        raise ValueError("retried")
+
+    name: str = f"executor_exit_from_{setting}_{signal.__name__}"
+    job: JobFunction[Request, Output] = (
+        Jobs.register(name=name, retry_limit=1, retry_delay=delay)(failing)
+        if setting == "retry_delay"
+        else Jobs.register(name=name, retry_limit=1, retry_catching=catching)(failing)
+    )
+    store: MemoryStore = MemoryStore()
+    spawned: list[UUID] = []
+
+    async def main() -> None:
+        async with Jobs.scope(store=JobsStore(opening=store.open)):
+            spawned.append((await Jobs.spawn(job, Request())).identifier)
+            await asyncio.sleep(10)
+
+    with raises(signal):
+        asyncio.run(asyncio.wait_for(main(), 5))
+
+    stored: Stored = store.jobs[spawned[0]]
+    assert stored.outcome is None  # a try left, retried
+    assert [claim.returned for claim in stored.claims] == [False]
+    assert [retry.detail for retry in stored.retries] == [signal.__qualname__]
+
+
+class CancellingRelease(MemoryStore):
+    def __init__(self, cancellations: int) -> None:
+        super().__init__()
+        self.cancellations: int = cancellations
+        self.calls: int = 0
+
+    async def release(self, release: JobRelease) -> None:
+        self.calls += 1
+        if self.calls <= self.cancellations:
+            raise asyncio.CancelledError()  # a breach of the contract of the store
+
+        await super().release(release)
+
+
+@mark.asyncio
+async def test_store_raising_a_cancellation_from_a_release_is_retried_like_a_failure(
+    caplog: LogCaptureFixture,
+) -> None:
+    @Jobs.register(name="executor_release_cancelled_by_store")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: CancellingRelease = CancellingRelease(cancellations=2)
+    with caplog.at_level(logging.ERROR):
+        async with Jobs.scope(store=JobsStore(opening=store.open)):
+            spawned = await Jobs.spawn(finishes, Request(n=2))
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert store.calls == 3
+    assert caplog.text.count("Store raised a cancellation releasing job") == 2
+
+
+class FailingClaim(MemoryStore):
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures: int = failures
+        self.calls: int = 0
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise ConnectionError("store unavailable")
+
+        return await super().claim(claim)
+
+
+@mark.asyncio
+async def test_claim_failures_are_logged_first_and_once_claiming_recovers(
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    @Jobs.register(name="executor_claim_failures_logged")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: FailingClaim = FailingClaim(failures=3)
+    recording_sleep(monkeypatch, [], blocking_after=1_000)
+    with caplog.at_level(logging.DEBUG):
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            spawned = await Jobs.spawn(finishes, Request(n=2))
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.getMessage().startswith("Claiming jobs")
+    ] == [
+        (logging.ERROR, "Claiming jobs failed: ConnectionError"),
+        (logging.DEBUG, "Claiming jobs failed again: ConnectionError"),
+        (logging.DEBUG, "Claiming jobs failed again: ConnectionError"),
+        (logging.INFO, "Claiming jobs succeeded again after 3 failures"),
+    ]
+    assert "store unavailable" not in caplog.text
+
+
+class UnyieldingRelease(MemoryStore):
+    """A release ignoring its cancellation until freed, then failing like a closed store."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.releasing: asyncio.Event = asyncio.Event()
+        self.freed: asyncio.Event = asyncio.Event()
+        self.calls: int = 0
+
+    async def release(self, release: JobRelease) -> None:
+        self.calls += 1
+        self.releasing.set()
+        while not self.freed.is_set():
+            try:
+                await self.freed.wait()
+
+            except asyncio.CancelledError:
+                pass
+
+        raise ConnectionError("store closed")
+
+
+@mark.asyncio
+async def test_shutdown_leaves_a_release_ignoring_its_cancellation_after_a_bounded_wait(
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(executor_module, "_SHUTDOWN_GRACE", 0.1, raising=False)
+    monkeypatch.setattr(executor_module, "_ABANDON_GRACE", 0.1, raising=False)
+
+    @Jobs.register(name="executor_unyielding_release", time_limit=3)
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: UnyieldingRelease = UnyieldingRelease()
+
+    async def scoped() -> None:
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            await Jobs.spawn(finishes, Request())
+            await store.releasing.wait()
+
+    with caplog.at_level(logging.ERROR):
+        scope: asyncio.Task[None] = asyncio.create_task(scoped())
+        done, _ = await asyncio.wait((scope,), timeout=1)
+        store.freed.set()  # the call of the closed store ends, failing
+        await asyncio.sleep(0.3)  # time for a retry, which must not happen
+        await scope
+
+    assert scope in done  # the shutdown did not wait for the release
+    assert store.calls == 1  # never retried once abandoned
+    assert "Jobs shutdown left 1 cancelled claims and releases running" in caplog.text
+
+
+class UnyieldingClaim(MemoryStore):
+    """A claim ignoring its cancellation until freed, then handing out its request anyway."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.claiming: asyncio.Event = asyncio.Event()
+        self.freed: asyncio.Event = asyncio.Event()
+        self.released: list[JobRelease] = []
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        request: JobRequest | None = await super().claim(claim)
+        if request is None:
+            return None
+
+        self.claiming.set()
+        while not self.freed.is_set():
+            try:
+                await self.freed.wait()
+
+            except asyncio.CancelledError:
+                pass
+
+        return request
+
+    async def release(self, release: JobRelease) -> None:
+        self.released.append(release)
+        await super().release(release)
+
+
+@mark.asyncio
+async def test_shutdown_leaves_a_claim_ignoring_its_cancellation_and_never_gives_it_back(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(executor_module, "_SHUTDOWN_GRACE", 0.1, raising=False)
+    monkeypatch.setattr(executor_module, "_ABANDON_GRACE", 0.1, raising=False)
+
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    job: JobFunction[Request, Output] = JobFunction(
+        finishes,
+        name="executor_unyielding_claim",
+        time_limit=60,
+    )
+    monkeypatch.setattr(JobsRegistry, "_registry", {job.name: job})
+    store: UnyieldingClaim = UnyieldingClaim()
+    identifier: UUID = await store.record(JobSpawn(name=job.name, argument=Request().to_json()))
+
+    async def scoped() -> None:
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            await store.claiming.wait()
+
+    scope: asyncio.Task[None] = asyncio.create_task(scoped())
+    done, _ = await asyncio.wait((scope,), timeout=1)
+    store.freed.set()  # the claim hands out its request once the store closed
+    await asyncio.sleep(0.3)  # time for a give back, which must not happen
+    await scope
+
+    assert scope in done  # the shutdown did not wait for the claim
+    assert store.released == []  # the closed store is not used, the claim stays until its deadline
+    assert len(store.jobs[identifier].claims) == 1
+
+
+class HeldClaim(MemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.claimed: asyncio.Event = asyncio.Event()
+        self.answer: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.closed: bool = False
+        self.released_after_close: int = 0
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        request: JobRequest | None = await super().claim(claim)
+        self.claimed.set()
+        await self.answer  # answers only when the test says so
+        return request
+
+    async def release(self, release: JobRelease) -> None:
+        if self.closed:
+            self.released_after_close += 1
+            raise ConnectionError("store closed")
+
+        await super().release(release)
+
+    @asynccontextmanager
+    async def open(self) -> AsyncGenerator[JobsStoreSession]:
+        async with super().open() as session:
+            yield session
+
+        self.closed = True
+
+
+@mark.asyncio
+async def test_claim_answered_as_the_shutdown_abandons_is_not_given_back(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    @Jobs.register(name="executor_claim_answered_at_abandon")
+    async def job(request: Request) -> Output:
+        return Output()
+
+    monkeypatch.setattr(executor_module, "_SHUTDOWN_GRACE", 0.0)
+    store: HeldClaim = HeldClaim()
+    original = executor_module.wait
+
+    async def answering_wait(*args: Any, **kwargs: Any) -> Any:
+        result = await original(*args, **kwargs)
+        if not store.answer.done():
+            # the claim completes once the executor stopped, its done callbacks are still
+            # queued when the shutdown looks at the claims in flight
+            store.answer.set_result(None)
+            await asyncio.sleep(0)
+
+        return result
+
+    monkeypatch.setattr(executor_module, "wait", answering_wait)
+    identifier: UUID = await store.record(JobSpawn(name=job.name, argument=Request().to_json()))
+    async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+        await asyncio.wait_for(store.claimed.wait(), 5)
+
+    await asyncio.sleep(0.2)  # a release made after the close would run by now
+    assert store.released_after_close == 0
+    assert [claim.returned for claim in store.jobs[identifier].claims] == [False]

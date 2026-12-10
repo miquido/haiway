@@ -1,6 +1,6 @@
 from uuid import UUID, uuid4
 
-from pytest import mark
+from pytest import mark, raises
 
 from haiway.context.jobs import (
     InMemoryJobsStore,
@@ -17,6 +17,7 @@ from haiway.context.jobs.types import (
     JobRelease,
     JobSpawn,
 )
+from haiway.context.types import JobMissingException
 from haiway.types import Missing
 from haiway.utils.pagination import Pagination
 from tests.job_helpers import Output, Request, settled_result
@@ -159,7 +160,8 @@ async def test_removed_job_is_found_by_nothing() -> None:
             await settled_result(other, timeout=20)
 
         assert await Jobs.handle(job.identifier) is Missing
-        assert await job.result() is Missing
+        with raises(JobMissingException):
+            await job.result()
 
         page = await Jobs.query(pagination=Pagination.of(limit=1000))
         assert job.identifier not in {summary.identifier for summary in page.items}

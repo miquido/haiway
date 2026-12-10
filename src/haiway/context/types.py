@@ -1,8 +1,12 @@
+from typing import final
+from uuid import UUID
+
 __all__ = (
     "ContextException",
     "ContextMissing",
     "ContextStateMissing",
     "JobDecodeFailure",
+    "JobMissingException",
     "JobsMissing",
 )
 
@@ -39,3 +43,33 @@ class JobDecodeFailure(Exception):
     The message names the job identifier only, never the stored content: the original
     exception is its ``__cause__``.
     """
+
+
+@final
+class JobMissingException(Exception):
+    """
+    Raised by ``Job.result`` when the store does not hold the job.
+
+    A store may remove settled jobs, as ``InMemoryJobsStore`` removes all but the latest ones,
+    and a handle may name a job of another store.
+
+    Attributes
+    ----------
+    name : str
+        The registered name of the job.
+    identifier : UUID
+        The identifier of the job.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        identifier: UUID,
+        /,
+    ) -> None:
+        super().__init__(name, identifier)
+        self.name: str = name
+        self.identifier: UUID = identifier
+
+    def __str__(self) -> str:
+        return f"Job {self.name} {self.identifier} is not held by the store"

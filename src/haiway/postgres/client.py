@@ -1,4 +1,4 @@
-from asyncio import timeout
+from asyncio import CancelledError, timeout
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from ssl import SSLContext
 from time import monotonic
@@ -7,6 +7,7 @@ from typing import Any, Literal, Self, final
 
 from asyncpg import (
     Connection,
+    InterfaceError,
     Pool,
     PostgresError,
     create_pool,  # pyright: ignore[reportUnknownVariableType]
@@ -139,6 +140,15 @@ class PostgresConnectionPool:
     arguments either way, as a connection string cannot express it.
 
     One instance owns a single pool and supports one active scope at a time.
+
+    A cancellation leaving a transaction block terminates its connection rather
+    than rolling back, and the server rolls the transaction back when the
+    session ends. Awaiting the rollback waits for the server to acknowledge
+    the cancelled statement and the rollback, which nothing bounds while
+    ``command_timeout`` is disabled, so a connection the server no longer
+    answers would never let the cancellation complete. The terminated
+    connection is replaced rather than reused by the pool. Any other exception
+    rolls the transaction back as usual.
     """
 
     # not a frozen record - the pool is created when the instance is entered, and dropped
@@ -484,20 +494,41 @@ class PostgresConnectionPool:
         return self._prepare_connection_context(pool)
 
 
+# how a transaction ended, recorded with its duration
+type _TransactionOutcome = Literal[
+    "committed",
+    "rolled_back",
+    "commit_failed",
+    "rollback_failed",
+    "terminated",
+]
+
+
 @final
 class _TransactionContext:
     # not a frozen record - it records when the transaction begins
     __slots__ = (
+        "_connection",
         "_entered_at",
         "_transaction_context",
     )
 
     def __init__(
         self,
+        connection: PoolConnectionProxy,
+        /,
         *,
-        _transaction_context: Transaction,
+        isolation: PostgresTransactionIsolation | None,
+        readonly: bool,
+        deferrable: bool,
     ) -> None:
-        self._transaction_context: Transaction = _transaction_context
+        self._connection: PoolConnectionProxy = connection
+        # built at once, so asyncpg refuses invalid options when the block is made
+        self._transaction_context: Transaction = connection.transaction(
+            isolation=isolation,
+            readonly=readonly,
+            deferrable=deferrable,
+        )
         self._entered_at: float | None = None  # set when the transaction begins
 
     async def __aenter__(self) -> None:
@@ -513,7 +544,7 @@ class _TransactionContext:
 
     def _record_completed(
         self,
-        outcome: str,
+        outcome: _TransactionOutcome,
     ) -> None:
         """Record the transaction lifetime, split by how it actually ended.
 
@@ -546,10 +577,37 @@ class _TransactionContext:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        if isinstance(exc_val, CancelledError):
+            # Awaiting the rollback after a cancellation can wait forever - asyncpg
+            # waits for the server to acknowledge a cancelled statement and then for
+            # the ROLLBACK, both unbounded without a command timeout, and a
+            # half-open connection answers neither. Terminating awaits nothing, the
+            # server rolls the transaction back when the session ends, and asyncpg
+            # hands the closed connection back to the pool, which replaces it
+            try:
+                self._connection.terminate()
+
+            except InterfaceError:
+                # asyncpg detaches the connection from the block once terminated,
+                # so a block enclosing a terminated savepoint has nothing to do
+                pass
+
+            except Exception as exc:
+                # terminating is cleanup, so it must not replace the cancellation
+                ctx.log_error(
+                    "Failed to terminate Postgres connection",
+                    exception=exc,
+                )
+
+            finally:
+                self._record_completed("terminated")
+
+            return
+
         # asyncpg commits when nothing propagates out of the block and rolls back
         # otherwise, so what is leaving it decides which completion is attempted -
         # whether that completion succeeded is only known below
-        outcome: str = "rolled_back" if exc_val is not None else "committed"
+        outcome: _TransactionOutcome = "rolled_back" if exc_val is not None else "committed"
         try:
             await self._transaction_context.__aexit__(  # pyright: ignore[reportUnknownMemberType]
                 exc_type,
@@ -738,11 +796,10 @@ class _ConnectionContext:
             deferrable: bool = False,
         ) -> PostgresTransactionContext:
             return _TransactionContext(
-                _transaction_context=acquired_connection.transaction(
-                    isolation=isolation,
-                    readonly=readonly,
-                    deferrable=deferrable,
-                ),
+                acquired_connection,
+                isolation=isolation,
+                readonly=readonly,
+                deferrable=deferrable,
             )
 
         return PostgresConnection(

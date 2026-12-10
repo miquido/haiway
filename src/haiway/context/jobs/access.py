@@ -1,4 +1,4 @@
-from asyncio import CancelledError, Task, get_running_loop, wait
+from asyncio import CancelledError, Task, get_running_loop
 from collections.abc import AsyncGenerator, Callable, Collection, Coroutine
 from contextlib import asynccontextmanager
 from contextvars import Token
@@ -13,6 +13,7 @@ from haiway.context.jobs.store import JobsStore
 from haiway.context.jobs.types import JobStatus, JobSummary
 from haiway.context.types import JobsMissing
 from haiway.types import Missing
+from haiway.utils.completion import completed
 from haiway.utils.pagination import Paginated, Pagination
 
 __all__ = ("Jobs",)
@@ -39,16 +40,52 @@ class Jobs:
         ``Jobs.handle``, ``Jobs.query`` and ``Jobs.cancel`` available, and ``Jobs.binding``
         to bind it elsewhere. While the scope lasts it claims pending
         jobs of the registered names from the store and runs them, each in a context copied
-        when the scope was entered. Each try runs in a ``ctx.scope`` of its own, named after
-        the job, which logs its failure and holds the tasks the job spawns. On exit it stops
-        claiming and cancels the running jobs at once, which are given back to the store with a
-        ``JobReturn`` - not counted as a try and claimable at once by another runtime, also when
-        a job ignores the cancellation and returns - waits for the claims in flight and the
-        outcomes still being stored, and closes the store. A claim in flight when it stops is
-        given back as well. The shutdown runs to its end even when the task is cancelled again
-        meanwhile, and the cancellation is raised after it. No failure stops the runtime: an
-        exception of any type raised by a job fails its try, and a claim or release the store
-        fails is logged with the type of the exception, claiming goes on after a while.
+        when the scope was entered. A single claimer asks the store for one job at a time,
+        whenever fewer than ``concurrency_limit`` tries run. When the store has no job for it,
+        or fails, it asks again after 0.05 seconds, doubling the wait up to 2 seconds until it
+        gets a job. Each try runs in a task and a ``ctx.scope`` of its own, named after the
+        job, which logs its failure and holds the tasks the job spawns. A cancellation the job
+        requests of its own task fails its try like any other exception.
+
+        On exit it stops claiming and cancels the running jobs at once. Every try ending from
+        then on is given back to the store with a ``JobReturn`` - not counted as a try and
+        claimable at once by another runtime - however it ends, also when a job ignores the
+        cancellation and returns. Until the shutdown completes, the running jobs and the
+        bindings entered already keep using the runtime, while entering a binding raises
+        ``JobsMissing``. The shutdown waits for the running tries without a bound, so a job
+        which ignores its cancellation holds up the exit until it ends. Then it waits up to 5
+        seconds for the claims in flight and the outcomes still being stored, and abandons the
+        rest: it cancels them and waits up to 1 second more for them to end, then leaves
+        those still running - once the store ends their calls, they neither retry nor give a
+        job back. Their jobs stay claimed until their deadlines pass and count as tries then,
+        as after a crash. A claim in flight when it stops is given back as well. Then it closes
+        the store. It runs to its end even when the task is cancelled again meanwhile, and the
+        cancellation is raised after it.
+
+        A ``KeyboardInterrupt`` or ``SystemExit`` raised by a job, or by its ``retry_delay``
+        or ``retry_catching``, ends the scope. Its own try counts as failed with the name of
+        the exit type as its ``detail``: retried at once while the job has tries left, the job
+        fails otherwise, so a job which always raises it stops a limited number of runtimes.
+        Claiming stops and the other running tries are cancelled at once, as on exit, and every
+        other try ending from then on is given back with a ``JobReturn``. The task which
+        entered the scope is cancelled, and
+        the scope shuts down as on exit and raises the exit once the shutdown completes, in
+        place of the cancellation. One raised by a task the job spawned is raised out of the
+        event loop by asyncio at once instead.
+
+        No other failure stops the runtime: an exception of any other type raised by a job
+        fails its try. A result a job returns past its time limit, ignoring its cancellation,
+        is released as its result. A claim the store fails, or does not answer within the
+        shortest time limit of the registered jobs and at most 30 seconds, is claimed again
+        after a while - a claim the store made nonetheless costs a try once its deadline
+        passes, as after a crash. The first failed claim of a run of them is logged with the
+        type of the exception, the ones after it at the debug level, and the first claim the
+        store answers after them at the info level, with their number. A release the
+        store fails is retried with a growing delay until the deadline of its claim and for 5
+        seconds at least, also past that deadline. Its first failure and giving up are logged
+        with the type of the exception, the failures between them at the debug level; a
+        release never stored leaves the job claimed until its deadline passes, and it counts
+        as a try then.
 
         Parameters
         ----------
@@ -64,16 +101,22 @@ class Jobs:
         None
             Nothing: the runtime is bound to the context for the scope.
 
+        Raises
+        ------
+        ValueError
+            When ``concurrency_limit`` is negative or a ``bool``, before the store is opened.
+        KeyboardInterrupt
+            When a job raised it, once the shutdown completes.
+        SystemExit
+            When a job raised it, once the shutdown completes.
         """
-        assert not isinstance(concurrency_limit, bool) and concurrency_limit >= 0  # nosec: B101
+        if isinstance(concurrency_limit, bool) or concurrency_limit < 0:
+            raise ValueError(f"Jobs concurrency_limit has to be at least 0: {concurrency_limit!r}")
 
         async with store.open() as store_session:
             runtime: JobsRuntime = JobsRuntime(
                 store=store_session,
-                executor=JobsExecutor(
-                    store=store_session,
-                    concurrency_limit=concurrency_limit,
-                ),
+                concurrency_limit=concurrency_limit,
             )
             # keeping separate token for root
             token: Token[JobsRuntime] = JobsRuntime._context.set(runtime)  # pyright: ignore[reportPrivateUsage]
@@ -82,22 +125,26 @@ class Jobs:
                 yield
 
             finally:
-                runtime.close()  # no binding made of it enters from here on
                 JobsRuntime._context.reset(token)  # pyright: ignore[reportPrivateUsage]
+                # started at once, so the runtime is stopping before anything else runs
                 shutdown: Task[None] = get_running_loop().create_task(
-                    runtime._shutdown()  # pyright: ignore[reportPrivateUsage]
+                    runtime._shutdown(),  # pyright: ignore[reportPrivateUsage]
+                    eager_start=True,
                 )
-                cancelled: bool = False
-                while not shutdown.done():
-                    try:
-                        await wait((shutdown,))  # does not cancel the shutdown
+                # waits for the shutdown to complete first, without cancelling it
+                cancellation: CancelledError | None = await completed(shutdown)
+                try:
+                    shutdown.result()
 
-                    except CancelledError:
-                        cancelled = True  # waits for the shutdown to complete first
+                finally:
+                    # an exit raised by a job takes the place of the cancellation which ended
+                    # the scope, and of anything else ending it
+                    runtime.raise_interruption()
 
-                shutdown.result()
-                if cancelled:
-                    raise CancelledError()
+                if cancellation is not None:
+                    # a fresh one, the scope's frame holds the first and would keep itself
+                    # and the runtime alive in a cycle through its traceback
+                    raise CancelledError(*cancellation.args)
 
     @overload
     @classmethod
@@ -165,14 +212,15 @@ class Jobs:
         function : Callable[[Argument], Coroutine[None, None, Result]] | None, default=None
             The function to register, given when the decorator is used bare.
         name : str | None, default=None
-            The registered name. When absent, the ``__name__`` of the function.
+            The registered name, not empty. When absent, the ``__name__`` of the function.
         time_limit : float, default=3600.0
             Seconds one try of the job may take. Each claim of the job gets the deadline
             ``time_limit`` after the claim, by the clock of the store, and the runtime cancels
             the try once ``time_limit`` passed. A try past it fails with ``TimeoutError``,
-            also when the job turned its cancellation into another exception or returned
-            anyway. Finite, above 0 and at most ``MAXIMUM_TIME_LIMIT``, 365 days
-            (``31_536_000`` seconds).
+            also when the job turned its cancellation into another exception. A job which
+            ignores its cancellation and returns is released with its result, which the store
+            takes while the job is pending. Finite, above 0 and at most ``MAXIMUM_TIME_LIMIT``,
+            365 days (``31_536_000`` seconds).
         retry_limit : int, default=0
             Number of retries after the first try. A failed try which is retried gives the job
             back to the store, to be claimed again by any runtime - every try is a claim of
@@ -205,7 +253,7 @@ class Jobs:
             When ``time_limit`` is not finite, above 0 and at most ``MAXIMUM_TIME_LIMIT``,
             when a numeric ``retry_delay`` is not finite, at least 0 and at most
             ``MAXIMUM_TIME_LIMIT``, when ``retry_limit`` is negative, or when the name is
-            registered already.
+            empty or registered already.
         """
 
         def register(
@@ -252,7 +300,7 @@ class Jobs:
         Parameters
         ----------
         job : JobFunction[Argument, Result]
-            The job registered with ``Jobs.register``.
+            The job returned by ``Jobs.register``.
         argument : Argument
             The argument of the job, stored as its ``to_json`` text.
 
@@ -265,6 +313,9 @@ class Jobs:
         ------
         JobsMissing
             When used outside of any ``Jobs.scope``.
+        ValueError
+            When ``job`` is not the ``JobFunction`` registered under its name - one made
+            without ``Jobs.register`` - before the argument is validated. Nothing is stored.
         ValidationError
             When the argument is refused by the annotation of the job's argument, its
             validators or verifiers. The argument is validated at spawn, so a State of
@@ -317,9 +368,11 @@ class Jobs:
         Cancel a job, whichever process runs or will run it.
 
         The cancellation is recorded in the job store, which fences it: the job is settled
-        as cancelled and never claimed again, and the release of a claim running meanwhile is
-        ignored, so its result is discarded. The running attempt is not stopped - it runs to
-        its end or its time limit, and a job may call ``Jobs.cancel_requested`` to stop early.
+        as cancelled and never claimed again. The release of a claim running meanwhile ends
+        its attempt only - a late finish or failure is recorded on that attempt, a return
+        records nothing - and the job stays cancelled, its result is never its outcome. The
+        running attempt is not stopped - it runs to its end or its time limit, and a job may
+        call ``Jobs.cancel_requested`` to stop early.
         Nothing polls the store for it. It works from any process sharing the store and is
         idempotent: a job already settled - finished, failed or cancelled - is left unchanged,
         keeps its outcome and, when cancelled, the time of its cancellation.
@@ -359,7 +412,7 @@ class Jobs:
         true when the job was cancelled, and also when the store does not hold the job any
         more - a settled job the store removed, such as an evicted ``InMemoryJobsStore``
         job, or a deleted row - since nothing will take its result then. Cancelling does not
-        stop a running attempt, and its result is discarded anyway.
+        stop a running attempt, and its result never becomes the outcome of the job.
 
         Returns
         -------
@@ -398,7 +451,9 @@ class Jobs:
         Returns
         -------
         JobsBinding
-            The binding, opaque. Entering it after the scope ended raises ``JobsMissing``.
+            The binding, opaque. Entering it once the scope began to exit raises
+            ``JobsMissing``, a use entered before works until the shutdown of the scope
+            completes.
 
         Raises
         ------

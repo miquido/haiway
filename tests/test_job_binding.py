@@ -224,3 +224,48 @@ async def test_binding_exited_in_a_foreign_context_raises_a_runtime_error() -> N
             assert len(exited) == 1
         finally:
             binding.__exit__(None, None, None)
+
+
+@mark.asyncio
+async def test_binding_entered_before_the_shutdown_works_until_it_completes() -> None:
+    started: asyncio.Event = asyncio.Event()
+    stopping: asyncio.Event = asyncio.Event()
+    entered: asyncio.Event = asyncio.Event()
+    finishing: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name="binding_lingering")
+    async def lingering(request: Request) -> Output:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+
+        except asyncio.CancelledError:
+            stopping.set()
+            await finishing.wait()  # keeps the shutdown going
+            raise
+
+        return Output()
+
+    spawned: list[Job[Output]] = []
+    async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=1):
+        binding: JobsBinding = Jobs.binding()
+        await Jobs.spawn(lingering, Request())
+        await asyncio.wait_for(started.wait(), 5)
+
+        async def requesting() -> None:
+            with binding:
+                entered.set()
+                await stopping.wait()  # the scope exits meanwhile
+                spawned.append(await Jobs.spawn(double, Request(n=1)))
+
+            with raises(JobsMissing):
+                with binding:
+                    pass
+
+            finishing.set()
+
+        request: asyncio.Task[None] = asyncio.create_task(requesting(), context=Context())
+        await asyncio.wait_for(entered.wait(), 5)
+
+    await request
+    assert len(spawned) == 1

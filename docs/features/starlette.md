@@ -582,7 +582,7 @@ find nothing. The example reports jobs across requests, so it uses `PostgresJobS
 ```python
 from uuid import UUID
 
-from haiway import Job, JobException, Jobs, Missing, State
+from haiway import Job, JobException, JobMissingException, Jobs, Missing, State
 from haiway.postgres import PostgresConnectionPool, PostgresJobStore
 from haiway.starlette import ServerContext, application
 from starlette.requests import Request
@@ -630,6 +630,9 @@ async def report_status(request: Request) -> Response:
             case _:  # Missing: pending
                 return JSONResponse({"status": "pending"}, status_code=202)
 
+    except JobMissingException:  # removed from the store meanwhile
+        return JSONResponse({"error": "unknown job"}, status_code=404)
+
     except JobException as exception:
         return JSONResponse({"status": "failed", "error": str(exception.detail)}, status_code=500)
 
@@ -667,7 +670,8 @@ expose it, so routes use `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)
   jobs which have to survive a restart or run in other processes, see
   [Web and Worker Processes](../guides/jobs.md#web-and-worker-processes).
 - **Closing.** Leaving the lifespan cancels the running jobs and gives them back to the store, so
-  another process claims them at once, see [Closing](../guides/jobs.md#closing).
+  another process claims them at once, see [Closing](../guides/jobs.md#closing). The exit waits for
+  the running jobs to end without a bound, so a job which ignores its cancellation holds it up.
 - **Migrating the job store.** Opening `PostgresJobStore` checks its schema and fails when it is
   missing, so run `await migrate_postgres_jobs(pool)` before the lifespan is entered - before
   `async with context.lifespan(app)` in a hand-built lifespan, or as a deploy step - see

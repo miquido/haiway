@@ -22,6 +22,7 @@ from haiway.context.jobs import (
     JobSummary,
 )
 from haiway.context.jobs.memory import InMemoryJobsStore
+from haiway.context.jobs.registration import JobFunction
 from haiway.context.jobs.runtime import JobsBinding, JobsRuntime
 from haiway.context.jobs.types import (
     JobFetch,
@@ -58,6 +59,7 @@ class QueryingStore(MemoryStore):
                     identifier=identifier,
                     attempts=(),
                     created=now,
+                    claimable=now,
                 )
                 for identifier, job in self.jobs.items()
                 if query.names is None or job.name in query.names
@@ -108,6 +110,32 @@ async def test_spawn_stores_the_job_and_returns_its_handle() -> None:
     assert job.name == "rt_double"
     assert store.jobs[job.identifier].name == "rt_double"
     assert store.jobs[job.identifier].argument == Request(n=4).to_json()
+
+
+async def doubling(request: Request) -> Output:
+    return Output(n=request.n * 2)
+
+
+@mark.asyncio
+async def test_spawn_refuses_a_job_function_which_is_not_registered() -> None:
+    unregistered: JobFunction[Request, Output] = JobFunction(doubling, name="rt_never_registered")
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store), concurrency_limit=0):
+        with raises(ValueError, match="rt_never_registered"):
+            await Jobs.spawn(unregistered, Request())
+
+    assert store.jobs == {}
+
+
+@mark.asyncio
+async def test_spawn_refuses_another_job_function_of_a_registered_name() -> None:
+    impostor: JobFunction[Request, Output] = JobFunction(doubling, name=double.name)
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=opening(store), concurrency_limit=0):
+        with raises(ValueError, match=double.name):
+            await Jobs.spawn(impostor, Request())
+
+    assert store.jobs == {}
 
 
 @mark.asyncio
@@ -688,3 +716,26 @@ async def test_stored_argument_refused_at_execution_is_logged_without_its_messag
     assert "ValidationError" in caplog.text
     assert str(identifier) in caplog.text
     assert "refused" not in caplog.text
+
+
+@mark.parametrize("concurrency_limit", (-1, True, False))
+@mark.asyncio
+async def test_concurrency_limit_out_of_range_is_refused_before_the_store_opens(
+    concurrency_limit: Any,
+) -> None:
+    opened: list[bool] = []
+
+    @asynccontextmanager
+    async def opening_store() -> AsyncGenerator[JobsStoreSession]:
+        opened.append(True)
+        async with MemoryStore().open() as session:
+            yield session
+
+    with raises(ValueError, match="concurrency_limit"):
+        async with Jobs.scope(
+            store=JobsStore(opening=opening_store),
+            concurrency_limit=concurrency_limit,
+        ):
+            pass
+
+    assert opened == []
