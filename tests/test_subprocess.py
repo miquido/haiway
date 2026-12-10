@@ -43,6 +43,9 @@ ZOMBIE = 5  # SZOMB of <sys/proc.h>
 ENVIRONMENT: Mapping[str, str] = {"PASSED": "value"}
 # above the identifier limits of Linux (2**22) and macOS (99999): never names a process
 FREE_PID = 2**30
+# bounds the discovery of the process table, which takes tens of milliseconds on a busy host and
+# more under the sanitizers: short enough to keep tests fast, long enough never to time out a scan
+GRACE = 0.5
 
 
 def python(
@@ -80,7 +83,7 @@ def alive(pid: int) -> bool:
     try:
         content = Path(f"/proc/{pid}/stat").read_text()
         return content[content.rindex(")") + 2 :].split()[0] != "Z"
-    except FileNotFoundError:
+    except FileNotFoundError, ProcessLookupError:
         return False
 
 
@@ -120,7 +123,7 @@ print(child.pid, flush=True)
 
 @pytest.mark.asyncio
 async def test_standard_streams_and_exit_code() -> None:
-    async with python(ECHO, grace=0.05) as process:
+    async with python(ECHO, grace=GRACE) as process:
         process.stdin.write(b"hello\nworld\n")
         await process.stdin.drain()
         process.stdin.close()
@@ -130,7 +133,7 @@ async def test_standard_streams_and_exit_code() -> None:
         assert process.returncode == 0
 
     async with python(
-        "import sys; sys.stderr.write('problem'); sys.exit(3)", grace=0.05
+        "import sys; sys.stderr.write('problem'); sys.exit(3)", grace=GRACE
     ) as process:
         assert await process.stderr.read() == b"problem"
         assert await process.wait() == 3
@@ -138,7 +141,7 @@ async def test_standard_streams_and_exit_code() -> None:
 
 @pytest.mark.asyncio
 async def test_available_from_context() -> None:
-    async with ctx.scope("test", disposables=(python(ECHO, grace=0.05),)):
+    async with ctx.scope("test", disposables=(python(ECHO, grace=GRACE),)):
         process = ctx.state(Subprocess)
         process.stdin.write(b"ctx\n")
         await process.stdin.drain()
@@ -151,7 +154,7 @@ async def test_available_from_context() -> None:
 async def test_both_large_streams_and_wait_are_independent() -> None:
     size = 3 * 1024 * 1024
     code = f"import os; os.write(1, b'o' * {size}); os.write(2, b'e' * {size})"
-    async with python(code, grace=0.05) as process:
+    async with python(code, grace=GRACE) as process:
         async with asyncio.timeout(10):
             stdout, stderr, status = await asyncio.gather(
                 process.stdout.read(), process.stderr.read(), process.wait()
@@ -164,7 +167,7 @@ async def test_both_large_streams_and_wait_are_independent() -> None:
 @pytest.mark.asyncio
 async def test_unread_output_does_not_block_exit() -> None:
     async with asyncio.timeout(5):
-        async with python("import os; os.write(1, b'x' * 10000000)", grace=0.05) as process:
+        async with python("import os; os.write(1, b'x' * 10000000)", grace=GRACE) as process:
             await asyncio.sleep(0.1)
     assert process.returncode is not None
 
@@ -176,7 +179,7 @@ async def test_process_group_children_are_stopped() -> None:
     )
     pids: list[int] = []
     try:
-        async with python(code, grace=0.05) as process:
+        async with python(code, grace=GRACE) as process:
             pids.append(process.pid)
             pids.append(int(await process.stdout.readline()))
         assert await gone(pids[0])
@@ -192,7 +195,7 @@ async def test_group_of_exited_program_is_stopped_through_the_marker_only() -> N
     code = GRANDCHILD.replace("start_new_session=True,", "").format(after="pass")
     child: int | None = None
     try:
-        async with python(code, grace=0.05) as process:
+        async with python(code, grace=GRACE) as process:
             child = int(await process.stdout.readline())
             async with asyncio.timeout(5):
                 assert await process.wait() == 0  # reaped before the cleanup inspects anything
@@ -215,7 +218,7 @@ async def test_child_in_own_session_is_stopped() -> None:
     pids: list[int] = []
     try:
         async with python(
-            GRANDCHILD.format(after="import time; time.sleep(60)"), grace=0.05
+            GRANDCHILD.format(after="import time; time.sleep(60)"), grace=GRACE
         ) as process:
             pids.append(process.pid)
             pids.append(int(await process.stdout.readline()))
@@ -261,7 +264,7 @@ async def test_cancellation_and_body_failure_stop_process(monkeypatch: pytest.Mo
     pids: list[int] = []
 
     async def run() -> None:
-        async with python("import time; time.sleep(60)", grace=0.1) as process:
+        async with python("import time; time.sleep(60)", grace=GRACE) as process:
             pids.append(process.pid)
             ready.set()
             await asyncio.sleep(60)
@@ -277,7 +280,7 @@ async def test_cancellation_and_body_failure_stop_process(monkeypatch: pytest.Mo
         assert not alive(pids[0])
 
         with pytest.raises(ValueError, match="body failed"):
-            async with python("import time; time.sleep(60)", grace=0.05) as process:
+            async with python("import time; time.sleep(60)", grace=GRACE) as process:
                 pids.append(process.pid)
                 raise ValueError("body failed")
         assert not alive(process.pid)
@@ -305,7 +308,7 @@ async def test_cancelled_startup_cleans_up(monkeypatch: pytest.MonkeyPatch) -> N
     events: list[tuple[str, dict[str, Any]]] = []
     try:
         async with ctx.scope("test", observability=recording(events, [])):
-            scope = python("import time; time.sleep(60)", grace=0.05)
+            scope = python("import time; time.sleep(60)", grace=GRACE)
             task = asyncio.create_task(scope.__aenter__())
             await started.wait()
             task.cancel()
@@ -330,7 +333,7 @@ async def test_environment_snapshot_and_no_implicit_inheritance(
     scope = python(
         "import os; print(os.getenv('PASSED'), os.getenv('SHOULD_NOT_PASS'))",
         environment=environment,
-        grace=0.05,
+        grace=GRACE,
     )
     environment["PASSED"] = "after"
     async with scope as process:
@@ -343,10 +346,10 @@ async def test_only_explicit_descriptors_are_inherited() -> None:
     try:
         os.set_inheritable(writer, True)
         code = f"import os; os.write({writer}, b'passed')"
-        async with python(code, descriptors=(writer,), grace=0.05) as process:
+        async with python(code, descriptors=(writer,), grace=GRACE) as process:
             assert await process.wait() == 0
         assert os.read(reader, 6) == b"passed"
-        async with python(code, grace=0.05) as process:
+        async with python(code, grace=GRACE) as process:
             assert await process.wait() != 0
     finally:
         os.close(reader)
@@ -513,7 +516,7 @@ async def test_member_found_while_program_runs_is_stopped_after_it_exits() -> No
     # the program exits on SIGTERM and is reaped: the member it leaves is killed as found
     pids: list[int] = []
     try:
-        async with python(STUBBORN_MEMBER + SLEEPING, grace=0.1) as process:
+        async with python(STUBBORN_MEMBER + SLEEPING, grace=GRACE) as process:
             pids.append(process.pid)
             pids.append(await stubborn_member(process))
         assert process.returncode == -signal.SIGTERM
@@ -550,7 +553,7 @@ async def test_group_of_reaped_program_is_never_signalled(
     monkeypatch.setattr(processes_module.os, "killpg", killpg)
     monkeypatch.setattr(processes_module, "_entry", entry)
     try:
-        async with python("pass", grace=0.05) as process:
+        async with python("pass", grace=GRACE) as process:
             async with asyncio.timeout(5):
                 assert await process.wait() == 0
             reaped.append(process.pid)
@@ -661,7 +664,7 @@ def reaching(root: object, secret: str, /) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_entering_twice_is_refused() -> None:
-    scope = python(ECHO, grace=0.05)
+    scope = python(ECHO, grace=GRACE)
     async with scope as process:
         with pytest.raises(SubprocessException, match="only once"):
             await scope.__aenter__()
@@ -877,7 +880,7 @@ async def test_denied_group_signal_still_stops_what_it_can(
                 match="did not exit, its process group could not be signalled",
             ),
         ):
-            async with python(GRANDCHILD.format(after=SLEEPING), grace=0.05) as process:
+            async with python(GRANDCHILD.format(after=SLEEPING), grace=GRACE) as process:
                 denied.append(process.pid)
                 child = int(await process.stdout.readline())
 
@@ -912,7 +915,7 @@ async def test_failed_discovery_degrades_to_group_signals(
     pid: int | None = None
     try:
         with caplog.at_level(logging.WARNING):
-            async with python(code, grace=0.05) as process:
+            async with python(code, grace=GRACE) as process:
                 pid = process.pid
                 child = int(await process.stdout.readline())
 
@@ -952,7 +955,7 @@ async def test_unreadable_processes_are_reported(
     pid: int | None = None
     try:
         with caplog.at_level(logging.WARNING):
-            async with python(SLEEPING, grace=0.05) as process:
+            async with python(SLEEPING, grace=GRACE) as process:
                 pid = process.pid
 
         assert "unreadable processes" in caplog.text
@@ -1005,7 +1008,7 @@ async def test_stopped_without_an_executor(
     pid: int | None = None
     try:
         with caplog.at_level(logging.WARNING):
-            async with python(SLEEPING, grace=0.05) as process:
+            async with python(SLEEPING, grace=GRACE) as process:
                 pid = process.pid
 
         assert not alive(pid)
@@ -1073,7 +1076,7 @@ async def test_orphaned_child_in_own_session_is_found_by_marker() -> None:
 @pytest.mark.asyncio
 async def test_marker_is_passed_on_linux_only() -> None:
     code = "import os; print(os.environ.get('HAIWAY_SUBPROCESS') is not None)"
-    async with python(code, grace=0.05) as process:
+    async with python(code, grace=GRACE) as process:
         marked = (await process.stdout.read()).strip()
 
     assert marked == str(sys.platform == "linux").encode()
@@ -1151,7 +1154,7 @@ async def test_cancelled_failing_startup_keeps_nothing(
         raise ValueError(SECRET)
 
     monkeypatch.setattr(processes_module, "create_subprocess_exec", failing)
-    scope = python(SLEEPING, environment={"KEY": SECRET}, grace=0.05)
+    scope = python(SLEEPING, environment={"KEY": SECRET}, grace=GRACE)
     entering = asyncio.create_task(scope.__aenter__())
     with caplog.at_level(logging.DEBUG):
         await started.wait()
@@ -1180,7 +1183,7 @@ async def test_start_cancelled_itself_cancels_the_entry_without_leaks(
     monkeypatch.setattr(processes_module, "create_subprocess_exec", blocked)
     events: list[tuple[str, dict[str, Any]]] = []
     async with ctx.scope("test", observability=recording(events, [])):
-        scope = python(SLEEPING, environment={"KEY": SECRET}, grace=0.05)
+        scope = python(SLEEPING, environment={"KEY": SECRET}, grace=GRACE)
         known = asyncio.all_tasks()
         entering = asyncio.create_task(scope.__aenter__())
         await started.wait()
@@ -1220,13 +1223,13 @@ async def test_pipe_setup_failure_is_translated_without_leaks(
     before = set(os.listdir("/dev/fd"))
     monkeypatch.setattr(processes_module.os, "pipe", pipe)
     with pytest.raises(SubprocessException, match="EMFILE") as failure:
-        async with python("pass", grace=0.05):
+        async with python("pass", grace=GRACE):
             pass
     monkeypatch.undo()
     # wrapping the descriptors of a pipe fails: both are closed
     monkeypatch.setattr(processes_module.os, "fdopen", fdopen)
     with pytest.raises(SubprocessException, match="EMFILE"):
-        async with python("pass", grace=0.05):
+        async with python("pass", grace=GRACE):
             pass
     monkeypatch.undo()
 
@@ -1421,14 +1424,14 @@ async def test_unexpected_start_failure_is_translated_and_recorded(
 @pytest.mark.asyncio
 async def test_scope_keeps_no_launch_parameters() -> None:
     environment = {"KEY": SECRET}
-    scope = python(ECHO, environment=environment, grace=0.05)
+    scope = python(ECHO, environment=environment, grace=GRACE)
     async with scope as process:
         assert reaching(scope, SECRET) == []
         process.stdin.close()
         assert await process.wait() == 0
 
     failing = Subprocess.running(
-        "/no/such/program", environment=environment, directory=os.getcwd(), grace=0.05
+        "/no/such/program", environment=environment, directory=os.getcwd(), grace=GRACE
     )
     with pytest.raises(SubprocessException):
         async with failing:
@@ -1464,7 +1467,7 @@ async def test_refused_processes_are_logged_at_debug_only(
     pid: int | None = None
     try:
         with caplog.at_level(logging.DEBUG):
-            async with python(SLEEPING, grace=0.05) as process:
+            async with python(SLEEPING, grace=GRACE) as process:
                 pid = process.pid
 
         assert not alive(pid)
@@ -1577,7 +1580,7 @@ def test_environment_scan_memory_does_not_grow_with_the_entry(tmp_path: Path) ->
 async def test_members_of_reaped_program_group_are_not_adopted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with python("pass", grace=0.05) as process:
+    async with python("pass", grace=GRACE) as process:
         assert await process.wait() == 0
 
     # a member of a group with the identifier of the reaped program, read since something
@@ -1618,7 +1621,7 @@ async def test_defect_in_discovery_is_logged_and_cleanup_goes_on(
     pid: int | None = None
     try:
         with caplog.at_level(logging.WARNING):
-            async with python(SLEEPING, grace=0.05) as process:
+            async with python(SLEEPING, grace=GRACE) as process:
                 pid = process.pid
 
         assert not alive(pid)
@@ -1651,7 +1654,7 @@ async def test_concurrent_stops_lose_no_discovery(caplog: pytest.LogCaptureFixtu
             "/bin/sleep 60 & echo $!; exec /bin/cat",
             environment={},
             directory=os.getcwd(),
-            grace=0.2,
+            grace=GRACE,
         ) as process:
             pids.append(int(await process.stdout.readline()))
             await release.wait()
@@ -1788,7 +1791,7 @@ async def test_verified_kill_runs_off_the_loop(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(processes_module, "_kill_verified", recorded)
     pids: list[int] = []
     try:
-        async with python(GRANDCHILD.format(after=SLEEPING), grace=0.05) as process:
+        async with python(GRANDCHILD.format(after=SLEEPING), grace=GRACE) as process:
             pids.append(process.pid)
             pids.append(int(await process.stdout.readline()))
 
@@ -1835,7 +1838,7 @@ async def test_process_table_of_another_namespace_is_not_trusted(
     pid: int | None = None
     try:
         with caplog.at_level(logging.WARNING):
-            async with python(SLEEPING, grace=0.05) as process:
+            async with python(SLEEPING, grace=GRACE) as process:
                 pid = process.pid
 
         assert not alive(pid)
@@ -1907,7 +1910,7 @@ async def test_failed_kill_of_descendants_fails_cleanup(monkeypatch: pytest.Monk
     pids: list[int] = []
     try:
         with pytest.raises(SubprocessException, match="Failed to stop descendants") as failure:
-            async with python(GRANDCHILD.format(after=SLEEPING), grace=0.05) as process:
+            async with python(GRANDCHILD.format(after=SLEEPING), grace=GRACE) as process:
                 pids.append(process.pid)
                 pids.append(int(await process.stdout.readline()))
 
