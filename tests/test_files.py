@@ -1442,8 +1442,8 @@ def test_paths_is_state_of_path_tuples(tmp_path: Path) -> None:
     assert paths.files == (first, second)
     assert paths.directories == (nested,)
     assert json.loads(paths.to_json()) == {
-        "files": [str(first), str(second)],
-        "directories": [str(nested)],
+        "files": [first.as_posix(), second.as_posix()],
+        "directories": [nested.as_posix()],
     }
     assert files_module.Paths.from_json(paths.to_json()) == paths
     assert files_module.Paths.from_mapping(paths.to_mapping()) == paths
