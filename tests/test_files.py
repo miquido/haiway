@@ -431,7 +431,10 @@ async def test_file_access_abandoned_open_releases_descriptor(
     opening = threading.Event()
     opened: list[int] = []
     closed: list[int] = []
-    open_file = files_module._open_file
+    # the opener the platform uses, relative to directory handles or through the full path
+    open_file = (
+        files_module._open_file if files_module.DIRECTORY_HANDLES else files_module._open_file_path
+    )
 
     def slow_open_file(path: Path, /, **arguments: Any) -> int:
         file_handle: int = open_file(path, **arguments)
@@ -444,7 +447,7 @@ async def test_file_access_abandoned_open_releases_descriptor(
         closed.append(file_handle)
         os.close(file_handle)
 
-    monkeypatch.setattr(files_module, "_open_file", slow_open_file)
+    monkeypatch.setattr(files_module, open_file.__name__, slow_open_file)
     recording = OSModuleStub(close=recording_close)
     monkeypatch.setattr(files_module, "os", recording)
     # the abandoned descriptor is closed by the shared helper of `_directories`
@@ -457,8 +460,9 @@ async def test_file_access_abandoned_open_releases_descriptor(
 
     async with ctx.scope("file-abandoned", files_access):
         waiting = asyncio.create_task(abandoned())
-        while not opening.is_set():
-            await asyncio.sleep(0.01)
+        async with asyncio.timeout(5):
+            while not opening.is_set():
+                await asyncio.sleep(0.01)
 
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
