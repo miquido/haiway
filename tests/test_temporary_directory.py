@@ -1,14 +1,21 @@
 import asyncio
+import errno
+import gc
 import logging
 import os
+import shutil
 import stat
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Generator, Mapping, Sequence
+import warnings
+import weakref
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 import pytest
@@ -206,10 +213,27 @@ async def test_created_private_under_parent_and_removed(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_created_in_system_temp_by_default() -> None:
+@pytest.mark.parametrize("missing", [(), ("below",)])
+async def test_parent_through_a_file_is_refused(tmp_path: Path, missing: tuple[str, ...]) -> None:
+    blocking = tmp_path / "file"
+    blocking.write_text("x")
+    with pytest.raises(FileException, match="Failed to create temporary directory"):
+        async with TemporaryDirectory.prepared(parent=blocking.joinpath(*missing)):
+            pass
+
+    assert blocking.read_text() == "x"
+    assert sorted(tmp_path.iterdir()) == [blocking]
+
+
+@pytest.mark.asyncio
+async def test_created_in_working_directory_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
     async with TemporaryDirectory.prepared() as tmp:
         assert tmp.path.is_dir()
-        assert tmp.path.parent == Path(tempfile.gettempdir()).resolve()
+        assert tmp.path.parent == tmp_path.resolve()
 
     assert not tmp.path.exists()
 
@@ -223,11 +247,17 @@ async def test_existing_parent_is_not_modified(tmp_path: Path) -> None:
     assert permissions(tmp_path) == 0o755
 
 
-@pytest.mark.parametrize("prefix", ["a/b", "x\0y"])
+def test_prefix_with_separator_refused_when_prepared(tmp_path: Path) -> None:
+    with pytest.raises(FileException, match="prefix"):
+        TemporaryDirectory.prepared(prefix="a/b", parent=tmp_path)
+
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.asyncio
-async def test_invalid_prefix_refused(prefix: str, tmp_path: Path) -> None:
-    with pytest.raises(FileException):
-        async with TemporaryDirectory.prepared(prefix=prefix, parent=tmp_path):
+async def test_prefix_refused_by_the_platform_fails_on_enter(tmp_path: Path) -> None:
+    with pytest.raises(FileException, match="prefix"):
+        async with TemporaryDirectory.prepared(prefix="x\0y", parent=tmp_path):
             pass
 
     assert list(tmp_path.iterdir()) == []
@@ -288,8 +318,9 @@ async def test_cancellation_during_creation_leaves_nothing(
             pass
 
     task = asyncio.create_task(abandoned())
-    while not creating.is_set():
-        await asyncio.sleep(0.01)
+    async with asyncio.timeout(2):
+        while not creating.is_set():
+            await asyncio.sleep(0.01)
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -306,14 +337,14 @@ async def test_removal_survives_repeated_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     removing = threading.Event()
-    original = temporary_module._remove_entry  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._remove_contents  # pyright: ignore[reportPrivateUsage]
 
-    def slow_remove(name: str, handle: int, /) -> None:
+    def slow_remove(handle: int, /) -> None:
         removing.set()
         time.sleep(0.2)
-        original(name, handle)
+        original(handle)
 
-    monkeypatch.setattr(temporary_module, "_remove_entry", slow_remove)
+    monkeypatch.setattr(temporary_module, "_remove_contents", slow_remove)
     paths: list[Path] = []
     entered = asyncio.Event()
 
@@ -326,8 +357,9 @@ async def test_removal_survives_repeated_cancellation(
     task = asyncio.create_task(body())
     await entered.wait()
     task.cancel()
-    while not removing.is_set():
-        await asyncio.sleep(0.01)
+    async with asyncio.timeout(2):
+        while not removing.is_set():
+            await asyncio.sleep(0.01)
 
     task.cancel()
     await asyncio.sleep(0.02)
@@ -371,10 +403,10 @@ async def test_removal_failure_is_logged_and_does_not_mask(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def failing_remove(name: str, handle: int, /) -> None:
-        raise PermissionError("denied")
+    def failing_remove(handle: int, /) -> None:
+        raise PermissionError(errno.EACCES, "denied", "secret.txt")  # naming an entry
 
-    monkeypatch.setattr(temporary_module, "_remove_entry", failing_remove)
+    monkeypatch.setattr(temporary_module, "_remove_contents", failing_remove)
     paths: list[Path] = []
     recorder = Recorder()
     async with ctx.scope("removal", observability=recorder.observability()):
@@ -394,6 +426,8 @@ async def test_removal_failure_is_logged_and_does_not_mask(
     assert all(path.exists() for path in paths)
     assert [event.attributes["path"] for event in failures] == [str(path) for path in paths]
     assert all(event.attributes["error.type"] == "PermissionError" for event in failures)
+    # the events carry the path and the error type only - not the exception, which
+    # names the entry here
     assert "secret" not in repr(recorder.events)
 
 
@@ -464,41 +498,6 @@ async def test_write_masks_mode_to_owner_bits(
 ) -> None:
     async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
         assert permissions(await tmp.write("f", "x", mode=mode)) == expected
-
-
-@pytest.mark.asyncio
-async def test_created_directory_must_not_be_a_link(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    real = tmp_path / "real"
-    real.mkdir()
-    link = tmp_path / "link"
-    link.symlink_to(real)
-
-    def planted(*, prefix: str, **options: Path | None) -> str:
-        return str(link)
-
-    monkeypatch.setattr(temporary_module, "mkdtemp", planted)
-    with pytest.raises(FileException, match="not a private directory"):
-        async with TemporaryDirectory.prepared(parent=tmp_path):
-            pass
-
-
-@pytest.mark.skipif(
-    getattr(os, "geteuid", lambda: 1)() == 0, reason="root owns what it creates anywhere"
-)
-@pytest.mark.asyncio
-async def test_created_directory_must_be_owned_by_current_user(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def foreign(*, prefix: str, **options: Path | None) -> str:
-        return "/"
-
-    monkeypatch.setattr(temporary_module, "mkdtemp", foreign)
-    with pytest.raises(FileException, match="not a private directory"):
-        async with TemporaryDirectory.prepared():
-            pass
 
 
 @pytest.mark.asyncio
@@ -792,13 +791,13 @@ async def test_telemetry_records_counts_and_leaks_no_names_or_contents(tmp_path:
     assert events["temporary_directory.created"].attributes == {"path": root}
     assert events["temporary_directory.removed"].attributes == {"path": root}
     assert events["temporary_directory.created"].level is ObservabilityLevel.DEBUG
-    assert not recorder.metrics("temporary_directory.written")
-    assert not recorder.metrics("temporary_directory.copied")
+    assert len(recorder.metrics("temporary_directory.write.duration")) == 1
     (entries,) = recorder.metrics("temporary_directory.copied_entries")
     assert (entries.value, entries.unit) == (4, "{entry}")  # two directories, two files
     ok, failed = recorder.metrics("temporary_directory.copy.duration")
     assert (ok.unit, ok.kind, dict(ok.attributes)) == ("s", "histogram", {})
-    assert failed.attributes == {"error.type": "FileException"}
+    # the underlying error, as the events report it
+    assert failed.attributes == {"error.type": "FileNotFoundError"}
     dump = repr(recorder.records)
     for leaked in ("secret", "written-name", "copied-name", "one-file", "two-file"):
         assert leaked not in dump
@@ -859,7 +858,84 @@ async def test_copying_deep_tree(raised_descriptor_limit: None, tmp_path: Path) 
             assert copied.is_dir()
 
     finally:
-        temporary_module._remove_entry("deep", os.open(tmp_path, os.O_RDONLY))  # pyright: ignore[reportPrivateUsage]
+        handle = os.open(tmp_path, os.O_RDONLY)
+        try:
+            temporary_module._remove_entry("deep", handle)  # pyright: ignore[reportPrivateUsage]
+
+        finally:
+            os.close(handle)
+
+
+DESCRIPTOR_HEADROOM = 150
+
+
+@contextmanager
+def tight_descriptor_limit() -> Generator[None]:
+    # a fixed number of descriptors above those already open - a tree as deep as
+    # two thirds of it fits only while each level holds at most one descriptor for
+    # a removal and two for a copy
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = len(os.listdir("/dev/fd")) + DESCRIPTOR_HEADROOM
+    if soft != resource.RLIM_INFINITY and wanted > soft:
+        pytest.skip("descriptor limit already too low")
+
+    resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    try:
+        yield
+
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.mark.asyncio
+async def test_removal_holds_a_bounded_number_of_descriptors(tmp_path: Path) -> None:
+    with tight_descriptor_limit():
+        async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+            build_deep_tree(tmp.path, DESCRIPTOR_HEADROOM * 3)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_copy_holds_two_descriptors_per_level(tmp_path: Path) -> None:
+    source = tmp_path / "deep"
+    source.mkdir()
+    build_deep_tree(source, DESCRIPTOR_HEADROOM // 3)
+    with tight_descriptor_limit():
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            copied = await tmp.copy(source)
+            assert copied.is_dir()
+
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_listing_closes_the_descriptors_it_was_given(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    (source / "inner").mkdir(parents=True)
+    original = os.scandir
+    calls = 0
+
+    def failing_scandir(path: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # the nested folder, after both of its handles are open
+            raise OSError(24, "Too many open files")
+
+        return original(path)
+
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        opened = len(os.listdir("/dev/fd"))
+        monkeypatch.setattr(temporary_module.os, "scandir", failing_scandir)
+        with pytest.raises(FileException):
+            await tmp.copy(source)
+
+        monkeypatch.undo()
+        assert len(os.listdir("/dev/fd")) == opened
 
 
 @pytest.mark.asyncio
@@ -871,6 +947,88 @@ async def test_removes_directory_left_without_any_permission(tmp_path: Path) -> 
         locked.chmod(0o000)
 
     assert list(tmp_path.iterdir()) == []
+
+
+def refused_nofollow_chmod(monkeypatch: pytest.MonkeyPatch) -> None:
+    # what a sandbox unaware of fchmodat2 answers - the O_PATH fallback has to cope
+    original = os.chmod
+
+    def chmod(path: Any, mode: int, **options: Any) -> None:
+        if options.get("follow_symlinks") is False:
+            raise PermissionError(1, "Operation not permitted")
+
+        original(path, mode, **options)
+
+    monkeypatch.setattr(temporary_module.os, "chmod", chmod)
+
+
+requires_path_handles = pytest.mark.skipif(
+    not hasattr(os, "O_PATH") or not os.path.isdir("/proc/self/fd"),
+    reason="requires O_PATH handles and /proc/self/fd",
+)
+
+
+@requires_path_handles
+@pytest.mark.asyncio
+async def test_removes_locked_directory_when_nofollow_chmod_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        locked = tmp.path / "locked"
+        (locked / "inner").mkdir(parents=True)
+        (locked / "inner" / "f.txt").write_text("x")
+        (locked / "inner").chmod(0o000)
+        locked.chmod(0o000)
+        refused_nofollow_chmod(monkeypatch)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@requires_path_handles
+def test_accessibility_fallback_never_follows_a_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target"
+    target.mkdir(mode=0o000)
+    (tmp_path / "link").symlink_to(target)
+    refused_nofollow_chmod(monkeypatch)
+    handle = os.open(tmp_path, os.O_RDONLY)
+    try:
+        assert not temporary_module._made_accessible("link", handle)  # pyright: ignore[reportPrivateUsage]
+
+    finally:
+        os.close(handle)
+        mode = stat.S_IMODE(target.stat().st_mode)
+        target.chmod(0o700)
+
+    assert mode == 0o000
+
+
+def test_rollback_removes_any_entry_without_following_links(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    (outside / "inner").mkdir(parents=True)
+    (outside / "inner" / "kept.txt").write_text("kept")
+    holder = tmp_path / "holder"
+    (holder / "empty").mkdir(parents=True)
+    (holder / "tree" / "locked").mkdir(parents=True)
+    (holder / "tree" / "locked" / "f.txt").write_text("x")
+    (holder / "tree" / "locked").chmod(0o000)
+    (holder / "file.txt").write_text("x")
+    (holder / "file-link").symlink_to(outside / "inner" / "kept.txt")
+    (holder / "folder-link").symlink_to(outside / "inner")
+    names = ("empty", "tree", "file.txt", "file-link", "folder-link", "missing")
+    handle = os.open(holder, os.O_RDONLY)
+    try:
+        for name in names:
+            temporary_module._remove_entry(name, handle)  # pyright: ignore[reportPrivateUsage]
+
+    finally:
+        os.close(handle)
+
+    assert list(holder.iterdir()) == []
+    assert (outside / "inner" / "kept.txt").read_text() == "kept"
 
 
 @pytest.mark.asyncio
@@ -904,17 +1062,42 @@ async def test_removal_failure_outside_a_scope_is_logged(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def failing_remove(name: str, handle: int, /) -> None:
-        raise PermissionError(13, "denied")
+    def failing_remove(handle: int, /) -> None:
+        raise PermissionError(errno.EACCES, "denied", "entry.txt")
 
-    monkeypatch.setattr(temporary_module, "_remove_entry", failing_remove)
+    monkeypatch.setattr(temporary_module, "_remove_contents", failing_remove)
     with caplog.at_level(logging.ERROR):
         async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
-            await tmp.write("secret.txt", "secret-content")
+            await tmp.write("entry.txt", "content")
 
     assert str(tmp.path) in caplog.text
     assert "PermissionError" in caplog.text
-    assert "secret" not in caplog.text
+    # the log includes the exception, together with the entry it names
+    assert "entry.txt" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_removal_failure_log_quotes_the_directory_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def failing_remove(handle: int, /) -> None:
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(temporary_module, "_remove_contents", failing_remove)
+    with caplog.at_level(logging.ERROR):
+        # a prefix with a line break must not forge a log line
+        async with TemporaryDirectory.prepared(prefix="forged\nline-", parent=tmp_path) as tmp:
+            pass
+
+    (record,) = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert "\n" not in record.getMessage()
+    assert record.getMessage().startswith(f"Failed to remove temporary directory {str(tmp.path)!r}")
+    assert record.exc_info is not None
+    assert "\n" not in str(record.exc_info[1])
+    assert "\\n" in str(record.exc_info[1])
+    shutil.rmtree(tmp.path)
 
 
 @pytest.mark.parametrize("kind", ["file", "directory"])
@@ -1015,7 +1198,7 @@ async def test_failed_operation_preserves_concurrent_write_in_shared_folder(
 
         original(handle, content)
 
-    def failing_copy(source: int, target: int, buffer: bytearray, /) -> None:
+    def failing_copy(source: int, target: int, buffer: bytearray, stop: threading.Event, /) -> None:
         failing(target, b"fail")
 
     monkeypatch.setattr(temporary_module, "_write_all", failing)
@@ -1108,20 +1291,23 @@ async def test_copy_checks_the_opened_source_after_a_rename(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original_open = temporary_module.open_directory
+    original_lstat = os.lstat
     original_copy = temporary_module._copy_tree  # pyright: ignore[reportPrivateUsage]
     async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
         await tmp.write("input/original.txt", "original")
         await tmp.write("dest/replacement.txt", "replacement")
 
-        def swapping_open(name: str, *, path: Path, directory_handle: int) -> int:
-            if path == tmp.path / "input":
+        def swapping_lstat(path: Any, **options: Any) -> os.stat_result:
+            described = original_lstat(path, **options)
+            if path == tmp.path / "input":  # between describing the source and opening it
                 path.rename(tmp.path / "original")
                 (tmp.path / "dest").rename(path)
 
-            return original_open(name, path=path, directory_handle=directory_handle)
+            return described
 
-        def checked_copy(source: int, target: int, buffer: bytearray, *, shown: str) -> int:
+        def checked_copy(
+            source: int, target: int, buffer: bytearray, stop: threading.Event, /, *, shown: str
+        ) -> int:
             try:
                 child = os.stat("out", dir_fd=source)
 
@@ -1132,17 +1318,18 @@ async def test_copy_checks_the_opened_source_after_a_rename(
                 target_info = os.fstat(target)
                 assert (child.st_dev, child.st_ino) != (target_info.st_dev, target_info.st_ino)
 
-            return original_copy(source, target, buffer, shown=shown)
+            return original_copy(source, target, buffer, stop, shown=shown)
 
-        monkeypatch.setattr(temporary_module, "open_directory", swapping_open)
+        monkeypatch.setattr(temporary_module.os, "lstat", swapping_lstat)
         monkeypatch.setattr(temporary_module, "_copy_tree", checked_copy)
         copied = await tmp.copy(tmp.path / "input", name="dest/out")
+        monkeypatch.undo()
         assert (copied / "replacement.txt").read_text() == "replacement"
         assert (tmp.path / "original" / "original.txt").read_text() == "original"
 
 
 @pytest.mark.asyncio
-async def test_cancelled_queued_write_finishes_before_removal(
+async def test_cancelled_queued_write_never_starts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1161,34 +1348,266 @@ async def test_cancelled_queued_write_finishes_before_removal(
         written.append(bytes(content))
 
     monkeypatch.setattr(temporary_module, "_write_all", blocked)
-    scope = TemporaryDirectory.prepared(parent=tmp_path)
-    tmp = await scope.__aenter__()
-    first = asyncio.create_task(tmp.write("first.txt", "first"))
-    try:
-        assert await asyncio.to_thread(started.wait, 2)
-        queued = asyncio.create_task(tmp.write("second.txt", "second"))
-        await asyncio.sleep(0)
-        queued.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await queued
+    recorder = Recorder()
+    async with ctx.scope("queued", observability=recorder.observability()):
+        scope = TemporaryDirectory.prepared(parent=tmp_path)
+        tmp = await scope.__aenter__()
+        first = asyncio.create_task(tmp.write("first.txt", "first"))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            queued = asyncio.create_task(tmp.write("second.txt", "second"))
+            await asyncio.sleep(0)
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
 
-    finally:
-        release.set()
-        await first
+        finally:
+            release.set()
+            await first
+
+        # serialized after the queued one, which had its turn by then
+        await tmp.write("third.txt", "third")
+        assert not (tmp.path / "second.txt").exists()
         await scope.__aexit__(None, None, None)
 
-    assert written == [b"first", b"second"]
+    assert written == [b"first", b"third"]
+    assert len(recorder.metrics("temporary_directory.write.duration")) == 2  # never started
+    assert all(
+        record.name != "temporary_directory.abandoned_operation_failed"
+        for record in recorder.events
+    )
     assert list(tmp_path.iterdir()) == []
 
 
+class SlowCopy(NamedTuple):
+    source: Path
+    steps: int  # of a whole copy
+    taken: list[int]  # steps actually taken, appended from the copying thread
+    started: threading.Event
+
+
+def slowed_copy(
+    kind: Literal["read", "kernel", "tree", "empty-tree"],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    steps: int = 40,
+    delay: float = 0.05,
+) -> SlowCopy:
+    # a copy of the given number of chunks (a file read and written, or copied by the
+    # kernel) or files (a tree, or one of empty files, which no chunk stops), each
+    # step slowed down
+    taken: list[int] = []
+    started = threading.Event()
+
+    def step() -> None:
+        taken.append(len(taken))
+        started.set()
+        time.sleep(delay)
+
+    source = tmp_path / "source"
+    chunk = temporary_module._COPY_CHUNK  # pyright: ignore[reportPrivateUsage]
+    match kind:
+        case "read":
+            source.write_bytes(b"x" * chunk * steps)
+            original_write = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+
+            def slow_write(handle: int, content: bytes | memoryview, /) -> None:
+                step()
+                original_write(handle, content)
+
+            monkeypatch.setattr(temporary_module, "_COPY_FILE_RANGE", None)
+            monkeypatch.setattr(temporary_module, "_write_all", slow_write)
+
+        case "kernel":
+            source.write_bytes(b"x" * chunk * steps)
+
+            def slow_range(source_handle: int, target: int, count: int, /) -> int:
+                content = os.read(source_handle, count)
+                if content:
+                    step()
+
+                return os.write(target, content) if content else 0
+
+            monkeypatch.setattr(temporary_module, "_COPY_FILE_RANGE", slow_range)
+
+        case "tree" | "empty-tree":
+            (source / "nested").mkdir(parents=True)
+            for index in range(steps):
+                (source / ("nested" if index % 2 else "") / f"{index}.txt").write_text(
+                    "x" if kind == "tree" else ""
+                )
+
+            original_file = temporary_module._copy_file  # pyright: ignore[reportPrivateUsage]
+
+            def slow_file(*arguments: Any, **options: Any) -> None:
+                step()
+                original_file(*arguments, **options)
+
+            monkeypatch.setattr(temporary_module, "_copy_file", slow_file)
+
+    return SlowCopy(source, steps, taken, started)
+
+
+@pytest.mark.parametrize("kind", ["read", "kernel", "tree", "empty-tree"])
+@pytest.mark.asyncio
+async def test_running_copy_abandoned_by_its_caller_stops_and_rolls_back(
+    kind: Literal["read", "kernel", "tree", "empty-tree"],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copy = slowed_copy(kind, tmp_path, monkeypatch)
+    recorder = Recorder()
+    async with ctx.scope("abandoning", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            copying = asyncio.create_task(tmp.copy(copy.source, name="a/b/copy"))
+            assert await asyncio.to_thread(copy.started.wait, 2)
+            assert (tmp.path / "a" / "b" / "copy").exists()
+            copying.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await copying
+
+            started = time.monotonic()
+            # serialized after the stopped copy, which is done by then
+            await tmp.write("after.txt", "x")
+            assert time.monotonic() - started < 1  # the whole copy takes 2 seconds
+            assert len(copy.taken) < copy.steps
+            # the copy and the folders made for it are rolled back
+            assert [entry.name for entry in tmp.path.iterdir()] == ["after.txt"]
+
+    assert all(
+        record.name != "temporary_directory.abandoned_operation_failed"
+        for record in recorder.events
+    )
+    # a stop is no failure - no duration recorded, as for a stop while queued
+    assert recorder.metrics("temporary_directory.copy.duration") == []
+    assert recorder.metrics("temporary_directory.copied_entries") == []
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["read", "tree", "empty-tree"])
+@pytest.mark.asyncio
+async def test_exit_is_not_held_by_an_abandoned_copy(
+    kind: Literal["read", "tree", "empty-tree"],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copy = slowed_copy(kind, tmp_path, monkeypatch)
+    scope = TemporaryDirectory.prepared(parent=tmp_path / "work")
+    tmp = await scope.__aenter__()
+    copying = asyncio.create_task(tmp.copy(copy.source))
+    assert await asyncio.to_thread(copy.started.wait, 2)
+    copying.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await copying
+
+    started = time.monotonic()
+    await scope.__aexit__(None, None, None)
+    assert time.monotonic() - started < 1  # the whole copy takes 2 seconds
+    assert len(copy.taken) < copy.steps
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_exit_stops_work_still_running_and_queued(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copy = slowed_copy("read", tmp_path, monkeypatch)
+    recorder = Recorder()
+    async with ctx.scope("exiting", observability=recorder.observability()):
+        scope = TemporaryDirectory.prepared(parent=tmp_path / "work")
+        tmp = await scope.__aenter__()
+        # not awaited by the body, which ends with an exception
+        copying = asyncio.create_task(tmp.copy(copy.source))
+        assert await asyncio.to_thread(copy.started.wait, 2)
+        queued = asyncio.create_task(tmp.write("queued.txt", "x"))
+        await asyncio.sleep(0)
+        started = time.monotonic()
+        await scope.__aexit__(RuntimeError, RuntimeError(), None)
+        assert time.monotonic() - started < 1  # the whole copy takes 2 seconds
+
+        for operation in (copying, queued):
+            with pytest.raises(FileException, match="closed before the operation finished"):
+                await operation
+
+    assert len(copy.taken) < copy.steps
+    assert all(
+        record.name != "temporary_directory.abandoned_operation_failed"
+        for record in recorder.events
+    )
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_retried_timed_out_writes_do_not_pile_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    written: list[bytes] = []
+
+    def blocked(handle: int, content: bytes | memoryview, /) -> None:
+        if not release.wait(5):
+            raise TimeoutError("write was not released")
+
+        original(handle, content)
+        written.append(bytes(content))
+
+    monkeypatch.setattr(temporary_module, "_write_all", blocked)
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        for attempt in range(4):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.02):
+                    await tmp.write(f"attempt-{attempt}.txt", f"attempt-{attempt}")
+
+        release.set()
+        await tmp.write("drain.txt", "drain")  # serialized after every attempt
+        assert sorted(entry.name for entry in tmp.path.iterdir()) == [
+            "attempt-0.txt",
+            "drain.txt",
+        ]
+
+    # only the attempt running when it timed out completed, none queued started
+    assert written == [b"attempt-0", b"drain"]
+
+
+@pytest.mark.asyncio
+async def test_operation_finished_as_its_caller_is_cancelled_keeps_its_output(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    (source / "nested").mkdir(parents=True)
+    (source / "nested" / "file.txt").write_text("x")
+    recorder = Recorder()
+    async with ctx.scope("finished", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            known = asyncio.all_tasks()
+            copying = asyncio.create_task(tmp.copy(source))
+            await asyncio.sleep(0)
+            (operation,) = asyncio.all_tasks() - known - {copying}
+            # runs right after the caller was woken with the result, before it resumes
+            operation.add_done_callback(lambda _: copying.cancel())
+            with pytest.raises(asyncio.CancelledError):
+                await copying
+
+            assert (tmp.path / "source" / "nested" / "file.txt").read_text() == "x"
+
+    (finished,) = recorder.metrics("temporary_directory.copy.duration")
+    assert finished.attributes == {}
+
+
+@pytest.mark.parametrize("levels_up", [2, 1, 0])
 @pytest.mark.asyncio
 async def test_copying_a_directory_containing_the_temporary_one_is_refused(
+    levels_up: int,
     tmp_path: Path,
 ) -> None:
     async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
-        for source in (tmp_path, tmp_path / "work", tmp.path):
-            with pytest.raises(FileException, match="contains the temporary directory"):
-                await tmp.copy(source, name="self")
+        source = tmp.path.parents[levels_up - 1] if levels_up else tmp.path
+        with pytest.raises(FileException, match="contains the temporary directory"):
+            await tmp.copy(source, name="self")
 
         assert list(tmp.path.iterdir()) == []
 
@@ -1201,17 +1620,59 @@ async def test_unencodable_text_does_not_leak_into_the_error(tmp_path: Path) -> 
 
         assert "secret" not in str(raised.value)
         assert raised.value.__cause__ is None
-        assert raised.value.__suppress_context__
+        assert raised.value.__context__ is None
 
 
 @pytest.mark.asyncio
-async def test_updating_the_path_does_not_move_the_operations(tmp_path: Path) -> None:
+async def test_path_cannot_be_replaced_through_updating(tmp_path: Path) -> None:
     async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
-        elsewhere = tmp_path / "elsewhere"
-        elsewhere.mkdir()
-        written = await tmp.updating(path=elsewhere).write("a.txt", "x")
-        assert written == tmp.path / "a.txt"
-        assert list(elsewhere.iterdir()) == []
+        with pytest.raises(TypeError, match="Unexpected attribute 'path'"):
+            tmp.updating(path=tmp_path)
+
+        assert (await tmp.write("a.txt", "x")).parent == tmp.path
+
+
+@pytest.mark.parametrize("source", ["/", "."])
+@pytest.mark.asyncio
+async def test_copy_source_without_a_name_needs_an_explicit_one(
+    source: str,
+    tmp_path: Path,
+) -> None:
+    # the empty name derived from it is refused by the system, or the source first
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        with pytest.raises(FileException):
+            await tmp.copy(source)
+
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_copy_of_the_file_system_root_is_refused_as_containing_it(tmp_path: Path) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        with pytest.raises(FileException, match="contains the temporary directory"):
+            await tmp.copy("/", name="copy")
+
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_copy_of_the_working_directory_under_an_explicit_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    monkeypatch.chdir(source)
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        copied = await tmp.copy(".", name="copy")
+        assert copied == tmp.path / "copy"
+        assert (copied / "a.txt").read_text() == "a"
+
+    monkeypatch.chdir(tmp_path)
+    async with TemporaryDirectory.prepared() as tmp:
+        with pytest.raises(FileException, match="contains the temporary directory"):
+            await tmp.copy(".", name="copy")
 
 
 def test_state_requires_its_operations(tmp_path: Path) -> None:
@@ -1261,4 +1722,1081 @@ async def test_abandoned_operation_finishing_after_its_scope_ended_is_harmless(
     await asyncio.sleep(0.05)
     release.set()
     await exiting
-    assert not (tmp_path / "work").exists() or list((tmp_path / "work").iterdir()) == []
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+def blocked_failing_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[threading.Event, threading.Event]:
+    started = threading.Event()
+    release = threading.Event()
+
+    def failing(*arguments: Any) -> None:
+        started.set()
+        release.wait(2)
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(temporary_module, "_copy_contents", failing)
+    return started, release
+
+
+@pytest.mark.asyncio
+async def test_abandoned_operation_failure_is_recorded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "secret-source.txt"
+    source.write_text("x")
+    started, release = blocked_failing_copy(monkeypatch)
+    recorder = Recorder()
+    async with ctx.scope("abandoning", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            copying = asyncio.create_task(tmp.copy(source))
+            assert await asyncio.to_thread(started.wait, 1)
+            copying.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await copying
+
+            release.set()
+
+    (failed,) = [
+        record
+        for record in recorder.events
+        if record.name == "temporary_directory.abandoned_operation_failed"
+    ]
+    assert failed.level is ObservabilityLevel.WARNING
+    assert failed.attributes == {"error.type": "OSError"}
+    assert "secret" not in repr(recorder.records)
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_awaited_operation_failure_is_not_recorded_as_abandoned(tmp_path: Path) -> None:
+    recorder = Recorder()
+    async with ctx.scope("awaiting", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            with pytest.raises(FileException):
+                await tmp.copy(tmp_path / "missing")
+
+    assert all(
+        record.name != "temporary_directory.abandoned_operation_failed"
+        for record in recorder.events
+    )
+
+
+@pytest.mark.asyncio
+async def test_abandoned_operation_failing_after_its_scope_ended_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    started, release = blocked_failing_copy(monkeypatch)
+    loop_errors: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: loop_errors.append(context))
+    scope = TemporaryDirectory.prepared(parent=tmp_path / "work")
+    tmp = await scope.__aenter__()
+    async with ctx.scope("inner", observability=Recorder().observability()):
+        copying = asyncio.create_task(tmp.copy(source))
+        assert await asyncio.to_thread(started.wait, 1)
+        copying.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await copying
+
+    exiting = asyncio.create_task(scope.__aexit__(None, None, None))
+    await asyncio.sleep(0.05)
+    with caplog.at_level(logging.WARNING):
+        release.set()
+        await exiting
+
+    assert loop_errors == []
+    # entered outside of any scope - logged, the scope of its caller is gone
+    assert "Abandoned temporary directory operation failed (OSError)" in caplog.text
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_write_duration_is_recorded(tmp_path: Path) -> None:
+    recorder = Recorder()
+    async with ctx.scope("writing", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            await tmp.write("a.txt", "x")
+            with pytest.raises(FileException):
+                await tmp.write("a.txt", "x")
+
+    ok, failed = recorder.metrics("temporary_directory.write.duration")
+    assert (ok.unit, ok.kind, dict(ok.attributes)) == ("s", "histogram", {})
+    assert failed.attributes == {"error.type": "FileExistsError"}
+
+
+def removal_failures(recorder: Recorder) -> list[Record]:
+    return [
+        record for record in recorder.events if record.name == "temporary_directory.removal_failed"
+    ]
+
+
+@pytest.mark.parametrize("replacement", ["directory", "link"])
+@pytest.mark.asyncio
+async def test_directory_replaced_under_its_name_is_left_alone(
+    replacement: str,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("copied")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("victim")
+    moved = tmp_path / "moved"
+    recorder = Recorder()
+    async with ctx.scope("replaced", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            tmp.path.rename(moved)
+            if replacement == "directory":
+                victim.rename(tmp.path)
+
+            else:
+                tmp.path.symlink_to(victim)
+
+            await tmp.write("written.txt", "ours")
+            await tmp.copy(source)
+            # both landed in the directory itself, wherever it is now
+            assert sorted(entry.name for entry in moved.iterdir()) == ["source.txt", "written.txt"]
+
+    kept = tmp.path if replacement == "directory" else victim
+    assert [entry.name for entry in kept.iterdir()] == ["keep.txt"]
+    assert (kept / "keep.txt").read_text() == "victim"
+    assert list(moved.iterdir()) == []  # its own contents are removed all the same
+    (failed,) = removal_failures(recorder)
+    assert failed.attributes == {"path": str(tmp.path), "error.type": "FileException"}
+
+
+@pytest.mark.asyncio
+async def test_directory_removed_by_the_body_is_not_a_failure(tmp_path: Path) -> None:
+    recorder = Recorder()
+    async with ctx.scope("removed", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+            await tmp.write("a/b.txt", "x")
+            shutil.rmtree(tmp.path)
+
+    assert removal_failures(recorder) == []
+    assert [record.name for record in recorder.events].count("temporary_directory.removed") == 1
+
+
+@pytest.mark.asyncio
+async def test_removed_from_a_parent_which_cannot_be_listed(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    parent.chmod(0o300)  # writable and searchable only - all that removal needs
+    try:
+        async with TemporaryDirectory.prepared(parent=parent) as tmp:
+            await tmp.write("nested/a.txt", "x")
+
+        left = tmp.path.exists()
+
+    finally:
+        parent.chmod(0o700)
+
+    assert not left
+    assert list(parent.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_removed_after_the_body_dropped_its_own_permissions(tmp_path: Path) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        await tmp.write("nested/a.txt", "x")
+        tmp.path.chmod(0o000)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", [0o100, 0o711])
+@pytest.mark.asyncio
+async def test_copy_needs_only_search_permission_on_the_source_parent(
+    mode: int,
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "sources"
+    (parent / "tree").mkdir(parents=True)
+    (parent / "tree" / "inner.txt").write_text("inner")
+    (parent / "file.txt").write_text("file")
+    (parent / "link.txt").symlink_to(parent / "file.txt")
+    parent.chmod(mode)
+    try:
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            assert (await tmp.copy(parent / "file.txt")).read_text() == "file"
+            assert ((await tmp.copy(parent / "tree")) / "inner.txt").read_text() == "inner"
+            with pytest.raises(FileException, match="Symbolic link"):
+                await tmp.copy(parent / "link.txt")
+
+    finally:
+        parent.chmod(0o700)
+
+
+def test_loop_teardown_waits_for_running_work_before_removal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    started = threading.Event()
+    steps: list[str] = []
+    original_copy = temporary_module._copy_contents  # pyright: ignore[reportPrivateUsage]
+    original_remove = temporary_module._remove_contents  # pyright: ignore[reportPrivateUsage]
+
+    def slow_copy(*arguments: Any) -> None:
+        started.set()
+        time.sleep(0.3)
+        try:
+            original_copy(*arguments)  # stopped after its first chunk
+
+        finally:
+            steps.append("copy ended")
+
+    def recorded_remove(handle: int, /) -> None:
+        steps.append("removing")
+        original_remove(handle)
+
+    monkeypatch.setattr(temporary_module, "_copy_contents", slow_copy)
+    monkeypatch.setattr(temporary_module, "_remove_contents", recorded_remove)
+    parent = tmp_path / "work"
+    left: list[asyncio.Task[Any]] = []
+
+    async def main() -> None:
+        scope = TemporaryDirectory.prepared(parent=parent)
+        tmp = await scope.__aenter__()
+        left.append(asyncio.create_task(tmp.copy(source)))
+        assert await asyncio.to_thread(started.wait, 2)
+        left.append(asyncio.create_task(scope.__aexit__(None, None, None)))
+        await asyncio.sleep(0.01)
+        # returns, so that the loop teardown cancels every task still running
+
+    asyncio.run(main())
+    assert steps == ["copy ended", "removing"]
+    assert list(parent.iterdir()) == []
+
+
+def test_loop_teardown_during_creation_leaves_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    creating = threading.Event()
+
+    def slow_mkdtemp(*, prefix: str, **options: Path) -> str:
+        creating.set()
+        time.sleep(0.2)  # creates only after the teardown cancelled the waiter
+        return tempfile.mkdtemp(prefix=prefix, dir=options["dir"])
+
+    monkeypatch.setattr(temporary_module, "mkdtemp", slow_mkdtemp)
+    entering: list[asyncio.Task[TemporaryDirectory]] = []
+
+    async def main() -> None:
+        scope = TemporaryDirectory.prepared(parent=tmp_path)
+        entering.append(asyncio.create_task(scope.__aenter__()))
+        assert await asyncio.to_thread(creating.wait, 2)
+
+    asyncio.run(main())
+    assert entering[0].cancelled()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_operation_cancelled_before_it_starts_leaves_nothing_unawaited(
+    tmp_path: Path,
+) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            known = asyncio.all_tasks()
+            writing = asyncio.create_task(tmp.write("a.txt", "x"))
+            await asyncio.sleep(0)  # the operation is scheduled, not started yet
+            (operation,) = asyncio.all_tasks() - known - {writing}
+            operation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await writing
+
+            del writing, operation
+            await asyncio.sleep(0.01)
+            gc.collect()
+
+        assert [str(warning.message) for warning in caught] == []
+        assert not (tmp.path / "a.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_removal_that_cannot_start_is_recorded_and_releases_the_directory(
+    tmp_path: Path,
+) -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    recorder = Recorder()
+    async with ctx.scope("shutdown", observability=recorder.observability()):
+        scope = TemporaryDirectory.prepared(parent=tmp_path)
+        tmp = await scope.__aenter__()
+        opened = len(os.listdir("/dev/fd"))
+        executor.shutdown()
+        await scope.__aexit__(None, None, None)  # never raised
+        assert len(os.listdir("/dev/fd")) == opened - 1
+
+    (failed,) = removal_failures(recorder)
+    assert failed.attributes == {"path": str(tmp.path), "error.type": "RuntimeError"}
+    assert tmp.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_scope_releases_its_directory_handle(tmp_path: Path) -> None:
+    opened = len(os.listdir("/dev/fd"))
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        assert len(os.listdir("/dev/fd")) == opened + 1  # the directory itself
+        await tmp.write("a.txt", "x")
+
+    assert len(os.listdir("/dev/fd")) == opened
+    with pytest.raises(FileException):
+        await TemporaryDirectory.prepared({"../bad": "x"}, parent=tmp_path).__aenter__()
+
+    assert len(os.listdir("/dev/fd")) == opened
+    assert list(tmp_path.iterdir()) == []
+
+
+def kernel_copy(
+    behavior: Literal["nothing", "refused", "broken"],
+) -> Callable[[int, int, int], int]:
+    def copy_file_range(source: int, target: int, count: int, /) -> int:
+        match behavior:
+            case "nothing":  # a file reporting no size, as in procfs
+                return 0
+
+            case "refused":  # a sandbox refusing the call
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+
+            case "broken":  # breaks off after the first bytes
+                if os.lseek(target, 0, os.SEEK_CUR):
+                    raise OSError(errno.EIO, "Input/output error")
+
+                return os.write(target, os.read(source, 3))
+
+    return copy_file_range
+
+
+@pytest.mark.parametrize("behavior", ["nothing", "refused"])
+@pytest.mark.asyncio
+async def test_copy_reads_the_file_when_the_kernel_copy_does_not_start(
+    behavior: Literal["nothing", "refused"],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(temporary_module, "_COPY_FILE_RANGE", kernel_copy(behavior))
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"payload")
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        assert (await tmp.copy(source)).read_bytes() == b"payload"
+
+
+@pytest.mark.asyncio
+async def test_copy_fails_when_the_kernel_copy_breaks_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(temporary_module, "_COPY_FILE_RANGE", kernel_copy("broken"))
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"payload")
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        with pytest.raises(FileException, match="Failed to copy") as raised:
+            await tmp.copy(source)
+
+        assert isinstance(raised.value.__cause__, OSError)
+        assert raised.value.__cause__.errno == errno.EIO
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_unencodable_name_is_reported_as_an_invalid_name(tmp_path: Path) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        with pytest.raises(FileException, match="Invalid temporary directory entry name"):
+            await tmp.write("\ud800.txt", "ok")
+
+
+@pytest.mark.parametrize("operation", ["write", "copy-existing", "copy-missing", "copy-link"])
+@pytest.mark.asyncio
+async def test_error_messages_quote_names_and_sources(
+    operation: Literal["write", "copy-existing", "copy-missing", "copy-link"],
+    tmp_path: Path,
+) -> None:
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "forged\nlink").symlink_to(tmp_path)
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        written = await tmp.write("forged\nname.txt", "x")
+        with pytest.raises(FileException) as raised:
+            match operation:
+                case "write":
+                    await tmp.write("forged\nname.txt", "x")
+
+                case "copy-existing":  # its own name exists already
+                    await tmp.copy(written)
+
+                case "copy-missing":
+                    await tmp.copy(tmp_path / "missing\nsource")
+
+                case "copy-link":
+                    await tmp.copy(tree)
+
+    assert "\n" not in str(raised.value)
+    assert "\\n" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_folder_created_before_descriptors_run_out_is_rolled_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_mkdir = os.mkdir
+    created = threading.Event()
+
+    def in_worker() -> bool:
+        return threading.current_thread() is not threading.main_thread()
+
+    def mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        if in_worker():
+            created.set()
+
+    def exhausted(real: Callable[..., int]) -> Callable[..., int]:
+        def call(*arguments: Any, **options: Any) -> int:
+            if created.is_set() and in_worker():
+                raise OSError(errno.EMFILE, "Too many open files")
+
+            return real(*arguments, **options)
+
+        return call
+
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        monkeypatch.setattr(os, "mkdir", mkdir)
+        monkeypatch.setattr(os, "open", exhausted(os.open))
+        monkeypatch.setattr(os, "dup", exhausted(os.dup))
+        with pytest.raises(FileException):
+            await tmp.write("nested/deep/f.txt", "x")
+
+        monkeypatch.undo()
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_initial_content_is_released_once_entered(tmp_path: Path) -> None:
+    class Payload(str):
+        pass
+
+    payload = Payload("content")
+    released = weakref.ref(payload)
+    scope = TemporaryDirectory.prepared({"a.txt": payload}, parent=tmp_path)
+    del payload
+    async with scope as tmp:
+        gc.collect()
+        assert released() is None
+        assert (tmp.path / "a.txt").read_text() == "content"
+
+
+@pytest.mark.parametrize("kind", ["write", "file-copy", "directory-copy"])
+@pytest.mark.asyncio
+async def test_rollback_keeps_a_folder_something_else_wrote_into(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder: list[Path] = []
+
+    def failing(handle: int, content: bytes | memoryview, /) -> None:
+        # another tool writes through the path while the call is failing
+        (folder[0] / "shared" / "foreign.txt").write_text("foreign")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def failing_copy(source: int, target: int, buffer: bytearray, stop: threading.Event, /) -> None:
+        failing(target, b"")
+
+    monkeypatch.setattr(temporary_module, "_write_all", failing)
+    monkeypatch.setattr(temporary_module, "_copy_contents", failing_copy)
+    source = tmp_path / "source"
+    if kind == "directory-copy":
+        (source / "inner").mkdir(parents=True)
+        (source / "inner" / "file.txt").write_text("x")
+
+    else:
+        source.write_text("x")
+
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        folder.append(tmp.path)
+        with pytest.raises(FileException):
+            if kind == "write":
+                await tmp.write("shared/deep/file.txt", "x")
+
+            else:
+                await tmp.copy(source, name="shared/deep/copy")
+
+        assert (tmp.path / "shared" / "foreign.txt").read_text() == "foreign"
+        assert [entry.name for entry in (tmp.path / "shared").iterdir()] == ["foreign.txt"]
+
+
+@pytest.mark.asyncio
+async def test_removal_of_a_name_deeper_than_the_descriptor_limit(tmp_path: Path) -> None:
+    name = "/".join(["d"] * (DESCRIPTOR_HEADROOM * 3)) + "/leaf.txt"
+    with tight_descriptor_limit():
+        recorder = Recorder()
+        async with ctx.scope("deep", observability=recorder.observability()):
+            async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+                await tmp.write(name, "x")
+
+    assert removal_failures(recorder) == []
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_removal_never_returns_into_a_folder_moved_away(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("outside")
+    original = temporary_module._listed  # pyright: ignore[reportPrivateUsage]
+    recorder = Recorder()
+    async with ctx.scope("moved", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            (tmp.path / "a" / "b" / "c").mkdir(parents=True)
+            (tmp.path / "a" / "keep.txt").write_text("inside")
+            deepest = os.stat(tmp.path / "a" / "b" / "c")
+
+            def moving(handle: int, /, *owned: int) -> Any:
+                if os.path.samestat(os.fstat(handle), deepest):
+                    (tmp.path / "a" / "b").rename(outside / "b")
+
+                return original(handle, *owned)
+
+            monkeypatch.setattr(temporary_module, "_listed", moving)
+
+    (failed,) = removal_failures(recorder)
+    assert failed.attributes["error.type"] == "FileException"
+    assert (outside / "keep.txt").read_text() == "outside"
+    assert (outside / "b").is_dir()
+
+
+@pytest.mark.parametrize("name", ["a/", "a/.", "a//b"])
+@pytest.mark.asyncio
+async def test_names_with_empty_or_dot_components_reach_the_system(
+    name: str,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        with pytest.raises(FileException):
+            await tmp.write(name, "x")
+
+        with pytest.raises(FileException):
+            await tmp.copy(source, name=name)
+
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_intermediate_dot_component_names_the_folder_itself(tmp_path: Path) -> None:
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        written = await tmp.write("a/./b.txt", "x")
+        assert written == tmp.path / "a" / "b.txt"
+        assert written.read_text() == "x"
+
+
+@pytest.mark.asyncio
+async def test_failed_write_through_a_dot_component_rolls_back_its_folders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing(handle: int, content: bytes | memoryview, /) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        monkeypatch.setattr(temporary_module, "_write_all", failing)
+        with pytest.raises(FileException):
+            await tmp.write("a/./b/c.txt", "x")
+
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_abandoned_failure_is_reported_in_the_scope_which_entered_the_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    started, release = blocked_failing_copy(monkeypatch)
+    outer = Recorder()
+    inner = Recorder()
+    async with ctx.scope("outer", observability=outer.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            async with ctx.scope("inner", observability=inner.observability()):
+                copying = asyncio.create_task(tmp.copy(source))
+                assert await asyncio.to_thread(started.wait, 1)
+                copying.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await copying
+
+            release.set()
+
+    abandoned = "temporary_directory.abandoned_operation_failed"
+    assert [record.name for record in outer.events].count(abandoned) == 1
+    assert all(record.name != abandoned for record in inner.events)
+
+
+@pytest.mark.asyncio
+async def test_failure_in_the_iteration_its_caller_is_cancelled_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    started, release = blocked_failing_copy(monkeypatch)
+    recorder = Recorder()
+    async with ctx.scope("same", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            known = asyncio.all_tasks()
+            copying = asyncio.create_task(tmp.copy(source))
+            assert await asyncio.to_thread(started.wait, 1)
+            (operation,) = asyncio.all_tasks() - known - {copying}
+            # runs right after the caller was woken with the failure, before it resumes
+            operation.add_done_callback(lambda _: copying.cancel())
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await copying
+
+    abandoned = "temporary_directory.abandoned_operation_failed"
+    assert [record.name for record in recorder.events].count(abandoned) == 1
+
+
+@pytest.mark.asyncio
+async def test_failure_of_work_outlasting_its_cancelled_operation_is_retrieved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    started, release = blocked_failing_copy(monkeypatch)
+    loop = asyncio.get_running_loop()
+    reported: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: reported.append(context))
+    try:
+        async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+            known = asyncio.all_tasks()
+            copying = asyncio.create_task(tmp.copy(source))
+            assert await asyncio.to_thread(started.wait, 1)
+            (operation,) = asyncio.all_tasks() - known - {copying}
+            # the operation itself, as a loop shutting down does - its thread is waited for
+            operation.cancel()
+            await asyncio.sleep(0.01)
+            assert not operation.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await copying
+
+            assert operation.cancelled()
+
+        del copying, operation
+        gc.collect()
+        # the failure of the thread, dropped with the cancellation, was retrieved
+        assert reported == []
+
+    finally:
+        loop.set_exception_handler(None)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_pending_before_entering_is_delivered(tmp_path: Path) -> None:
+    async def entering() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        async with TemporaryDirectory.prepared(parent=tmp_path):
+            pytest.fail("entered despite a pending cancellation")
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(entering())
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_cancellation_pending_before_exiting_is_delivered(tmp_path: Path) -> None:
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    await scope.__aenter__()
+
+    async def exiting() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await scope.__aexit__(None, None, None)
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(exiting())
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_timeout_during_creation_is_a_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def slow_mkdtemp(*, prefix: str, **options: Path) -> str:
+        time.sleep(0.2)
+        return tempfile.mkdtemp(prefix=prefix, dir=options["dir"])
+
+    monkeypatch.setattr(temporary_module, "mkdtemp", slow_mkdtemp)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            async with TemporaryDirectory.prepared(parent=tmp_path):
+                pytest.fail("entered despite the timeout")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_timeout_during_removal_is_a_timeout_after_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = temporary_module._remove_contents  # pyright: ignore[reportPrivateUsage]
+
+    def slow_remove(handle: int, /) -> None:
+        time.sleep(0.2)
+        original(handle)
+
+    monkeypatch.setattr(temporary_module, "_remove_contents", slow_remove)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+                await tmp.write("a.txt", "x")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_operation_after_the_executor_shut_down_fails_as_a_file_exception(
+    tmp_path: Path,
+) -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    tmp = await scope.__aenter__()
+    executor.shutdown()
+    with pytest.raises(FileException) as raised:
+        await tmp.write("a.txt", "x")
+
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    await scope.__aexit__(None, None, None)  # its removal cannot start either, never raised
+    shutil.rmtree(tmp.path)
+
+
+@pytest.mark.asyncio
+async def test_entering_after_the_executor_shut_down_fails_once(tmp_path: Path) -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    executor.shutdown()
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    with pytest.raises(FileException, match="executor is unavailable") as raised:
+        await scope.__aenter__()
+
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    with pytest.raises(FileException, match="only once"):
+        await scope.__aenter__()
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_creation_dropped_by_the_executor_is_a_file_exception(tmp_path: Path) -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(executor)
+    release = threading.Event()
+    busy = loop.run_in_executor(None, release.wait, 5)
+    entering = asyncio.create_task(TemporaryDirectory.prepared(parent=tmp_path).__aenter__())
+    await asyncio.sleep(0.01)  # the creation is queued behind the busy worker
+    executor.shutdown(wait=False, cancel_futures=True)
+    release.set()
+    await busy
+    with pytest.raises(FileException, match="executor is unavailable") as raised:
+        await entering
+
+    assert raised.value.__cause__ is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_operation_dropped_by_the_executor_is_a_file_exception(tmp_path: Path) -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(executor)
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    tmp = await scope.__aenter__()
+    opened = len(os.listdir("/dev/fd"))
+    release = threading.Event()
+    busy = loop.run_in_executor(None, release.wait, 5)
+    writing = asyncio.create_task(tmp.write("a.txt", "x"))
+    await asyncio.sleep(0.01)  # the write is queued behind the busy worker
+    executor.shutdown(wait=False, cancel_futures=True)
+    release.set()
+    await busy
+    with pytest.raises(FileException, match="executor is unavailable") as raised:
+        await writing
+
+    assert raised.value.__cause__ is None
+    assert len(os.listdir("/dev/fd")) == opened  # its duplicate handle is released
+    assert not (tmp.path / "a.txt").exists()
+    await scope.__aexit__(None, None, None)  # its removal cannot start either, never raised
+    shutil.rmtree(tmp.path)
+
+
+class CountingExecutor(ThreadPoolExecutor):
+    # a single worker, counting what was handed to it
+    def __init__(self) -> None:
+        super().__init__(max_workers=1)
+        self.submitted: int = 0
+
+    def submit[**Args, Result](
+        self,
+        fn: Callable[Args, Result],
+        /,
+        *args: Args.args,
+        **kwargs: Args.kwargs,
+    ) -> Future[Result]:
+        queued = super().submit(fn, *args, **kwargs)
+        self.submitted += 1
+        return queued
+
+
+def holding(started: threading.Event, release: threading.Event) -> bool:
+    # occupies the single worker until released, telling once it took the worker
+    started.set()
+    return release.wait(5)
+
+
+@pytest.mark.asyncio
+async def test_creation_dropped_by_the_executor_while_cancelled_is_a_cancellation(
+    tmp_path: Path,
+) -> None:
+    executor = CountingExecutor()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(executor)
+    started = threading.Event()
+    release = threading.Event()
+    busy = loop.run_in_executor(None, holding, started, release)
+    async with asyncio.timeout(5):  # not through a thread - the only worker is the one taken
+        while not started.is_set():
+            await asyncio.sleep(0)
+
+    entering = asyncio.create_task(TemporaryDirectory.prepared(parent=tmp_path).__aenter__())
+    async with asyncio.timeout(5):
+        while executor.submitted < 2:  # the creation is queued behind the busy worker
+            await asyncio.sleep(0)
+
+    entering.cancel()
+    executor.shutdown(wait=False, cancel_futures=True)
+    release.set()
+    assert await busy
+    with pytest.raises(asyncio.CancelledError):
+        await entering
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_operation_dropped_by_the_executor_while_cancelled_is_a_cancellation(
+    tmp_path: Path,
+) -> None:
+    executor = CountingExecutor()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(executor)
+    scope = TemporaryDirectory.prepared(parent=tmp_path)
+    tmp = await scope.__aenter__()
+    opened = len(os.listdir("/dev/fd"))
+    started = threading.Event()
+    release = threading.Event()
+    busy = loop.run_in_executor(None, holding, started, release)
+    async with asyncio.timeout(5):  # not through a thread - the only worker is the one taken
+        while not started.is_set():
+            await asyncio.sleep(0)
+
+    known = asyncio.all_tasks()
+    writing = asyncio.create_task(tmp.write("a.txt", "x"))
+    async with asyncio.timeout(5):
+        while executor.submitted < 3:  # the write is queued behind the busy worker
+            await asyncio.sleep(0)
+
+    (operation,) = asyncio.all_tasks() - known - {writing}
+    # the operation itself, as a loop shutting down does - not its caller
+    operation.cancel()
+    executor.shutdown(wait=False, cancel_futures=True)
+    release.set()
+    assert await busy
+    with pytest.raises(asyncio.CancelledError):
+        await writing
+
+    assert operation.cancelled()
+    assert len(os.listdir("/dev/fd")) == opened  # its duplicate handle is released
+    assert not (tmp.path / "a.txt").exists()
+    await scope.__aexit__(None, None, None)  # its removal cannot start either, never raised
+    shutil.rmtree(tmp.path)
+
+
+@pytest.mark.asyncio
+async def test_removal_dropped_by_the_executor_is_recorded_and_releases_the_directory(
+    tmp_path: Path,
+) -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(executor)
+    recorder = Recorder()
+    async with ctx.scope("dropped", observability=recorder.observability()):
+        scope = TemporaryDirectory.prepared(parent=tmp_path)
+        tmp = await scope.__aenter__()
+        opened = len(os.listdir("/dev/fd"))
+        release = threading.Event()
+        busy = loop.run_in_executor(None, release.wait, 5)
+        exiting = asyncio.create_task(scope.__aexit__(None, None, None))
+        await asyncio.sleep(0.01)  # the removal is queued behind the busy worker
+        executor.shutdown(wait=False, cancel_futures=True)
+        release.set()
+        await busy
+        await exiting  # never raised
+        assert len(os.listdir("/dev/fd")) == opened - 1
+
+    (failed,) = removal_failures(recorder)
+    assert failed.attributes == {"path": str(tmp.path), "error.type": "FileException"}
+    assert tmp.path.exists()  # left where it is, content included
+    shutil.rmtree(tmp.path)
+
+
+@pytest.mark.asyncio
+async def test_operation_fails_when_the_directory_handle_cannot_be_duplicated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def exhausted(handle: int, /) -> int:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+        monkeypatch.setattr(os, "dup", exhausted)
+        with pytest.raises(FileException, match="Failed to start") as raised:
+            await tmp.write("a.txt", "x")
+
+        monkeypatch.undo()
+        assert isinstance(raised.value.__cause__, OSError)
+        assert raised.value.__cause__.errno == errno.EMFILE
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["write", "copy"])
+@pytest.mark.asyncio
+async def test_file_whose_closing_fails_is_removed(
+    operation: Literal["write", "copy"],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a network file system or a full disk may report a failed write only on close
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    real_open = os.open
+    real_close = os.close
+    created: set[int] = set()
+
+    def opening(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        handle = real_open(path, flags, mode, dir_fd=dir_fd)
+        if flags & os.O_CREAT:
+            created.add(handle)
+
+        return handle
+
+    def closing(handle: int, /) -> None:
+        real_close(handle)
+        if handle in created:
+            created.discard(handle)
+            raise OSError(errno.EIO, "Input/output error")
+
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "close", closing)
+        with pytest.raises(FileException) as raised:
+            match operation:
+                case "write":
+                    await tmp.write("a/f.txt", "x")
+
+                case "copy":
+                    await tmp.copy(source, name="a/f.txt")
+
+        monkeypatch.undo()
+        assert isinstance(raised.value.__cause__, OSError)
+        assert raised.value.__cause__.errno == errno.EIO
+        assert list(tmp.path.iterdir()) == []
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
+@pytest.mark.asyncio
+async def test_copy_out_of_space_in_the_kernel_copy_is_not_retried(
+    code: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def copy_file_range(source: int, target: int, count: int, /) -> int:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(temporary_module, "_COPY_FILE_RANGE", copy_file_range)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"payload")
+    async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
+        # read and written instead, the copy would succeed
+        with pytest.raises(FileException, match="Failed to copy") as raised:
+            await tmp.copy(source)
+
+        assert isinstance(raised.value.__cause__, OSError)
+        assert raised.value.__cause__.errno == code
+        assert list(tmp.path.iterdir()) == []
+
+
+class NameOnly(NamedTuple):
+    name: str
+
+
+@pytest.mark.asyncio
+async def test_removal_classifies_entries_through_the_folder_it_holds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A listing on a file system reporting no entry types looks the type up through
+    # the descriptor it was read from, which the walk closes as it descends - the
+    # removal uses the names alone.
+    real_scandir = os.scandir
+
+    @contextmanager
+    def names_only(handle: int) -> Generator[Iterator[NameOnly]]:
+        with real_scandir(handle) as entries:
+            yield iter([NameOnly(entry.name) for entry in entries])
+
+    recorder = Recorder()
+    async with ctx.scope("classifying", observability=recorder.observability()):
+        async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
+            for name in ("a/b/c.txt", "a/d.txt", "a/e/f/g.txt", "h.txt"):
+                await tmp.write(name, "x")
+
+            monkeypatch.setattr(os, "scandir", names_only)
+
+    monkeypatch.undo()
+    assert removal_failures(recorder) == []
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_parent_refused_by_the_platform_is_named(tmp_path: Path) -> None:
+    with pytest.raises(FileException, match="parent"):
+        async with TemporaryDirectory.prepared(parent=tmp_path / "x\0y"):
+            pass
+
+    assert list(tmp_path.iterdir()) == []

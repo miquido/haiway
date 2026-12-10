@@ -1,25 +1,26 @@
+import errno
 import os
-import sys
 from asyncio import (
     AbstractEventLoop,
     CancelledError,
+    Future,
     Lock,
     Task,
     create_task,
     get_running_loop,
     shield,
-    wait,
 )
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping
-from contextlib import AbstractAsyncContextManager, contextmanager
-from errno import EINVAL, ENOSYS, EOPNOTSUPP, EXDEV
-from pathlib import Path, PurePath
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, contextmanager, suppress
+from contextvars import Context, copy_context
+from functools import partial
+from pathlib import Path
 from stat import S_IMODE, S_ISDIR, S_ISLNK, S_ISREG
 from tempfile import mkdtemp
+from threading import Event
 from time import monotonic
 from types import TracebackType
 from typing import (
-    Any,
     Final,
     Literal,
     NamedTuple,
@@ -41,8 +42,8 @@ from haiway.helpers._directories import (
     create_directory,
     open_directory,
 )
-from haiway.helpers.asynchrony import asynchronous
 from haiway.helpers.statemethods import statemethod
+from haiway.utils.completion import completed
 
 __all__ = (
     "TemporaryCopying",
@@ -55,26 +56,46 @@ _REMOVED_EVENT: Final[str] = "temporary_directory.removed"
 _REMOVAL_FAILED_EVENT: Final[str] = "temporary_directory.removal_failed"
 _COPIED_ENTRIES_METRIC: Final[str] = "temporary_directory.copied_entries"
 _COPY_DURATION_METRIC: Final[str] = "temporary_directory.copy.duration"
+_WRITE_DURATION_METRIC: Final[str] = "temporary_directory.write.duration"
+_ABANDONED_FAILED_EVENT: Final[str] = "temporary_directory.abandoned_operation_failed"
 _OWNER_ONLY: Final[int] = 0o700
 _COPY_CHUNK: Final[int] = 1024 * 1024
 _CREATE_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | NO_FOLLOW | BINARY
-# a fifo swapped in after it was described must not block the open - it is refused afterwards
-_READ_FLAGS: Final[int] = os.O_RDONLY | NO_FOLLOW | BINARY | getattr(os, "O_NONBLOCK", 0)
+# a fifo swapped in after it was described must not block the open, nor a terminal
+# become the controlling one - either is refused afterwards
+_READ_FLAGS: Final[int] = (
+    os.O_RDONLY | NO_FOLLOW | BINARY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+)
+# Linux only - a handle naming an entry without opening it, usable without any
+# permission on the entry itself, and the folder resolving such handles to it
+_PATH_ONLY: Final[int | None] = getattr(os, "O_PATH", None)
+_DESCRIPTORS: Final[str] = "/proc/self/fd"
 _COPY_FILE_RANGE: Final[Callable[[int, int, int], int] | None] = getattr(
     os, "copy_file_range", None
 )
 
 
-def _unsupported_platform() -> NoReturn:
-    raise FileException("Temporary directories are not supported on this platform")
+class _Stopped(Exception):
+    # an operation stopped before it finished - its caller is gone or the scope
+    # exited. Neither an OSError nor a FileException, so that no handler translating
+    # those takes it for a failure
+    pass
 
 
 @runtime_checkable
 class TemporaryWriting(Protocol):
     """
     Protocol for writing a new file into a temporary directory.
+
     Implementations create the file exclusively, together with any missing
-    folders on the way to it, and return its absolute path.
+    folders on the way to it, and return its absolute path. The name is relative
+    to the directory and the mode is limited to the owner bits.
+
+    Raises
+    ------
+    FileException
+        If the name is invalid, the file already exists, the directory is closed
+        or used from another event loop, or writing fails.
     """
 
     def __call__(
@@ -91,8 +112,17 @@ class TemporaryWriting(Protocol):
 class TemporaryCopying(Protocol):
     """
     Protocol for copying a file or a directory tree into a temporary directory.
+
     Implementations create the destination exclusively, together with any
-    missing folders on the way to it, and return its absolute path.
+    missing folders on the way to it, and return its absolute path. When the
+    name is None, the final component of the source names the copy.
+
+    Raises
+    ------
+    FileException
+        If the name is invalid or exists, the source or anything inside it is
+        refused, the directory is closed or used from another event loop, or
+        copying fails.
     """
 
     def __call__(
@@ -107,13 +137,24 @@ def _relative_parts(
     name: str,
     /,
 ) -> tuple[str, ...]:
-    parts: tuple[str, ...] = PurePath(name).parts
-    if "\0" in name or os.path.isabs(name) or ".." in parts or not parts:
+    # split as given, not normalized - an empty or "." component reaches the system,
+    # which refuses it where it cannot name what is asked for
+    parts: tuple[str, ...] = tuple(name.split(os.sep))
+    # containment - an absolute name ignores the directory handle and ".." leaves it
+    if os.path.isabs(name) or ".." in parts:
         raise FileException(
             f"Invalid temporary directory entry name, expected a relative path: {name!r}"
         )
 
     return parts
+
+
+def _error_type(
+    failure: BaseException,
+    /,
+) -> str:
+    # the error a FileException translated, which tells more than the translation
+    return type(failure.__cause__ or failure).__qualname__
 
 
 def _write_all(
@@ -126,6 +167,60 @@ def _write_all(
         remaining = remaining[os.write(file_handle, remaining) :]
 
 
+def _made_accessible(
+    name: str,
+    directory_handle: int,
+    /,
+) -> bool:
+    # Made accessible by name, without following a link which may have taken its
+    # place. Where the platform or a sandbox refuses that, Linux reaches the very
+    # entry through an O_PATH handle instead, which needs no permission on it.
+    try:
+        os.chmod(name, _OWNER_ONLY, dir_fd=directory_handle, follow_symlinks=False)
+        return True
+
+    # NotImplementedError where the platform lacks fchmodat, ValueError where it refuses
+    # not following a link (EOPNOTSUPP for a link on Linux) - both raised by os.chmod
+    except NotImplementedError, ValueError, OSError:
+        # silent wrong behavior - without O_PATH the open below would be a plain
+        # one, blocking on a fifo swapped in meanwhile
+        if _PATH_ONLY is None:
+            return False
+
+    try:
+        handle: int = os.open(name, _PATH_ONLY | NO_FOLLOW, dir_fd=directory_handle)
+
+    except OSError:
+        return False
+
+    try:
+        # symlink safety - O_PATH with O_NOFOLLOW opens a link as itself, and the
+        # chmod through its handle would reach the target
+        if not S_ISDIR(os.fstat(handle).st_mode):
+            return False
+
+        os.chmod(f"{_DESCRIPTORS}/{handle}", _OWNER_ONLY)
+        return True
+
+    except OSError:
+        return False
+
+    finally:
+        os.close(handle)
+
+
+def _granted_to_owner(
+    handle: int,
+    /,
+) -> None:
+    # a folder left without permissions by a tool cannot be emptied otherwise. Silent
+    # wrong behavior - changed only when lacking, since changing a folder owned by
+    # another user fails even where its mode already suffices
+    mode: int = S_IMODE(os.fstat(handle).st_mode)
+    if mode & _OWNER_ONLY != _OWNER_ONLY:
+        os.fchmod(handle, mode | _OWNER_ONLY)
+
+
 def _open_accessible(
     name: str,
     directory_handle: int,
@@ -135,21 +230,118 @@ def _open_accessible(
         handle: int = os.open(name, DIRECTORY_FLAGS, dir_fd=directory_handle)
 
     except PermissionError as denied:
-        # left without permissions by a tool - made accessible by name, without
-        # following a link which may have taken its place
-        try:
-            os.chmod(name, _OWNER_ONLY, dir_fd=directory_handle, follow_symlinks=False)
-
-        except NotImplementedError, ValueError, OSError:
+        # left without permissions by a tool
+        if not _made_accessible(name, directory_handle):
             raise denied from None
 
         handle = os.open(name, DIRECTORY_FLAGS, dir_fd=directory_handle)
 
-    mode: int = S_IMODE(os.fstat(handle).st_mode)
-    if mode & _OWNER_ONLY != _OWNER_ONLY:
-        os.fchmod(handle, mode | _OWNER_ONLY)
+    try:
+        _granted_to_owner(handle)
+
+    except BaseException:
+        os.close(handle)
+        raise
 
     return handle
+
+
+def _listed(
+    handle: int,
+    /,
+    *owned: int,
+) -> Iterator[os.DirEntry[str]]:
+    # Read up front, so that a scan holds no descriptor while a walk descends - a
+    # level costs only the handles of its folders. Those owned are closed on failure.
+    try:
+        with os.scandir(handle) as entries:
+            return iter(tuple(entries))
+
+    except BaseException:
+        for descriptor in owned:
+            os.close(descriptor)
+
+        raise
+
+
+@final
+class _Level(NamedTuple):
+    name: str  # of the folder entered, in its parent
+    parent: os.stat_result  # the identity of its parent, verified on the way back
+    entries: Iterator[os.DirEntry[str]]  # of its parent, those not visited yet
+
+
+def _parent(
+    handle: int,
+    identity: os.stat_result,
+    /,
+) -> int:
+    parent: int = os.open("..", DIRECTORY_FLAGS, dir_fd=handle)
+    try:
+        # security - a folder moved meanwhile leads elsewhere, which is never entered
+        if not os.path.samestat(os.fstat(parent), identity):
+            raise FileException("Temporary directory folder was moved while being walked")
+
+    except BaseException:
+        os.close(parent)
+        raise
+
+    return parent
+
+
+def _remove_contents(
+    handle: int,
+    /,
+) -> None:
+    # Removes everything inside the directory, which stays open, without following
+    # links. It descends by opening a folder and closing its parent, and returns
+    # through "..", verified to lead to the parent it left - two descriptors at most
+    # besides the directory, whatever the depth.
+    current: int = handle
+    entries: Iterator[os.DirEntry[str]] = _listed(handle)
+    levels: list[_Level] = []
+    try:
+        while True:
+            for entry in entries:
+                try:
+                    # classified through the folder held now - unlink fails with EPERM
+                    # for a folder on macOS, as for a refused permission. Not by the
+                    # listing, which on a file system reporting no entry types looks
+                    # it up through the descriptor it was read from, closed by now
+                    if S_ISDIR(os.lstat(entry.name, dir_fd=current).st_mode):
+                        identity: os.stat_result = os.fstat(current)
+                        child: int = _open_accessible(entry.name, current)
+                        listed: Iterator[os.DirEntry[str]] = _listed(child, child)
+                        levels.append(_Level(entry.name, identity, entries))
+                        if current != handle:
+                            os.close(current)
+
+                        current, entries = child, listed
+                        break
+
+                    os.unlink(entry.name, dir_fd=current)
+
+                except FileNotFoundError:
+                    pass
+
+            else:
+                if not levels:
+                    return
+
+                level: _Level = levels.pop()
+                # the directory itself is held open all along
+                parent: int = handle if not levels else _parent(current, level.parent)
+                os.close(current)
+                current, entries = parent, level.entries
+                try:
+                    os.rmdir(level.name, dir_fd=current)
+
+                except FileNotFoundError:
+                    pass
+
+    finally:
+        if current != handle:
+            os.close(current)
 
 
 def _remove_entry(
@@ -157,569 +349,801 @@ def _remove_entry(
     directory_handle: int,
     /,
 ) -> None:
-    # Iterate without following links, including for arbitrarily deep trees.
-    frames: list[tuple[str, int, int, Any]] = []  # name, holder, handle, entries
     try:
-        try:
-            if not S_ISDIR(os.stat(name, dir_fd=directory_handle, follow_symlinks=False).st_mode):
-                os.unlink(name, dir_fd=directory_handle)
-                return
+        # an empty folder needs no descriptor - a rollback may follow running out of them
+        os.rmdir(name, dir_fd=directory_handle)
+        return
 
-            handle: int = _open_accessible(name, directory_handle)
-            frames.append((name, directory_handle, handle, os.scandir(handle)))
+    except FileNotFoundError:
+        return
+
+    except NotADirectoryError:
+        # anything but a folder - a link included, which rmdir never follows
+        try:
+            os.unlink(name, dir_fd=directory_handle)
 
         except FileNotFoundError:
-            return
+            pass
 
-        while frames:
-            name, holder, handle, entries = frames[-1]
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        child: int = _open_accessible(entry.name, handle)
-                        frames.append((entry.name, handle, child, os.scandir(child)))
-                        break
-
-                    os.unlink(entry.name, dir_fd=handle)
-
-                except FileNotFoundError:
-                    pass
-
-            else:
-                frames.pop()
-                entries.close()
-                os.close(handle)
-                try:
-                    os.rmdir(name, dir_fd=holder)
-
-                except FileNotFoundError:
-                    pass
-
-    finally:
-        for _, _, handle, entries in frames:
-            entries.close()
-            os.close(handle)
-
-
-def _discard_entry(
-    name: str,
-    directory_handle: int,
-    /,
-) -> None:
-    try:
-        _remove_entry(name, directory_handle)
+        return
 
     except OSError:
+        pass  # not empty, or not accessible - emptied first
+
+    try:
+        handle: int = _open_accessible(name, directory_handle)
+
+    except FileNotFoundError:
+        return
+
+    try:
+        _remove_contents(handle)
+
+    finally:
+        os.close(handle)
+
+    try:
+        os.rmdir(name, dir_fd=directory_handle)
+
+    except FileNotFoundError:
         pass
+
+
+def _rolled_back(
+    root: int,
+    handle: int,
+    parts: tuple[str, ...],
+    left: list[os.stat_result],
+    made: list[int],
+    /,
+) -> int:
+    # Climbs from the handle, removing each folder made on the way, and returns the
+    # handle it ended at - owned while any of those left stays recorded.
+    try:
+        for index in reversed(made):
+            while len(left) > index:
+                if len(left) > 1 and os.path.samestat(os.fstat(handle), left[-1]):
+                    left.pop()  # entered through ".", the very folder it was left
+                    continue
+
+                parent: int = root if len(left) == 1 else _parent(handle, left[-1])
+                os.close(handle)
+                handle = parent
+                left.pop()
+
+            os.rmdir(parts[index], dir_fd=handle)
+
+    except OSError, FileException:
+        pass  # best effort - a folder which is not empty stays, with those above it
+
+    return handle
 
 
 @contextmanager
 def _target(
-    root: Path,
+    root: int,
     parts: tuple[str, ...],
     /,
     *,
     refusing: os.stat_result | None = None,
 ) -> Generator[int]:
-    # Scope operations are serialized, so rollback cannot remove another call's output.
-    handle: int = os.open(root, DIRECTORY_FLAGS)
-    made: tuple[str, int] | None = None  # the first new folder and its holder
+    # Yields the folder the parts lead to, creating those missing. Its rollback removes
+    # only the folders this call created, deepest first and each only while empty, so
+    # that an entry anything else put into one meanwhile keeps it, together with those
+    # on the way to it. It climbs back as the removal walk does, verified, and stops at
+    # the first folder it cannot remove. The root is not owned, every other handle is.
+    handle: int = root
+    left: list[os.stat_result] = []  # the identity of each folder left on the way down
+    made: list[int] = []  # the index of each part this call created
     try:
-        if refusing is not None and _contains(refusing, root):
-            raise FileException("Source directory contains the temporary directory")
-
         for index, part in enumerate(parts):
-            created: bool = True
             try:
                 os.mkdir(part, _OWNER_ONLY, dir_fd=handle)
+                made.append(index)
 
             except FileExistsError:
-                created = False  # not ours, even if it is the very same name
+                pass  # not ours, even if it is the very same name
 
-            if created and made is None:
-                made = (part, os.dup(handle))
-
+            identity: os.stat_result = os.fstat(handle)
             entered: int = open_directory(
                 part,
                 path=Path(*parts[: index + 1]),
                 directory_handle=handle,
             )
-            os.close(handle)
+            if left:
+                os.close(handle)
+
             handle = entered
-            if refusing is not None:
-                info = os.fstat(handle)
-                if (info.st_dev, info.st_ino) == (refusing.st_dev, refusing.st_ino):
-                    raise FileException("Source directory contains the copy destination")
+            left.append(identity)
+            # silent wrong behavior - copying a tree into itself never ends
+            if refusing is not None and os.path.samestat(os.fstat(handle), refusing):
+                raise FileException("Source directory contains the copy destination")
 
         yield handle
 
     except BaseException:
-        if made is not None:
-            _discard_entry(*made)
-
+        handle = _rolled_back(root, handle, parts, left, made)
         raise
 
     finally:
-        os.close(handle)
-        if made is not None:
-            os.close(made[1])
+        if left:
+            os.close(handle)
 
 
-@asynchronous
 def _write_blocking(
-    root: Path,
+    root: int,
+    path: Path,
     name: str,
     content: str | bytes,
     /,
     *,
     mode: int,
 ) -> Path:
+    data: bytes | None
+    try:
+        data = content.encode("utf-8") if isinstance(content, str) else content
+
+    except UnicodeEncodeError:
+        data = None  # raised outside of the handler - the error carries the content
+
+    if data is None:
+        raise FileException(f"Content is not text encodable as UTF-8: {name!r}")
+
     try:
         parts: tuple[str, ...] = _relative_parts(name)
-        data: bytes = content.encode("utf-8") if isinstance(content, str) else content
         with _target(root, parts[:-1]) as directory:
             file_handle: int = os.open(
                 parts[-1], _CREATE_FLAGS, mode & _OWNER_ONLY, dir_fd=directory
             )
             try:
-                _write_all(file_handle, data)
+                try:
+                    _write_all(file_handle, data)
+
+                finally:
+                    # its failure may be the first report of a failed write - deferred
+                    # by a network file system, or by a full disk or quota
+                    os.close(file_handle)
 
             except BaseException:
-                _discard_entry(parts[-1], directory)  # created by this very call
+                with suppress(OSError):  # created by this very call
+                    os.unlink(parts[-1], dir_fd=directory)
+
                 raise
 
-            finally:
-                os.close(file_handle)
-
-        return root.joinpath(*parts)
-
-    except UnicodeEncodeError:
-        # its message would carry the content
-        raise FileException(f"Content is not text encodable as UTF-8: {name}") from None
+        return path.joinpath(*parts)
 
     except FileExistsError as exc:
-        raise FileException(f"Temporary directory entry already exists: {name}") from exc
+        raise FileException(f"Temporary directory entry already exists: {name!r}") from exc
 
     except OSError as exc:
-        raise FileException(f"Failed to write temporary directory entry: {name}") from exc
+        raise FileException(f"Failed to write temporary directory entry: {name!r}") from exc
+
+    except ValueError as exc:  # refused by the platform, an embedded NUL included
+        raise FileException(f"Invalid temporary directory entry name: {name!r}") from exc
 
 
 def _copy_contents(
     source: int,
     target: int,
     buffer: bytearray,
+    stop: Event,
     /,
 ) -> None:
-    if sys.platform == "win32":
-        _unsupported_platform()
+    # stopped between chunks, the file removed by its caller
+    if _COPY_FILE_RANGE is not None:
+        copied: bool = False
+        try:
+            while _COPY_FILE_RANGE(source, target, _COPY_CHUNK):
+                copied = True
+                if stop.is_set():
+                    raise _Stopped
 
-    else:
-        if _COPY_FILE_RANGE is not None:
-            try:
-                while _COPY_FILE_RANGE(source, target, _COPY_CHUNK):
-                    pass
+        except OSError as exc:
+            # a full disk or quota fails reading and writing the same way
+            if copied or exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise
 
+            # refused before the first byte, by the file systems or a sandbox - read
+            # and written instead, as shutil does
+
+        else:
+            if copied:
                 return
 
-            except OSError as exc:
-                if exc.errno not in (EXDEV, ENOSYS, EINVAL, EOPNOTSUPP):
-                    raise
+            # nothing at all - files reporting no size, as in procfs, are read instead
 
-                # not supported between these files - continues where it stopped
+    while read := os.readinto(source, buffer):
+        if stop.is_set():
+            raise _Stopped
 
-        while read := os.readv(source, [buffer]):
-            _write_all(target, memoryview(buffer)[:read])
+        _write_all(target, memoryview(buffer)[:read])
 
 
 def _copy_file(
-    source_name: str,
-    source_handle: int,
+    source: int,
     target_name: str,
     target_handle: int,
     buffer: bytearray,
+    stop: Event,
     /,
     *,
     shown: str,
 ) -> None:
-    file_handle: int = os.open(source_name, _READ_FLAGS, dir_fd=source_handle)
+    # silent wrong behavior - O_NOFOLLOW refuses a link and nothing else, so a fifo or
+    # a device swapped in after the source was classified is refused here
+    info: os.stat_result = os.fstat(source)
+    if not S_ISREG(info.st_mode):
+        raise FileException(f"Not a regular file: {shown!r}")
+
+    target: int = os.open(
+        target_name,
+        _CREATE_FLAGS,
+        S_IMODE(info.st_mode) & _OWNER_ONLY,
+        dir_fd=target_handle,
+    )
     try:
-        # O_NOFOLLOW refuses a link and nothing else - a fifo or a device is refused here
-        info: os.stat_result = os.fstat(file_handle)
-        if not S_ISREG(info.st_mode):
-            raise FileException(f"Not a regular file: {shown}")
-
-        target: int = os.open(
-            target_name,
-            _CREATE_FLAGS,
-            S_IMODE(info.st_mode) & _OWNER_ONLY,
-            dir_fd=target_handle,
-        )
         try:
-            _copy_contents(file_handle, target, buffer)
-
-        except BaseException:
-            _discard_entry(target_name, target_handle)  # created by this very call
-            raise
+            _copy_contents(source, target, buffer, stop)
 
         finally:
-            os.close(target)
+            os.close(target)  # its failure may be the first report of a failed write
 
-    finally:
-        os.close(file_handle)
+    except BaseException:
+        with suppress(OSError):  # created by this very call
+            os.unlink(target_name, dir_fd=target_handle)
+
+        raise
+
+
+def _refused(
+    mode: int,
+    shown: str,
+    /,
+) -> NoReturn:
+    # nothing but a file or a folder is copied
+    if S_ISLNK(mode):
+        raise FileException(f"Symbolic link refused: {shown!r}")
+
+    raise FileException(f"Neither a file nor a directory, refused: {shown!r}")
+
+
+@final
+class _CopiedLevel(NamedTuple):
+    source: int
+    target: int
+    entries: Iterator[os.DirEntry[str]]
+    shown: str
 
 
 def _copy_tree(
     source: int,
     target: int,
     buffer: bytearray,
+    stop: Event,
     /,
     *,
     shown: str,
 ) -> int:
-    # Iterate without imposing a depth limit; only child handles are owned here.
+    # Iterates holding two descriptors per level - the depth is bounded by the
+    # descriptor limit alone. The handles of the levels below the top are owned.
     count: int = 0
-    frames: list[tuple[int, int, Any, str, bool]] = [
-        (source, target, os.scandir(source), shown, False)
-    ]
+    top: _CopiedLevel = _CopiedLevel(source, target, _listed(source), shown)
+    levels: list[_CopiedLevel] = []
     try:
-        while frames:
-            source, target, entries, shown, owned = frames[-1]
-            for entry in entries:
-                entry_shown: str = f"{shown}/{entry.name}"
-                if entry.is_symlink():
-                    raise FileException(f"Symbolic link refused: {entry_shown}")
+        while True:
+            level: _CopiedLevel = levels[-1] if levels else top
+            for entry in level.entries:
+                # stopped between entries, the copy removed whole by its caller
+                if stop.is_set():
+                    raise _Stopped
 
-                elif entry.is_dir(follow_symlinks=False):
-                    os.mkdir(entry.name, _OWNER_ONLY, dir_fd=target)
+                entry_shown: str = f"{level.shown}/{entry.name}"
+                # classification from the listing, so that nothing but a file or a folder
+                # is opened - silent wrong behavior otherwise, since opening a device or a
+                # fifo has effects of its own (a driver's open, a waiting writer released)
+                if entry.is_dir(follow_symlinks=False):
+                    os.mkdir(entry.name, _OWNER_ONLY, dir_fd=level.target)
                     child_source: int = open_directory(
                         entry.name,
                         path=Path(entry_shown),
-                        directory_handle=source,
+                        directory_handle=level.source,
                     )
                     try:
-                        child_target: int = os.open(entry.name, DIRECTORY_FLAGS, dir_fd=target)
+                        child_target: int = os.open(
+                            entry.name, DIRECTORY_FLAGS, dir_fd=level.target
+                        )
 
                     except BaseException:
                         os.close(child_source)
                         raise
 
-                    frames.append(
-                        (child_source, child_target, os.scandir(child_source), entry_shown, True)
+                    levels.append(
+                        _CopiedLevel(
+                            child_source,
+                            child_target,
+                            _listed(child_source, child_source, child_target),
+                            entry_shown,
+                        )
                     )
                     count += 1
                     break
 
                 elif entry.is_file(follow_symlinks=False):
-                    _copy_file(entry.name, source, entry.name, target, buffer, shown=entry_shown)
+                    file_handle: int = os.open(entry.name, _READ_FLAGS, dir_fd=level.source)
+                    try:
+                        _copy_file(
+                            file_handle,
+                            entry.name,
+                            level.target,
+                            buffer,
+                            stop,
+                            shown=entry_shown,
+                        )
+
+                    finally:
+                        os.close(file_handle)
+
                     count += 1
 
                 else:
-                    raise FileException(f"Neither a file nor a directory, refused: {entry_shown}")
+                    _refused(entry.stat(follow_symlinks=False).st_mode, entry_shown)
 
             else:
-                frames.pop()
-                entries.close()
-                if owned:
-                    os.close(source)
-                    os.close(target)
+                if not levels:
+                    return count
 
-        return count
+                levels.pop()
+                os.close(level.source)
+                os.close(level.target)
 
     finally:
-        for source, target, entries, _, owned in frames:
-            entries.close()
-            if owned:
-                os.close(source)
-                os.close(target)
+        for level in levels:
+            os.close(level.source)
+            os.close(level.target)
 
 
 def _contains(
     directory: os.stat_result,
-    root: Path,
+    root: int,
     /,
 ) -> bool:
-    # The root is a resolved mkdtemp path; longer destinations are walked by descriptor.
-    return any(
-        (directory.st_dev, directory.st_ino) == (info.st_dev, info.st_ino)
-        for info in map(os.stat, (root, *root.parents))
-    )
+    # Walked up through "..", which needs no permission but search and holds no
+    # descriptor - the directory is found wherever it is now, whatever its path.
+    current: os.stat_result = os.fstat(root)
+    up: str = ".."
+    while not os.path.samestat(current, directory):
+        parent: os.stat_result = os.stat(up, dir_fd=root)
+        if os.path.samestat(parent, current):
+            return False  # the root of the file system is its own parent
 
+        current = parent
+        up = f"{up}/.."
 
-@asynchronous
-def _copy_blocking(
-    root: Path,
-    source: Path | str,
-    name: str | None,
-    /,
-) -> tuple[Path, int]:
-    source_path: Path = Path(source)
-    shown: str = str(source_path)
-    try:
-        parts: tuple[str, ...] = _relative_parts(source_path.name if name is None else name)
-        buffer: bytearray = bytearray(_COPY_CHUNK)
-        # the source is addressed relative to its parent, so it is never followed
-        # when it is a link - its ancestors are the caller's own business
-        source_directory: int = os.open(source_path.parent, os.O_RDONLY)
-        try:
-            info: os.stat_result = os.stat(
-                source_path.name,
-                dir_fd=source_directory,
-                follow_symlinks=False,
-            )
-            if S_ISLNK(info.st_mode):
-                raise FileException(f"Symbolic link refused: {shown}")
-
-            elif not S_ISDIR(info.st_mode) and not S_ISREG(info.st_mode):
-                raise FileException(f"Neither a file nor a directory, refused: {shown}")
-
-            if S_ISREG(info.st_mode):
-                with _target(root, parts[:-1]) as directory:
-                    _copy_file(
-                        source_path.name,
-                        source_directory,
-                        parts[-1],
-                        directory,
-                        buffer,
-                        shown=shown,
-                    )
-                count: int = 1
-
-            else:
-                source_handle = open_directory(
-                    source_path.name, path=source_path, directory_handle=source_directory
-                )
-                try:
-                    count = _copy_directory(source_handle, root, parts, buffer, shown=shown)
-
-                finally:
-                    os.close(source_handle)
-
-        finally:
-            os.close(source_directory)
-
-        return root.joinpath(*parts), count
-
-    except FileExistsError as exc:
-        raise FileException(
-            f"Temporary directory entry already exists: {name or source_path.name}"
-        ) from exc
-
-    except OSError as exc:
-        raise FileException(f"Failed to copy {shown} into the temporary directory") from exc
+    return True
 
 
 def _copy_directory(
-    source: int,
-    root: Path,
+    source: Path,
+    root: int,
     parts: tuple[str, ...],
     buffer: bytearray,
+    stop: Event,
     /,
     *,
     shown: str,
 ) -> int:
-    with _target(root, parts[:-1], refusing=os.fstat(source)) as directory:
-        # an entry which is already there fails here - none of ours to remove
-        os.mkdir(parts[-1], _OWNER_ONLY, dir_fd=directory)
-        try:
-            target = os.open(parts[-1], DIRECTORY_FLAGS, dir_fd=directory)
+    source_handle: int = os.open(source, DIRECTORY_FLAGS)
+    try:
+        info: os.stat_result = os.fstat(source_handle)
+        # silent wrong behavior - copying a tree into itself never ends
+        if _contains(info, root):
+            raise FileException("Source directory contains the temporary directory")
+
+        with _target(root, parts[:-1], refusing=info) as directory:
+            # an entry which is already there fails here - none of ours to remove
+            os.mkdir(parts[-1], _OWNER_ONLY, dir_fd=directory)
             try:
-                return 1 + _copy_tree(source, target, buffer, shown=shown)
+                target: int = os.open(parts[-1], DIRECTORY_FLAGS, dir_fd=directory)
+                try:
+                    return 1 + _copy_tree(source_handle, target, buffer, stop, shown=shown)
 
-            finally:
-                os.close(target)
+                finally:
+                    os.close(target)
 
-        except BaseException:
-            _discard_entry(parts[-1], directory)
-            raise
+            except BaseException:
+                # the copy itself is the output of this call - removed whole, anything
+                # put into it meanwhile included, when it fails or is stopped
+                with suppress(OSError, FileException):
+                    _remove_entry(parts[-1], directory)
+
+                raise
+
+    finally:
+        os.close(source_handle)
 
 
-async def _copied(
-    root: Path,
+def _copy_blocking(
+    root: int,
+    path: Path,
     source: Path | str,
     name: str | None,
+    stop: Event,
     /,
-) -> Path:
+) -> tuple[Path, int]:
+    source_path: Path = Path(source)
+    shown: str = str(source_path)
+    entry_name: str = source_path.name if name is None else name
+    try:
+        parts: tuple[str, ...] = _relative_parts(entry_name)
+        buffer: bytearray = bytearray(_COPY_CHUNK)
+        # Classified without following it, so that nothing but a file or a folder is
+        # opened - silent wrong behavior otherwise, since opening a device or a fifo has
+        # effects of its own (a driver's open, a waiting writer released). Opened without
+        # following it as well, so that a link swapped in is refused - links on the way
+        # to it are the caller's business.
+        kind: int = os.lstat(source_path).st_mode
+        if S_ISDIR(kind):
+            count: int = _copy_directory(source_path, root, parts, buffer, stop, shown=shown)
+
+        elif S_ISREG(kind):
+            file_handle: int = os.open(source_path, _READ_FLAGS)
+            try:
+                with _target(root, parts[:-1]) as directory:
+                    _copy_file(file_handle, parts[-1], directory, buffer, stop, shown=shown)
+
+            finally:
+                os.close(file_handle)
+
+            count = 1
+
+        else:
+            _refused(kind, shown)
+
+        return path.joinpath(*parts), count
+
+    except FileExistsError as exc:
+        raise FileException(f"Temporary directory entry already exists: {entry_name!r}") from exc
+
+    except OSError as exc:
+        raise FileException(f"Failed to copy {shown!r} into the temporary directory") from exc
+
+    except ValueError as exc:  # refused by the platform, an embedded NUL included
+        raise FileException(f"Invalid copy source or name: {shown!r}, {name!r}") from exc
+
+
+async def _executed[Result](
+    work: Callable[[], Result],
+    /,
+) -> tuple[Future[Result] | FileException, CancelledError | None]:
+    # The work done in the default executor, its result or failure read from the
+    # future - or a FileException when the executor cannot take it or drops it, in
+    # which case it never started and whatever it would own stays the caller's - with
+    # a cancellation of the waiter to deliver once the caller is done
+    loop: AbstractEventLoop = get_running_loop()
+    cause: RuntimeError | None = None
+    cancellation: CancelledError | None = None
+    try:
+        # as `asynchronous` does it - neither the work nor a thread started for it
+        # inherits the context of the caller
+        submitted: Future[Result] = Context().run(
+            lambda: loop.run_in_executor(None, partial(Context().run, work))
+        )
+
+    except RuntimeError as exc:  # shut down already, or the loop closing
+        cause = exc
+
+    else:
+        # Work in a thread cannot be stopped once started - it is waited for through any
+        # cancellation of the waiter. KeyboardInterrupt, SystemExit and GeneratorExit end
+        # the wait at once - the work owns the descriptors it uses, so nothing it works
+        # with is closed under it.
+        cancellation = await completed(submitted)
+        # cancelled by the executor shutting down, before it started
+        if not submitted.cancelled():
+            return submitted, cancellation
+
+    unavailable: FileException = FileException(
+        "Temporary directory work could not run, the default executor is unavailable"
+    )
+    unavailable.__cause__ = cause
+    return unavailable, cancellation
+
+
+def _closing[Result](
+    work: Callable[[int], Result],
+    handle: int,
+    /,
+) -> Result:
+    try:
+        return work(handle)
+
+    finally:
+        os.close(handle)
+
+
+async def _finished[Result](
+    work: Callable[[int], Result],
+    root: int,
+    /,
+) -> Result:
+    # The work gets a duplicate of the directory handle and closes it itself, so that
+    # a thread outliving its waiter never works through a number closed meanwhile.
+    try:
+        handle: int = os.dup(root)
+
+    except OSError as exc:
+        raise FileException("Failed to start temporary directory operation") from exc
+
+    done, cancellation = await _executed(partial(_closing, work, handle))
+    if isinstance(done, FileException):
+        os.close(handle)  # never started, so never taken by the work
+        raise cancellation or done
+
+    if cancellation is not None:
+        done.exception()  # dropped with the result, yet retrieved - nobody else reads it
+        raise cancellation
+
+    return done.result()
+
+
+async def _timed[Result](
+    metric: str,
+    operation: Awaitable[Result],
+    /,
+) -> Result:
     started: float = monotonic()
     failure: BaseException | None = None
     try:
-        path, count = await _copy_blocking(root, source, name)
-        ctx.record_debug(metric=_COPIED_ENTRIES_METRIC, value=count, unit="{entry}", kind="counter")
-        return path
+        return await operation
 
     except BaseException as exc:
         failure = exc
         raise
 
     finally:
-        ctx.record_debug(
-            metric=_COPY_DURATION_METRIC,
-            value=monotonic() - started,
-            unit="s",
-            kind="histogram",
-            attributes={} if failure is None else {"error.type": type(failure).__qualname__},
-        )
+        # a stop is no failure, and no operation run through - unrecorded, as a stop
+        # of an operation still queued
+        if not isinstance(failure, _Stopped):
+            ctx.record_debug(
+                metric=metric,
+                value=monotonic() - started,
+                unit="s",
+                kind="histogram",
+                attributes={} if failure is None else {"error.type": _error_type(failure)},
+            )
 
 
-@asynchronous
+async def _copied(
+    root: int,
+    path: Path,
+    source: Path | str,
+    name: str | None,
+    stop: Event,
+    /,
+) -> Path:
+    copied, count = await _timed(
+        _COPY_DURATION_METRIC,
+        _finished(lambda handle: _copy_blocking(handle, path, source, name, stop), root),
+    )
+    ctx.record_debug(metric=_COPIED_ENTRIES_METRIC, value=count, unit="{entry}", kind="counter")
+    return copied
+
+
 def _remove_blocking(
     path: Path,
+    handle: int,
     /,
 ) -> None:
+    # owns the handle - closed here, once nothing works through it any more
     try:
-        # removed by name from its parent, which holds it as a plain entry - it is
-        # never followed even if replaced by a link
-        parent: int = os.open(path.parent, DIRECTORY_FLAGS)
+        # the contents through the handle held since its creation, so that they are
+        # its own wherever the directory is now
+        _granted_to_owner(handle)
+        _remove_contents(handle)
         try:
-            _remove_entry(path.name, parent)
+            named: os.stat_result = os.lstat(path)
 
-        finally:
-            os.close(parent)
+        except FileNotFoundError:
+            # gone from its name - removed by the body, or moved away, in which case
+            # it stays where it is now, emptied, and counts as removed all the same
+            return
+
+        # security - whatever was put in its place under its name is not ours to remove
+        if not os.path.samestat(named, os.fstat(handle)):
+            raise FileException(
+                f"Temporary directory was replaced, nothing removed under its name: {str(path)!r}"
+            )
+
+        # rmdir does not follow a link in the last component, and needs no permission
+        # on the parent but what removing from it takes
+        os.rmdir(path)
 
     except OSError as exc:
-        raise FileException(f"Failed to remove temporary directory: {path}") from exc
+        raise FileException(f"Failed to remove temporary directory: {str(path)!r}") from exc
+
+    finally:
+        os.close(handle)
 
 
-@asynchronous
 def _create_blocking(
     prefix: str,
     parent: Path | None,
     /,
-) -> Path:
-    if sys.platform == "win32":
-        _unsupported_platform()
-
-    # a separator would let the name leave the parent
-    if os.sep in prefix or "\0" in prefix:
-        raise FileException(f"Invalid temporary directory prefix: {prefix!r}")
-
+) -> tuple[Path, int]:
     try:
+        # the working directory at creation when no parent is given
+        directory: Path = Path.cwd() if parent is None else parent.absolute()
         if parent is not None:
-            create_directory(parent.absolute(), mode=_OWNER_ONLY)
-
-        created: str = mkdtemp(prefix=prefix, dir=parent)
-        info: os.stat_result = os.lstat(created)
-        if not S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-            raise FileException(f"Temporary directory is not a private directory: {created}")
-
-        # resolved, so that the directory is reached without a link on the way
-        # - the platform itself keeps some in the temporary location
-        return Path(created).resolve()
+            create_directory(directory, mode=_OWNER_ONLY)
 
     except OSError as exc:
         raise FileException("Failed to create temporary directory") from exc
 
+    except ValueError as exc:  # refused by the platform, an embedded NUL included
+        raise FileException(f"Invalid temporary directory parent: {str(parent)!r}") from exc
 
-async def _completed[Result](
-    task: Task[Result],
-    /,
-) -> bool:
-    # Executor work must finish before cleanup, even after repeated cancellation.
-    cancelled: bool = False
-    while not task.done():
+    try:
+        created: str = mkdtemp(prefix=prefix, dir=directory)
+
+    except OSError as exc:
+        raise FileException("Failed to create temporary directory") from exc
+
+    except ValueError as exc:  # refused by the platform, an embedded NUL included
+        raise FileException(f"Invalid temporary directory prefix: {prefix!r}") from exc
+
+    try:
+        # resolved, so that the directory is reached without a link on the way, and
+        # held open from here on - its name is looked up again only to remove it, so
+        # moved away by the body it is only emptied where it is then
+        path: Path = Path(created).resolve()
+        return path, os.open(path, DIRECTORY_FLAGS)
+
+    except OSError as exc:
         try:
-            await shield(task)
+            os.rmdir(created)
 
-        except CancelledError:
-            cancelled = cancelled or not task.cancelled()
+        except OSError:
+            pass  # named by the error instead
 
-        except BaseException:
-            pass  # the outcome of the task is none of the waiting
-
-    return cancelled
+        raise FileException(f"Failed to open the created temporary directory: {created!r}") from exc
 
 
 async def _removed(
     path: Path,
+    handle: int,
     running: tuple[Task[Path], ...],
     /,
 ) -> None:
-    async def removing() -> None:
-        if running:
-            await wait(running)
+    # Operations not finished yet, stopped already, are waited for first - and with
+    # them their threads, so that nothing works in the directory while it is removed.
+    # Each waits for its own executor work the same way in turn - a loop shutting down
+    # cancels every task, and one not waiting through that would let a thread outlive
+    # the wait. Their outcomes are retrieved by their own callbacks.
+    # The removal owns the handle, closed here only when it never started.
+    cancellation: CancelledError | None = None
+    for operation in running:
+        settled: CancelledError | None = await completed(operation)
+        cancellation = cancellation or settled
 
-        await _remove_blocking(path)
+    removal, settled = await _executed(partial(_remove_blocking, path, handle))
+    cancellation = cancellation or settled
+    failure: BaseException | None
+    if isinstance(removal, FileException):
+        os.close(handle)  # never started, so never taken by the removal
+        failure = removal
 
-    removal: Task[None] = create_task(removing())
-    cancelled: bool = await _completed(removal)
-    failure: BaseException | None = None if removal.cancelled() else removal.exception()
+    else:
+        failure = removal.exception()
+
     if failure is None:
         ctx.record_debug(event=_REMOVED_EVENT, attributes={"path": str(path)})
 
     else:
         # never raised - it must not hide what the scope ended with. Without a scope
         # nothing records, so it is logged as well
-        reason: str = type(failure.__cause__ or failure).__qualname__
+        reason: str = _error_type(failure)
         ctx.log_error(
-            "Failed to remove temporary directory %s (%s)", path, reason, exception=failure
+            "Failed to remove temporary directory %r (%s)", str(path), reason, exception=failure
         )
         ctx.record_error(
             event=_REMOVAL_FAILED_EVENT,
             attributes={"path": str(path), "error.type": reason},
         )
 
-    if cancelled:
-        raise CancelledError
+    if cancellation is not None:
+        raise cancellation
 
 
+@final
+class _Idle(NamedTuple):
+    prefix: str
+    parent: Path | None
+    content: tuple[tuple[str, str | bytes], ...]
+
+
+@final
 class _Entered(NamedTuple):
     path: Path
+    handle: int  # the directory itself, closed once it is removed
     loop: AbstractEventLoop
+    # of the scope which entered the directory, alive until its exit is done
+    context: Context
+    # operations not finished yet, abandoned ones included, each with its stop
+    running: dict[Task[Path], Event]
+    serializing: Lock
 
 
-type _ScopeState = Literal["idle", "creating", "exited"] | _Entered
+def _retrieved(
+    running: Task[Path],
+    /,
+) -> None:
+    if not running.cancelled():
+        running.exception()  # nobody may be left to retrieve it
+
+
+def _report_abandoned(
+    running: Task[Path],
+    /,
+) -> None:
+    # its caller is gone - the failure is recorded instead, and logged since nothing
+    # records without a scope, both only by its type so that no name or content leaks
+    failure: BaseException | None = None if running.cancelled() else running.exception()
+    # stopped as its caller abandoned it, or as the scope exited - not a failure
+    if failure is None or isinstance(failure, _Stopped):
+        return
+
+    reason: str = _error_type(failure)
+    ctx.log_warning("Abandoned temporary directory operation failed (%s)", reason)
+    ctx.record_warning(event=_ABANDONED_FAILED_EVENT, attributes={"error.type": reason})
+
+
+type _ScopeState = _Idle | Literal["creating", "exited"] | _Entered
 
 
 @final
 class _TemporaryDirectoryScope:
     # Single use, bound to the event loop which entered it - the tasks of its
-    # operations belong to that loop. Operations in flight, those abandoned by their
-    # callers included, are waited for before the directory is removed.
-    __slots__ = (
-        "_content",
-        "_operations",
-        "_parent",
-        "_prefix",
-        "_running",
-        "_state",
-    )
+    # operations belong to that loop. An operation is stopped once its caller abandons
+    # it, and every one not finished yet once the scope exits - a queued one never
+    # starts, a running copy stops at the next file or chunk and rolls back. The
+    # thread of the one running is waited for before the directory is removed.
+    __slots__ = ("_state",)
 
     def __init__(
         self,
-        prefix: str,
-        parent: Path | None,
-        content: tuple[tuple[str, str | bytes], ...],
+        idle: _Idle,
     ) -> None:
-        self._prefix: str = prefix
-        self._parent: Path | None = parent
-        self._content: tuple[tuple[str, str | bytes], ...] = content
-        self._state: _ScopeState = "idle"
-        self._running: set[Task[Path]] = set()
-        self._operations: Lock = Lock()
+        self._state: _ScopeState = idle
 
     async def __aenter__(self) -> TemporaryDirectory:
-        if self._state != "idle":
+        idle: _ScopeState = self._state
+        # type narrowing, and single use - a second entry would leave the first
+        # directory behind
+        if not isinstance(idle, _Idle):
             raise FileException("Temporary directory scope can be entered only once")
 
+        # claimed before anything else, so that an entry meanwhile is refused
         self._state = "creating"
-        creating: Task[Path] = create_task(_create_blocking(self._prefix, self._parent))
-        cancelled: bool = await _completed(creating)
-        if creating.cancelled():  # the loop is shutting down
+        creation, cancellation = await _executed(
+            partial(_create_blocking, idle.prefix, idle.parent)
+        )
+        if isinstance(creation, FileException):
             self._state = "exited"
-            raise CancelledError
+            raise cancellation or creation
 
-        failure: BaseException | None = creating.exception()
+        failure: BaseException | None = creation.exception()
         if failure is not None:
             self._state = "exited"
-            raise CancelledError if cancelled else failure
+            raise cancellation or failure
 
-        if cancelled:
+        path, handle = creation.result()
+        if cancellation is not None:
             # made after nobody waited for it any more - undone, not left behind
             self._state = "exited"
-            await _removed(creating.result(), ())
-            raise CancelledError
+            await _removed(path, handle, ())
+            raise cancellation
 
-        path: Path = creating.result()
-        self._state = _Entered(path, get_running_loop())
+        self._state = _Entered(path, handle, get_running_loop(), copy_context(), {}, Lock())
         ctx.record_debug(event=_CREATED_EVENT, attributes={"path": str(path)})
 
         async def write(
@@ -729,18 +1153,28 @@ class _TemporaryDirectoryScope:
             *,
             mode: int,
         ) -> Path:
-            return await self._operation(_write_blocking(path, name, content, mode=mode))
+            return await self._operation(
+                lambda root, path, stop: _timed(
+                    _WRITE_DURATION_METRIC,
+                    _finished(
+                        lambda handle: _write_blocking(handle, path, name, content, mode=mode),
+                        root,
+                    ),
+                )
+            )
 
         async def copy(
             source: Path | str,
             name: str | None,
             /,
         ) -> Path:
-            return await self._operation(_copied(path, source, name))
+            return await self._operation(
+                lambda root, path, stop: _copied(root, path, source, name, stop)
+            )
 
         directory = TemporaryDirectory(path, writing=write, copying=copy)
         try:
-            for name, content in self._content:
+            for name, content in idle.content:
                 await directory.write(name, content)
 
         except BaseException:
@@ -751,35 +1185,54 @@ class _TemporaryDirectoryScope:
 
     async def _operation(
         self,
-        operation: Coroutine[None, None, Path],
+        operation: Callable[[int, Path, Event], Awaitable[Path]],
         /,
     ) -> Path:
         state: _ScopeState = self._state
+        # security - once exited, the number of the closed handle may name another
+        # descriptor. Silent wrong behavior - an operation started from another loop
+        # escapes the wait before removal, nothing else refuses it
         if not isinstance(state, _Entered) or state.loop is not get_running_loop():
-            operation.close()
             raise FileException("Temporary directory is closed or used from a different event loop")
 
-        async def execute() -> Path:
-            try:
-                async with self._operations:
-                    return await operation
+        # set from the loop, read from the thread of the operation as well
+        stop: Event = Event()
 
-            finally:
-                operation.close()
+        async def execute() -> Path:
+            async with state.serializing:
+                # never started once stopped while queued
+                if stop.is_set():
+                    raise _Stopped
+
+                # made only here, so that nothing is left unawaited if it never starts
+                return await operation(state.handle, state.path, stop)
 
         running: Task[Path] = create_task(execute())
-        self._running.add(running)
-        running.add_done_callback(self._finished)
-        return await shield(running)
+        state.running[running] = stop
+        running.add_done_callback(state.running.pop)
+        running.add_done_callback(_retrieved)
+        try:
+            return await shield(running)
 
-    def _finished(
-        self,
-        running: Task[Path],
-        /,
-    ) -> None:
-        self._running.discard(running)
-        if not running.cancelled():
-            running.exception()  # nobody may be left to retrieve it
+        except _Stopped:
+            # only the scope exiting stops an operation whose caller still waits
+            raise FileException(
+                "Temporary directory closed before the operation finished"
+            ) from None
+
+        except CancelledError:
+            # its caller is gone - stopped, since nobody takes its result any more. A
+            # result it got already stays. A failure of its own is reported in the
+            # scope which entered the directory, which its exit keeps alive until the
+            # operation is done, since the scope of the caller may end before
+            stop.set()
+            if running.done():  # finished as its caller got cancelled, unretrieved
+                state.context.run(_report_abandoned, running)
+
+            else:
+                running.add_done_callback(_report_abandoned, context=state.context)
+
+            raise
 
     async def __aexit__(
         self,
@@ -788,28 +1241,48 @@ class _TemporaryDirectoryScope:
         exc_tb: TracebackType | None,
     ) -> None:
         state: _ScopeState = self._state
+        # security - exiting again would close the number of the handle once more,
+        # which may name another descriptor by then
         if not isinstance(state, _Entered):
-            raise FileException("Temporary directory is not prepared")
+            raise FileException("Temporary directory scope is not entered, or exited already")
 
+        # silent wrong behavior - the operations would be waited for from a loop
+        # which does not run them
         if state.loop is not get_running_loop():
             raise FileException(
-                f"Temporary directory used from a different event loop: {state.path}"
+                f"Temporary directory used from a different event loop: {str(state.path)!r}"
             )
 
         self._state = "exited"  # no new operation can start from here on
-        await _removed(state.path, tuple(self._running))
+        for stop in state.running.values():
+            stop.set()
+
+        await _removed(state.path, state.handle, tuple(state.running))
 
 
 @final
 class TemporaryDirectory(State):
     """
-    Private temporary directory bound to a scope, available on POSIX platforms.
+    Private temporary directory bound to a scope.
 
-    Entries are created exclusively under relative names without following links.
-    Permissions are limited to the owner. Operations run one at a time, including
+    POSIX only - ``prepared`` raises ``FileException`` on platforms without
+    descriptor-relative, no-follow opening, such as Windows.
+
+    The directory is created owner-only (``0o700``), in the current working
+    directory unless a parent is given, and is held open by descriptor until it
+    is removed. Entries are created exclusively under relative names and are never
+    reached through a symbolic link: not the copy source itself, not entries in a
+    copied tree, not anything created in the directory. Links in the ancestors of
+    a copy source, in the parent and in the working directory are followed, and
+    the path of the directory is resolved. Operations run one at a time, including
     best-effort rollback on failure, so they cannot remove another call's output.
+    A rollback removes the folders its call created only while they are empty, so
+    an entry put into one meanwhile through the path keeps it.
     The directory and its contents are removed when the scope exits, including on
     error or cancellation. See ``prepared`` for the scope lifecycle.
+
+    No size or depth limit applies to copies. Copy only trusted sources or bound
+    them yourself - a huge or deep tree can exhaust disk space or descriptors.
     """
 
     @classmethod
@@ -819,9 +1292,20 @@ class TemporaryDirectory(State):
         *,
         prefix: str = "",
         parent: Path | str | None = None,
-    ) -> AbstractAsyncContextManager[TemporaryDirectory]:
+    ) -> AbstractAsyncContextManager[TemporaryDirectory, None]:
         """
         Prepare a temporary directory scope.
+
+        The directory is created when the scope is entered, in the current working
+        directory read at that moment unless ``parent`` is given. The location must
+        be writable. The system temporary directory is not used, and no operating
+        system cleaner removes a directory left behind by a hard exit (SIGKILL,
+        ``os._exit``, power loss), nor one left with its content because its
+        removal could not run - the default executor unavailable by then (shut
+        down). Neither ``parent`` nor the working directory should be writable by
+        other users - the directory is held by descriptor and its removal refuses a
+        directory substituted under its name, but its creation inside such a
+        location is a window for them.
 
         Parameters
         ----------
@@ -831,32 +1315,58 @@ class TemporaryDirectory(State):
         prefix : str, optional
             Prefix of the directory name, must not contain path separators.
         parent : Path | str | None, optional
-            Directory to create it in, the system temporary directory when None.
-            Missing levels are created owner-only, existing ones are not modified.
+            Directory to create it in, the working directory when None. Missing
+            levels are created owner-only, existing ones are not modified.
 
         Returns
         -------
-        AbstractAsyncContextManager[TemporaryDirectory]
+        AbstractAsyncContextManager[TemporaryDirectory, None]
             Single-use asynchronous context manager, also a ``Disposable``, yielding
             the directory on enter and removing it on exit. Its path is resolved, so
             it may differ from ``parent`` where that passes through a symbolic link.
-            Work still running when the scope is left is waited for. Removal is
-            shielded from cancellation and a failure of it is logged and recorded,
-            never raised, so it cannot mask the exception of the body.
+            An operation whose caller stops waiting for it (cancellation, timeout)
+            is stopped, and so is every operation not finished when the scope is
+            left: a queued one never starts, a running copy stops before its next
+            file or chunk and is rolled back, a running write completes - a caller
+            still waiting for it gets its path, removed with the directory. The
+            scope waits for the operation running in a thread at that moment
+            before removing the directory, however long that call is blocked in
+            the system (a stalled network file system). An operation stopped this
+            way is not a failure and records no duration; a failure of an
+            operation its caller stopped waiting for is logged and recorded in the
+            scope which entered the directory, by its type only. Removal waits
+            through cancellation and a failure of it is recorded with the path and
+            the error type, never raised, so it cannot mask the exception of the
+            body; its log includes the exception, which may name entries.
 
         Raises
         ------
         FileException
-            If the platform lacks the descriptor based directory access it relies
-            on, or a file cannot be prepared. Windows is not supported.
+            At call time, if the platform lacks the descriptor based directory
+            access it relies on (Windows) or the prefix contains a path separator.
+            On entry, if the directory or a file of ``content`` cannot be created,
+            including for a prefix or a parent the platform refuses, such as one
+            containing NUL, or when the default executor is unavailable (shut
+            down), or if the scope was entered already - it is single use. Errors
+            raised from underlying failures carry them as ``__cause__``; text which
+            cannot be encoded as UTF-8 deliberately carries none, so that the
+            content is not reachable from the error.
         """
+        # symlink safety - without O_NOFOLLOW every open would follow links silently;
+        # a missing dir_fd the platform refuses itself, it is part of the same constant
         if not DIRECTORY_HANDLES:
-            _unsupported_platform()
+            raise FileException("Temporary directories are not supported on this platform")
+
+        # containment - mkdtemp joins the prefix to the parent, a separator leaves it
+        if os.sep in prefix:
+            raise FileException(f"Invalid temporary directory prefix: {prefix!r}")
 
         return _TemporaryDirectoryScope(
-            prefix,
-            None if parent is None else Path(parent),
-            () if content is None else tuple(content.items()),
+            _Idle(
+                prefix,
+                None if parent is None else Path(parent),
+                () if content is None else tuple(content.items()),
+            )
         )
 
     @overload
@@ -890,11 +1400,19 @@ class TemporaryDirectory(State):
         """
         Write a new file into the directory.
 
+        The file is created exclusively and never through a symbolic link. When
+        writing fails, the file this call created is removed, and the folders it
+        created are removed while empty, on a best-effort basis. A write still
+        queued when its caller stops waiting for it, or when the scope exits,
+        never starts; one already running completes. Its duration is recorded,
+        with the error type when it fails - never its name or content.
+
         Parameters
         ----------
         name : str
-            Relative name of the file, missing folders on the way are created
-            owner-only.
+            Relative name of the file, split on ``/`` as given - no component is
+            dropped, so the system refuses an empty one, and reports a final
+            ``"."`` as existing. Missing folders on the way are created owner-only.
         content : str | bytes
             Content of the file, text is encoded as UTF-8.
         mode : int, optional
@@ -909,10 +1427,18 @@ class TemporaryDirectory(State):
         Raises
         ------
         FileException
-            If the name is invalid, the file already exists, a symbolic link is
-            met on the way or writing fails.
+            If the name is absolute or contains a ``..`` component, the system
+            refuses it (empty, an empty component, NUL), the file already exists -
+            reported for a final ``"."`` as well, which names the folder holding
+            it - a symbolic link is met on the way, the content is
+            not encodable as UTF-8 (raised without a cause, so that the content is
+            not reachable from the error), the scope is closed (also when it exits
+            before the write ran) or the call is made from another event loop than
+            the one which entered it, or writing fails.
+        ContextMissing
+            If called on the class outside of any context scope.
         ContextStateMissing
-            If no temporary directory is available in the context.
+            If called on the class in a scope with no temporary directory.
         """
         return await self._writing(name, content, mode=mode)
 
@@ -944,10 +1470,21 @@ class TemporaryDirectory(State):
         """
         Copy a file or a directory tree into the directory.
 
-        Copied files keep their permission bits limited to the owner, directories
-        are owner-only. The source is never modified. Whatever the copy created is
-        removed on a best-effort basis when it fails. A source containing the
-        destination is refused before creating entries inside it.
+        Copied files keep their permission bits masked to the owner, directories
+        are owner-only. The source is never modified. When the copy fails, the copy
+        itself is removed on a best-effort basis - a copied tree whole, anything put
+        into it meanwhile included - and the folders created on the way to it are
+        removed while empty. The same happens when the copy is stopped: once its
+        caller stops waiting for it, or the scope exits, a queued copy never starts
+        and a running one stops before its next file or chunk. Copies are plain:
+        hard-linked files become independent, and ownership, timestamps and
+        extended attributes are not preserved.
+
+        The source itself and every entry of a copied tree are never reached through
+        a symbolic link; links among the ancestors of the source are followed. A
+        directory containing the temporary directory is refused, so copying ``"."``
+        with an explicit ``name`` works only while the working directory does not
+        contain it. There is no limit of size or depth - copy trusted sources only.
 
         Parameters
         ----------
@@ -956,8 +1493,11 @@ class TemporaryDirectory(State):
             only regular files and directories - links, sockets, fifos and devices
             are refused.
         name : str | None, optional
-            Relative name of the copy, the final component of ``source`` when None.
-            It must not exist yet.
+            Relative name of the copy, the final component of ``source`` when None,
+            split as ``write`` splits it. It must not exist yet. A source without a
+            final component (``"/"``, ``"."``) needs a name, otherwise the copy
+            fails - its empty name is refused by the system, unless the source is
+            refused first as containing the temporary directory.
 
         Returns
         -------
@@ -968,13 +1508,25 @@ class TemporaryDirectory(State):
         ------
         FileException
             If the name is invalid or exists, the source or anything inside it is
-            refused, or copying fails.
+            refused, the source contains the temporary directory, the scope is
+            closed (also when it exits before the copy finished) or the call is
+            made from another event loop than the one which entered it, or copying
+            fails.
+        ContextMissing
+            If called on the class outside of any context scope.
         ContextStateMissing
-            If no temporary directory is available in the context.
+            If called on the class in a scope with no temporary directory.
         """
         return await self._copying(source, name)
 
-    path: Path
+    @property
+    def path(self) -> Path:
+        """
+        Absolute, resolved path of the directory.
+        """
+        return self._path
+
+    _path: Path
     _writing: TemporaryWriting
     _copying: TemporaryCopying
 
@@ -985,7 +1537,7 @@ class TemporaryDirectory(State):
         copying: TemporaryCopying,
     ) -> None:
         super().__init__(
-            path=path,
+            _path=path,
             _writing=writing,
             _copying=copying,
         )
