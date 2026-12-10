@@ -1057,7 +1057,8 @@ time.sleep(60)
 async def test_orphaned_child_in_own_session_is_found_by_marker() -> None:
     child: int | None = None
     try:
-        async with python(GRANDCHILD.format(after="pass"), grace=0.05) as process:
+        # the program exits first: the grace bounds only the reads, slow under the sanitizers
+        async with python(GRANDCHILD.format(after="pass"), grace=5) as process:
             child = int(await process.stdout.readline())
             async with asyncio.timeout(5):
                 assert await process.wait() == 0  # orphaned before any inspection
@@ -1767,8 +1768,10 @@ async def test_clean_stop_reads_the_table_only_while_something_can_be_found(
 
     assert process.returncode == 0
     # before closing stdin only, and only while the program runs: once it is reaped with
-    # nothing found before, nothing is left to start from
-    expected = 0 if reaped or sys.platform not in ("darwin", "linux") else 1
+    # nothing found before, nothing is left to start from. the Linux marker sweep reads the
+    # table on every stop
+    snapshots = 0 if reaped or sys.platform not in ("darwin", "linux") else 1
+    expected = snapshots + (1 if sys.platform == "linux" else 0)
     assert len(reads) == expected
 
 
