@@ -531,7 +531,8 @@ class JobAttempt(State):
     The deadline of a claim is its start with the time limit of the name added. It is held
     by ``JobSummary.claimable`` while the claim is the last one of a pending job and has no
     end. A claim released after its deadline, or once a newer claim was made, is late: its
-    release is recorded on the attempt, and settles the job only with a result.
+    release is recorded on the attempt, and settles the job only with a result. Two late
+    releases record nothing: a return, and a result of a job which already failed.
 
     Attributes
     ----------

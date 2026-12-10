@@ -831,8 +831,12 @@ async def test_job_given_back_queues_by_the_time_it_is_claimable_again(
 
 @pytest.mark.asyncio
 async def test_expired_job_queues_by_its_deadline(session: JobsStoreSession) -> None:
-    first: JobRequest = await claimed(session, uuid4(), limit=SHORT)
+    # both recorded before the short claim starts, so its deadline is always the later one
+    recorded: UUID = await record(session)
     second: UUID = await record(session)
+    first: JobRequest | None = await claim(session, uuid4(), limit=SHORT)
+    assert first is not None
+    assert first.identifier == recorded
     await asyncio.sleep(EXPIRED)
 
     handed: list[UUID] = []

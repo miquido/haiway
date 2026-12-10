@@ -99,7 +99,7 @@ def asynchronous[**Args, Result](
 
     With custom executor:
 
-    >>> absolute = asynchronous(abs, executor=process_pool)
+    >>> absolute = asynchronous(executor=process_pool)(abs)
     >>> await absolute(-7)
     7
     """

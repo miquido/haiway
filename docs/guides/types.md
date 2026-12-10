@@ -198,6 +198,8 @@ values once and refuses to rebind or delete them:
 from collections.abc import Callable
 from typing import Any, NoReturn, final
 
+from haiway.types import assign
+
 @final
 class RetryPolicy:
     attempts: int

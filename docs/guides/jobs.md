@@ -461,7 +461,8 @@ Execution is therefore at-least-once. A job can run more than once when
   result to arrive finishes the job, and both tries did their side effects
 
 Each of them but the shutdown needs a try left: with the default `retry_limit=0` a lost claim fails
-the job instead. A job given back at the shutdown of a runtime is not counted as a try. Write job
+the job instead. A job given back at the shutdown of a runtime before the deadline of its claim is
+not counted as a try - a return arriving after it is late and the claim stays counted. Write job
 bodies to be idempotent.
 
 A release is made by the runner of its claim only, since every claim gets a runner identifier of its
@@ -478,7 +479,8 @@ Leaving the block closes the runtime:
 1. Claiming stops and the running tries are cancelled at once. Each is given back to the store with
    a return, however it ends - also when its body ignores the cancellation and returns: its attempt
    ends as returned, the claim is not counted as a try, and any runtime sharing the store can claim
-   the job at once.
+   the job at once. A return which reaches the store after the deadline of the claim is late: it
+   records nothing and the claim stays counted as a try.
 1. The shutdown waits for the running tries without a bound: a job which ignores its cancellation
    holds up the exit until it ends.
 1. Then it waits up to 5 seconds for the claims and releases in flight - a claim in flight hands out

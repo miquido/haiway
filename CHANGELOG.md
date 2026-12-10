@@ -128,6 +128,8 @@ have to be recreated, custom job stores have to be updated, and `Paths`, `FileRe
   cancellations, and its own failure is raised in place of the entry failure, or logged at the error
   level when the entry was cancelled. `Disposable.__aexit__` takes its arguments positionally.
 - **Breaking:** the `available` property of `DefaultValue` is removed.
+- `Paginated.items` keeps a tuple it is given as it is, a tuple subclass included, where a subclass
+  was copied into a plain tuple before.
 
 ## 0.70.2
 

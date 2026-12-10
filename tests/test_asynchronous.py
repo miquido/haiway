@@ -114,7 +114,7 @@ variable = ContextVar('variable', default='default')
 
 async def main():
     with ThreadPoolExecutor(max_workers=1) as executor:
-        read = asynchronous(variable.get, executor=executor)
+        read = asynchronous(executor=executor)(variable.get)
         token = variable.set('from-caller')
         try:
             if {warm_pool!r}:
@@ -177,7 +177,7 @@ async def test_custom_executor_is_used() -> None:
 @pytest.mark.asyncio
 async def test_context_isolation_preserves_process_pool_serialization() -> None:
     with ProcessPoolExecutor(max_workers=1) as executor:
-        absolute = asynchronous(abs, executor=executor)
+        absolute = asynchronous(executor=executor)(abs)
         assert await absolute(-7) == 7
 
 
