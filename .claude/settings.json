@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "source .venv/bin/activate && make format"
+            "command": "file=$(jq -r '.tool_input.file_path // empty'); case \"$file\" in *.py|*.pyi) uv run --frozen ruff check --quiet --fix \"$file\"; uv run --frozen ruff format --quiet \"$file\";; esac; exit 0"
           }
         ]
       }
