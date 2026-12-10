@@ -2004,6 +2004,7 @@ def test_loop_teardown_during_creation_leaves_nothing(
 async def test_operation_cancelled_before_it_starts_leaves_nothing_unawaited(
     tmp_path: Path,
 ) -> None:
+    gc.collect()  # what earlier tests left behind warns outside of the recording
     async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
