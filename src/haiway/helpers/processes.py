@@ -1,4 +1,5 @@
 import ctypes
+import errno
 import math
 import os
 import signal
@@ -16,486 +17,1014 @@ from asyncio import (
     shield,
     sleep,
     wait_for,
+    wrap_future,
 )
+from asyncio import Future as AsyncFuture
 from asyncio.subprocess import PIPE, Process
-from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from functools import cache
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import AbstractAsyncContextManager, suppress
+from functools import cache, partial
 from pathlib import Path
-from typing import BinaryIO, Final, NamedTuple, NoReturn, final, overload
+from threading import Lock
+from types import TracebackType
+from typing import BinaryIO, Final, Literal, NamedTuple, cast, final, overload
 from uuid import uuid4
 
 from haiway.attributes import State
 from haiway.context import ctx
-from haiway.helpers.asynchrony import asynchronous
 from haiway.helpers.statemethods import statemethod
+from haiway.utils.completion import completed
 
 __all__ = ("Subprocess", "SubprocessException")
 
-_INSPECTABLE: Final[bool] = sys.platform == "darwin" or sys.platform.startswith("linux")
+_STARTED_EVENT: Final[str] = "subprocess.started"
+_STOPPED_EVENT: Final[str] = "subprocess.stopped"
+_START_FAILED_EVENT: Final[str] = "subprocess.start_failed"
+_STOP_FAILED_EVENT: Final[str] = "subprocess.stop_failed"
 _MARKER: Final[str] = "HAIWAY_SUBPROCESS"
+_POLL_INTERVAL: Final[float] = 0.01
+_ENVIRONMENT_CHUNK: Final[int] = 64 * 1024
 
 
+@final
 class SubprocessException(Exception):
     """Subprocess startup, platform or lifecycle failure."""
 
 
-def _unsupported_platform() -> NoReturn:
-    raise SubprocessException("Subprocess requires POSIX")
-
-
-class _ProcessIdentity(NamedTuple):
-    pid: int
-    pgid: int
-    # distinguishes a process from a later one which reuses its identifier
-    started: int
-
-
-class _Entry(NamedTuple):
-    ppid: int
-    identity: _ProcessIdentity
-
-
-class _ProcBsdInfo(ctypes.Structure):
-    # struct proc_bsdinfo of <sys/proc_info.h>, PROC_PIDTBSDINFO
-    _fields_ = (
-        ("pbi_flags", ctypes.c_uint32),
-        ("pbi_status", ctypes.c_uint32),
-        ("pbi_xstatus", ctypes.c_uint32),
-        ("pbi_pid", ctypes.c_uint32),
-        ("pbi_ppid", ctypes.c_uint32),
-        ("pbi_uid", ctypes.c_uint32),
-        ("pbi_gid", ctypes.c_uint32),
-        ("pbi_ruid", ctypes.c_uint32),
-        ("pbi_rgid", ctypes.c_uint32),
-        ("pbi_svuid", ctypes.c_uint32),
-        ("pbi_svgid", ctypes.c_uint32),
-        ("rfu_1", ctypes.c_uint32),
-        ("pbi_comm", ctypes.c_char * 16),
-        ("pbi_name", ctypes.c_char * 32),
-        ("pbi_nfiles", ctypes.c_uint32),
-        ("pbi_pgid", ctypes.c_uint32),
-        ("pbi_pjobc", ctypes.c_uint32),
-        ("e_tdev", ctypes.c_uint32),
-        ("e_tpgid", ctypes.c_uint32),
-        ("pbi_nice", ctypes.c_int32),
-        ("pbi_start_tvsec", ctypes.c_uint64),
-        ("pbi_start_tvusec", ctypes.c_uint64),
-    )
-
-
-@cache
-def _libproc() -> ctypes.CDLL:
-    return ctypes.CDLL("libSystem.dylib", use_errno=True)
-
-
-def _entry(
-    pid: int,
-    /,
-) -> _Entry | None:
-    # None when gone, not inspectable, or the platform offers no table
-    if sys.platform == "darwin":
-        info = _ProcBsdInfo()
-        size: int = _libproc().proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
-        if size != ctypes.sizeof(info) or info.pbi_pid != pid:
-            return None
-
-        return _Entry(
-            ppid=info.pbi_ppid,
-            identity=_ProcessIdentity(
-                pid=pid,
-                pgid=info.pbi_pgid,
-                started=info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-            ),
-        )
-
-    elif _INSPECTABLE:
-        try:
-            content: str = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-            # the command name can contain anything, including spaces and parentheses
-            fields: list[str] = content[content.rindex(")") + 2 :].split()
-            return _Entry(
-                ppid=int(fields[1]),
-                identity=_ProcessIdentity(pid=pid, pgid=int(fields[2]), started=int(fields[19])),
-            )
-
-        except OSError, ValueError, IndexError:
-            return None
+# POSIX only - `Subprocess.running` refuses Windows. Every platform rule is a literal
+# `sys.platform` comparison the type checker narrows: the process table is read through libproc
+# on macOS and /proc on Linux, other systems stop the process group alone (see `_rescanned`);
+# the environment marker is Linux only.
+if sys.platform != "win32":
+    if sys.platform == "linux":
+        type _Marker = str
 
     else:
-        return None
+        type _Marker = None  # no marker is passed
 
+    class _ProcessIdentity(NamedTuple):
+        pid: int
+        pgid: int
+        # distinguishes a process from a later one which reuses its identifier
+        started: int
 
-def _descendants(
-    group: int,
-    /,
-) -> Sequence[_ProcessIdentity]:
-    # the process which leads the group, the members of the group and their descendants
-    pids: Iterable[int]
-    if sys.platform == "darwin":
-        library: ctypes.CDLL = _libproc()
-        count: int = library.proc_listallpids(None, 0)
-        capacity: int = max(count, 0) + 64  # processes can appear between both calls
-        buffer = (ctypes.c_int * capacity)()
-        count = library.proc_listallpids(buffer, ctypes.sizeof(buffer))
-        pids = tuple(buffer[index] for index in range(max(0, min(count, capacity))))
+    class _Entry(NamedTuple):
+        ppid: int
+        identity: _ProcessIdentity
 
-    else:
-        try:
-            pids = tuple(int(name) for name in os.listdir("/proc") if name.isdigit())
+    # "denied" exists but may not be read by this user; _entry raises OSError or ValueError for
+    # what fails to be read otherwise
+    type _Lookup = _Entry | Literal["gone", "denied"]
 
-        except OSError:
-            return ()
+    class _Table(NamedTuple):
+        entries: dict[int, _Entry]
+        # this process, its group and its ancestors - never signalled
+        protected: frozenset[int]
+        # the processes carrying each marker asked for
+        marked: dict[str, list[_ProcessIdentity]]
+        # processes which failed to be read, and processes which refused to be read
+        unreadable: int
+        refused: int
 
-    entries: dict[int, _Entry] = {}
-    children: dict[int, list[int]] = {}
-    for pid in pids:
-        if pid and (entry := _entry(pid)) is not None:
-            entries[pid] = entry
-            children.setdefault(entry.ppid, []).append(pid)
-
-    members: Iterable[int] = (pid for pid, item in entries.items() if item.identity.pgid == group)
-    pending: list[int] = [group, *members]
-    seen: set[int] = {group}
-    found: list[_ProcessIdentity] = []
-    while pending:
-        current: int = pending.pop()
-        if current != group and current in entries and current not in seen:
-            found.append(entries[current].identity)
-
-        seen.add(current)
-        pending.extend(child for child in children.get(current, ()) if child not in seen)
-
-    return found
-
-
-def _marked(
-    marker: str,
-    /,
-) -> Sequence[_ProcessIdentity]:
-    # the environment of a process is exact in /proc only - platform binaries on macOS hide
-    # theirs, so a result there would be silently incomplete and nothing is reported
-    if not sys.platform.startswith("linux") or not Path("/proc/self/environ").exists():
-        return ()
-
-    needle: bytes = f"{_MARKER}={marker}".encode()
-    found: list[_ProcessIdentity] = []
-    for item in Path("/proc").iterdir():
-        if not item.name.isdigit() or int(item.name) == os.getpid():
-            continue
-
-        try:
-            if (inspected := _entry(int(item.name))) is not None and needle in (
-                item / "environ"
-            ).read_bytes().split(b"\0"):
-                found.append(inspected.identity)
-
-        except OSError:
-            continue  # gone or not ours
-
-    return found
-
-
-def _fresh(
-    identity: _ProcessIdentity,
-    /,
-) -> _ProcessIdentity | None:
-    # the identifier could have been reused since the snapshot
-    current: _Entry | None = _entry(identity.pid)
-    if current is None or current.identity.started != identity.started:
-        return None
-
-    return current.identity
-
-
-def _ancestors() -> set[int]:
-    if sys.platform == "win32":
-        _unsupported_platform()
-
-    # everything which must never be signalled: this process, its group and its ancestors
-    found: set[int] = {os.getpid(), os.getpgrp()}
-    pid: int = os.getppid()
-    while pid > 1 and pid not in found:
-        found.add(pid)
-        entry: _Entry | None = _entry(pid)
-        pid = entry.ppid if entry is not None else 0
-
-    return found
-
-
-# Linux only - a descriptor of the process, which cannot be replaced by another one
-_PIDFD_OPEN: Final[Callable[[int], int] | None] = getattr(os, "pidfd_open", None)
-_PIDFD_SEND_SIGNAL: Final[Callable[[int, int], None] | None] = getattr(
-    signal, "pidfd_send_signal", None
-)
-
-
-def _hit(
-    identity: _ProcessIdentity,
-    group: bool,
-    /,
-) -> bool:
-    if sys.platform == "win32":
-        _unsupported_platform()
-
-    # verified by its start time right before the signal. where a process descriptor is
-    # available it is opened first, so the process cannot be replaced after the check
-    handle: int = -1
-    try:
-        if _PIDFD_OPEN is not None and _PIDFD_SEND_SIGNAL is not None:
-            try:
-                handle = _PIDFD_OPEN(identity.pid)
-
-            except ProcessLookupError, PermissionError:
-                raise
-
-            except OSError:
-                pass  # not supported by the kernel, the check alone has to do
-
-        if (current := _fresh(identity)) is None:
-            return False
-
-        if group and current.pgid == identity.pgid:
-            os.killpg(identity.pgid, signal.SIGKILL)
-
-        elif handle >= 0 and _PIDFD_SEND_SIGNAL is not None:
-            _PIDFD_SEND_SIGNAL(handle, signal.SIGKILL)
-
-        else:
-            os.kill(identity.pid, signal.SIGKILL)
-
-        return True
-
-    except ProcessLookupError, PermissionError:
-        return False
-
-    finally:
-        if handle >= 0:
-            os.close(handle)
-
-
-def _kill_verified(
-    known: Iterable[_ProcessIdentity],
-    marked: Iterable[_ProcessIdentity],
-    /,
-) -> int:
-    # the init process, this one, its group and its ancestors are never signalled, whatever
-    # they carry. what was marked gets the process alone, never its group
-    protected: set[int] = _ancestors()
-    killed: set[int] = set()
-    for identity, owned in (*((item, True) for item in known), *((item, False) for item in marked)):
-        if identity.pid <= 1 or identity.pid in protected:
-            continue
-
-        # a leader of a group of its own takes the group with it
-        group: bool = (
-            owned
-            and identity.pgid == identity.pid
-            and identity.pgid > 1
-            and identity.pgid not in protected
-        )
-        if _hit(identity, group):
-            killed.add(identity.pid)
-
-    return len(killed)
-
-
-@asynchronous
-def _scan(
-    pid: int,
-    reaped: bool,
-    /,
-) -> Sequence[_ProcessIdentity]:
-    # What the process left running: its group and descendants - the group of a process which
-    # is gone too. Its identifier is not reused while the group has members, and nobody but the
-    # leader can start a group with it, so a holder of the identifier of a reaped process means
-    # the group is empty, and a group found without a holder is the one of the process.
-    leader: _Entry | None = _entry(pid)
-    if leader is not None and (reaped or leader.ppid != os.getpid()):
-        return ()
-
-    return _descendants(pid)
-
-
-@asynchronous
-def _reap(
-    known: Sequence[_ProcessIdentity],
-    marker: str,
-    /,
-) -> int:
-    return _kill_verified(known, _marked(marker))
-
-
-async def _completed[Result](task: Task[Result], /) -> Result:
-    cancelled = False
-    while not task.done():
-        try:
-            await shield(task)
-        except CancelledError:
-            if task.cancelled():
-                raise
-            cancelled = True
-        except Exception:
-            break
-
-    if cancelled:
-        # Retrieve failures even if cancellation takes precedence.
-        if not task.cancelled():
-            task.exception()
-        raise CancelledError
-
-    return task.result()
-
-
-async def _open_pipe() -> tuple[ReadTransport, StreamReader, int]:
-    read_fd, write_fd = os.pipe()
-    source: BinaryIO = os.fdopen(read_fd, "rb", buffering=0)
-    try:
-        reader = StreamReader()
-        transport, _ = await get_running_loop().connect_read_pipe(
-            lambda: StreamReaderProtocol(reader), source
-        )
-        return transport, reader, write_fd
-    except BaseException:
-        source.close()
-        os.close(write_fd)
-        raise
-
-
-@asynchronous
-def _signal_group(pid: int, reaped: bool, signum: int) -> bool:
-    if sys.platform == "win32":
-        _unsupported_platform()
-
-    if reaped:
-        try:
-            os.getpgid(pid)
-        except ProcessLookupError:
-            pass  # a surviving group reserves its leader's identifier
-        except PermissionError:
-            return False
-        else:
-            return False  # the leader's identifier has been reused
-
-    try:
-        os.killpg(pid, signum)
-        return True
-    except ProcessLookupError:
-        return False
-
-
-async def _stop(process: Process, marker: str, grace: float) -> None:
-    if sys.platform == "win32":
-        _unsupported_platform()
-
-    # Snapshot before closing stdin: descendants can otherwise be orphaned first.
-    known = await _scan(process.pid, process.returncode is not None) if _INSPECTABLE else ()
-    if process.stdin is not None:
-        process.stdin.close()
-
-    try:
-        await wait_for(process.wait(), grace)
-    except TimeoutError:
+    class _ForeignProcessTable(Exception):
         pass
 
-    for signum in (signal.SIGTERM, signal.SIGKILL):
-        # A surviving group cannot coexist with a reused leader PID.
-        if not await _signal_group(process.pid, process.returncode is not None, signum):
-            break
+    @cache
+    def _inspector() -> ThreadPoolExecutor:
+        # every read of the process table runs on this one thread, never on the default executor.
+        # a read stuck in the kernel makes later stops' reads time out and delays interpreter exit
+        return ThreadPoolExecutor(max_workers=1, thread_name_prefix="haiway-subprocess")
 
-        if signum == signal.SIGTERM:
-            await sleep(grace)
+    if sys.platform == "darwin":
+        _PROC_PIDTBSDINFO: Final[int] = 3  # <sys/proc_info.h>
 
-    if _INSPECTABLE:
-        await _reap(known, marker)
-
-    try:
-        await wait_for(process.wait(), grace)
-    except TimeoutError:
-        raise SubprocessException("Subprocess did not exit after SIGKILL") from None
-
-
-def _abort_stdin(process: Process | None) -> None:
-    if process is not None and process.stdin is not None:
-        transport = process.stdin.transport
-        if not transport.is_closing() or transport.get_write_buffer_size():
-            transport.abort()
-
-
-@asynccontextmanager
-async def _running(
-    executable: str,
-    arguments: Sequence[str],
-    environment: Mapping[str, str],
-    directory: Path | str,
-    descriptors: Sequence[int],
-    grace: float,
-) -> AsyncGenerator[Subprocess]:
-    pipes: list[ReadTransport] = []
-    write_ends: list[int] = []
-    process: Process | None = None
-    marker = uuid4().hex
-    try:
-        stdout_transport, stdout, stdout_fd = await _open_pipe()
-        pipes.append(stdout_transport)
-        write_ends.append(stdout_fd)
-        stderr_transport, stderr, stderr_fd = await _open_pipe()
-        pipes.append(stderr_transport)
-        write_ends.append(stderr_fd)
-        starting = create_task(
-            create_subprocess_exec(
-                executable,
-                *arguments,
-                stdin=PIPE,
-                stdout=stdout_fd,
-                stderr=stderr_fd,
-                cwd=directory,
-                env={**environment, _MARKER: marker},
-                start_new_session=True,
-                pass_fds=tuple(descriptors),
+        class _ProcBsdInfo(ctypes.Structure):
+            # struct proc_bsdinfo of <sys/proc_info.h>, PROC_PIDTBSDINFO
+            _fields_ = (
+                ("pbi_flags", ctypes.c_uint32),
+                ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32),
+                ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32),
+                ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32),
+                ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32),
+                ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32),
+                ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16),
+                ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32),
+                ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32),
+                ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32),
+                ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64),
+                ("pbi_start_tvusec", ctypes.c_uint64),
             )
-        )
-        try:
-            process = await _completed(starting)
-        except CancelledError:
-            # Starting a process is not cancellable once handed to the OS.
-            if starting.done() and not starting.cancelled() and starting.exception() is None:
-                process = starting.result()
-            raise
-        except OSError, ValueError:
-            raise SubprocessException("Failed to start subprocess") from None
-        finally:
-            for descriptor in write_ends:
-                os.close(descriptor)
-            write_ends.clear()
 
-        ctx.record_debug(event="subprocess.started", attributes={"process.pid": process.pid})
-        yield Subprocess(process=process, stdout=stdout, stderr=stderr)
-    finally:
-        failure = sys.exception()
-        try:
-            if process is not None:
-                await _completed(create_task(_stop(process, marker, grace)))
-                ctx.record_debug(
-                    event="subprocess.stopped", attributes={"process.pid": process.pid}
+        @cache
+        def _libproc() -> ctypes.CDLL:
+            # by its absolute path, so the working directory is never searched (DYLD_LIBRARY_PATH,
+            # set only by the environment of this process, still applies). the function pointers
+            # belong to this instance only
+            library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            library.proc_pidinfo.argtypes = (
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            )
+            library.proc_pidinfo.restype = ctypes.c_int
+            library.proc_listallpids.argtypes = (ctypes.c_void_p, ctypes.c_int)
+            library.proc_listallpids.restype = ctypes.c_int
+            return library
+
+        def _libproc_error() -> OSError:
+            # meaningful only right after a call which reported a failure
+            code: int = ctypes.get_errno()
+            return OSError(code, os.strerror(code))
+
+        def _entry(
+            pid: int,
+            /,
+        ) -> _Lookup:
+            info = _ProcBsdInfo()
+            size: int = _libproc().proc_pidinfo(
+                pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            if size <= 0:
+                match ctypes.get_errno():
+                    case errno.ESRCH:
+                        return "gone"
+
+                    case errno.EPERM:
+                        return "denied"
+
+                    case _:
+                        raise _libproc_error()
+
+            # a short read would leave the start time zero
+            if size != ctypes.sizeof(info):
+                raise ValueError(f"Unexpected information of process {pid}")
+
+            return _Entry(
+                ppid=info.pbi_ppid,
+                identity=_ProcessIdentity(
+                    pid=pid,
+                    pgid=info.pbi_pgid,
+                    started=info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+                ),
+            )
+
+        def _pids() -> Sequence[int]:
+            library: ctypes.CDLL = _libproc()
+            count: int = library.proc_listallpids(None, 0)
+            if count <= 0:
+                raise _libproc_error()
+
+            capacity: int = count + 64  # processes can appear between both calls
+            while True:
+                buffer = (ctypes.c_int * capacity)()
+                count = library.proc_listallpids(buffer, ctypes.sizeof(buffer))
+                if count <= 0:
+                    raise _libproc_error()
+
+                if count < capacity:
+                    return buffer[:count]
+
+                capacity *= 2  # a full buffer may have left some out
+
+    elif sys.platform == "linux":
+
+        def _entry(
+            pid: int,
+            /,
+        ) -> _Lookup:
+            try:
+                content: str = Path(f"/proc/{pid}/stat").read_text(
+                    encoding="utf-8", errors="replace"
                 )
-        except Exception as exc:
-            ctx.log_error("Failed to stop subprocess", exception=exc)
-            if failure is None:
-                raise
+
+            except FileNotFoundError, ProcessLookupError:
+                return "gone"
+
+            except PermissionError:
+                return "denied"
+
+            try:
+                # the command name can contain anything, including spaces and parentheses
+                fields: list[str] = content[content.rindex(")") + 2 :].split()
+                return _Entry(
+                    ppid=int(fields[1]),
+                    identity=_ProcessIdentity(
+                        pid=pid, pgid=int(fields[2]), started=int(fields[19])
+                    ),
+                )
+
+            except IndexError as exc:
+                raise ValueError(f"Unexpected information of process {pid}") from exc
+
+        @cache
+        def _own_namespace() -> bool:
+            # Security boundary: a /proc of another PID namespace (mounted before `unshare -p`)
+            # names processes by identifiers which kill and pidfd_open resolve to other
+            # processes here - such a table is never trusted. Two independent numbers must
+            # agree: the identifier it names this process by, and the parent it lists for it
+            if os.readlink("/proc/self") != str(os.getpid()):
+                return False
+
+            parent: int = os.getppid()
+            match _entry(os.getpid()):
+                case _Entry(ppid=listed):
+                    # read on both sides: this process may be reparented in between
+                    return listed in (parent, os.getppid())
+
+                case "gone" | "denied":
+                    return False
+
+        def _pids() -> Sequence[int]:
+            if not _own_namespace():
+                raise _ForeignProcessTable()
+
+            return tuple(int(name) for name in os.listdir("/proc") if name.isdigit())
+
+    def _ancestors() -> set[int]:
+        # everything which must never be signalled: this process, its group and its ancestors,
+        # up to init whatever the group is
+        visited: set[int] = set()
+        pid: int = os.getppid()
+        while pid > 1 and pid not in visited:
+            visited.add(pid)
+            match _entry(pid):
+                case _Entry(ppid=parent):
+                    pid = parent
+
+                case "gone" | "denied":
+                    pid = 0
+
+        return {os.getpid(), os.getpgrp(), *visited}
+
+    def _carried(
+        path: str,
+        entries: Collection[bytes],
+        /,
+    ) -> set[bytes]:
+        # The given entries found whole among the NUL-delimited ones of the file. Read in
+        # chunks, keeping no more of an entry than the longest given one: a process can widen
+        # its environment without bound.
+        longest: int = max(map(len, entries))
+        found: set[bytes] = set()
+        # the start of the entry being read, None once it is too long to be one of them
+        current: bytes | None = b""
+        with open(path, "rb", buffering=0) as file:
+            while chunk := file.read(_ENVIRONMENT_CHUNK):
+                *complete, rest = chunk.split(b"\0")
+                for part in complete:
+                    if current is not None and current + part in entries:
+                        found.add(current + part)
+
+                    current = b""
+
+                if current is not None and len(current) + len(rest) <= longest:
+                    current += rest
+
+                else:
+                    current = None
+
+        if current is not None and current in entries:
+            found.add(current)
+
+        return found
+
+    def _table(
+        markers: frozenset[str],
+        /,
+    ) -> _Table:
+        # One pass over every process, and the environment of each when markers are asked for:
+        # read after the process, so one which replaced a marked process in between is not taken
+        # for it - its start time differs and the kill skips it.
+        needles: dict[bytes, str] = {f"{_MARKER}={marker}".encode(): marker for marker in markers}
+        entries: dict[int, _Entry] = {}
+        marked: dict[str, list[_ProcessIdentity]] = {}
+        unreadable: int = 0
+        refused: int = 0
+        for pid in _pids():
+            try:
+                match _entry(pid):
+                    case _Entry() as entry:
+                        entries[pid] = entry
+                        for needle in _carried(f"/proc/{pid}/environ", needles) if needles else ():
+                            marked.setdefault(needles[needle], []).append(entry.identity)
+
+                    case "denied":
+                        refused += 1
+
+                    case "gone":
+                        pass
+
+            # what reading an environment raises, as _entry reports it for its own reads
+            except FileNotFoundError, ProcessLookupError:
+                pass  # gone
+
+            except PermissionError:
+                refused += 1  # of another user, or not dumpable (setuid, or made so on purpose)
+
+            except OSError, ValueError:
+                unreadable += 1
+
+        return _Table(
+            entries=entries,
+            protected=frozenset(_ancestors()),
+            marked=marked,
+            unreadable=unreadable,
+            refused=refused,
+        )
+
+    def _descendants(
+        table: _Table,
+        group: int | None,
+        roots: Sequence[_ProcessIdentity],
+        /,
+    ) -> tuple[_ProcessIdentity, ...]:
+        # the members of the group, the given processes and the descendants of both - never
+        # through a protected process. the process which leads the group is not listed
+        children: dict[int, list[int]] = {}
+        for pid, entry in table.entries.items():
+            children.setdefault(entry.ppid, []).append(pid)
+
+        pending: list[int] = [
+            root.pid
+            for root in roots
+            if (current := table.entries.get(root.pid)) is not None
+            and current.identity.started == root.started
+        ]
+        if group is not None:
+            pending.append(group)
+            pending.extend(
+                pid for pid, entry in table.entries.items() if entry.identity.pgid == group
+            )
+
+        seen: set[int] = set(table.protected)
+        found: list[_ProcessIdentity] = []
+        while pending:
+            current_pid: int = pending.pop()
+            if current_pid in seen:
+                continue
+
+            seen.add(current_pid)
+            if current_pid != group and (found_entry := table.entries.get(current_pid)) is not None:
+                found.append(found_entry.identity)
+
+            pending.extend(children.get(current_pid, ()))
+
+        return tuple(found)
+
+    def _fresh(
+        identity: _ProcessIdentity,
+        /,
+    ) -> _ProcessIdentity | None:
+        # None once the identifier names another process than the one found before, or one
+        # which may no longer be read - a signal must never reach the process which reused it
+        match _entry(identity.pid):
+            case _Entry(identity=current) if current.started == identity.started:
+                return current
+
+            case _:
+                return None
+
+    def _kill_process(
+        identity: _ProcessIdentity,
+        /,
+    ) -> None:
+        # SIGKILL to the process alone, verified by its start time right before. On Linux a
+        # descriptor of the process is opened first, so the signal sent through it cannot
+        # reach a process which took over the identifier after the check
+        handle: int | None = None
+        if sys.platform == "linux":
+            try:
+                handle = os.pidfd_open(identity.pid)
+
+            except ProcessLookupError:
+                return  # gone
+
+            except OSError:
+                pass  # ENOSYS without kernel support, or out of descriptors - the check has to do
+
+        try:
+            if _fresh(identity) is None:
+                return
+
+            if sys.platform == "linux" and handle is not None:
+                signal.pidfd_send_signal(handle, signal.SIGKILL)
+
+            else:
+                os.kill(identity.pid, signal.SIGKILL)
+
+        except ProcessLookupError, PermissionError:
+            return  # gone, or not ours to stop
+
         finally:
-            _abort_stdin(process)
-            for descriptor in write_ends:
-                os.close(descriptor)
+            if handle is not None:
+                os.close(handle)
+
+    def _kill_group(
+        identity: _ProcessIdentity,
+        /,
+    ) -> None:
+        # SIGKILL to the group the process leads, verified by its start time right before, or
+        # to the process alone once it left the group. No descriptor pins a group identifier,
+        # it is reserved only while the group has members
+        current: _ProcessIdentity | None = _fresh(identity)
+        if current is None:
+            return
+
+        if current.pgid != identity.pgid:
+            _kill_process(identity)
+            return
+
+        try:
+            os.killpg(identity.pgid, signal.SIGKILL)
+
+        except ProcessLookupError, PermissionError:
+            return  # emptied meanwhile, or not ours to stop
+
+    def _kill_verified(
+        known: Iterable[_ProcessIdentity],
+        marked: Iterable[_ProcessIdentity],
+        /,
+    ) -> int:
+        # A known process which leads a group of its own takes the group with it, a marked one
+        # never does. A process listed more than once is handled once, as first listed. Returns
+        # the number of processes left alone since their identity could not be checked.
+        protected: set[int] = _ancestors()
+        handled: set[tuple[int, int]] = set()
+        unverified: int = 0
+        for identity, kill in (
+            *((item, _kill_group if item.pgid == item.pid else _kill_process) for item in known),
+            *((item, _kill_process) for item in marked),
+        ):
+            # never signalled, whatever they carry: 0 and -1 would reach this group or every
+            # process, 1 is init, and this process, its group and its ancestors are protected
+            if (
+                identity.pid <= 1
+                or identity.pid in protected
+                or (identity.pid, identity.started) in handled
+            ):
+                continue
+
+            handled.add((identity.pid, identity.started))
+            try:
+                kill(identity)
+
+            except OSError, ValueError:
+                unverified += 1
+
+        return unverified
+
+    async def _open_pipe() -> tuple[ReadTransport, StreamReader, int]:
+        read_fd, write_fd = os.pipe()
+        try:
+            source: BinaryIO = os.fdopen(read_fd, "rb", buffering=0)
+
+        except BaseException:
+            os.close(read_fd)
+            os.close(write_fd)
+            raise
+
+        try:
+            reader = StreamReader()
+            transport, _ = await get_running_loop().connect_read_pipe(
+                lambda: StreamReaderProtocol(reader), source
+            )
+
+        except BaseException:
+            source.close()
+            os.close(write_fd)
+            raise
+
+        return transport, reader, write_fd
+
+    def _group(
+        subprocess: Subprocess,
+        /,
+    ) -> int | None:
+        # The group the process leads while it is not reaped, None after. The asyncio child
+        # watchers reap the process and set its returncode in one callback on the loop: read on
+        # the loop, a signal sent before the next await cannot reach a process which reused the
+        # identifier. Once reaped, what the group may hold is stopped only when found or marked.
+        if subprocess.returncode is None:
+            return subprocess.pid
+
+        return None
+
+    def _signal_group(
+        subprocess: Subprocess,
+        signum: int,
+        /,
+    ) -> bool:
+        # Whether a member of the group of the process received the signal - none does once
+        # the process is reaped, or when no member may be signalled (on macOS: only zombies).
+        group: int | None = _group(subprocess)
+        if group is None:
+            return False
+
+        try:
+            os.killpg(group, signum)
+
+        except ProcessLookupError, PermissionError:
+            return False
+
+        return True
+
+    class _Pending(NamedTuple):
+        # a read submitted to the inspector which has not started yet, with the markers asked
+        markers: set[str]
+        reading: Future[_Table]
+
+    @final
+    class _Reads:
+        # Requests made before a read starts share it: the read waited for always starts after
+        # the request, and with the single worker at most one read waits behind the running one,
+        # so a wait bounded from the request stays meaningful however many stops run.
+        __slots__ = ("_lock", "_pending")
+
+        def __init__(self) -> None:
+            # requests come from any event loop, the read starts on the inspector
+            self._lock: Lock = Lock()
+            self._pending: _Pending | None = None
+
+        def forked(self) -> None:
+            self._lock = Lock()
+            self._pending = None
+
+        def requested(
+            self,
+            marker: str | None,
+            /,
+        ) -> Future[_Table]:
+            with self._lock:
+                if self._pending is None:
+                    markers: set[str] = set()
+                    self._pending = _Pending(
+                        markers=markers,
+                        reading=_inspector().submit(self._read, markers),
+                    )
+
+                if marker is not None:
+                    self._pending.markers.add(marker)
+
+                return self._pending.reading
+
+        def _read(
+            self,
+            markers: set[str],
+            /,
+        ) -> _Table:
+            with self._lock:
+                if self._pending is not None and self._pending.markers is markers:
+                    self._pending = None  # started: later requests need a read of their own
+
+                asked: frozenset[str] = frozenset(markers)
+
+            return _table(asked)
+
+    _reads: Final[_Reads] = _Reads()
+
+    def _forked() -> None:
+        # a child of fork has no inspector thread and may have its lock held by a thread it
+        # did not inherit - both are recreated, nothing of the parent's reads is waited for
+        _inspector.cache_clear()
+        _reads.forked()
+
+    os.register_at_fork(after_in_child=_forked)
+
+    async def _discovered(
+        marker: str | None,
+        grace: float,
+        issues: list[str],
+        /,
+    ) -> _Table | None:
+        # Best effort: whatever stops a read leaves nothing discovered and a note. A read blocked
+        # in the kernel cannot be interrupted: it is waited for no longer than the grace from the
+        # request.
+        try:
+            reading: Future[_Table] = _reads.requested(marker)
+
+        except RuntimeError as exc:
+            # the executor refuses work once shut down, at interpreter exit
+            issues.append(f"discovery {type(exc).__name__}")
+            return None
+
+        inspecting: AsyncFuture[_Table] = wrap_future(reading)
+        # shared with other requests: neither cancelled by this wait nor left unconsumed by it
+        inspecting.add_done_callback(lambda done: done.cancelled() or done.exception())
+        try:
+            table: _Table = await wait_for(shield(inspecting), grace)
+
+        except _ForeignProcessTable:
+            issues.append("process table of another PID namespace")
+            return None
+
+        except (OSError, ValueError, TimeoutError) as exc:
+            issues.append(f"discovery {type(exc).__name__}")
+            return None
+
+        except Exception as exc:
+            # a defect rather than a condition of the system - the cleanup goes on without it
+            ctx.log_error("Subprocess discovery failed", exception=exc)
+            issues.append(f"discovery {type(exc).__name__}")
+            return None
+
+        if table.unreadable:
+            issues.append(f"{table.unreadable} unreadable processes")
+
+        if table.refused:
+            ctx.log_debug("Subprocess discovery skipped %d processes refusing reads", table.refused)
+
+        return table
+
+    async def _rescanned(
+        subprocess: Subprocess,
+        known: list[_ProcessIdentity],
+        grace: float,
+        issues: list[str],
+        /,
+    ) -> None:
+        # Adds what the process left running, fresher first: its group and descendants while it
+        # is not reaped, and the descendants of what was found before.
+        if sys.platform != "darwin" and sys.platform != "linux":
+            return  # no process table to read - only the group is stopped
+
+        if not known and _group(subprocess) is None:
+            return  # reaped, and nothing found before to start from
+
+        table: _Table | None = await _discovered(None, grace, issues)
+        if table is None:
+            return
+
+        # read after the table: not reaped now, it was not reaped during the whole read, and every
+        # member listed there belongs to its group
+        fresh: tuple[_ProcessIdentity, ...] = _descendants(table, _group(subprocess), known)
+        known[:] = (*fresh, *(item for item in known if item not in fresh))
+
+    async def _terminated(
+        subprocess: Subprocess,
+        known: list[_ProcessIdentity],
+        grace: float,
+        issues: list[str],
+        /,
+    ) -> signal.Signals | None:
+        # Closes stdin, then sends SIGTERM and SIGKILL to the group while the process is not
+        # reaped, each step given the grace. Returns the strongest signal the group received.
+        # snapshot before closing stdin: descendants can otherwise be orphaned first
+        await _rescanned(subprocess, known, grace, issues)
+        subprocess.stdin.close()
+        with suppress(TimeoutError):
+            await wait_for(subprocess.wait(), grace)
+
+        await _rescanned(subprocess, known, grace, issues)
+        if not _signal_group(subprocess, signal.SIGTERM):
+            return None
+
+        # signal 0 succeeds for zombies too, which wait for their parent - the wait is bounded
+        loop = get_running_loop()
+        deadline: float = loop.time() + grace
+        while _signal_group(subprocess, 0):
+            if loop.time() >= deadline:
+                # what a process which survived SIGTERM started on it
+                await _rescanned(subprocess, known, grace, issues)
+                return (
+                    signal.SIGKILL if _signal_group(subprocess, signal.SIGKILL) else signal.SIGTERM
+                )
+
+            await sleep(_POLL_INTERVAL)
+
+        return signal.SIGTERM
+
+    async def _exited(
+        subprocess: Subprocess,
+        signalled: signal.Signals | None,
+        reaping: Exception | None,
+        grace: float,
+        /,
+    ) -> None:
+        try:
+            await wait_for(subprocess.wait(), grace)
+
+        except TimeoutError:
+            raise SubprocessException(
+                "Subprocess did not exit, its process group could not be signalled"
+                if signalled is None
+                else f"Subprocess did not exit after {signalled.name}"
+            ) from reaping
+
+        if reaping is not None:
+            raise SubprocessException("Failed to stop descendants of subprocess") from reaping
+
+    class _Running(NamedTuple):
+        subprocess: Subprocess
+        pipes: tuple[ReadTransport, ReadTransport]
+        marker: _Marker
+        grace: float
+
+    async def _killed_verified(
+        known: tuple[_ProcessIdentity, ...],
+        marked: tuple[_ProcessIdentity, ...],
+        grace: float,
+        /,
+    ) -> int:
+        try:
+            return await wait_for(
+                get_running_loop().run_in_executor(
+                    _inspector(), partial(_kill_verified, known, marked)
+                ),
+                grace,
+            )
+
+        except RuntimeError:
+            # the inspector refuses work once shut down, at interpreter exit - the kill runs
+            # here instead, its reads blocking the loop briefly
+            return _kill_verified(known, marked)
+
+    async def _stop(
+        running: _Running,
+        /,
+    ) -> None:
+        # every step is attempted whatever the previous ones did. what could not be inspected
+        # is reported once, what could not be stopped is raised
+        subprocess: Subprocess = running.subprocess
+        grace: float = running.grace
+        issues: list[str] = []
+        known: list[_ProcessIdentity] = []
+        marked: tuple[_ProcessIdentity, ...] = ()
+        unverified: int = 0
+        try:
+            signalled: signal.Signals | None = await _terminated(subprocess, known, grace, issues)
+            if sys.platform == "linux":
+                swept: _Table | None = await _discovered(running.marker, grace, issues)
+                if swept is not None:
+                    marked = tuple(swept.marked.get(running.marker, ()))
+
+            reaping: Exception | None = None
+            if known or marked:
+                try:
+                    unverified = await _killed_verified(tuple(known), marked, grace)
+
+                except Exception as exc:
+                    # raised as the cause of the failure, once the process was waited for
+                    reaping = exc
+
+            await _exited(subprocess, signalled, reaping, grace)
+
+        except CancelledError:
+            # what can be killed is, before the cancellation goes on - so the verified kill runs
+            # here, its reads of the process table blocking the loop briefly
+
+            _signal_group(subprocess, signal.SIGKILL)
+            if known or marked:
+                try:
+                    unverified = _kill_verified(known, marked)
+
+                except (OSError, ValueError) as exc:
+                    # never instead of the cancellation
+                    issues.append(f"descendants {type(exc).__name__}")
+
+            raise
+
+        finally:
+            if unverified:
+                issues.append(f"{unverified} unverifiable processes")
+
+            if issues:
+                ctx.log_warning(
+                    "Subprocess %d cleanup was incomplete: %s",
+                    subprocess.pid,
+                    ", ".join(dict.fromkeys(issues)),  # each note once, in order
+                )
+
+    class _Launch(NamedTuple):
+        executable: str
+        arguments: tuple[str, ...]
+        environment: Mapping[str, str]
+        directory: Path | str
+        descriptors: tuple[int, ...]
+        grace: float
+
+    def _start_failed(
+        error: Exception,
+        launch: _Launch,
+        /,
+    ) -> SubprocessException:
+        # Records the failure and translates it into one which carries neither the launch
+        # parameters nor the frames of the start, whose locals hold them.
+        kind: str = type(error).__name__
+        failure: SubprocessException
+        match error:
+            case OSError(errno=int() as code):
+                # its file name is the executable or the directory, nothing else passed
+                subject: str
+                match (error.filename == launch.executable, error.filename == launch.directory):
+                    case (True, False):
+                        subject = " of the executable"
+
+                    case (False, True):
+                        subject = " of the working directory"
+
+                    case _:
+                        subject = ""
+
+                kind = errno.errorcode.get(code, str(code))
+                failure = SubprocessException(
+                    f"Failed to start subprocess: {kind} ({error.strerror}){subject}"
+                )
+                # a fresh one: no file name, and no traceback
+                failure.__cause__ = OSError(code, error.strerror)
+
+            case ValueError():
+                # it may carry the value it refused
+                failure = SubprocessException(
+                    "Failed to start subprocess: invalid executable, argument, environment,"
+                    " working directory or descriptor"
+                )
+
+            case _:
+                failure = SubprocessException(f"Failed to start subprocess: {kind}")
+
+        ctx.record_error(event=_START_FAILED_EVENT, attributes={"error.type": kind})
+        return failure
+
+    async def _start(
+        launch: _Launch,
+        /,
+    ) -> _Running:
+        # Run as a task of its own, whose frames alone refer to the launch parameters: every
+        # exception is translated, the original - its frames hold them - is dropped.
+        marker: _Marker = uuid4().hex if sys.platform == "linux" else None
+        pipes: list[ReadTransport] = []
+        write_ends: list[int] = []
+        failure: SubprocessException
+        try:
+            try:
+                stdout_transport, stdout, write_end = await _open_pipe()
+                pipes.append(stdout_transport)
+                write_ends.append(write_end)
+                stderr_transport, stderr, write_end = await _open_pipe()
+                pipes.append(stderr_transport)
+                write_ends.append(write_end)
+                process: Process = await create_subprocess_exec(
+                    launch.executable,
+                    *launch.arguments,
+                    stdin=PIPE,
+                    stdout=write_ends[0],
+                    stderr=write_ends[1],
+                    cwd=launch.directory,
+                    env={**launch.environment, _MARKER: marker}
+                    if sys.platform == "linux"
+                    else launch.environment,
+                    start_new_session=True,
+                    pass_fds=launch.descriptors,
+                )
+
+            finally:
+                for descriptor in write_ends:
+                    os.close(descriptor)  # the child holds its own copies
+
+        except Exception as exc:
             for pipe in pipes:
                 pipe.close()
+
+            failure = _start_failed(exc, launch)
+
+        except BaseException:
+            for pipe in pipes:
+                pipe.close()
+
+            raise
+
+        else:
+            return _Running(
+                subprocess=Subprocess(process=process, stdout=stdout, stderr=stderr),
+                pipes=(stdout_transport, stderr_transport),
+                marker=marker,
+                grace=launch.grace,
+            )
+
+        raise failure  # outside of any handler, so nothing it replaces is kept as its context
+
+    # "used" once entered and no longer running: starting, failed to start, or stopped
+    type _ScopeState = _Launch | Literal["used"] | _Running
+
+    @final
+    class _SubprocessScope:
+        # Single use: the process is started on entry and its tree stopped on exit.
+        __slots__ = ("_state",)
+
+        def __init__(
+            self,
+            launch: _Launch,
+        ) -> None:
+            self._state: _ScopeState = launch
+
+        async def __aenter__(self) -> Subprocess:
+            if not isinstance(self._state, _Launch):
+                raise SubprocessException("Subprocess can be started only once")
+
+            # handed over and dropped in one step, and a task which did not start the process is
+            # dropped before anything is raised through this frame: the cancellation or traceback
+            # it stores holds the frames of the start, and so the launch parameters. A started
+            # one holds only what it returned
+            starting: Task[_Running] = create_task(_start(self._state))
+            self._state = "used"
+            cancellation: CancelledError | None = await completed(starting)
+            if starting.cancelled():
+                del starting
+                # nothing was started - a fresh cancellation unless the entry was cancelled
+                raise cancellation or CancelledError()
+
+            failure: BaseException | None = starting.exception()
+            if failure is not None:
+                del starting
+                failure.__traceback__ = None  # the frames of the start as well
+                raise cancellation or failure  # nothing was started
+
+            running: _Running = starting.result()
+            self._state = running
+            subprocess: Subprocess = running.subprocess
+            ctx.record_debug(event=_STARTED_EVENT, attributes={"process.pid": subprocess.pid})
+            if cancellation is not None:
+                # starting a process is not cancellable once handed to the OS - it is stopped
+                await self.__aexit__(CancelledError, cancellation, None)
+                raise cancellation
+
+            return subprocess
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+            /,
+        ) -> None:
+            running: _ScopeState = self._state
+            if not isinstance(running, _Running):
+                raise SubprocessException("Subprocess is not running")
+
+            self._state = "used"
+            subprocess: Subprocess = running.subprocess
+            stopping: Task[None] = create_task(_stop(running))
+            try:
+                cancellation: CancelledError | None = await completed(stopping)
+                if stopping.cancelled():
+                    # possibly before it could react to it - what can be killed is
+                    _signal_group(subprocess, signal.SIGKILL)
+                    # cancelled itself, and so the scope exit is - never reported as stopped
+                    cancellation = cancellation or CancelledError()
+
+            finally:
+                # a descendant may still hold the pipe, what was not written is dropped. only
+                # before the transport scheduled its connection_lost, which asyncio would
+                # otherwise report twice or fail on
+                transport = subprocess.stdin.transport
+                if not transport.is_closing() or transport.get_write_buffer_size():
+                    transport.abort()
+
+                for pipe in running.pipes:
+                    pipe.close()
+
+            failure: BaseException | None = None if stopping.cancelled() else stopping.exception()
+            if failure is not None:
+                ctx.record_error(
+                    event=_STOP_FAILED_EVENT,
+                    attributes={
+                        "process.pid": subprocess.pid,
+                        "error.type": type(failure).__name__,
+                    },
+                )
+                if cancellation is not None or exc_val is not None:
+                    # not raised - it must not take the place of what the scope ended with
+                    ctx.log_error("Failed to stop subprocess %d", subprocess.pid, exception=failure)
+
+            if cancellation is not None:
+                raise cancellation
+
+            if failure is None:
+                ctx.record_debug(event=_STOPPED_EVENT, attributes={"process.pid": subprocess.pid})
+
+            elif exc_val is None:
+                raise failure
 
 
 @final
 class Subprocess(State):
     """A scope-owned process with raw asyncio standard streams.
 
-    Consume stdout and stderr concurrently when both may fill their pipes.
+    Consume stdout and stderr concurrently when either could fill its pipe.
+    Stdin is owned by the process: its scope closes it on exit.
     Stream contents, arguments and environment values are never logged.
     """
 
@@ -520,6 +1049,7 @@ class Subprocess(State):
             Arguments passed unchanged to the program.
         environment : Mapping[str, str]
             Complete child environment; copy os.environ explicitly to inherit it.
+            Snapshotted when this method is called.
         directory : Path | str
             Working directory.
         descriptors : Sequence[int], optional
@@ -531,38 +1061,65 @@ class Subprocess(State):
         -------
         AbstractAsyncContextManager[Subprocess]
             Single-use context manager, also usable as a scope disposable.
-            Exit closes stdin, then sends SIGTERM and SIGKILL to the process
-            group. Discovered descendants are killed too. Cleanup completes
-            before cancellation propagates.
+            Exit closes stdin and waits for the process, then, while it has
+            not exited, sends SIGTERM to its process group, waits for the
+            group to exit and sends SIGKILL to what remains. Descendants
+            discovered while it ran are killed too. Once it has exited, its
+            group is never signalled again.
+            Cleanup completes before cancellation propagates. A cleanup
+            failure is recorded as the subprocess.stop_failed event; it is
+            raised when the scope body succeeded, and logged when the body
+            raised or the scope was cancelled.
 
         Raises
         ------
         SubprocessException
-            If POSIX is unavailable, grace is invalid, or startup/cleanup fails.
+            If POSIX is unavailable, grace is invalid, the context manager is
+            entered again, or startup/cleanup fails. A startup failure is
+            recorded as the subprocess.start_failed event first.
 
         Notes
         -----
-        Linux and macOS inspect descendants at shutdown. Linux also finds
-        orphaned descendants through an inherited environment marker. A child
-        that escapes its group and is orphaned before inspection on macOS, or
-        removes the marker on Linux, may survive. This is resource management,
-        not a sandbox for hostile programs.
+        Linux and macOS inspect descendants at shutdown; a process which may
+        not be read by this user is skipped and only counted in a debug log,
+        one which fails to be read otherwise is skipped with a logged
+        warning. Linux also finds orphaned
+        descendants through an inherited environment marker: the variable
+        HAIWAY_SUBPROCESS is added to the environment on Linux only and
+        overrides a value of the same name. On macOS and other POSIX systems,
+        processes left in the group of a program which exited before they
+        were inspected may survive, as may a child that escapes its group
+        and is orphaned before inspection; on Linux, one which removes the
+        marker may. This is resource management, not a sandbox for hostile
+        programs.
         """
-        if os.name != "posix":
-            _unsupported_platform()
+        if sys.platform == "win32":
+            # Windows ignores start_new_session - the process would start in no group of its
+            # own, and nothing could stop its tree
+            raise SubprocessException("Subprocess requires POSIX")
+
+        # nothing downstream refuses these: inf, or nan whose deadline is never reached, make
+        # the cleanup wait without bound, zero or less skip the graceful steps and fail every
+        # stop at once with a spurious SIGKILL timeout
         if not math.isfinite(grace) or grace <= 0:
             raise SubprocessException("Subprocess grace must be finite and positive")
 
-        return _running(
-            executable, arguments, dict(environment), directory, tuple(descriptors), grace
+        return _SubprocessScope(
+            _Launch(
+                executable=executable,
+                arguments=arguments,
+                environment=dict(environment),
+                directory=directory,
+                descriptors=tuple(descriptors),
+                grace=grace,
+            )
         )
 
     @property
     def stdin(self) -> StreamWriter:
-        """Standard input writer, owned by the process."""
-        stdin = self._process.stdin
-        assert stdin is not None  # nosec: B101
-        return stdin
+        """Standard input writer, closed by the scope on exit."""
+        # always started with stdin=PIPE
+        return cast(StreamWriter, self._process.stdin)
 
     @property
     def pid(self) -> int:
@@ -581,7 +1138,10 @@ class Subprocess(State):
     async def wait(self) -> int: ...
     @statemethod
     async def wait(self) -> int:
-        """Wait for the process to exit while consuming both streams separately.
+        """Wait for the process to exit.
+
+        The output streams are not read: a process blocked on a full pipe
+        exits only once its output is consumed.
 
         Returns
         -------

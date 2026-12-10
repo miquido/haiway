@@ -1,28 +1,48 @@
 import asyncio
+import contextlib
 import ctypes
+import errno
+import gc
+import logging
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Mapping
+import traceback
+import tracemalloc
+import warnings
+from collections import deque
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import FrameType, ModuleType, TracebackType
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
-from haiway import Subprocess, ctx
+from haiway import Observability, ObservabilityLevel, Subprocess, ctx
 from haiway.helpers import SubprocessException
 from haiway.helpers import processes as processes_module
+
+if sys.platform != "win32":
+    import resource
+
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX")
 
 inspectable = pytest.mark.skipif(
-    not processes_module._INSPECTABLE,
+    sys.platform not in ("darwin", "linux"),
     reason="requires an inspectable process table",
 )
 
+ZOMBIE = 5  # SZOMB of <sys/proc.h>
+
 ENVIRONMENT: Mapping[str, str] = {"PASSED": "value"}
+# above the identifier limits of Linux (2**22) and macOS (99999): never names a process
+FREE_PID = 2**30
 
 
 def python(
@@ -53,15 +73,20 @@ def alive(pid: int) -> bool:
     if sys.platform == "darwin":
         info = processes_module._ProcBsdInfo()
         size = processes_module._libproc().proc_pidinfo(
-            pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)
+            pid, processes_module._PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)
         )
-        return size == ctypes.sizeof(info) and info.pbi_status != 5
+        return size == ctypes.sizeof(info) and info.pbi_status != ZOMBIE
 
     try:
         content = Path(f"/proc/{pid}/stat").read_text()
         return content[content.rindex(")") + 2 :].split()[0] != "Z"
     except FileNotFoundError:
         return False
+
+
+def kill(pid: int, /) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 async def gone(pid: int, /, *, timeout: float = 5.0) -> bool:
@@ -145,28 +170,94 @@ async def test_unread_output_does_not_block_exit() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("after", ["import time; time.sleep(60)", "pass"])
-async def test_process_group_children_are_stopped(after: str) -> None:
-    code = GRANDCHILD.replace("start_new_session=True,", "").format(after=after)
-    async with python(code, grace=0.05) as process:
-        child = int(await process.stdout.readline())
-    assert await gone(process.pid)
-    assert await gone(child)
+async def test_process_group_children_are_stopped() -> None:
+    code = GRANDCHILD.replace("start_new_session=True,", "").format(
+        after="import time; time.sleep(60)"
+    )
+    pids: list[int] = []
+    try:
+        async with python(code, grace=0.05) as process:
+            pids.append(process.pid)
+            pids.append(int(await process.stdout.readline()))
+        assert await gone(pids[0])
+        assert await gone(pids[1])
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_group_of_exited_program_is_stopped_through_the_marker_only() -> None:
+    code = GRANDCHILD.replace("start_new_session=True,", "").format(after="pass")
+    child: int | None = None
+    try:
+        async with python(code, grace=0.05) as process:
+            child = int(await process.stdout.readline())
+            async with asyncio.timeout(5):
+                assert await process.wait() == 0  # reaped before the cleanup inspects anything
+
+        if sys.platform == "linux":
+            assert await gone(child)
+
+        else:
+            # the group of a program which exited is never signalled, nothing else found it
+            assert alive(child)
+
+    finally:
+        if child is not None:
+            kill(child)
 
 
 @inspectable
 @pytest.mark.asyncio
 async def test_child_in_own_session_is_stopped() -> None:
-    async with python(
-        GRANDCHILD.format(after="import time; time.sleep(60)"), grace=0.05
-    ) as process:
-        child = int(await process.stdout.readline())
-    assert await gone(child)
+    pids: list[int] = []
+    try:
+        async with python(
+            GRANDCHILD.format(after="import time; time.sleep(60)"), grace=0.05
+        ) as process:
+            pids.append(process.pid)
+            pids.append(int(await process.stdout.readline()))
+        assert await gone(pids[1])
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+def table(entries: Mapping[int, Any] = {}, *, protected: frozenset[int] = frozenset()) -> Any:
+    return processes_module._Table(
+        entries=dict(entries), protected=protected, marked={}, unreadable=0, refused=0
+    )
+
+
+def undiscoverable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # as on a system without a process table: nothing is discovered, the group alone is stopped
+    monkeypatch.setattr(processes_module, "_table", lambda markers: table())
+
+
+def signalled(monkeypatch: pytest.MonkeyPatch, *, deliver: bool = True) -> asyncio.Event:
+    # set once SIGTERM is sent to a group - delivered, or swallowed when deliver is false
+    loop = asyncio.get_running_loop()
+    terminating = asyncio.Event()
+    original = os.killpg
+
+    def killpg(pgid: int, signum: int) -> None:
+        if signum == signal.SIGTERM:
+            loop.call_soon_threadsafe(terminating.set)
+
+        if deliver:
+            original(pgid, signum)
+
+    monkeypatch.setattr(processes_module.os, "killpg", killpg)
+    return terminating
 
 
 @pytest.mark.asyncio
-async def test_cancellation_and_body_failure_stop_process() -> None:
+async def test_cancellation_and_body_failure_stop_process(monkeypatch: pytest.MonkeyPatch) -> None:
     ready = asyncio.Event()
+    terminating = signalled(monkeypatch)
     pids: list[int] = []
 
     async def run() -> None:
@@ -176,18 +267,24 @@ async def test_cancellation_and_body_failure_stop_process() -> None:
             await asyncio.sleep(60)
 
     task = asyncio.create_task(run())
-    await ready.wait()
-    task.cancel()
-    await asyncio.sleep(0.02)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert await gone(pids[0])
+    try:
+        await ready.wait()
+        task.cancel()
+        await terminating.wait()  # cleanup is running
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not alive(pids[0])
 
-    with pytest.raises(ValueError, match="body failed"):
-        async with python("import time; time.sleep(60)", grace=0.05) as process:
-            raise ValueError("body failed")
-    assert await gone(process.pid)
+        with pytest.raises(ValueError, match="body failed"):
+            async with python("import time; time.sleep(60)", grace=0.05) as process:
+                pids.append(process.pid)
+                raise ValueError("body failed")
+        assert not alive(process.pid)
+
+    finally:
+        for pid in pids:
+            kill(pid)
 
 
 @pytest.mark.asyncio
@@ -205,24 +302,23 @@ async def test_cancelled_startup_cleans_up(monkeypatch: pytest.MonkeyPatch) -> N
         return process
 
     monkeypatch.setattr(processes_module, "create_subprocess_exec", delayed)
-    scope = python("import time; time.sleep(60)", grace=0.05)
-    task = asyncio.create_task(scope.__aenter__())
-    await started.wait()
-    task.cancel()
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert await gone(pids[0])
+    events: list[tuple[str, dict[str, Any]]] = []
+    try:
+        async with ctx.scope("test", observability=recording(events, [])):
+            scope = python("import time; time.sleep(60)", grace=0.05)
+            task = asyncio.create_task(scope.__aenter__())
+            await started.wait()
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert await gone(pids[0])
+        # started, then stopped - never stopped without having started
+        assert [event for event, _ in events] == ["subprocess.started", "subprocess.stopped"]
 
-
-@pytest.mark.asyncio
-async def test_wait_does_not_wait_for_inherited_output_pipe() -> None:
-    code = GRANDCHILD.replace("start_new_session=True,", "").format(after="pass")
-    async with python(code, grace=0.05) as process:
-        child = int(await process.stdout.readline())
-        async with asyncio.timeout(5):
-            assert await process.wait() == 0
-    assert await gone(child)
+    finally:
+        for pid in pids:
+            kill(pid)
 
 
 @pytest.mark.asyncio
@@ -257,14 +353,6 @@ async def test_only_explicit_descriptors_are_inherited() -> None:
         os.close(writer)
 
 
-@pytest.mark.asyncio
-async def test_start_failure_hides_parameters() -> None:
-    with pytest.raises(SubprocessException) as failure:
-        async with Subprocess.running("/no/such/program", "SECRET", environment={}, directory="."):
-            pass
-    assert "SECRET" not in str(failure.value)
-
-
 @pytest.mark.parametrize("grace", [0, -1, float("nan"), float("inf")])
 def test_invalid_grace_is_refused(grace: float) -> None:
     with pytest.raises(SubprocessException):
@@ -280,12 +368,12 @@ async def test_reused_identifier_is_never_signalled() -> None:
     )
     try:
         entry = processes_module._entry(victim.pid)
-        assert entry is not None
+        assert isinstance(entry, processes_module._Entry)
         stale = entry.identity._replace(started=entry.identity.started + 1)
-        kill = processes_module._kill_verified
-        assert kill([stale], [stale]) == 0
+        verified = processes_module._kill_verified
+        assert verified([stale], [stale]) == 0
         assert victim.poll() is None
-        assert kill([entry.identity], []) == 1
+        assert verified([entry.identity], []) == 0
         assert victim.wait(timeout=5) == -signal.SIGKILL
 
     finally:
@@ -300,91 +388,180 @@ def identity(pid: int, pgid: int | None = None) -> Any:
 
 
 @pytest.fixture
-def hits(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, bool]]:
+def hits(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
     # nothing is signalled - the identities pass the freshness check, so the guards decide
-    recorded: list[tuple[int, bool]] = []
-    monkeypatch.setattr(
-        processes_module,
-        "_hit",
-        lambda target, group: recorded.append((target.pid, group)) or True,
-    )
+    recorded: list[tuple[int, str]] = []
+    for name, target in (("_kill_group", "group"), ("_kill_process", "process")):
+        monkeypatch.setattr(
+            processes_module,
+            name,
+            lambda identity, target=target: recorded.append((identity.pid, target)),
+        )
     return recorded
 
 
 @inspectable
-def test_init_and_own_process_tree_are_never_signalled(hits: list[tuple[int, bool]]) -> None:
-    protected = [identity(1), identity(0), identity(os.getpid()), identity(os.getpgrp())]
+def test_init_and_own_process_tree_are_never_signalled(hits: list[tuple[int, str]]) -> None:
+    protected = [
+        identity(1),
+        identity(0),
+        identity(-1),
+        identity(os.getpid()),
+        identity(os.getpgrp()),
+    ]
     parent = processes_module._entry(os.getppid())
-    if parent is not None:
+    if isinstance(parent, processes_module._Entry):
         protected.append(parent.identity)
 
     # known ones may take their group, marked ones never do - neither reaches these
-    assert processes_module._kill_verified(protected, protected) == 0
+    processes_module._kill_verified(protected, protected)
     assert hits == []
-    # a group which is the one of init or our own is not signalled for a member either
-    member = identity(os.getpid() + 100_000, os.getpgrp())
-    assert processes_module._kill_verified([member], []) == 1
-    assert hits == [(member.pid, False)]
+
+
+def group_signals(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    # the groups signalled, none of them delivered
+    sent: list[int] = []
+    monkeypatch.setattr(processes_module.os, "killpg", lambda pgid, signum: sent.append(pgid))
+    return sent
 
 
 @inspectable
-def test_marked_processes_get_no_group_and_known_leaders_do(hits: list[tuple[int, bool]]) -> None:
-    other = os.getpid() + 100_000
-    processes_module._kill_verified([identity(other)], [identity(other + 1)])
-    assert hits == [(other, True), (other + 1, False)]
-
-
-@inspectable
-@pytest.mark.asyncio
-@pytest.mark.parametrize("leader_exits", [True, False])
-async def test_uninspectable_group_is_stopped_after_leader_exit(
-    monkeypatch: pytest.MonkeyPatch, leader_exits: bool
+@pytest.mark.parametrize("leaves", [False, True])
+def test_own_group_is_never_signalled_for_a_process_in_it(
+    monkeypatch: pytest.MonkeyPatch,
+    leaves: bool,
 ) -> None:
-    monkeypatch.setattr(processes_module, "_INSPECTABLE", False)
-    code = """
+    # a member of our group, or a leader which joined it since it was found: killed alone
+    code = "import os, sys, time; os.setpgid(0, int(sys.argv[1])); print('ready', flush=True)"
+    child = subprocess.Popen(
+        [sys.executable, "-c", f"{code}; time.sleep(60)", str(os.getpgrp())],
+        stdout=subprocess.PIPE,
+        process_group=0,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline() == b"ready\n"
+        entry = processes_module._entry(child.pid)
+        assert isinstance(entry, processes_module._Entry)
+        assert entry.identity.pgid == os.getpgrp()
+        found = entry.identity._replace(pgid=child.pid) if leaves else entry.identity
+        sent = group_signals(monkeypatch)
+        assert processes_module._kill_verified([found], []) == 0
+        assert child.wait(timeout=5) == -signal.SIGKILL
+        assert sent == []
+
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+        child.wait()
+
+
+@inspectable
+def test_marked_processes_get_no_group_and_known_leaders_do(hits: list[tuple[int, str]]) -> None:
+    other = FREE_PID
+    processes_module._kill_verified([identity(other)], [identity(other + 1)])
+    assert hits == [(other, "group"), (other + 1, "process")]
+
+
+# a group member which ignores SIGTERM, then reports its identifier and readiness
+STUBBORN_MEMBER = """
 import subprocess, sys, time
 child = subprocess.Popen([sys.executable, '-c',
     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
     'print("ready", flush=True); time.sleep(60)'])
 print(child.pid, flush=True)
-""" + ("" if leader_exits else "time.sleep(60)\n")
+"""
+
+
+async def stubborn_member(process: Subprocess) -> int:
     child: int | None = None
-    try:
-        async with python(code, grace=0.1) as process:
-            ready = False
-            for _ in range(2):
-                record = await process.stdout.readline()
-                if record == b"ready\n":
-                    ready = True
-                else:
-                    child = int(record)
-            assert ready and child is not None
-            if leader_exits:
-                async with asyncio.timeout(5):
-                    assert await process.wait() == 0
-        assert await gone(child, timeout=1)
-    finally:
-        if child is not None and alive(child):
-            os.kill(child, signal.SIGKILL)
+    ready = False
+    for _ in range(2):
+        record = await process.stdout.readline()
+        if record == b"ready\n":
+            ready = True
+        else:
+            child = int(record)
+    assert ready and child is not None
+    return child
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("permission", [False, True])
-async def test_uninspectable_reaped_reused_pid_is_not_signalled(
-    monkeypatch: pytest.MonkeyPatch, permission: bool
+async def test_group_of_running_program_is_stopped_without_discovery(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(processes_module, "_INSPECTABLE", False)
+    undiscoverable(monkeypatch)
+    # the program survives SIGTERM as well: SIGKILL reaches the group while it runs
+    code = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + STUBBORN_MEMBER
+    pids: list[int] = []
+    try:
+        async with python(code + SLEEPING, grace=0.1) as process:
+            pids.append(process.pid)
+            pids.append(await stubborn_member(process))
+        assert await gone(pids[0])
+        assert await gone(pids[1])
 
-    def getpgid(pid: int) -> int:
-        if permission:
-            raise PermissionError
-        return pid
+    finally:
+        for pid in pids:
+            kill(pid)
 
-    monkeypatch.setattr(processes_module.os, "getpgid", getpgid)
-    signals: list[int] = []
-    monkeypatch.setattr(processes_module.os, "killpg", lambda pid, sig: signals.append(pid))
-    assert not await processes_module._signal_group(12345, True, signal.SIGKILL)
-    assert not signals
+
+@inspectable
+@pytest.mark.asyncio
+async def test_member_found_while_program_runs_is_stopped_after_it_exits() -> None:
+    # the program exits on SIGTERM and is reaped: the member it leaves is killed as found
+    pids: list[int] = []
+    try:
+        async with python(STUBBORN_MEMBER + SLEEPING, grace=0.1) as process:
+            pids.append(process.pid)
+            pids.append(await stubborn_member(process))
+        assert process.returncode == -signal.SIGTERM
+        assert await gone(pids[1])
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_group_of_reaped_program_is_never_signalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # once the program is reaped its identifier names another group, listed with a member
+    victim = subprocess.Popen([sys.executable, "-c", SLEEPING], start_new_session=True)
+    reaped: list[int] = []
+    sent: list[int] = []
+    original_killpg = os.killpg
+    original_entry = processes_module._entry
+
+    def killpg(pgid: int, signum: int) -> None:
+        if pgid in reaped:
+            sent.append(signum)
+            pgid = victim.pid
+        original_killpg(pgid, signum)
+
+    def entry(pid: int) -> Any:
+        found = original_entry(pid)
+        if reaped and pid == victim.pid and isinstance(found, processes_module._Entry):
+            return found._replace(identity=found.identity._replace(pgid=reaped[0]))
+        return found
+
+    monkeypatch.setattr(processes_module.os, "killpg", killpg)
+    monkeypatch.setattr(processes_module, "_entry", entry)
+    try:
+        async with python("pass", grace=0.05) as process:
+            async with asyncio.timeout(5):
+                assert await process.wait() == 0
+            reaped.append(process.pid)
+
+        assert sent == []  # not even signal 0
+        assert victim.poll() is None
+
+    finally:
+        monkeypatch.undo()
+        victim.kill()
+        victim.wait()
 
 
 @inspectable
@@ -392,7 +569,7 @@ async def test_uninspectable_reaped_reused_pid_is_not_signalled(
 async def test_stdin_buffer_is_discarded_when_escaped_child_holds_pipe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(processes_module, "_INSPECTABLE", False)
+    undiscoverable(monkeypatch)
     code = GRANDCHILD.format(after="pass")
     child: int | None = None
     try:
@@ -409,3 +586,1404 @@ async def test_stdin_buffer_is_discarded_when_escaped_child_holds_pipe(
     finally:
         if child is not None and alive(child):
             os.kill(child, signal.SIGKILL)
+
+
+SLEEPING = "import time; time.sleep(60)"
+SECRET = "SECRET-VALUE"
+
+
+OPAQUE = (type, ModuleType, asyncio.AbstractEventLoop, logging.Logger, threading.Thread)
+
+
+def referents(value: object, /) -> Iterator[object]:
+    # what an error reporter capturing locals could reach from the value
+    match value:
+        case str() | bytes() | int() | float() | None:
+            return
+
+        case BaseException():
+            yield value.args, value.__cause__, value.__context__, value.__traceback__
+            yield [getattr(value, name, None) for name in ("filename", "strerror", "object")]
+
+        case TracebackType():
+            yield [frame for frame, _ in traceback.walk_tb(value)]
+
+        case FrameType():
+            if value.f_code.co_filename != __file__:  # not the frames of the test itself
+                yield dict(value.f_locals)
+
+        case asyncio.Future():
+            # the outcome, the stored traceback and cancellation, and the coroutine of a task
+            yield from gc.get_referents(value)
+
+        case Mapping():
+            yield from value.items()
+
+        case list() | tuple() | set() | frozenset():
+            yield from value
+
+        case _ if isinstance(value, OPAQUE) or callable(value):
+            return
+
+        case _:
+            yield from gc.get_referents(value)
+
+
+def reaching(root: object, secret: str, /) -> list[str]:
+    # the representations of what holds the secret among everything reachable from the root
+    found: list[str] = []
+    # the namespaces of modules - what every frame and function shares - are not searched
+    namespaces: set[int] = {id(sys.modules)} | {
+        id(vars(module)) for module in tuple(sys.modules.values()) if isinstance(module, ModuleType)
+    }
+    # kept alive, so the identifier of a visited temporary is never taken by another
+    seen: dict[int, object] = {}
+    pending: deque[object] = deque((root,))
+    while pending:
+        value = pending.popleft()
+        if id(value) in seen or id(value) in namespaces:
+            continue
+
+        seen[id(value)] = value
+        if len(seen) > 100_000:
+            pytest.fail("too much reachable to search for the secret", pytrace=False)
+
+        if isinstance(value, str | bytes):
+            if secret in (value if isinstance(value, str) else value.decode(errors="replace")):
+                found.append(repr(value))
+
+            continue
+
+        pending.extend(referents(value))
+
+    return found
+
+
+@pytest.mark.asyncio
+async def test_entering_twice_is_refused() -> None:
+    scope = python(ECHO, grace=0.05)
+    async with scope as process:
+        with pytest.raises(SubprocessException, match="only once"):
+            await scope.__aenter__()
+        process.stdin.close()
+        assert await process.wait() == 0
+
+    with pytest.raises(SubprocessException, match="only once"):
+        async with scope:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_exit_without_running_is_refused() -> None:
+    with pytest.raises(SubprocessException, match="not running"):
+        await python("pass").__aexit__(None, None, None)
+
+
+def unstoppable(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    # no group signal arrives and nothing else is signalled - the process outlives SIGKILL
+    undiscoverable(monkeypatch)
+    return signalled(monkeypatch, deliver=False)
+
+
+@pytest.mark.asyncio
+async def test_process_surviving_sigkill_fails_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    unstoppable(monkeypatch)
+    pids: list[int] = []
+    try:
+        with pytest.raises(SubprocessException, match="did not exit after SIGKILL"):
+            async with python(SLEEPING, grace=0.05) as process:
+                pids.append(process.pid)
+
+        with caplog.at_level(logging.ERROR), pytest.raises(ValueError, match="body failed"):
+            async with python(SLEEPING, grace=0.05) as process:
+                pids.append(process.pid)
+                raise ValueError("body failed")
+
+        assert "Failed to stop subprocess" in caplog.text
+        assert "did not exit after SIGKILL" in caplog.text
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_is_raised_inside_an_unrelated_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unstoppable(monkeypatch)
+    pids: list[int] = []
+    try:
+        try:
+            raise KeyError("handled by the caller")
+
+        except KeyError:
+            # the body succeeded - the exception being handled around it is not its failure
+            with pytest.raises(SubprocessException, match="did not exit after SIGKILL"):
+                async with python(SLEEPING, grace=0.05) as process:
+                    pids.append(process.pid)
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_under_repeated_cancellation_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    terminating = unstoppable(monkeypatch)
+    ready = asyncio.Event()
+    pids: list[int] = []
+
+    async def run() -> None:
+        async with python(SLEEPING, grace=0.05) as process:
+            pids.append(process.pid)
+            ready.set()
+            await asyncio.sleep(60)
+
+    task = asyncio.create_task(run())
+    try:
+        with caplog.at_level(logging.ERROR):
+            await ready.wait()
+            task.cancel()
+            await terminating.wait()  # cleanup is running
+            task.cancel("again")
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await task
+
+        assert cancelled.value.args == ("again",)
+        assert "Failed to stop subprocess" in caplog.text
+        assert "did not exit after SIGKILL" in caplog.text
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+def stops(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.Task[Any]]:
+    # the tasks which run the stop of a scope
+    recorded: list[asyncio.Task[Any]] = []
+    original = processes_module._stop
+
+    async def recording_stop(*args: Any) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        recorded.append(task)
+        await original(*args)
+
+    monkeypatch.setattr(processes_module, "_stop", recording_stop)
+    return recorded
+
+
+async def stdin_closed(process: Subprocess) -> None:
+    async with asyncio.timeout(5):
+        # the stop waits for the process to exit by itself once its stdin is closed
+        while not process.stdin.transport.is_closing():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_kills_before_propagating(monkeypatch: pytest.MonkeyPatch) -> None:
+    stopping = stops(monkeypatch)
+    sent: list[int] = []
+    original = os.killpg
+
+    def killpg(pgid: int, signum: int) -> None:
+        sent.append(signum)
+        original(pgid, signum)
+
+    monkeypatch.setattr(processes_module.os, "killpg", killpg)
+    scope = python(SLEEPING, grace=30)
+    process = await scope.__aenter__()
+    try:
+        exiting = asyncio.create_task(scope.__aexit__(None, None, None))
+        await stdin_closed(process)
+        (stop,) = stopping
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await exiting
+        # sent before the cancellation reached the caller - the delivery itself is asynchronous
+        assert signal.SIGKILL in sent
+        assert await gone(process.pid, timeout=1)
+
+    finally:
+        kill(process.pid)
+
+
+@pytest.mark.asyncio
+async def test_process_exiting_on_sigterm_is_not_waited_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grace = 1.0
+    sent: list[tuple[int, float]] = []
+    original = os.killpg
+
+    def killpg(pgid: int, signum: int) -> None:
+        if signum != 0:
+            sent.append((signum, time.monotonic()))
+        original(pgid, signum)
+
+    monkeypatch.setattr(processes_module.os, "killpg", killpg)
+    async with python(SLEEPING, grace=grace) as process:
+        pass
+
+    finished = time.monotonic()
+    assert process.returncode == -signal.SIGTERM
+    # the group is gone right after SIGTERM: SIGKILL never follows, the grace is not waited out
+    assert [signum for signum, _ in sent] == [signal.SIGTERM]
+    assert finished - sent[0][1] < grace
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_denied_group_signal_still_stops_what_it_can(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    denied: list[int] = []
+    original_killpg = os.killpg
+    original_kill = os.kill
+
+    def killpg(pgid: int, signum: int) -> None:
+        if pgid in denied:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        original_killpg(pgid, signum)
+
+    def kill_process(pid: int, signum: int) -> None:
+        if pid in denied and signum != 0:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        original_kill(pid, signum)
+
+    def pidfd_send_signal(*args: Any) -> None:
+        # on Linux the leader carries the marker and is killed through its descriptor
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(processes_module.os, "killpg", killpg)
+    monkeypatch.setattr(processes_module.os, "kill", kill_process)
+    monkeypatch.setattr(
+        processes_module.signal, "pidfd_send_signal", pidfd_send_signal, raising=False
+    )
+    child: int | None = None
+    try:
+        with (
+            caplog.at_level(logging.ERROR),
+            pytest.raises(
+                SubprocessException,
+                match="did not exit, its process group could not be signalled",
+            ),
+        ):
+            async with python(GRANDCHILD.format(after=SLEEPING), grace=0.05) as process:
+                denied.append(process.pid)
+                child = int(await process.stdout.readline())
+
+        assert child is not None
+        assert await gone(child)
+        assert "PermissionError" not in caplog.text
+
+    finally:
+        monkeypatch.undo()
+        kill(denied[0])
+        if child is not None:
+            kill(child)
+
+        # reaped before the loop of the test closes, which asyncio would warn about later
+        async with asyncio.timeout(5):
+            await process.wait()
+
+
+def failing_discovery(*args: Any) -> Any:
+    raise OSError(errno.EIO, "Input/output error")
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_failed_discovery_degrades_to_group_signals(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(processes_module, "_table", failing_discovery)
+    code = GRANDCHILD.replace("start_new_session=True,", "").format(after=SLEEPING)
+    child: int | None = None
+    pid: int | None = None
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with python(code, grace=0.05) as process:
+                pid = process.pid
+                child = int(await process.stdout.readline())
+
+        assert not alive(pid)
+        assert await gone(child)
+        assert f"Subprocess {pid} cleanup was incomplete" in caplog.text
+        reported = [record for record in caplog.records if "cleanup" in record.getMessage()]
+        assert len(reported) == 1
+        # every read failed alike, the note is given once
+        assert reported[0].getMessage().endswith("was incomplete: discovery OSError")
+
+    finally:
+        for target in (pid, child):
+            if target is not None:
+                kill(target)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_unreadable_processes_are_reported(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    original = processes_module._entry
+    unreadable = FREE_PID
+
+    def pids() -> tuple[int, ...]:
+        return (os.getpid(), unreadable)
+
+    def entry(pid: int) -> Any:
+        if pid == unreadable:
+            raise OSError(errno.EIO, "Input/output error")
+        return original(pid)
+
+    monkeypatch.setattr(processes_module, "_pids", pids)
+    monkeypatch.setattr(processes_module, "_entry", entry)
+    pid: int | None = None
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with python(SLEEPING, grace=0.05) as process:
+                pid = process.pid
+
+        assert "unreadable processes" in caplog.text
+
+    finally:
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_slow_discovery_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    release = threading.Event()
+
+    def blocked(*args: Any) -> Any:
+        release.wait(timeout=10)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(processes_module, "_table", blocked)
+    pid: int | None = None
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with asyncio.timeout(5):
+                async with python(SLEEPING, grace=0.2) as process:
+                    pid = process.pid
+
+        assert not alive(pid)
+        assert "discovery TimeoutError" in caplog.text
+
+    finally:
+        release.set()
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_stopped_without_an_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # a read left waiting by an earlier stop has started: this stop needs a read of its own
+    processes_module._inspector().submit(lambda: None).result(timeout=5)
+    executor = ThreadPoolExecutor(max_workers=1)
+    executor.shutdown()  # as at interpreter exit
+    monkeypatch.setattr(processes_module, "_inspector", lambda: executor)
+    pid: int | None = None
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with python(SLEEPING, grace=0.05) as process:
+                pid = process.pid
+
+        assert not alive(pid)
+        assert "discovery RuntimeError" in caplog.text
+
+    finally:
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spawning",
+    [
+        # spawned once stdin is closed, by a process which then dies on SIGTERM
+        "import sys; sys.stdin.buffer.read(); spawn()",
+        # spawned on SIGTERM, by a process which survives it
+        "signal.signal(signal.SIGTERM, lambda *_: spawn()); print('ready', flush=True)",
+    ],
+)
+async def test_child_started_during_shutdown_is_stopped(tmp_path: Path, spawning: str) -> None:
+    record = tmp_path / "helper"
+    code = f"""
+import pathlib, signal, subprocess, sys, time
+def spawn():
+    helper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    pathlib.Path({str(record)!r}).write_text(str(helper.pid))
+{spawning}
+time.sleep(60)
+"""
+    try:
+        async with python(code, grace=0.5) as process:
+            if "ready" in spawning:
+                assert await process.stdout.readline() == b"ready\n"
+
+        assert await gone(int(record.read_text()))
+
+    finally:
+        if record.exists():
+            kill(int(record.read_text()))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+@pytest.mark.asyncio
+async def test_orphaned_child_in_own_session_is_found_by_marker() -> None:
+    child: int | None = None
+    try:
+        async with python(GRANDCHILD.format(after="pass"), grace=0.05) as process:
+            child = int(await process.stdout.readline())
+            async with asyncio.timeout(5):
+                assert await process.wait() == 0  # orphaned before any inspection
+
+        assert await gone(child)
+
+    finally:
+        if child is not None:
+            kill(child)
+
+
+@pytest.mark.asyncio
+async def test_marker_is_passed_on_linux_only() -> None:
+    code = "import os; print(os.environ.get('HAIWAY_SUBPROCESS') is not None)"
+    async with python(code, grace=0.05) as process:
+        marked = (await process.stdout.read()).strip()
+
+    assert marked == str(sys.platform == "linux").encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("executable", "directory", "message"),
+    [
+        ("/no/such/program", ".", "ENOENT (No such file or directory) of the executable"),
+        (sys.executable, "/no/such/directory", "ENOENT (No such file or directory) of the working"),
+    ],
+)
+async def test_start_failure_names_its_cause_without_parameters(
+    caplog: pytest.LogCaptureFixture,
+    executable: str,
+    directory: str,
+    message: str,
+) -> None:
+    with caplog.at_level(logging.DEBUG), pytest.raises(SubprocessException) as failure:
+        async with Subprocess.running(
+            executable, SECRET, environment={"KEY": SECRET}, directory=directory
+        ):
+            pass
+
+    assert message in str(failure.value)
+    assert isinstance(failure.value.__cause__, FileNotFoundError)
+    assert failure.value.__cause__.filename is None
+    # neither in the errors nor in the locals of any frame an error reporter could capture
+    assert reaching(failure.value, SECRET) == []
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "environment"),
+    [
+        ((f"\0{SECRET}",), {}),
+        ((), {"KEY": f"\0{SECRET}"}),
+        ((), {"KEY": f"\ud800{SECRET}"}),
+    ],
+)
+async def test_invalid_parameters_are_not_kept(
+    caplog: pytest.LogCaptureFixture,
+    arguments: tuple[str, ...],
+    environment: Mapping[str, str],
+) -> None:
+    with caplog.at_level(logging.DEBUG), pytest.raises(SubprocessException) as failure:
+        async with Subprocess.running(
+            sys.executable, *arguments, environment=environment, directory="."
+        ):
+            pass
+
+    assert failure.value.__cause__ is None
+    assert failure.value.__context__ is None
+    assert str(failure.value) == (
+        "Failed to start subprocess: invalid executable, argument, environment,"
+        " working directory or descriptor"
+    )
+    assert reaching(failure.value, SECRET) == []
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_failing_startup_keeps_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def failing(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        started.set()
+        await release.wait()
+        raise ValueError(SECRET)
+
+    monkeypatch.setattr(processes_module, "create_subprocess_exec", failing)
+    scope = python(SLEEPING, environment={"KEY": SECRET}, grace=0.05)
+    entering = asyncio.create_task(scope.__aenter__())
+    with caplog.at_level(logging.DEBUG):
+        await started.wait()
+        entering.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await entering
+
+    assert reaching(cancelled.value, SECRET) == []
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_cancelled", [False, True])
+async def test_start_cancelled_itself_cancels_the_entry_without_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+    entry_cancelled: bool,
+) -> None:
+    started = asyncio.Event()
+
+    async def blocked(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("never released")
+
+    monkeypatch.setattr(processes_module, "create_subprocess_exec", blocked)
+    events: list[tuple[str, dict[str, Any]]] = []
+    async with ctx.scope("test", observability=recording(events, [])):
+        scope = python(SLEEPING, environment={"KEY": SECRET}, grace=0.05)
+        known = asyncio.all_tasks()
+        entering = asyncio.create_task(scope.__aenter__())
+        await started.wait()
+        (starting,) = asyncio.all_tasks() - known - {entering}
+        if entry_cancelled:
+            entering.cancel("entry")
+
+        # the start itself, as a loop shutting down does - not the entry waiting for it
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await entering
+
+    assert starting.cancelled()
+    assert cancelled.value.args == (("entry",) if entry_cancelled else ())
+    assert events == []
+    assert reaching(cancelled.value, SECRET) == []
+    with pytest.raises(SubprocessException, match="only once"):
+        await scope.__aenter__()
+
+
+@pytest.mark.asyncio
+async def test_pipe_setup_failure_is_translated_without_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = os.pipe
+    calls: list[None] = []
+
+    def pipe() -> tuple[int, int]:
+        calls.append(None)
+        if len(calls) == 2:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return original()
+
+    def fdopen(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    before = set(os.listdir("/dev/fd"))
+    monkeypatch.setattr(processes_module.os, "pipe", pipe)
+    with pytest.raises(SubprocessException, match="EMFILE") as failure:
+        async with python("pass", grace=0.05):
+            pass
+    monkeypatch.undo()
+    # wrapping the descriptors of a pipe fails: both are closed
+    monkeypatch.setattr(processes_module.os, "fdopen", fdopen)
+    with pytest.raises(SubprocessException, match="EMFILE"):
+        async with python("pass", grace=0.05):
+            pass
+    monkeypatch.undo()
+
+    assert isinstance(failure.value.__cause__, OSError)
+    await asyncio.sleep(0.05)  # closed transports release their descriptors on the next turn
+    assert set(os.listdir("/dev/fd")) <= before
+
+
+def test_descendants_never_pass_through_protected_processes() -> None:
+    entries = {
+        # pid: (ppid, pgid)
+        100: (1, 100),  # the leader
+        101: (100, 100),
+        102: (101, 102),  # protected, with a child of its own
+        103: (102, 103),
+        200: (1, 200),  # found before, with a child started since
+        201: (200, 201),
+    }
+
+    processes = table(
+        {
+            pid: processes_module._Entry(ppid=ppid, identity=identity(pid, pgid))
+            for pid, (ppid, pgid) in entries.items()
+        },
+        protected=frozenset({102}),
+    )
+    # a process found before which is also a member is listed once
+    found = processes_module._descendants(processes, 100, (identity(101, 100), identity(200)))
+    assert sorted(item.pid for item in found) == [101, 200, 201]
+    # a process found before is followed only while it is the same one
+    stale = identity(200)._replace(started=2)
+    assert processes_module._descendants(processes, None, (stale,)) == ()
+
+
+@inspectable
+def test_listed_twice_is_signalled_once(hits: list[tuple[int, str]]) -> None:
+    other = FREE_PID
+    processes_module._kill_verified([identity(other), identity(other)], [identity(other)])
+    assert hits == [(other, "group")]
+
+
+def recording(
+    events: list[tuple[str, dict[str, Any]]],
+    errors: list[str],
+) -> Observability:
+    def log_recording(
+        scope: Any,
+        /,
+        level: ObservabilityLevel,
+        message: str,
+        *args: Any,
+        exception: BaseException | None,
+    ) -> None:
+        if level >= ObservabilityLevel.ERROR:
+            errors.append(message)
+
+    def event_recording(
+        scope: Any,
+        /,
+        level: ObservabilityLevel,
+        *,
+        event: str,
+        attributes: Mapping[str, Any],
+    ) -> None:
+        events.append((event, dict(attributes)))
+
+    return Observability(
+        trace_identifying=lambda *args: uuid4(),
+        log_recording=log_recording,
+        metric_recording=lambda *args, **kwargs: None,
+        event_recording=event_recording,
+        attributes_recording=lambda *args, **kwargs: None,
+        scope_entering=lambda scope, /, *, links: "trace",
+        scope_exiting=lambda scope, /, *, exception: None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_stop_failure_is_recorded_and_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    unstoppable(monkeypatch)
+    events: list[tuple[str, dict[str, Any]]] = []
+    errors: list[str] = []
+    pids: list[int] = []
+    try:
+        async with ctx.scope("test", observability=recording(events, errors)):
+            with pytest.raises(SubprocessException, match="did not exit after SIGKILL"):
+                async with python(SLEEPING, grace=0.05) as process:
+                    pids.append(process.pid)
+
+            assert errors == []  # raised, so not logged as well
+            with pytest.raises(ValueError, match="body failed"):
+                async with python(SLEEPING, grace=0.05) as process:
+                    pids.append(process.pid)
+                    raise ValueError("body failed")
+
+            assert errors == ["Failed to stop subprocess %d"]  # not raised, so logged
+
+        assert [
+            attributes for event, attributes in events if event == "subprocess.stop_failed"
+        ] == [{"process.pid": pid, "error.type": "SubprocessException"} for pid in pids]
+        assert not any(event == "subprocess.stopped" for event, _ in events)
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_cancelled_stop_propagates_cancellation_when_verification_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    original = processes_module._ancestors
+    loop_thread = threading.get_ident()
+
+    def ancestors() -> set[int]:
+        # discovery runs on the inspector thread, the kill after a cancellation on the loop
+        if threading.get_ident() == loop_thread:
+            raise OSError(errno.EIO, "Input/output error")
+        return original()
+
+    monkeypatch.setattr(processes_module, "_ancestors", ancestors)
+    stopping = stops(monkeypatch)
+    code = GRANDCHILD.replace("start_new_session=True,", "").format(after=SLEEPING)
+    scope = python(code, grace=30)
+    process = await scope.__aenter__()
+    child: int | None = None
+    try:
+        child = int(await process.stdout.readline())
+        with caplog.at_level(logging.WARNING):
+            exiting = asyncio.create_task(scope.__aexit__(None, None, None))
+            await stdin_closed(process)
+            (stop,) = stopping
+            stop.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await exiting
+
+        assert await gone(process.pid)
+        assert await gone(child)
+        assert "descendants OSError" in caplog.text
+
+    finally:
+        kill(process.pid)
+        if child is not None:
+            kill(child)
+
+
+@pytest.mark.asyncio
+async def test_unexpected_start_failure_is_translated_and_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        raise TypeError(SECRET)
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    async with ctx.scope("test", observability=recording(events, [])):
+        with pytest.raises(SubprocessException) as missing:
+            async with Subprocess.running(
+                "/no/such/program", SECRET, environment={"KEY": SECRET}, directory="."
+            ):
+                pass
+
+        with pytest.raises(SubprocessException) as invalid:
+            async with Subprocess.running(
+                sys.executable, f"\0{SECRET}", environment={}, directory="."
+            ):
+                pass
+
+        monkeypatch.setattr(processes_module, "create_subprocess_exec", failing)
+        with pytest.raises(SubprocessException) as unexpected:
+            async with Subprocess.running(
+                sys.executable, SECRET, environment={"KEY": SECRET}, directory="."
+            ):
+                pass
+
+    assert str(missing.value).startswith("Failed to start subprocess: ENOENT")
+    assert str(invalid.value).startswith("Failed to start subprocess: invalid")
+    assert str(unexpected.value) == "Failed to start subprocess: TypeError"
+    assert unexpected.value.__cause__ is None
+    assert unexpected.value.__context__ is None
+    for failure in (missing, invalid, unexpected):
+        assert reaching(failure.value, SECRET) == []
+
+    assert events == [
+        ("subprocess.start_failed", {"error.type": "ENOENT"}),
+        ("subprocess.start_failed", {"error.type": "ValueError"}),
+        ("subprocess.start_failed", {"error.type": "TypeError"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scope_keeps_no_launch_parameters() -> None:
+    environment = {"KEY": SECRET}
+    scope = python(ECHO, environment=environment, grace=0.05)
+    async with scope as process:
+        assert reaching(scope, SECRET) == []
+        process.stdin.close()
+        assert await process.wait() == 0
+
+    failing = Subprocess.running(
+        "/no/such/program", environment=environment, directory=os.getcwd(), grace=0.05
+    )
+    with pytest.raises(SubprocessException):
+        async with failing:
+            pass
+
+    assert reaching(failing, SECRET) == []
+
+
+def refusals(caplog: pytest.LogCaptureFixture, /) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG and "refusing reads" in record.getMessage()
+    ]
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_refused_processes_are_logged_at_debug_only(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    original = processes_module._entry
+    # one which is ours to signal, one which is gone
+    child = subprocess.Popen([sys.executable, "-c", SLEEPING])
+    refused = (child.pid, FREE_PID)
+
+    def entry(pid: int) -> Any:
+        return "denied" if pid in refused else original(pid)
+
+    monkeypatch.setattr(processes_module, "_pids", lambda: (os.getpid(), *refused))
+    monkeypatch.setattr(processes_module, "_entry", entry)
+    pid: int | None = None
+    try:
+        with caplog.at_level(logging.DEBUG):
+            async with python(SLEEPING, grace=0.05) as process:
+                pid = process.pid
+
+        assert not alive(pid)
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert refusals(caplog)
+        assert all(" 2 " in message for message in refusals(caplog))
+
+    finally:
+        if pid is not None:
+            kill(pid)
+
+        child.kill()
+        child.wait()
+
+
+def needle(marker: str, /) -> bytes:
+    return f"HAIWAY_SUBPROCESS={marker}".encode()
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_one_marker_pass_answers_each_marker_and_counts_refusals(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # the environment of each process, as /proc would give it on Linux
+    environments: dict[int, Any] = {
+        10: {needle("a")},
+        11: {needle("a"), needle("b")},
+        12: PermissionError(errno.EACCES, "Permission denied"),
+        13: ProcessLookupError(errno.ESRCH, "No such process"),
+        14: OSError(errno.EIO, "Input/output error"),
+        15: set(),
+    }
+
+    def carried(path: str, entries: Any) -> set[bytes]:
+        match environments[int(path.split("/")[2])]:
+            case BaseException() as error:
+                raise error
+
+            case found:
+                return found & set(entries)
+
+    monkeypatch.setattr(processes_module, "_pids", lambda: tuple(environments))
+    monkeypatch.setattr(
+        processes_module,
+        "_entry",
+        lambda pid: processes_module._Entry(ppid=1, identity=identity(pid)),
+    )
+    monkeypatch.setattr(processes_module, "_carried", carried)
+    read = processes_module._table(frozenset({"a", "b", "c"}))
+    assert read.marked == {"a": [identity(10), identity(11)], "b": [identity(11)]}
+    assert sorted(read.entries) == sorted(environments)
+    assert (read.refused, read.unreadable) == (1, 1)
+    # nothing asked, no environment read
+    monkeypatch.setattr(processes_module, "_carried", None)
+    assert processes_module._table(frozenset()).marked == {}
+
+    monkeypatch.setattr(processes_module, "_carried", carried)
+    issues: list[str] = []
+    with caplog.at_level(logging.DEBUG):
+        discovered = await processes_module._discovered("a", 1.0, issues)
+
+    assert discovered is not None
+    assert discovered.marked["a"] == [identity(10), identity(11)]
+    assert issues == ["1 unreadable processes"]
+    assert refusals(caplog)
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("offset", [-40, -30, -29, -1, 0, 1, 7])
+def test_environment_is_scanned_for_whole_entries_in_bounded_chunks(
+    tmp_path: Path,
+    offset: int,
+) -> None:
+    chunk = processes_module._ENVIRONMENT_CHUNK
+    wanted = needle("0123456789abcdef0123456789abcdef")
+    other = needle("other")
+    # the wanted entry starts around the end of the first chunk
+    padding = b"P" * (chunk + offset - 1)
+    path = tmp_path / "environ"
+    # then one longer than a chunk, which is skipped without being kept
+    path.write_bytes(b"\0".join((padding, wanted, b"A" * 3 * chunk, other, b"")))
+    assert processes_module._carried(str(path), {wanted, other}) == {wanted, other}
+    # last and not terminated
+    path.write_bytes(padding + b"\0" + wanted)
+    assert processes_module._carried(str(path), {wanted}) == {wanted}
+    # only embedded in a longer entry, extended, prefixed or cut - whole entries match only
+    decoys = (padding + wanted, wanted + b"X", b"X" + wanted, wanted[:-1], wanted[1:])
+    path.write_bytes(b"\0".join(decoys))
+    assert processes_module._carried(str(path), {wanted}) == set()
+
+
+def test_environment_scan_memory_does_not_grow_with_the_entry(tmp_path: Path) -> None:
+    path = tmp_path / "environ"
+    path.write_bytes(b"A" * 16 * 1024 * 1024 + b"\0" + needle("marker"))
+    tracemalloc.start()
+    try:
+        assert processes_module._carried(str(path), {needle("marker")}) == {needle("marker")}
+        _, peak = tracemalloc.get_traced_memory()
+
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 1024 * 1024
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_members_of_reaped_program_group_are_not_adopted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with python("pass", grace=0.05) as process:
+        assert await process.wait() == 0
+
+    # a member of a group with the identifier of the reaped program, read since something
+    # found before is followed
+    member = identity(FREE_PID, process.pid)
+    found_before = identity(FREE_PID + 2)
+    entries = {
+        FREE_PID: processes_module._Entry(ppid=FREE_PID + 1, identity=member),
+        # found again, and kept once
+        FREE_PID + 2: processes_module._Entry(ppid=1, identity=found_before),
+    }
+
+    known: list[Any] = [found_before]
+    issues: list[str] = []
+    reads: list[None] = []
+
+    def read(markers: frozenset[str]) -> Any:
+        reads.append(None)
+        return table(entries)
+
+    monkeypatch.setattr(processes_module, "_table", read)
+    await processes_module._rescanned(process, known, 1.0, issues)
+    assert reads == [None]
+    assert issues == []
+    assert known == [found_before]
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_defect_in_discovery_is_logged_and_cleanup_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def defect(*args: Any) -> Any:
+        raise KeyError("defect")
+
+    monkeypatch.setattr(processes_module, "_table", defect)
+    pid: int | None = None
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with python(SLEEPING, grace=0.05) as process:
+                pid = process.pid
+
+        assert not alive(pid)
+        (logged, *_) = [record for record in caplog.records if record.levelno == logging.ERROR]
+        assert "Subprocess discovery failed" in logged.getMessage()
+        assert logged.exc_info is not None
+        assert isinstance(logged.exc_info[1], KeyError)
+        assert "discovery KeyError" in caplog.text
+
+    finally:
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_concurrent_stops_lose_no_discovery(caplog: pytest.LogCaptureFixture) -> None:
+    # each program exits once its stdin is closed and is reaped: the member it leaves behind is
+    # stopped only if the read before closing found it within the grace
+    release = asyncio.Event()
+    pids: list[int] = []
+    # four descriptors per scope: above the default limit of macOS
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 1024), hard), hard))
+
+    async def stopped() -> None:
+        async with Subprocess.running(
+            "/bin/sh",
+            "-c",
+            "/bin/sleep 60 & echo $!; exec /bin/cat",
+            environment={},
+            directory=os.getcwd(),
+            grace=0.2,
+        ) as process:
+            pids.append(int(await process.stdout.readline()))
+            await release.wait()
+
+    try:
+        with caplog.at_level(logging.WARNING):
+            tasks = [asyncio.create_task(stopped()) for _ in range(100)]
+            async with asyncio.timeout(30):
+                while len(pids) < len(tasks):
+                    await asyncio.sleep(0.05)
+
+                release.set()
+                await asyncio.gather(*tasks)
+
+        deadline = time.monotonic() + 1  # SIGKILL is delivered asynchronously
+        while any(alive(pid) for pid in pids) and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+
+        assert [pid for pid in pids if alive(pid)] == []
+        assert "discovery" not in caplog.text
+
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_request_made_while_a_read_runs_waits_for_a_read_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    running = asyncio.Event()
+    release = threading.Event()
+    reads: list[frozenset[str]] = []
+
+    def read(markers: frozenset[str]) -> Any:
+        reads.append(markers)
+        if len(reads) == 1:
+            loop.call_soon_threadsafe(running.set)
+            release.wait(timeout=10)
+
+        return table()
+
+    monkeypatch.setattr(processes_module, "_table", read)
+    first = asyncio.create_task(processes_module._discovered(None, 5.0, []))
+    await running.wait()
+    # requested while the first read runs: they share the next one, never the running one
+    later = [
+        asyncio.create_task(processes_module._discovered(marker, 5.0, []))
+        for marker in ("a", None, "b")
+    ]
+    await asyncio.sleep(0)  # each request is made before the task first waits
+    release.set()
+    async with asyncio.timeout(5):
+        results = await asyncio.gather(first, *later)
+
+    assert reads == [frozenset(), frozenset({"a", "b"})]
+    assert results[1] is results[2] is results[3]
+    assert results[0] is not results[1]
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_blocked_discovery_leaves_the_default_executor_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    default = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(default)
+    blocking = asyncio.Event()
+    release = threading.Event()
+
+    def blocked(*args: Any) -> Any:
+        loop.call_soon_threadsafe(blocking.set)
+        release.wait(timeout=10)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(processes_module, "_table", blocked)
+    scope = python(SLEEPING, grace=0.5)
+    process = await scope.__aenter__()
+    try:
+        exiting = asyncio.create_task(scope.__aexit__(None, None, None))
+        await blocking.wait()
+        async with asyncio.timeout(0.5):
+            assert await loop.run_in_executor(None, lambda: "usable") == "usable"
+
+        await exiting
+
+    finally:
+        release.set()
+        kill(process.pid)
+        default.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reaped", [True, False])
+async def test_clean_stop_reads_the_table_only_while_something_can_be_found(
+    monkeypatch: pytest.MonkeyPatch,
+    reaped: bool,
+) -> None:
+    reads: list[None] = []
+    original = processes_module._table
+
+    def counted(markers: frozenset[str]) -> Any:
+        reads.append(None)
+        return original(markers)
+
+    monkeypatch.setattr(processes_module, "_table", counted)
+    async with python(ECHO, grace=1) as process:
+        if reaped:
+            process.stdin.close()
+            assert await process.wait() == 0
+
+    assert process.returncode == 0
+    # before closing stdin only, and only while the program runs: once it is reaped with
+    # nothing found before, nothing is left to start from
+    expected = 0 if reaped or sys.platform not in ("darwin", "linux") else 1
+    assert len(reads) == expected
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_verified_kill_runs_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    threads: list[str] = []
+    original = processes_module._kill_verified
+
+    def recorded(*args: Any) -> int:
+        threads.append(threading.current_thread().name)
+        return original(*args)
+
+    monkeypatch.setattr(processes_module, "_kill_verified", recorded)
+    pids: list[int] = []
+    try:
+        async with python(GRANDCHILD.format(after=SLEEPING), grace=0.05) as process:
+            pids.append(process.pid)
+            pids.append(int(await process.stdout.readline()))
+
+        assert await gone(pids[1])
+        assert threads
+        assert all(name.startswith("haiway-subprocess") for name in threads)
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc is Linux only")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed_parent", [False, True])
+async def test_process_table_of_another_namespace_is_not_trusted(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    listed_parent: bool,
+) -> None:
+
+    original = os.readlink
+
+    def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(path) == "/proc/self":
+            return "1"  # as seen from a /proc mounted for another namespace
+        return original(path, *args, **kwargs)
+
+    processes_module._own_namespace.cache_clear()
+    if listed_parent:
+        own = os.getpid()
+        original_entry = processes_module._entry
+
+        def entry(pid: int) -> Any:
+            found = original_entry(pid)
+            if pid == own and isinstance(found, processes_module._Entry):
+                return found._replace(ppid=FREE_PID)  # another process under our number
+            return found
+
+        monkeypatch.setattr(processes_module, "_entry", entry)
+
+    else:
+        monkeypatch.setattr(processes_module.os, "readlink", readlink)
+    pid: int | None = None
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with python(SLEEPING, grace=0.05) as process:
+                pid = process.pid
+
+        assert not alive(pid)
+        assert "process table of another PID namespace" in caplog.text
+
+    finally:
+        monkeypatch.undo()
+        processes_module._own_namespace.cache_clear()
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+def test_every_ancestor_is_protected_whatever_leads_the_group() -> None:
+    # the parent of the inspecting process leads its group: protected up to init all the same
+    inspecting = (
+        "import os; from haiway.helpers import processes;"
+        " assert os.getpgrp() == os.getppid(); print(*processes._ancestors())"
+    )
+    leading = (
+        f"import subprocess, sys; sys.exit(subprocess.call([sys.executable, '-c', {inspecting!r}]))"
+    )
+    reported = subprocess.run(
+        [sys.executable, "-c", leading], capture_output=True, check=True, start_new_session=True
+    )
+    ancestry: list[int] = []
+    pid = os.getpid()
+    while pid > 1:
+        ancestry.append(pid)
+        entry = processes_module._entry(pid)
+        assert isinstance(entry, processes_module._Entry)
+        pid = entry.ppid
+
+    protected = {int(pid) for pid in reported.stdout.split()}
+    assert set(ancestry) <= protected
+    assert len(ancestry) >= 2
+
+
+@pytest.mark.asyncio
+async def test_process_surviving_sigterm_without_sigkill_fails_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    undiscoverable(monkeypatch)
+
+    def killpg(pgid: int, signum: int) -> None:
+        if signum == signal.SIGKILL:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    # SIGTERM is swallowed, signal 0 succeeds and SIGKILL is refused
+    monkeypatch.setattr(processes_module.os, "killpg", killpg)
+    pids: list[int] = []
+    try:
+        with pytest.raises(SubprocessException, match=r"did not exit after SIGTERM$"):
+            async with python(SLEEPING, grace=0.05) as process:
+                pids.append(process.pid)
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_failed_kill_of_descendants_fails_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    def failing(*args: Any) -> int:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(processes_module, "_kill_verified", failing)
+    pids: list[int] = []
+    try:
+        with pytest.raises(SubprocessException, match="Failed to stop descendants") as failure:
+            async with python(GRANDCHILD.format(after=SLEEPING), grace=0.05) as process:
+                pids.append(process.pid)
+                pids.append(int(await process.stdout.readline()))
+
+        assert isinstance(failure.value.__cause__, OSError)
+        assert not alive(pids[0])  # the program itself was stopped through its group
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_stop_cancelled_before_it_ran_kills_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = python(SLEEPING, grace=30)
+    process = await scope.__aenter__()
+
+    def cancelled(coroutine: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coroutine)
+        task.cancel()  # before its first step
+        return task
+
+    sent: list[int] = []
+    original = os.killpg
+
+    def killpg(pgid: int, signum: int) -> None:
+        sent.append(signum)
+        original(pgid, signum)
+
+    monkeypatch.setattr(processes_module, "create_task", cancelled)
+    monkeypatch.setattr(processes_module.os, "killpg", killpg)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await scope.__aexit__(None, None, None)
+
+        assert sent == [signal.SIGKILL]
+        async with asyncio.timeout(5):
+            assert await process.wait() == -signal.SIGKILL
+
+    finally:
+        kill(process.pid)
+
+
+@pytest.mark.asyncio
+async def test_kill_runs_on_the_loop_once_the_inspector_is_shut_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = ThreadPoolExecutor(max_workers=1)
+    executor.shutdown()  # as at interpreter exit
+    monkeypatch.setattr(processes_module, "_inspector", lambda: executor)
+    killed: list[tuple[Any, Any, int]] = []
+
+    def kill_verified(known: Any, marked: Any) -> int:
+        killed.append((known, marked, threading.get_ident()))
+        return 1
+
+    monkeypatch.setattr(processes_module, "_kill_verified", kill_verified)
+    identity = processes_module._ProcessIdentity(pid=FREE_PID, pgid=FREE_PID, started=1)
+    assert await processes_module._killed_verified((identity,), (), 1.0) == 1
+    assert killed == [((identity,), (), threading.get_ident())]
+
+
+def test_reads_work_in_a_child_of_fork() -> None:
+    # the parent's inspector thread is started and a read is left waiting on its lock
+    processes_module._reads.requested(None).result(timeout=5)
+    with processes_module._reads._lock:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # forking a threaded process
+            child = os.fork()
+
+    if child == 0:
+        try:
+            processes_module._reads.requested(None).result(timeout=5)
+
+        except BaseException:
+            os._exit(1)
+
+        os._exit(0)
+
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
