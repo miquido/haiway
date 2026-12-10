@@ -7,6 +7,7 @@ from haiway.attributes import State
 from haiway.context.observability import ContextObservability, ObservabilityLevel
 from haiway.context.state import ContextState
 from haiway.context.tasks import ScopeTaskGroup
+from haiway.utils.completion import completed
 from haiway.utils.exceptions import raise_collected
 
 __all__ = (
@@ -25,6 +26,7 @@ class Disposable(Protocol):
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
+        /,
     ) -> None: ...
 
 
@@ -202,8 +204,8 @@ class Disposables:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        # disposal is never abandoned - the shield keeps it running when the caller
-        # is cancelled, and the cancellation is delivered only once it completed
+        # disposal is never abandoned - it is waited for through any cancellation of
+        # the caller, and the cancellation is delivered only once it completed
         disposing: Future[list[BaseException | None]] = gather(
             *(
                 disposable.__aexit__(
@@ -216,13 +218,9 @@ class Disposables:
             return_exceptions=True,
         )
 
-        cancellation: CancelledError | None = await _completed(disposing)
-        results: Iterable[BaseException | None] = (
-            () if disposing.cancelled() else disposing.result()
-        )
-
+        cancellation: CancelledError | None = await completed(disposing)
         errors: Sequence[BaseException] = tuple(
-            result for result in results if isinstance(result, BaseException)
+            result for result in disposing.result() if isinstance(result, BaseException)
         )
         if cancellation is None:
             raise_collected(
@@ -254,26 +252,6 @@ class Disposables:
         return len(self._disposables) > 0
 
 
-async def _completed[Value](
-    work: Future[Value],
-    /,
-) -> CancelledError | None:
-    # waits for the work to complete even when cancelled, again and again - a single
-    # shield detaches the caller only, the work would keep running unawaited.
-    # returns the cancellation to deliver once the work completed
-    cancellation: CancelledError | None = None
-    while True:
-        try:
-            await shield(work)
-            return cancellation
-
-        except CancelledError as exc:
-            if work.done():  # the work itself got cancelled, nothing is left running
-                return cancellation or exc
-
-            cancellation = cancellation or exc  # keep waiting, deliver it afterwards
-
-
 async def _cleaned_up(
     cleanup: Coroutine[None, None, None],
     /,
@@ -282,7 +260,22 @@ async def _cleaned_up(
 ) -> None:
     # completes the cleanup, a cancellation delivered meanwhile is raised only after
     # it - in place of the cause unless the cause is a cancellation already
-    cancellation: CancelledError | None = await _completed(ensure_future(cleanup))
+    cleaning: Future[None] = ensure_future(cleanup)
+    cancellation: CancelledError | None = await completed(cleaning)
+    if cleaning.cancelled():  # by itself, as a loop shutting down cancels every task
+        cancellation = cancellation or CancelledError()
+
+    elif (failure := cleaning.exception()) is not None:
+        if cancellation is None:
+            raise failure  # in place of the cause
+
+        # the cancellation takes precedence, yet the failure of the cleanup is not lost
+        ContextObservability.record_log(
+            ObservabilityLevel.ERROR,
+            "Disposables cleanup failed during cancellation",
+            exception=failure,
+        )
+
     if cancellation is not None and not isinstance(cause, CancelledError):
         raise cancellation from cause
 

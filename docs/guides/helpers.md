@@ -9,7 +9,7 @@ This split is the main pattern to understand when reading the package.
 
 ## Package Shape
 
-The public helpers exported from `haiway.helpers` are:
+The main public helpers exported from `haiway.helpers` are:
 
 - `asynchronous`
 - `CacheMakeKey`, `CacheRead`, `CacheWrite`
@@ -18,6 +18,8 @@ The public helpers exported from `haiway.helpers` are:
   (with `stream2_concurrently`, `stream3_concurrently`, `stream4_concurrently`)
 - `Configuration`, `ConfigurationRepository`, `ConfigurationMissing`, `ConfigurationInvalid`
 - `File`, `Files`, `Directory`, `FileException`, `Paths`
+- `TemporaryDirectory`
+- `Subprocess`, `SubprocessException`
 - `HTTPClient`, `HTTPClientError`, `HTTPTimeoutError`, `HTTPConnectionError`,
   `HTTPBodyConsumedError`, `HTTPBody`, `HTTPHeaders`, `HTTPQueryParams`, `HTTPRequesting`,
   `HTTPResponse`, `HTTPStatusCode`
@@ -33,7 +35,7 @@ The public helpers exported from `haiway.helpers` are:
 ### Context-Bound Facades
 
 Helpers such as `Configuration`, `ConfigurationRepository`, `HTTPClient`, `MQQueue`, `File`,
-`Files`, and `Directory` expose methods through `@statemethod`.
+`Files`, `Directory`, and `TemporaryDirectory` expose methods through `@statemethod`.
 
 That means:
 
@@ -93,16 +95,25 @@ See [Concurrent Processing](concurrent.md) for usage details.
 
 See [Configuration](configuration.md) for the repository model and examples.
 
-## Files, HTTP, and Queues
+## Files, Processes, HTTP, and Queues
 
 - `Files.access(...)` produces an async context manager that installs a `File` state with `read()`
   and `write()` methods.
+- `TemporaryDirectory.prepared(...)` creates a private temporary directory when its scope is entered
+  and removes it, with its contents, when the scope exits. Its state exposes the directory `path`
+  and the `write(...)` and `copy(...)` operations, which create new files and copy a file or
+  directory tree into it. It requires POSIX. See
+  [Temporary Directories](../features/file-access.md#temporary-directories) for details.
+- `Subprocess.running(...)` starts a process when its scope is entered and stops it, with the
+  descendants it finds, when the scope exits. It yields the `Subprocess` state with `stdin`,
+  `stdout` and `stderr` streams, `pid`, `returncode` and `wait()`. It requires POSIX. See
+  [Subprocesses](../features/processes.md) for details.
 - `HTTPClient` is a typed facade over an injected `requesting` implementation.
 - `MQQueue` is a typed facade over publishing and consuming protocols, and `MQMessage` carries
   payload plus acknowledge/reject callbacks.
 
-These helpers keep boundary integrations typed while still allowing adapters to be swapped through
-context state.
+The file, HTTP, and queue helpers keep boundary integrations typed while still allowing adapters to
+be swapped through context state.
 
 ## URI Templates
 

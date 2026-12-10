@@ -103,7 +103,7 @@ def open_directory(
                 directory_handle=directory_handle,
             )
         ):
-            raise FileException(f"Directory is a symbolic link: {path}") from exc
+            raise FileException(f"Directory is a symbolic link: {str(path)!r}") from exc
 
         raise
 
@@ -130,20 +130,22 @@ def create_directory(
     # used where opening relative to a directory descriptor is unavailable -
     # `Path.mkdir(parents=True)` creates the missing ancestors without passing
     # the mode on, leaving them at the process umask default - each level is
-    # created on its own instead, so the whole chain is restricted alike
+    # created on its own instead, so the whole chain is restricted alike. A
+    # directory present already, or created concurrently, is accepted as it is
+    # by `exist_ok`, whichever error the platform reports for it
     missing: list[Path] = []
     current: Path = path
-    while not current.exists():
-        missing.append(current)
-        parent: Path = current.parent
-        if parent == current:
-            break  # reached the anchor - nothing above it can be created
+    while True:
+        try:
+            current.mkdir(mode=mode, exist_ok=True)
+            break
 
-        current = parent
+        except FileNotFoundError:
+            if current.parent == current:
+                raise  # reached the anchor - nothing above it can be created
+
+            missing.append(current)
+            current = current.parent
 
     for directory in reversed(missing):
-        try:
-            directory.mkdir(mode=mode)
-
-        except FileExistsError:
-            pass  # created concurrently - its mode is up to whoever won
+        directory.mkdir(mode=mode, exist_ok=True)
