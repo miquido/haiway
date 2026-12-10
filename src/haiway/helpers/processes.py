@@ -128,43 +128,6 @@ class SubprocessMarker:
         return {}
 
 
-@final
-class _Recorded:
-    # The descendants recorded by Subprocess.snapshot and by the stop of its scope, which kills
-    # them. Used on the loop of the process only. Each record takes its roots and merges what it
-    # found in one step after a read - fresher first, nothing recorded before is dropped - so no
-    # concurrent snapshot or rescan loses an entry. Once the stop began no snapshot starts a read;
-    # one already reading still records what it finds. Defined on every platform, Subprocess
-    # declares a field of it.
-    __slots__ = ("_identities", "_stage")
-
-    def __init__(self) -> None:
-        self._identities: tuple[_ProcessIdentity, ...] = ()
-        self._stage: Literal["recording", "stopping"] = "recording"
-
-    @property
-    def identities(self) -> tuple[_ProcessIdentity, ...]:
-        return self._identities
-
-    @property
-    def stopping(self) -> bool:
-        return self._stage == "stopping"
-
-    def begin_stop(self) -> None:
-        self._stage = "stopping"
-
-    def record(
-        self,
-        table: _Table,
-        group: int | None,
-        /,
-    ) -> None:
-        # the group, given only while the process is not reaped, and what was recorded are the
-        # roots: what earlier records found is followed into this read
-        fresh: tuple[_ProcessIdentity, ...] = _descendants(table, group, self._identities)
-        self._identities = (*fresh, *(item for item in self._identities if item not in fresh))
-
-
 # POSIX only - `Subprocess.running` refuses Windows. Every platform rule is a literal
 # `sys.platform` comparison the type checker narrows: the process table is read through libproc
 # on macOS and /proc on Linux, other systems stop the process group alone (see `_rescanned`);
@@ -201,6 +164,41 @@ if sys.platform != "win32":
         # processes which failed to be read, and processes which refused to be read
         unreadable: int
         refused: int
+
+    @final
+    class _Recorded:
+        # The descendants recorded by Subprocess.snapshot and by the stop of its scope, which
+        # kills them. Used on the loop of the process only. Each record takes its roots and
+        # merges what it found in one step after a read - fresher first, nothing recorded
+        # before is dropped - so no concurrent snapshot or rescan loses an entry. Once the stop
+        # began no snapshot starts a read; one already reading still records what it finds.
+        __slots__ = ("_identities", "_stage")
+
+        def __init__(self) -> None:
+            self._identities: tuple[_ProcessIdentity, ...] = ()
+            self._stage: Literal["recording", "stopping"] = "recording"
+
+        @property
+        def identities(self) -> tuple[_ProcessIdentity, ...]:
+            return self._identities
+
+        @property
+        def stopping(self) -> bool:
+            return self._stage == "stopping"
+
+        def begin_stop(self) -> None:
+            self._stage = "stopping"
+
+        def record(
+            self,
+            table: _Table,
+            group: int | None,
+            /,
+        ) -> None:
+            # the group, given only while the process is not reaped, and what was recorded are the
+            # roots: what earlier records found is followed into this read
+            fresh: tuple[_ProcessIdentity, ...] = _descendants(table, group, self._identities)
+            self._identities = (*fresh, *(item for item in self._identities if item not in fresh))
 
     class _ForeignProcessTable(Exception):
         pass
@@ -1247,6 +1245,12 @@ if sys.platform != "win32":
             elif exc_val is None:
                 raise failure
 
+else:
+    # only the type of the Subprocess field, which must resolve on every platform
+    @final
+    class _Recorded:
+        pass
+
 
 @final
 class Subprocess(State):
@@ -1432,6 +1436,9 @@ class Subprocess(State):
         CancelledError
             When the call is cancelled; it records nothing then.
         """
+        if sys.platform == "win32":
+            return  # a Subprocess is never running there
+
         if self._recorded.stopping:
             return  # the exit rescans on its own
 
