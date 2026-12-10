@@ -339,6 +339,7 @@ class ConfigurationRepository(State):
         storage: MutableMapping[str, Configuration] = {}
         for element in configs:
             storage[type(_configuration(element)).__qualname__] = element
+
         for key, element in named_configs.items():
             storage[key] = _configuration(element)
 
@@ -359,8 +360,10 @@ class ConfigurationRepository(State):
             stored: Configuration | None = storage.get(identifier, None)
             if stored is None:
                 return None
+
             if isinstance(stored, config):
                 return stored
+
             raise TypeError(
                 f"Type of configuration '{identifier}' is {type(stored)}, expected {config}"
             )
@@ -556,6 +559,7 @@ class ConfigurationRepository(State):
             )
             if loaded is None:
                 ctx.log_info("...configuration missing...")
+
             else:
                 ctx.log_info("...configuration loaded!")
                 ctx.record_info(
@@ -567,6 +571,7 @@ class ConfigurationRepository(State):
                     },
                 )
                 return loaded
+
         except Exception as exc:
             ctx.log_error(
                 f"...failed to load configuration '{config_identifier}'!",
@@ -584,6 +589,7 @@ class ConfigurationRepository(State):
                 identifier=config_identifier,
                 reason=str(exc),
             ) from exc
+
         if default is not None:
             ctx.log_info("...using default!")
             ctx.record_info(
@@ -596,6 +602,7 @@ class ConfigurationRepository(State):
                 },
             )
             return default
+
         elif required:
             ctx.log_info("...attempting to use context state...")
             try:
@@ -611,6 +618,7 @@ class ConfigurationRepository(State):
                     },
                 )
                 return contextual
+
             except Exception:
                 ctx.log_error(f"...unavailable configuration '{config_identifier}'!")
                 ctx.record_error(
@@ -622,6 +630,7 @@ class ConfigurationRepository(State):
                     },
                 )
                 raise ConfigurationMissing(identifier=config_identifier) from None
+
         else:
             ctx.log_warning("...configuration missing!")
             ctx.record_warning(
@@ -713,6 +722,7 @@ class ConfigurationRepository(State):
                 raise TypeError(f"Configuration '{config_identifier}' requires a value to define")
 
             config_value = value
+
         else:
             if value is not None:
                 raise TypeError("A value can't be given together with a configuration to define")
@@ -720,12 +730,14 @@ class ConfigurationRepository(State):
             config_identifier = config.__class__.__qualname__
             ctx.log_info(f"Defining configuration '{config_identifier}'...")
             config_value = config
+
         try:
             await self.defining(
                 identifier=config_identifier,
                 value=config_value,
                 **extra,
             )
+
         except Exception as exc:
             ctx.log_error(
                 f"...failed to define configuration '{config_identifier}'!",
@@ -739,6 +751,7 @@ class ConfigurationRepository(State):
                 },
             )
             raise
+
         else:
             ctx.log_info("...configuration defined!")
             ctx.record_info(
@@ -789,14 +802,17 @@ class ConfigurationRepository(State):
         config_identifier: str
         if isinstance(identifier, str):
             config_identifier = identifier
+
         else:
             config_identifier = identifier.__qualname__
+
         ctx.log_info(f"Removing configuration '{config_identifier}'...")
         try:
             await self.removing(
                 identifier=config_identifier,
                 **extra,
             )
+
         except Exception as exc:
             ctx.log_error(
                 f"...failed to remove configuration '{config_identifier}'!",
@@ -810,6 +826,7 @@ class ConfigurationRepository(State):
                 },
             )
             raise
+
         else:
             ctx.log_info("...configuration removed!")
             ctx.record_info(

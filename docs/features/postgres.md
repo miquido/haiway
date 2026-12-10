@@ -304,6 +304,16 @@ async with ctx.scope("postgres", disposables=(PostgresConnectionPool(),)):
 Any exception raised inside the block rolls back the transaction; successful execution commits the
 changes. A transaction opened while another is already active becomes a savepoint.
 
+A cancellation leaving the block - including one raised by an expiring `asyncio.timeout(...)` around
+it - is the exception to the rollback: it terminates the connection instead. Awaiting a rollback
+after a cancellation waits for the server to acknowledge the cancelled statement and then the
+rollback, which nothing bounds while `command_timeout` is disabled, so a connection the server no
+longer answers would never let the cancellation complete. The server rolls the transaction back when
+its session ends, and the terminated connection is dropped from the pool rather than reused. A
+cancelled savepoint takes the enclosing transaction with it: code which catches the cancellation or
+the timeout inside an outer transaction can no longer use the connection, and committing that
+transaction fails.
+
 Isolation and access mode can be selected per transaction:
 
 ```python
@@ -407,19 +417,27 @@ async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
     result = await job.result()  # Missing while pending, see the guide for polling
 ```
 
-Each claim of a job is a row in `haiway_job_attempts`, with the deadline the `time_limit` of its
-registration gives. Every attempt records how it ended, in `ended`, `outcome` (`finished`, `failed`,
-`retried` or `returned`) and `detail` (the qualified exception type name of a failure, never its
-message). A failed try which is retried gives the job back: the attempt ends as `retried` with a
-`retry` time, and the job is claimable again, by any runtime, once that time came. A try cut off by
-the shutdown of its runtime ends as `returned`: the job is claimable again at once, and the attempt
-is not counted as a try. The status of a job is derived from its last attempt only, unless it was
-cancelled. The `status` column of `haiway_jobs` is just the filter of the claim index: `pending`
-until a release finishes or fails the job, or `cancelled` once `Jobs.cancel(...)` cancelled it. A
-cancellation is one `UPDATE` which sets the status and the `cancelled` time of a pending job: claims
-and releases take pending jobs only, so a cancelled job is never claimed again and the release of a
-try running meanwhile is ignored. The schema is still version 1: it was edited in place while the
-jobs are unreleased, so a database migrated by an earlier build has to be recreated.
+Each claim of a job is a row in `haiway_job_attempts`. Every attempt records how it was released, in
+`ended`, `outcome` (`finished`, `failed`, `retried` or `returned`) and `detail` (the qualified
+exception type name of a failure, never its message). The attempt holds no deadline: a row of
+`haiway_jobs` has a `claimable` time, the time from which the job can be claimed, `NULL` exactly
+when the job is settled. It is the creation time of a new job, then the deadline of each claim - the
+claim time plus the `time_limit` of its registration - unless a release before that deadline gives
+the job back: after a failed try which is retried the attempt ends as `retried` and `claimable` is
+the retry time, and after a try cut off by the shutdown of its runtime it ends as `returned` and
+`claimable` is the time of the release, so the job is claimable again at once and the attempt is not
+counted as a try. A release after the deadline is late and is recorded on its attempt only, except
+that a result finishes a job which is still pending and a return records nothing, see
+[Deadlines and Late Releases](../guides/jobs.md#deadlines-and-late-releases). The `status` column of
+`haiway_jobs` is `pending` until a release finishes or fails the job, or `cancelled` once
+`Jobs.cancel(...)` cancelled it, and the status listed is derived from it, from `claimable` and from
+the last attempt. A cancellation is one `UPDATE` which sets the status and the `cancelled` time of a
+pending job and clears `claimable`: a cancelled job is never claimed again and the release of a try
+running meanwhile ends its attempt only - a result ends it as finished, a failure or a retry as
+failed, a return records nothing. The schema is still version 1, changed in place since 0.70.x with
+no path to migrate it: a database created by 0.70.x has to be recreated. Opening the store does not
+detect it, as it checks only the recorded version number, and fails on the first statement which
+touches a changed column.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool, and claims and the polls of `Job.result()` share
@@ -444,9 +462,10 @@ any statement may wait for a lock, `300` by default, `0` to disable the bound. I
 `migrations` table of `Postgres.execute_migrations`.
 
 A runtime opening a store whose schema is missing or older than the store's raises
-`PostgresException` naming both versions - run `migrate_postgres_jobs` first. A schema of a higher
-version opens: later migrations of these tables are additive and compatible with stores of earlier
-versions, so during a rolling deploy a newer replica can migrate first.
+`PostgresException` naming both versions - run `migrate_postgres_jobs` first. This check sees the
+version number only, so it does not catch the schema changed in place of version 1. A schema of a
+higher version opens: later migrations of these tables are additive and compatible with stores of
+earlier versions, so during a rolling deploy a newer replica can migrate first.
 
 ### The Pool
 
@@ -457,6 +476,9 @@ The store owns its pool: opening the store enters it and closing the session exi
   own.
 - create it with `connection_reset="minimal"`: the store leaves no session state behind, so the
   reset query of every release is a round trip spent for nothing
+- set a `command_timeout` on it, in seconds, so a statement stalled on a dead connection fails
+  instead of hanging a worker. It defaults to `POSTGRES_COMMAND_TIMEOUT`, see
+  [Configuration](#configuration)
 - use one store, with its own pool, for each runtime
 
 The store never uses a connection found in the context, so it works whatever connection the calling
@@ -465,17 +487,19 @@ job holds.
 ### Shared Queue and Registered Names
 
 Every runtime on one database is a worker of one shared queue: any open runtime claims any pending
-job of a name it runs, so registered names are shared per database. A claim looks up the oldest
-claimable job of each name the runtime registers, and locks the oldest of them with
-`FOR UPDATE SKIP LOCKED`, so concurrent claims, of one runtime or of many, never hand out one job
-twice. There is no `LISTEN` or `NOTIFY`: a runtime sees a job spawned by another one at its next
-polling round. A job whose name no runtime registers waits as it is, until one does. Runtimes of
-different applications sharing a database run each other's jobs of one name, each under its own
-snapshot of state.
+job of a name it runs, so registered names are shared per database. A claim looks up the job
+claimable the longest of each name the runtime registers, by `claimable` and then by identifier -
+the claim index is `(name, claimable, identifier)` over the pending jobs - and locks the first of
+them with `FOR UPDATE SKIP LOCKED`, so concurrent claims, of one runtime or of many, never hand out
+one job twice at the same time, before its deadline - after it the job is claimable again. There is
+no `LISTEN` or `NOTIFY`: a runtime sees a job spawned by another one at its next polling round. A
+job whose name no runtime registers waits as it is, until one does. Runtimes of different
+applications sharing a database run each other's jobs of one name, each under its own snapshot of
+state.
 
-Every time the store stores or compares - creation, claim, deadline, end and retry - is read from
-the clock of the database server, which can differ from the clock of the caller. Arguments and
-results are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded.
+Every time the store stores or compares - creation, claim, claimable time, end and cancellation - is
+read from the clock of the database server, which can differ from the clock of the caller. Arguments
+and results are kept as the JSON text given, in `JSONB`, and returned as JSON text, never decoded.
 `JSONB` cannot hold the escape `\u0000` in a string nor an escaped lone surrogate: the store raises
 `JobContentRejected` then, from `record` for an argument, which `Jobs.spawn(...)` passes on, and
 from `release` for a result, which fails the job with the detail `"JobContentRejected"` instead of
@@ -491,28 +515,32 @@ raises `PostgresException` naming the value when it is read.
 ### Listing
 
 `Jobs.query(...)` lists every row until the application deletes it, whether or not the runtime
-registers its name. Creation and attempt times are the clock of the database server. A page with
-several names in the filter reads and sorts the matching rows past the keyset, so it costs more than
-a page with one name, which follows the index of names.
+registers its name. Creation and attempt times are the clock of the database server. The `statuses`
+filter reads the stored status, which the `haiway_jobs_statuses` index serves, and the claimable
+time, by the clock of the database server, while the status of a listed `JobSummary` is derived by
+the local clock, so a row listed as claimed can report pending. A page with several names in the
+filter reads and sorts the matching rows past the keyset, so it costs more than a page with one
+name, which follows the index of names.
 
 ### Retention
 
-The store never deletes rows. Delete settled jobs which are not needed anymore, for example the
-finished and failed ones whose last attempt ended before a given time:
+The store never deletes rows. Delete settled jobs which are not needed anymore, for example the ones
+created before a given time:
 
 ```sql
 DELETE FROM haiway_jobs AS j
-WHERE j.status IN ('finished', 'failed')
-  AND (
-      SELECT a.ended FROM haiway_job_attempts AS a
-      WHERE a.job = j.identifier
-      ORDER BY a.number DESC
-      LIMIT 1
-  ) < $1;
+WHERE j.status IN ('finished', 'failed', 'cancelled')
+  AND j.created < $1;
 ```
 
+The condition on `status` and `created` is served by the `haiway_jobs_statuses` index
+`(status, created, identifier)`, so the statement does not scan every settled row.
+
 The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found
-by `Jobs.handle(...)`, and `Job.result()` of a handle taken before gives `Missing`.
+by `Jobs.handle(...)`, and `Job.result()` of a handle taken before raises `JobMissingException`.
+
+Claims, retries and returns update the indexed `claimable` column, so updates of the rows of
+`haiway_jobs` are not heap-only. Keep autovacuum effective on `haiway_jobs` for a busy queue.
 
 ## Configuration Repository
 
@@ -672,8 +700,9 @@ was disrupted.
 
 `db.client.transaction.duration` carries a `db.transaction.outcome` attribute reporting what the
 completion attempt actually did, not what it intended: `committed`, `rolled_back`, `commit_failed`,
-or `rollback_failed`. The third is a transaction whose work is lost even though the block left
-cleanly, and is the one worth alerting on.
+`rollback_failed` or `terminated`. The last is a transaction left by a cancellation, which
+terminates the connection instead of rolling back, see [Transactions](#transactions). The third is a
+transaction whose work is lost even though the block left cleanly, and is the one worth alerting on.
 
 Recorded attributes are `db.system.name`, `haiway.postgres.operation` (the adapter method - `fetch`,
 `fetch_one`, `execute` or `acquire_connection`) and, for a failure, `db.response.status_code` and

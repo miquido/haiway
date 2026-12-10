@@ -22,9 +22,9 @@ from haiway.attributes.annotations import (
     resolve_annotation_attribute,
     selected_extras,
 )
-from haiway.attributes.attribute import Attribute
+from haiway.attributes.attribute import Attribute, declared_default
 from haiway.attributes.validation import ValidationError
-from haiway.types import Default, DefaultValue, Missing
+from haiway.types import DefaultValue, Missing
 
 __all__ = ("Function",)
 
@@ -494,21 +494,9 @@ def _resolve_attribute(
         exc.add_note(f"in '{name}' of function {owner}")
         raise
 
-    if isinstance(default, DefaultValue):
-        return Attribute(
-            name=name,
-            annotation=attribute,
-            default=default,
-            spec=native.compile(attribute),
-        )
-
-    else:
-        return Attribute(
-            name=name,
-            annotation=attribute,
-            default=cast(
-                DefaultValue,
-                Default(Missing if default is InspectParameter.empty else default),
-            ),
-            spec=native.compile(attribute),
-        )
+    return Attribute(
+        name=name,
+        annotation=attribute,
+        default=declared_default(Missing if default is InspectParameter.empty else default),
+        spec=native.compile(attribute),
+    )

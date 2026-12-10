@@ -679,11 +679,18 @@ def test_to_json_writes_keys_which_do_not_collide() -> None:
 # H. NaN and the infinities of a document
 
 
-@pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity", "1e400", "-1e400"])
-def test_json_refuses_non_finite_numbers(text: str) -> None:
+@pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity"])
+def test_json_refuses_non_finite_tokens(text: str) -> None:
     assert decoding_fails(Sequence[float], f'{{"v": [{text}, {text}]}}')
     assert decoding_fails(Set[float], f'{{"v": [{text}]}}')
     assert decoding_fails(Any, f'{{"v": {text}}}')
+
+
+@pytest.mark.parametrize(("text", "expected"), [("1e400", float("inf")), ("-1e400", float("-inf"))])
+def test_json_reads_overflowing_numbers_as_infinity(text: str, expected: float) -> None:
+    assert from_json_value(Sequence[float], f"[{text}, {text}]") == (expected, expected)
+    assert from_json_value(Set[float], f"[{text}]") == frozenset({expected})
+    assert from_json_value(Any, text) == expected
 
 
 @pytest.mark.parametrize("number", [float("inf"), float("-inf")])

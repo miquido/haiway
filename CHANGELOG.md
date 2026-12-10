@@ -2,6 +2,135 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.71.0
+
+Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.70.x
+have to be recreated, custom job stores have to be updated, and `Paths`, `FileReading` and
+`asynchronous` change as described below.
+
+### Added
+
+- [Temporary directories](docs/features/file-access.md#temporary-directories): `TemporaryDirectory`
+  creates a private directory when its scope is entered and removes it, with its contents, when the
+  scope exits, on success, failure or cancellation. It is created in the current working directory,
+  read when the scope is entered, unless `parent` is given; the system temporary directory is not
+  used. Optional initial text or binary files, `write` creates a new file exclusively and `copy`
+  copies a file or a directory tree into it, one operation at a time. A failed `write` or `copy`
+  rolls back what the call created. A cancelled or timed-out caller stops its operation: one still
+  queued never starts and a running copy stops and is rolled back. Leaving the scope stops every
+  queued or running operation in the same way, a running write completes. It requires POSIX.
+- [Subprocesses](docs/features/processes.md): `Subprocess.running(...)` starts a process bound to a
+  scope, exposing asyncio stdin, stdout and stderr streams with explicit environment and descriptor
+  inheritance. Scope exit stops the process group and the descendants it finds, including on
+  cancellation; there is no separate `terminate()`. Once the program has been reaped its process
+  group is never signalled again, so only members of its process tree proven by a snapshot or, on
+  Linux, by the marker of the scope are killed. `SubprocessException` is final. A failure of the
+  cleanup is raised when the scope body succeeded, and logged when the body raised or the scope was
+  cancelled. It requires POSIX.
+- [`File.read`](docs/features/file-access.md#reading-a-byte-range) takes `start` (default `0`) and
+  `length` (default `None`, up to the end of the file) to read a byte range. A range reaching past
+  the end returns the bytes the file has, a range the platform rejects, such as a negative `start`,
+  raises `FileException`. Every read depends only on its own range.
+- [`TemporaryDirectory.access`](docs/features/file-access.md#temporary-directories) and
+  [`Directory.access`](docs/features/file-access.md#directoryaccess) open a file by its name within
+  the directory, with the `create`, `exclusive` and `mode` of `Files.access`. Names must be relative,
+  with no drive or root in any component and no component that is empty or made of dots and spaces
+  alone (`..` included), the rule `TemporaryDirectory.write` and `copy` apply to their names as
+  well. Symbolic links are refused at every component on POSIX; on Windows
+  `Directory.access` checks the final component only, as `Files.access` does. A temporary directory
+  opens the file from the directory it holds open, so it stays inside it even after the directory
+  is moved; created files and folders are owner-only.
+- `JobMissingException`, raised by `Job.result()` when the store does not hold the job, with the
+  `name` and `identifier` of the job.
+- `JobSummary.claimable`, the time from which a pending job can be claimed, `Missing` once the job
+  is settled.
+
+### Changed
+
+- **Breaking:** the Postgres job store schema, version 1, is edited in place again, with no
+  migration: `haiway_jobs` gains the `claimable` column and the `haiway_jobs_statuses` index, the
+  claim index is `(name, claimable, identifier)` and `haiway_job_attempts` holds no deadline.
+  Databases holding jobs created by 0.70.x have to be recreated. Opening the store checks only the
+  version number, so it does not detect the old schema and fails on the first statement which
+  touches a changed column.
+- **Breaking:** a claim hands out the job which has been claimable the longest first, the smallest
+  identifier among equal times, instead of the oldest created. A pending job is claimable from its
+  creation, then from the deadline of each claim, unless a release gives it back, from the time of
+  its retry or its return. Custom job stores have to follow
+  [Custom Stores](docs/guides/jobs.md#custom-stores): `JobSummary` has the new required field
+  `claimable`, `JobAttempt.deadline` and `JobAttemptRetried.retry` are removed, and `claiming` and
+  `releasing` apply the rules of [late releases](docs/guides/jobs.md#deadlines-and-late-releases)
+  below.
+- Every attempt has a single deadline, the time of the claim plus the `time_limit` of its job. Past
+  it the attempt counts as a try which timed out and the job is claimable again. A release which
+  comes late - after the deadline, of an attempt which is not the last, or for a settled job - is
+  recorded on its attempt instead of dropped. Only a result can settle the job then: it finishes a
+  job which is still pending, a retry waiting included. A late failure or retry is recorded as
+  failed and schedules nothing, a late return records nothing, and a late result of a job which
+  already failed records nothing. A release for a cancelled job now ends its attempt only.
+  `JobSummary.status` of a settled job is `"finished"` when any attempt ended finished, and
+  `updated` follows it. See
+  [Deadlines and Late Releases](docs/guides/jobs.md#deadlines-and-late-releases).
+- A try which timed out gets no retry delay: the job is claimable again at the deadline of its
+  claim, and the report of the try cancelled by its time limit reaches the store after that
+  deadline.
+- **Breaking:** `Job.result()` raises `JobMissingException` when the store does not hold the job, an
+  evicted in-memory job or a deleted row, instead of returning `Missing`. `Missing` now means that
+  the job is pending only. Catch `JobMissingException` where the status of a job is reported, as in
+  [Starlette](docs/features/starlette.md) and [FastAPI](docs/features/fastapi.md) examples.
+- **Breaking:** `Jobs.spawn` raises `ValueError`, and stores nothing, for a `JobFunction` which is
+  not the instance registered under its name, such as one made without `Jobs.register`. Registering
+  an empty name, and a negative or `bool` `concurrency_limit` of `Jobs.scope`, raise `ValueError`
+  instead of failing an assertion.
+- `SystemExit` and `KeyboardInterrupt` raised by a job, its `retry_delay` or `retry_catching`, or by
+  what the runtime runs for the try, propagate: the try counts as failed, retried at once while the
+  job has tries left, claiming stops, the other running tries are given back, and the exit is raised
+  out of `Jobs.scope` once the shutdown completes, in place of the cancellation. Before, it failed
+  the job like any other failure which is not an `Exception`.
+- A single claimer asks the store for one job at a time while fewer than `concurrency_limit` slots
+  are taken, and starts the try at once. A slot is held until the outcome of the try is stored. A
+  claim which the store does not answer within the shortest time limit of the registered jobs, at
+  most 30 seconds, is given up and asked again. A release which the store fails is retried until the
+  deadline of its claim, and for at least 5 seconds.
+- The shutdown of `Jobs.scope` bounds its calls to the store: it waits for the running tries without
+  a bound, then up to 5 seconds for the claims and releases in flight, cancels what remains and
+  gives it 1 second more. What still runs is left running and logged, and its job stays claimed
+  until its deadline passes, as after a crash. Entering a `JobsBinding` raises `JobsMissing` once
+  the scope began to exit, while a binding entered before keeps working until the shutdown
+  completes. See [Closing](docs/guides/jobs.md#closing).
+- **Breaking:** Postgres: a cancellation leaving a `PostgresConnection.transaction()` block, also
+  one raised by an expiring `asyncio.timeout`, terminates the connection instead of awaiting the
+  rollback, and the server rolls the transaction back. The connection is dropped from the pool. A
+  cancelled savepoint takes the enclosing transaction with it, so code which catches the
+  cancellation inside an outer transaction can no longer use that connection, and committing it
+  fails. The transaction duration is recorded with the outcome `terminated`. Outside a transaction
+  nothing changes. Set `command_timeout` of `PostgresConnectionPool.of(...)`, or
+  `POSTGRES_COMMAND_TIMEOUT`, to bound statements stalled on a dead connection. See
+  [Transactions](docs/features/postgres.md#transactions).
+- `Files.access` raises `FileException`, with the original error as `__cause__`, for a path the
+  platform refuses, such as one with NUL, and for a missing working directory, where it raised
+  `ValueError` or `OSError` before.
+- **Breaking:** `Paths`, the result of `PathTraversing`, is a `State` with `files` and `directories`
+  instead of a `NamedTuple`. Construct it with keywords, `Paths(files=..., directories=...)`, and
+  read the fields by name: unpacking, indexing and positional construction no longer work. Custom
+  `PathTraversing` implementations have to return it that way.
+- **Breaking:** a custom `FileReading` is called with the keywords `start` and `length`, so it has
+  to accept them, as `lambda *, start, length: ...`; see
+  [Custom Implementations](docs/features/file-access.md#custom-implementations).
+- **Breaking:** a function run by `@asynchronous` no longer sees the context of the caller: it runs
+  in an empty context, so `ctx.state(...)` does not resolve there. Pass the required state as
+  arguments. The submission is made from an empty context as well, so an executor thread started for
+  it cannot retain the scope of the caller.
+- Redaction of a `TypedDict` key marked `Sensitive` covers the whole attribute holding it, also when
+  the `TypedDict` sits in a set or a mapping key, and uses `<redacted>` unless the attribute has a
+  `Sensitive` marker of its own.
+- Disposables: the cleanup after a failed or cancelled entry completes through repeated
+  cancellations, and its own failure is raised in place of the entry failure, or logged at the error
+  level when the entry was cancelled. `Disposable.__aexit__` takes its arguments positionally.
+- **Breaking:** the `available` property of `DefaultValue` is removed.
+- `Paginated.items` keeps a tuple it is given as it is, a tuple subclass included, where a subclass
+  was copied into a plain tuple before.
+
 ## 0.70.2
 
 ### Fixed

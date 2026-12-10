@@ -1,7 +1,9 @@
+import asyncio
 import inspect
+import sys
 import threading
 from asyncio import create_task, gather, get_running_loop, sleep
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextvars import ContextVar
 from functools import partial
 from time import monotonic
@@ -81,17 +83,73 @@ async def test_runs_calls_concurrently() -> None:
 
 
 @pytest.mark.asyncio
-async def test_propagates_context_variables_to_executor() -> None:
+async def test_does_not_propagate_context_variables_to_executor() -> None:
     @asynchronous
     def read() -> str:
         return variable.get()
 
     token = variable.set("from-caller")
     try:
-        assert await read() == "from-caller"
+        assert await read() == "default"  # the caller's context is not visible there
 
     finally:
         variable.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm_pool", [False, True])
+async def test_executor_threads_do_not_inherit_the_submission_context(warm_pool: bool) -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-X",
+        "thread_inherit_context=1",
+        "-c",
+        f"""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+from haiway import asynchronous
+
+variable = ContextVar('variable', default='default')
+
+async def main():
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        read = asynchronous(executor=executor)(variable.get)
+        token = variable.set('from-caller')
+        try:
+            if {warm_pool!r}:
+                await asyncio.get_running_loop().run_in_executor(executor, variable.get)
+            assert await read() == 'default'
+            retained = await asyncio.get_running_loop().run_in_executor(executor, variable.get)
+            assert retained == ('from-caller' if {warm_pool!r} else 'default')
+        finally:
+            variable.reset(token)
+
+asyncio.run(main())
+""",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    async with asyncio.timeout(10):
+        _, error = await process.communicate()
+
+    assert process.returncode == 0, error.decode()
+
+
+@pytest.mark.asyncio
+async def test_context_changes_do_not_leak_between_calls_in_the_same_worker() -> None:
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        @asynchronous(executor=executor)
+        def write() -> None:
+            variable.set("from-previous-call")
+
+        @asynchronous(executor=executor)
+        def read() -> str:
+            return variable.get()
+
+        await write()
+        assert await read() == "default"
 
 
 @pytest.mark.asyncio
@@ -114,6 +172,13 @@ async def test_custom_executor_is_used() -> None:
             return threading.current_thread().name
 
         assert (await thread_name()).startswith("custom-pool")
+
+
+@pytest.mark.asyncio
+async def test_context_isolation_preserves_process_pool_serialization() -> None:
+    with ProcessPoolExecutor(max_workers=1) as executor:
+        absolute = asynchronous(executor=executor)(abs)
+        assert await absolute(-7) == 7
 
 
 @pytest.mark.asyncio

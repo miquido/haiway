@@ -1,3 +1,4 @@
+from asyncio import CancelledError
 from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import Any, NamedTuple
@@ -333,8 +334,33 @@ class _Transaction:
             raise UniqueViolationError("deferred constraint violated at commit")
 
 
+class _DriverConnection:
+    """asyncpg pool connection stand-in, making transactions and terminated on a cancellation."""
+
+    def __init__(
+        self,
+        *,
+        failing: bool,
+    ) -> None:
+        self.failing = failing
+
+    def transaction(
+        self,
+        **options: Any,
+    ) -> _Transaction:
+        return _Transaction(failing=self.failing)
+
+    def terminate(self) -> None:
+        return None
+
+
 def _transaction_context(*, failing: bool = False) -> Any:
-    return _TransactionContext(_transaction_context=_Transaction(failing=failing))  # pyright: ignore[reportArgumentType]
+    return _TransactionContext(
+        _DriverConnection(failing=failing),  # pyright: ignore[reportArgumentType]
+        isolation=None,
+        readonly=False,
+        deferrable=False,
+    )
 
 
 @mark.asyncio
@@ -395,6 +421,22 @@ async def test_failed_rollback_records_its_own_outcome() -> None:
 
 
 @mark.asyncio
+async def test_cancelled_transaction_records_the_termination() -> None:
+    # a cancellation terminates the connection instead of awaiting the rollback, so
+    # the transaction is neither rolled back nor failed from the client's view
+    recorder = _Recorder()
+
+    async with ctx.scope("test", observability=recorder.observability()):
+        with pytest.raises(CancelledError):
+            async with _transaction_context(failing=True):
+                raise CancelledError()
+
+    recorded = recorder.named(TRANSACTION_DURATION_METRIC)
+    assert len(recorded) == 1
+    assert recorded[0].attributes["db.transaction.outcome"] == "terminated"
+
+
+@mark.asyncio
 async def test_exhausted_pool_records_a_timeout() -> None:
     # pool exhaustion is invisible in the wait histogram, which only records a
     # wait that produced a connection
@@ -414,6 +456,7 @@ async def test_exhausted_pool_records_a_timeout() -> None:
     context = _ConnectionContext(
         _pool=_TimingOutPool(),  # pyright: ignore[reportArgumentType]
         _acquire_timeout=0.01,
+        _cancelled_fetch="release",
     )
 
     async with ctx.scope("test", observability=recorder.observability()):

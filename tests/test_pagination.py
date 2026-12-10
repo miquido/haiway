@@ -199,7 +199,7 @@ def test_paginated_str_repr_and_copies() -> None:
     assert copy.deepcopy(page) is page
 
 
-def test_paginated_does_not_keep_a_tuple_subclass() -> None:
+def test_paginated_keeps_a_tuple_subclass() -> None:
     class Shifting(tuple[int, ...]):
         offset: int = 0
 
@@ -208,7 +208,7 @@ def test_paginated_does_not_keep_a_tuple_subclass() -> None:
 
     source = Shifting((1, 2, 3))
     page: Paginated[int] = Paginated(source, pagination=Pagination.of(limit=3))
-    source.offset = 1  # changing the source must not change the page
 
-    assert type(page.items) is tuple
-    assert page.items == (1, 2, 3)
+    assert page.items is source
+    assert type(page.items) is Shifting
+    assert tuple.__getitem__(page.items, slice(None)) == (1, 2, 3)

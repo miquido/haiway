@@ -16,7 +16,7 @@ from haiway import (
     ctx,
     statemethod,
 )
-from haiway.types.frozen import refuse_assignment, refuse_deletion
+from haiway.types import refuse_assignment, refuse_deletion
 
 # How a State behaves once handed to the context - stored as the very instance it is,
 # found by its exact type, inherited by the scopes and tasks within, and replaced only
@@ -260,18 +260,30 @@ async def test_concurrent_tasks_update_their_own_state() -> None:
 
 @pytest.mark.asyncio
 async def test_state_is_visible_in_threads_running_for_the_scope() -> None:
-    @asynchronous
-    def read_in_executor() -> tuple[str, int]:
-        return ctx.state(Settings).name, threading.get_ident()
-
     def read_in_thread() -> str:
         return ctx.state(Settings).name
 
     async with ctx.scope("test", Settings(name="threaded")):
-        name, thread = await read_in_executor()
+        assert await asyncio.to_thread(read_in_thread) == "threaded"
+
+
+@pytest.mark.asyncio
+async def test_state_is_not_visible_in_the_executor_of_asynchronous() -> None:
+    @asynchronous
+    def read_in_executor() -> tuple[str, int]:
+        return ctx.state(Settings).name, threading.get_ident()
+
+    @asynchronous
+    def read_given(settings: Settings) -> tuple[str, int]:
+        return settings.name, threading.get_ident()
+
+    async with ctx.scope("test", Settings(name="threaded")):
+        with pytest.raises(ContextMissing):
+            await read_in_executor()
+
+        name, thread = await read_given(ctx.state(Settings))
         assert name == "threaded"
         assert thread != threading.get_ident()
-        assert await asyncio.to_thread(read_in_thread) == "threaded"
 
 
 @pytest.mark.asyncio
@@ -286,12 +298,14 @@ async def test_concurrent_first_access_stores_one_default_instance() -> None:
     class Lazy(State):
         creator: int = Default(factory=meet)
 
-    @asynchronous
-    def read_in_executor() -> Lazy:
+    def read_in_thread() -> Lazy:
         return ctx.state(Lazy)
 
     async with ctx.scope("test"):
-        first, second = await asyncio.gather(read_in_executor(), read_in_executor())
+        first, second = await asyncio.gather(
+            asyncio.to_thread(read_in_thread),
+            asyncio.to_thread(read_in_thread),
+        )
         assert first is second
         assert ctx.state(Lazy) is first
 

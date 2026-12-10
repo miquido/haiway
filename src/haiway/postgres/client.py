@@ -1,4 +1,4 @@
-from asyncio import timeout
+from asyncio import CancelledError, timeout
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from ssl import SSLContext
 from time import monotonic
@@ -7,6 +7,7 @@ from typing import Any, Literal, Self, final
 
 from asyncpg import (
     Connection,
+    InterfaceError,
     Pool,
     PostgresError,
     create_pool,  # pyright: ignore[reportUnknownVariableType]
@@ -41,10 +42,14 @@ from haiway.postgres.types import (
     PostgresTransactionIsolation,
     PostgresValue,
 )
-from haiway.types import Missing
+from haiway.types import Missing, assign
 from haiway.utils import getenv_float, getenv_int, getenv_str
 
 __all__ = ("PostgresConnectionPool",)
+
+# what a fetch cancelled outside a transaction block does with its connection: release it as
+# usual, which waits for the server to acknowledge the cancelled statement, or terminate it
+type _CancelledFetch = Literal["release", "terminate"]
 
 
 @final
@@ -139,6 +144,15 @@ class PostgresConnectionPool:
     arguments either way, as a connection string cannot express it.
 
     One instance owns a single pool and supports one active scope at a time.
+
+    A cancellation leaving a transaction block terminates its connection rather
+    than rolling back, and the server rolls the transaction back when the
+    session ends. Awaiting the rollback waits for the server to acknowledge
+    the cancelled statement and the rollback, which nothing bounds while
+    ``command_timeout`` is disabled, so a connection the server no longer
+    answers would never let the cancellation complete. The terminated
+    connection is replaced rather than reused by the pool. Any other exception
+    rolls the transaction back as usual.
     """
 
     # not a frozen record - the pool is created when the instance is entered, and dropped
@@ -156,7 +170,7 @@ class PostgresConnectionPool:
     # the rest of the configuration lives in these closures, the connection limit is the
     # attribute above - see the note above
     _prepare_pool: Callable[[], Pool]
-    _prepare_connection_context: Callable[[Pool], PostgresConnectionContext]
+    _prepare_connection_context: Callable[[Pool, _CancelledFetch], PostgresConnectionContext]
     _close_pool: Callable[[Pool], Coroutine[None, None, None]]
 
     @classmethod
@@ -347,11 +361,13 @@ class PostgresConnectionPool:
 
         def prepare_connection_context(
             pool: Pool,
+            cancelled_fetch: _CancelledFetch,
             /,
         ) -> PostgresConnectionContext:
             return _ConnectionContext(
                 _pool=pool,
                 _acquire_timeout=resolved_acquire_timeout or None,
+                _cancelled_fetch=cancelled_fetch,
             )
 
         async def close_pool(
@@ -361,11 +377,11 @@ class PostgresConnectionPool:
             async with timeout(resolved_close_timeout or None):
                 await pool.close()
 
-        object.__setattr__(self, "_connection_limit", resolved_connection_limit)
-        object.__setattr__(self, "_pool", None)
-        object.__setattr__(self, "_prepare_pool", prepare_pool)
-        object.__setattr__(self, "_prepare_connection_context", prepare_connection_context)
-        object.__setattr__(self, "_close_pool", close_pool)
+        assign(self, "_connection_limit", resolved_connection_limit)
+        assign(self, "_pool", None)
+        assign(self, "_prepare_pool", prepare_pool)
+        assign(self, "_prepare_connection_context", prepare_connection_context)
+        assign(self, "_close_pool", close_pool)
 
     @property
     def connection_limit(self) -> int:
@@ -394,11 +410,11 @@ class PostgresConnectionPool:
         pool: Pool | None = None
         try:
             pool = self._prepare_pool()
-            object.__setattr__(self, "_pool", pool)
+            assign(self, "_pool", pool)
             await pool
 
         except BaseException as exc:
-            object.__setattr__(self, "_pool", None)
+            assign(self, "_pool", None)
             if pool is not None:
                 # asyncpg does not clean up after a failed initialization, so
                 # connections opened before the failing one have to be dropped
@@ -442,7 +458,7 @@ class PostgresConnectionPool:
         nothing to act on.
         """
         pool: Pool | None = self._pool
-        object.__setattr__(self, "_pool", None)
+        assign(self, "_pool", None)
         if pool is None:
             return  # never entered or already closed
 
@@ -475,35 +491,65 @@ class PostgresConnectionPool:
         from the pool and handed over as is, so acquiring costs no round trip
         and ``acquire_timeout`` bounds the whole call.
         """
+        return self._acquire_connection("release")
+
+    def _acquire_connection(
+        self,
+        cancelled_fetch: _CancelledFetch,
+        /,
+    ) -> PostgresConnectionContext:
+        # "terminate" only for the candidate query of the job store, which runs outside of a
+        # transaction block
         pool: Pool | None = self._pool
         if pool is None:
             raise PostgresException(
                 "Postgres connection pool is not initialized",
             )
 
-        return self._prepare_connection_context(pool)
+        return self._prepare_connection_context(pool, cancelled_fetch)
+
+
+# how a transaction ended, recorded with its duration
+type _TransactionOutcome = Literal[
+    "committed",
+    "rolled_back",
+    "commit_failed",
+    "rollback_failed",
+    "terminated",
+]
 
 
 @final
 class _TransactionContext:
     # not a frozen record - it records when the transaction begins
     __slots__ = (
+        "_connection",
         "_entered_at",
         "_transaction_context",
     )
 
     def __init__(
         self,
+        connection: PoolConnectionProxy,
+        /,
         *,
-        _transaction_context: Transaction,
+        isolation: PostgresTransactionIsolation | None,
+        readonly: bool,
+        deferrable: bool,
     ) -> None:
-        self._transaction_context: Transaction = _transaction_context
+        self._connection: PoolConnectionProxy = connection
+        # built at once, so asyncpg refuses invalid options when the block is made
+        self._transaction_context: Transaction = connection.transaction(
+            isolation=isolation,
+            readonly=readonly,
+            deferrable=deferrable,
+        )
         self._entered_at: float | None = None  # set when the transaction begins
 
     async def __aenter__(self) -> None:
         try:
             await self._transaction_context.__aenter__()
-            object.__setattr__(self, "_entered_at", monotonic())
+            assign(self, "_entered_at", monotonic())
 
         except Exception as exc:
             raise PostgresException(
@@ -513,7 +559,7 @@ class _TransactionContext:
 
     def _record_completed(
         self,
-        outcome: str,
+        outcome: _TransactionOutcome,
     ) -> None:
         """Record the transaction lifetime, split by how it actually ended.
 
@@ -546,10 +592,25 @@ class _TransactionContext:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        if isinstance(exc_val, CancelledError):
+            # Awaiting the rollback after a cancellation can wait forever - asyncpg
+            # waits for the server to acknowledge a cancelled statement and then for
+            # the ROLLBACK, both unbounded without a command timeout, and a
+            # half-open connection answers neither. Terminating awaits nothing, the
+            # server rolls the transaction back when the session ends, and asyncpg
+            # hands the closed connection back to the pool, which replaces it
+            try:
+                _terminate(self._connection)
+
+            finally:
+                self._record_completed("terminated")
+
+            return
+
         # asyncpg commits when nothing propagates out of the block and rolls back
         # otherwise, so what is leaving it decides which completion is attempted -
         # whether that completion succeeded is only known below
-        outcome: str = "rolled_back" if exc_val is not None else "committed"
+        outcome: _TransactionOutcome = "rolled_back" if exc_val is not None else "committed"
         try:
             await self._transaction_context.__aexit__(  # pyright: ignore[reportUnknownMemberType]
                 exc_type,
@@ -585,6 +646,7 @@ class _ConnectionContext:
     # not a frozen record - it holds the acquired connection until it is released
     __slots__ = (
         "_acquire_timeout",
+        "_cancelled_fetch",
         "_pool",
         "_pool_context",
     )
@@ -594,9 +656,11 @@ class _ConnectionContext:
         *,
         _pool: Pool,
         _acquire_timeout: float | None,
+        _cancelled_fetch: _CancelledFetch,
     ) -> None:
         self._pool: Pool = _pool
         self._acquire_timeout: float | None = _acquire_timeout
+        self._cancelled_fetch: _CancelledFetch = _cancelled_fetch
         self._pool_context: PoolAcquireContext | None = None  # set by the acquire below
 
     def _record_acquired(
@@ -683,7 +747,7 @@ class _ConnectionContext:
                 sqlstate=_sqlstate(exc),
             ) from exc
 
-        object.__setattr__(self, "_pool_context", pool_context)
+        assign(self, "_pool_context", pool_context)
         self._record_acquired(started)
         return acquired_connection  # pyright: ignore[reportUnknownVariableType]
 
@@ -703,6 +767,21 @@ class _ConnectionContext:
                         *args,
                     )
                 )
+
+            except CancelledError:
+                # releasing waits for the server to acknowledge the cancelled statement, which
+                # a half-open connection never does, up to the acquire timeout (unbounded when
+                # it is disabled) - terminating awaits nothing, and the pool
+                # replaces the closed connection. A transaction block terminates on its own
+                # exit, so only a statement outside of one is terminated here
+                match self._cancelled_fetch:
+                    case "terminate":
+                        _terminate_outside_transaction(acquired_connection)
+
+                    case "release":
+                        pass
+
+                raise
 
             except Exception as exc:
                 raise PostgresException(
@@ -738,11 +817,10 @@ class _ConnectionContext:
             deferrable: bool = False,
         ) -> PostgresTransactionContext:
             return _TransactionContext(
-                _transaction_context=acquired_connection.transaction(
-                    isolation=isolation,
-                    readonly=readonly,
-                    deferrable=deferrable,
-                ),
+                acquired_connection,
+                isolation=isolation,
+                readonly=readonly,
+                deferrable=deferrable,
             )
 
         return PostgresConnection(
@@ -758,7 +836,7 @@ class _ConnectionContext:
         exc_tb: TracebackType | None,
     ) -> None:
         pool_context: PoolAcquireContext | None = self._pool_context
-        object.__setattr__(self, "_pool_context", None)
+        assign(self, "_pool_context", None)
         if pool_context is None:
             return  # nothing was ever acquired
 
@@ -784,6 +862,42 @@ class _ConnectionContext:
                 "Failed to release Postgres connection",
                 sqlstate=_sqlstate(exc),
             ) from exc
+
+
+def _terminate(
+    connection: PoolConnectionProxy,
+    /,
+) -> None:
+    try:
+        connection.terminate()
+
+    except InterfaceError:
+        # asyncpg answers a connection terminated already - by a savepoint inside the block
+        # being left - with this, and there is nothing left to do
+        pass
+
+    except Exception as exc:
+        # terminating is cleanup, so it must not replace the cancellation
+        ctx.log_error(
+            "Failed to terminate Postgres connection",
+            exception=exc,
+        )
+
+
+def _terminate_outside_transaction(
+    connection: PoolConnectionProxy,
+    /,
+) -> None:
+    try:
+        # asyncpg reads it from the last ReadyForQuery, so it is the state before the
+        # cancelled statement
+        in_transaction: bool = connection.is_in_transaction()
+
+    except InterfaceError:
+        return  # released back to the pool when it was lost, nothing left to terminate
+
+    if not in_transaction:
+        _terminate(connection)
 
 
 def _sqlstate(

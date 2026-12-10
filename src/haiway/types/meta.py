@@ -7,7 +7,7 @@ from uuid import UUID
 from haiway.types.basic import BasicValue, basic_value
 from haiway.types.guards import is_mapping
 from haiway.types.mapping_base import MapBase, plain_repr
-from haiway.types.strict_json import finite_float, refused_constant
+from haiway.types.strict_json import refused_constant
 
 __all__ = (
     "Meta",
@@ -193,7 +193,6 @@ class Meta(MapBase[str, BasicValue]):
         match json.loads(
             value,
             parse_constant=refused_constant,
-            parse_float=finite_float,
         ):
             case {**values}:
                 return cls({key: basic_value(value, strict=True) for key, value in values.items()})

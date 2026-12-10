@@ -251,3 +251,8 @@ async def test_alias_of_annotated_result_is_validated() -> None:
 def test_generic_state_result_keeps_its_specialization() -> None:
     assert boxed._argument is Box[int]  # pyright: ignore[reportPrivateUsage]
     assert boxed._result is Box[str]  # pyright: ignore[reportPrivateUsage]
+
+
+def test_empty_name_is_refused() -> None:
+    with raises(ValueError, match="name"):
+        Jobs.register(name="")(plain)

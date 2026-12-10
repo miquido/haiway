@@ -60,8 +60,15 @@ from haiway.helpers.message_queue import (
     MQMessageSource,
     MQQueue,
 )
+from haiway.helpers.processes import Subprocess, SubprocessException
 from haiway.helpers.retries import retry
 from haiway.helpers.statemethods import statemethod
+from haiway.helpers.temporary import (
+    TemporaryAccessing,
+    TemporaryCopying,
+    TemporaryDirectory,
+    TemporaryWriting,
+)
 from haiway.helpers.throttling import throttle
 from haiway.helpers.timeouting import timeout
 from haiway.helpers.uri_template import URITemplate
@@ -106,6 +113,12 @@ __all__ = (
     "MQQueue",
     "PathTraversing",
     "Paths",
+    "Subprocess",
+    "SubprocessException",
+    "TemporaryAccessing",
+    "TemporaryCopying",
+    "TemporaryDirectory",
+    "TemporaryWriting",
     "URITemplate",
     "asynchronous",
     "cache",

@@ -41,7 +41,10 @@ def retry_delay_function(
         case make_delay:
             return make_delay
 
-    def fixed(attempt: int, exc: Exception) -> float:
+    def fixed(
+        attempt: int,
+        exc: Exception,
+    ) -> float:
         return seconds
 
     return fixed

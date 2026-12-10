@@ -1,11 +1,15 @@
+from collections.abc import Callable
 from typing import Any, NoReturn
 
 __all__ = (
+    "assign",
     "refuse_assignment",
     "refuse_deletion",
     "same_copy",
     "same_deepcopy",
 )
+
+assign: Callable[[object, str, Any], None] = object.__setattr__
 
 
 def refuse_assignment(
@@ -17,7 +21,7 @@ def refuse_assignment(
     """Guard making an instance refuse to rebind its attributes.
 
     Assigned as ``__setattr__`` of a final, slotted class which binds its values once,
-    from ``__init__``, through ``object.__setattr__``.
+    from ``__init__``, through ``assign``(``object.__setattr__``).
 
     Raises
     ------

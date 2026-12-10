@@ -3,7 +3,14 @@ from uuid import UUID, uuid4
 
 from pytest import mark, raises
 
-from haiway import JobDecodeFailure, JobException, Jobs, JobsStore, State
+from haiway import (
+    JobDecodeFailure,
+    JobException,
+    JobMissingException,
+    Jobs,
+    JobsStore,
+    State,
+)
 from haiway.context.jobs import InMemoryJobsStore, Job
 from haiway.context.jobs.registration import JobsRegistry
 from haiway.context.jobs.types import (
@@ -151,14 +158,33 @@ async def test_result_which_does_not_decode_raises_decode_failure() -> None:
 
 
 @mark.asyncio
-async def test_result_of_a_job_the_store_does_not_hold_is_missing() -> None:
+async def test_result_of_a_job_the_store_does_not_hold_raises() -> None:
     store: JobsStore = InMemoryJobsStore()
     async with Jobs.scope(store=store):
         job: Job[Output] = await Jobs.spawn(double, Request(n=1))
         await settled_result(job, timeout=5)
         unknown: Job[Output] = job.updating(identifier=uuid4())
 
-        assert await unknown.result() is Missing
+        with raises(JobMissingException) as raised:
+            await unknown.result()
+
+    assert raised.value.identifier == unknown.identifier
+    assert raised.value.name == "result_double"
+    assert str(unknown.identifier) in str(raised.value)
+
+
+@mark.asyncio
+async def test_result_of_a_job_the_store_pruned_raises() -> None:
+    async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=0):
+        job: Job[Output] = await Jobs.spawn(double, Request(n=1))
+        assert await job.result() is Missing  # pending
+        await Jobs.cancel(job.identifier)
+        for _ in range(256):  # the 257th settled job evicts the first one
+            other: Job[Output] = await Jobs.spawn(double, Request())
+            await Jobs.cancel(other.identifier)
+
+        with raises(JobMissingException):
+            await job.result()
 
 
 @mark.asyncio

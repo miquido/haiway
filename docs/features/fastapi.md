@@ -96,7 +96,7 @@ to keep settled jobs beyond that limit, across restarts, or across processes. St
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
-from haiway import Job, JobException, Jobs, Missing, State
+from haiway import Job, JobException, JobMissingException, Jobs, Missing, State
 from haiway.fastapi import ServerContext, application
 from haiway.postgres import PostgresConnectionPool, PostgresJobStore
 
@@ -135,6 +135,9 @@ async def report_status(identifier: UUID) -> dict[str, str]:
 
             case _:  # Missing: pending
                 return {"status": "pending"}
+
+    except JobMissingException as exception:  # removed from the store meanwhile
+        raise HTTPException(status_code=404) from exception
 
     except JobException as exception:
         raise HTTPException(status_code=500, detail=str(exception.detail)) from exception

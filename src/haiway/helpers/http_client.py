@@ -14,7 +14,7 @@ from typing import Any, NoReturn, Protocol, Self, cast, final, overload, runtime
 from haiway.attributes import State
 from haiway.context import ctx
 from haiway.helpers.statemethods import statemethod
-from haiway.types import Missing
+from haiway.types import Missing, assign
 from haiway.utils.exceptions import thrown_exception
 
 __all__ = (
@@ -232,19 +232,19 @@ class HTTPResponse:
         body: HTTPBody,
     ) -> None:
         self.status_code: HTTPStatusCode
-        object.__setattr__(
+        assign(
             self,
             "status_code",
             status_code,
         )
         self.headers: HTTPHeaders
-        object.__setattr__(
+        assign(
             self,
             "headers",
             headers,
         )
         self._body: HTTPBody
-        object.__setattr__(
+        assign(
             self,
             "_body",
             body,
@@ -296,7 +296,7 @@ class HTTPResponse:
             return self._body
 
         generator: AsyncGenerator[bytes] = self._body
-        object.__setattr__(
+        assign(
             self,
             "_body",
             _CONSUMED_BODY,
@@ -309,7 +309,7 @@ class HTTPResponse:
         finally:  # release the backend also when the read is abandoned
             await generator.aclose()
 
-        object.__setattr__(
+        assign(
             self,
             "_body",
             b"".join(parts),
@@ -346,7 +346,7 @@ class HTTPResponse:
             return _buffered_body(self._body)
 
         generator: AsyncGenerator[bytes] = self._body
-        object.__setattr__(
+        assign(
             self,
             "_body",
             _CONSUMED_BODY,

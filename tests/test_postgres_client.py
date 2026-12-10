@@ -129,6 +129,7 @@ def _pool_connection_context(
     return _PoolConnectionContext(
         _pool=_FakePool(*pool_contexts),
         _acquire_timeout=None,
+        _cancelled_fetch="release",
     )
 
 
@@ -338,10 +339,29 @@ class _FailingCleanupTransaction:
         raise UniqueViolationError("deferred constraint violated")
 
 
+class _FailingCleanupConnection:
+    """asyncpg pool connection whose transactions fail to complete."""
+
+    def transaction(
+        self,
+        **options: Any,
+    ) -> _FailingCleanupTransaction:
+        return _FailingCleanupTransaction()
+
+
+def _failing_cleanup_transaction() -> _TransactionContext:
+    return _TransactionContext(
+        _FailingCleanupConnection(),  # pyright: ignore[reportArgumentType]
+        isolation=None,
+        readonly=False,
+        deferrable=False,
+    )
+
+
 @mark.asyncio
 async def test_commit_failure_is_raised_when_nothing_else_propagates() -> None:
     # a lost commit is the only failure there is, and the caller must hear it
-    transaction = _TransactionContext(_transaction_context=_FailingCleanupTransaction())  # pyright: ignore[reportArgumentType]
+    transaction = _failing_cleanup_transaction()
 
     with raises(PostgresException, match="Failed to commit"):
         async with transaction:
@@ -352,7 +372,7 @@ async def test_commit_failure_is_raised_when_nothing_else_propagates() -> None:
 async def test_rollback_failure_does_not_mask_the_body_exception() -> None:
     # the exception that caused the rollback is more useful than the rollback
     # failure, so it is the one that propagates
-    transaction = _TransactionContext(_transaction_context=_FailingCleanupTransaction())  # pyright: ignore[reportArgumentType]
+    transaction = _failing_cleanup_transaction()
 
     with raises(ValueError, match="body failed"):
         async with transaction:

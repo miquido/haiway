@@ -3,10 +3,8 @@ from datetime import datetime
 from typing import Any, Final
 from uuid import UUID
 
-from haiway.attributes.annotations import Redaction
 from haiway.types import Missing
 from haiway.types.guards import is_bytes_like, is_mapping, is_sequence, is_set
-from haiway.types.sensitive import Redacted
 
 __all__ = (
     "escape_controls",
@@ -179,9 +177,6 @@ def format_str(  # noqa: PLR0911 PLR0912 C901
     elif is_bytes_like(value):
         return f"<<<{len(value)} bytes>>>"
 
-    elif isinstance(value, Redacted):
-        return escape_controls(value.text)
-
     elif is_set(value):
         return _set_str(
             value,
@@ -246,7 +241,7 @@ def _element_str(
 def _object_variables(
     other: object,
     /,
-) -> Iterable[tuple[str, Redaction | None, Any]] | None:
+) -> Iterable[tuple[str, str | None, Any]] | None:
     # `State` keeps its values in slots, so the names come from
     # what the type declares rather than from an instance `__dict__`
     if fields := getattr(type(other), "__FIELDS__", ()):
@@ -271,7 +266,7 @@ def _object_str(
     indent: int,
 ) -> str:
     indent_str: str = " " * indent
-    variables: Iterable[tuple[str, Redaction | None, Any]] | None = _object_variables(other)
+    variables: Iterable[tuple[str, str | None, Any]] | None = _object_variables(other)
     if variables is None:
         # Preserve caller indentation across multiline string representations
         raw = str(other)
@@ -290,9 +285,13 @@ def _object_str(
 
         # a redaction rendered as it is, single line values are indented by the
         # attribute renderer
-        value_string: str = format_str(
-            value if redaction is None else redaction.render(value),
-            indent=indent + 2,
+        value_string: str = (
+            format_str(
+                value,
+                indent=indent + 2,
+            )
+            if redaction is None
+            else escape_controls(redaction)
         )
 
         if value_string:

@@ -2,6 +2,7 @@ from asyncio import (
     CancelledError,
     Semaphore,
     Task,
+    TaskGroup,
     Timeout,
     current_task,
     get_running_loop,
@@ -10,7 +11,8 @@ from asyncio import (
     timeout_at,
     wait,
 )
-from contextvars import ContextVar, Token, copy_context
+from collections.abc import Mapping
+from contextvars import Context, ContextVar, copy_context
 from typing import TYPE_CHECKING, Any, ClassVar, Final, final
 from uuid import UUID, uuid7
 
@@ -30,7 +32,6 @@ from haiway.context.jobs.types import (
     JobRetry,
     JobReturn,
 )
-from haiway.context.tasks import ContextTaskGroup
 from haiway.types import Missing
 
 if TYPE_CHECKING:
@@ -38,9 +39,36 @@ if TYPE_CHECKING:
 
 __all__ = ("JobsExecutor",)
 
-# seconds an idle worker waits before claiming again, doubled after every empty claim
-_IDLE_DELAY_MIN: Final[float] = 0.05
-_IDLE_DELAY_MAX: Final[float] = 2.0
+# seconds before the store is asked again after an empty or failed claim or a failed release,
+# doubled after every one
+_RETRY_DELAY_MIN: Final[float] = 0.05
+_RETRY_DELAY_MAX: Final[float] = 2.0
+# seconds a release is retried for at least, also past the deadline of its claim - the store
+# records a late release as well, a result past the time limit still finishes a pending job
+_RELEASE_TIME_MIN: Final[float] = 5.0
+# seconds a claim may take at most, also below the shortest time limit - the only claimer holds
+# back every claim while it waits
+_CLAIM_TIME_MAX: Final[float] = 30.0
+# seconds the shutdown waits for the claims and releases still in flight once no try runs,
+# before abandoning them
+_SHUTDOWN_GRACE: Final[float] = 5.0
+# seconds the shutdown waits for the claims and releases it abandoned to end their cancellation,
+# before leaving them running
+_ABANDON_GRACE: Final[float] = 1.0
+
+
+@final
+class _Claimed:
+    __slots__ = ("deadline", "request")
+
+    def __init__(
+        self,
+        request: JobRequest,
+        deadline: float,
+    ) -> None:
+        self.request: JobRequest = request
+        # the deadline of the claim by the local clock
+        self.deadline: float = deadline
 
 
 @final
@@ -51,19 +79,25 @@ class JobsExecutor:
 
     def __init__(
         self,
+        runtime: JobsRuntime,
+        /,
         *,
         store: JobsStoreSession,
         concurrency_limit: int,
     ) -> None:
+        # the runtime of the jobs, which tells whether it stops
+        self._runtime: JobsRuntime = runtime
         self._store_session: JobsStoreSession = store
         self._concurrency_limit: int = concurrency_limit
         self._executor: Task[None] | None = None
-        # the runtime this executor belongs to, attached by it right after its construction
-        self._runtime: JobsRuntime | None = None
-        self._idle_delay: float = _IDLE_DELAY_MIN
         # releases and claims in flight, awaited by the shutdown before the session closes
         self._releases: set[Task[None]] = set()
-        self._claims: set[Task[JobRequest | None]] = set()
+        self._claims: set[Task[_Claimed | None]] = set()
+        # the claims failed since the last one the store answered, made one at a time
+        self._claim_failures: int = 0
+        # set by the shutdown once it abandons what is in flight: nothing is given back from
+        # then on, the store may be closed by the time a claim completes
+        self._abandoning: bool = False
 
     async def startup(self) -> None:
         assert self._executor is None  # nosec: B101
@@ -74,21 +108,71 @@ class JobsExecutor:
             self._start_execution(),
             context=copy_context(),
         )
+        self._executor.add_done_callback(self._stopped)
+
+    def _stopped(
+        self,
+        executor: Task[None],
+        /,
+    ) -> None:
+        # it ends only by the cancellation of the shutdown
+        if not executor.cancelled():
+            ctx.log_error(
+                "Jobs executor stopped unexpectedly, no more jobs are claimed",
+                exception=executor.exception(),
+            )
+
+        elif self._runtime.open:
+            ctx.log_error("Jobs executor was cancelled unexpectedly, no more jobs are claimed")
+
+    def stop(self) -> None:
+        # stops claiming and cancels the running tries, which give their jobs back - the
+        # shutdown waits for what is still in flight
+        if self._executor is not None:
+            self._executor.cancel()
 
     async def shutdown(self) -> None:
-        if self._executor is None:
+        executor: Task[None] | None = self._executor
+        if executor is None:
             return  # spawning only, nothing was claimed
 
-        self._executor.cancel()
+        self.stop()
         try:
-            await self._executor
-
-        except BaseException:
-            pass  # ignore, just wait
+            # it ends cancelled, any other end was logged when it happened
+            await wait((executor,))
 
         finally:
-            while self._releases or self._claims:  # outcomes still being stored, claims made
-                await wait((*self._releases, *self._claims))
+            loop = get_running_loop()
+            ending: float = loop.time() + _SHUTDOWN_GRACE
+            # outcomes still being stored, claims made - a claim completing meanwhile adds the
+            # release giving its request back before the wait returns
+            pending: tuple[Task[Any], ...] = (*self._releases, *self._claims)
+            while pending and loop.time() < ending:
+                await wait(pending, timeout=ending - loop.time())
+                pending = (*self._releases, *self._claims)
+
+            # a claim completed meanwhile gives nothing back any more
+            self._abandoning = True
+            pending = tuple(task for task in pending if not task.done())
+            if pending:
+                # their jobs stay claimed until their deadlines pass, the claims after them
+                # count them as tries - the same as a crash of the runtime
+                ctx.log_error(
+                    "Jobs shutdown abandoned %d claims and releases in flight",
+                    len(pending),
+                )
+                for task in pending:
+                    task.cancel()
+
+                # a store which does not end a cancelled call holds up the shutdown no further:
+                # the store closes with them running, and once their calls end they neither
+                # retry nor give a request back
+                _, left = await wait(pending, timeout=_ABANDON_GRACE)
+                if left:
+                    ctx.log_error(
+                        "Jobs shutdown left %d cancelled claims and releases running",
+                        len(left),
+                    )
 
             # the task keeps the context it ran in, which holds the runtime holding this
             # executor - dropping it lets the state of the context go without a collection
@@ -96,54 +180,78 @@ class JobsExecutor:
 
     async def _start_execution(self) -> None:
         assert self._concurrency_limit > 0  # nosec: B101
-        # local task group for more granular management
-        async with ContextTaskGroup() as group:
-            # the slot of the task being spawned is not counted, so waiting for a free
-            # one happens right after a spawn instead of ahead of it - which keeps the
-            # source from being consumed any further than the running tasks allow
-            slots: Semaphore = Semaphore(self._concurrency_limit - 1)
+        slots: Semaphore = Semaphore(self._concurrency_limit)
+        delay: float = _RETRY_DELAY_MIN
 
-            def complete(
-                task: Task[None],
-                /,
-            ) -> None:
-                slots.release()  # free the slot for the next task
+        def complete(
+            task: Task[None],
+            /,
+        ) -> None:
+            slots.release()  # free the slot for the next claim
 
+        async with TaskGroup() as group:
             while True:  # until cancelled by the shutdown
-                # not kept in a local: the frame outlives the loop in the traceback of its
-                # cancellation, which would keep the task and the context it holds
-                group.run(self._execute_job).add_done_callback(complete)
+                # a single claimer, claiming once whenever a slot is free
                 await slots.acquire()
+                # a runner of its own for each claim, so only this claim may release what it
+                # claimed - not a late try of an earlier claim of this runtime
+                runner: UUID = uuid7()
+                claimed: _Claimed | None = await self._claim(runner)
+                if claimed is None:
+                    slots.release()
+                    await sleep(delay)  # polling, backing off while there is nothing to run
+                    delay = min(delay * 2, _RETRY_DELAY_MAX)
+                    continue
 
-    async def _execute_job(self) -> None:
-        # the store counts the deadline from within the claim, counting the time limit from
-        # before it keeps the local limit from ending past the deadline
-        claimed: float = get_running_loop().time()
-        # a runner of its own for each claim, so only this claim may release what it claimed -
-        # not a late try of an earlier claim of this runtime, which expired
-        runner: UUID = uuid7()
-        request: JobRequest | None = await self._claim(runner)
-        if request is None:
-            await self._idle()
-            return  # try again - polling
+                delay = _RETRY_DELAY_MIN
+                # started at once, so a cancellation of the group cannot drop the request before
+                # the try takes it - not kept in a local: the frame outlives the loop in the
+                # traceback of its cancellation, which would keep the task and its context
+                group.create_task(
+                    self._execute_job(
+                        runner,
+                        claimed.request,
+                        deadline=claimed.deadline,
+                    ),
+                    context=copy_context(),
+                    eager_start=True,
+                ).add_done_callback(complete)
 
-        self._idle_delay = _IDLE_DELAY_MIN
-
+    async def _execute_job(
+        self,
+        runner: UUID,
+        request: JobRequest,
+        /,
+        *,
+        deadline: float,
+    ) -> None:
         outcome: JobReleaseOutcome
         try:
             outcome = await self._run(
                 request,
-                claimed=claimed,
+                deadline=deadline,
+            )
+
+        except (KeyboardInterrupt, SystemExit) as signal:
+            # raised by the job or by a retry setting: the try counts as failed, retried at
+            # once while tries are left, and the signal starts the shutdown at once - the scope
+            # raises it once the shutdown completes. Nothing is awaited until the release is
+            # made, as stopping cancels this task
+            ctx.log_error(
+                "Job %s raised %s, stopping the jobs runtime",
+                request.identifier,
+                signal.__class__.__qualname__,
+            )
+            self._runtime.interrupt(signal)
+            detail: str = signal.__class__.__qualname__
+            outcome = (
+                JobRetry(delay=0.0, detail=detail)
+                if request.attempt <= JobsRegistry.job(request.name)._retry_limit  # pyright: ignore[reportPrivateUsage]
+                else JobFail(detail=detail)
             )
 
         except BaseException as exc:
-            if isinstance(exc, CancelledError) and _cancelling():
-                # stopping, the try is given back and not counted
-                await self._release(runner, request.identifier, JobReturn())
-                raise
-
-            # the result or a retry setting of the job failed - a cancellation it raised
-            # itself as well, which does not stop the worker
+            # the result or a retry setting of the job failed
             ctx.log_error(
                 "Settling job %s failed: %s",
                 request.identifier,
@@ -151,129 +259,254 @@ class JobsExecutor:
             )
             outcome = JobFail(detail=exc.__class__.__qualname__)
 
-        await self._release(
+        release: Task[None] = self._release(
             runner,
             request.identifier,
             outcome,
+            deadline=deadline,
         )
+        if self._runtime.open:
+            # the slot is held until the outcome is stored, claiming no more meanwhile - while
+            # stopping, the shutdown waits for it instead
+            await shield(release)
 
     async def _claim(
         self,
         runner: UUID,
         /,
-    ) -> JobRequest | None:
-        # a task of its own, which the cancellation of the worker does not stop and the
+    ) -> _Claimed | None:
+        # the store counts the deadline from within the claim, counting the time limit from
+        # before it keeps the local limit from ending past the deadline
+        claimed: float = get_running_loop().time()
+        limits: Mapping[str, float] = JobsRegistry.limits()  # request only registered jobs
+        if not limits:
+            return None  # nothing is registered, nothing to claim
+
+        # a task of its own, which the cancellation of the claimer does not stop and the
         # shutdown waits for, so a claim is never left orphaned
-        claim: Task[JobRequest | None] = get_running_loop().create_task(self._claiming(runner))
+        claim: Task[_Claimed | None] = get_running_loop().create_task(
+            self._claiming(
+                runner,
+                limits,
+                claimed=claimed,
+            )
+        )
         self._claims.add(claim)
         claim.add_done_callback(self._claims.discard)
         try:
             return await shield(claim)
 
         except CancelledError:  # stopping, a request handed out meanwhile is given back
-            while not claim.done():
-                try:
-                    await wait((claim,))
 
-                except CancelledError:
-                    pass  # cancelled again, the claim is still waited for
+            def give_back(
+                claim: Task[_Claimed | None],
+                /,
+            ) -> None:
+                if self._abandoning:
+                    # abandoned by the shutdown, also when the store handed out a request
+                    # nonetheless: the store may be closed by now, the request stays claimed
+                    # until its deadline - the same as a crash of the runtime
+                    return
 
-            request: JobRequest | None = claim.result()
-            if request is not None:
-                await self._release(runner, request.identifier, JobReturn())
+                if claim.exception() is not None:
+                    return  # a request of a name not requested, logged by the claim
 
+                claimed: _Claimed | None = claim.result()
+                if claimed is not None:
+                    self._release(
+                        runner,
+                        claimed.request.identifier,
+                        JobReturn(),
+                        deadline=claimed.deadline,
+                    )
+
+            # called once the claim completes, or soon when it did already - before the
+            # shutdown, waiting for the claim, looks at the releases again
+            claim.add_done_callback(give_back)
             raise
 
     async def _claiming(
         self,
         runner: UUID,
+        limits: Mapping[str, float],
         /,
-    ) -> JobRequest | None:
+        *,
+        claimed: float,
+    ) -> _Claimed | None:
+        request: JobRequest | None
         try:
-            return await self._store_session.claim(
-                JobClaim(
-                    runner=runner,
-                    limits=JobsRegistry.limits(),  # request only registered jobs
+            # the only claimer waits for no longer than the shortest time limit requested and
+            # _CLAIM_TIME_MAX, so a store which stalls holds back the claims for no longer than
+            # any try may take - a claim the store made meanwhile costs a try once its deadline
+            # passes, the same as a crash of the runtime
+            async with timeout_at(claimed + min(*limits.values(), _CLAIM_TIME_MAX)):
+                request = await self._store_session.claim(
+                    JobClaim(
+                        runner=runner,
+                        limits=limits,
+                    )
                 )
-            )
 
-        except BaseException as exc:  # the store is unavailable, claim again after a while
-            ctx.log_error(
-                "Claiming jobs failed: %s",
-                exc.__class__.__qualname__,
-            )
+        except (CancelledError, Exception) as exc:
+            if isinstance(exc, CancelledError):
+                claiming: Task[Any] | None = current_task()
+                assert claiming is not None  # nosec: B101
+                if claiming.cancelling():
+                    raise  # abandoned by the shutdown
+
+                # the store raised a cancellation nobody requested, which its contract rules
+                # out - claimed again after a while, like after any other failure of the store
+                ctx.log_error("Store raised a cancellation claiming jobs, which it must never do")
+
+            # the store is unavailable, claimed again after a while - only the first failure of
+            # a run of them is an error, never with its message
+            self._claim_failures += 1
+            if self._claim_failures == 1:
+                ctx.log_error(
+                    "Claiming jobs failed: %s",
+                    exc.__class__.__qualname__,
+                )
+
+            else:
+                ctx.log_debug(
+                    "Claiming jobs failed again: %s",
+                    exc.__class__.__qualname__,
+                )
+
             return None
 
-    async def _release(
+        if self._claim_failures:
+            ctx.log_info(
+                "Claiming jobs succeeded again after %d failures",
+                self._claim_failures,
+            )
+            self._claim_failures = 0
+
+        if request is None:
+            return None  # nothing to run
+
+        limit: float | None = limits.get(request.name)
+        if limit is None:
+            # a breach of the contract of the store, which stops the executor - logged here, also
+            # when nothing awaits the claim any more
+            message: str = (
+                f"Store handed out job {request.identifier} of the name {request.name!r},"
+                " which was not requested - no more jobs are claimed"
+            )
+            ctx.log_error("%s", message)
+            raise RuntimeError(message)
+
+        return _Claimed(request, claimed + limit)
+
+    def _release(
         self,
         runner: UUID,
         identifier: UUID,
         outcome: JobReleaseOutcome,
         /,
-    ) -> None:
+        *,
+        deadline: float,
+    ) -> Task[None]:
         # a task of its own, which the cancellation of the worker does not stop and the
         # shutdown waits for, so an outcome is stored before the session closes
         release: Task[None] = get_running_loop().create_task(
-            self._releasing(runner, identifier, outcome)
+            self._releasing(
+                JobRelease(
+                    runner=runner,
+                    identifier=identifier,
+                    outcome=outcome,
+                ),
+                deadline=deadline,
+            )
         )
         self._releases.add(release)
         release.add_done_callback(self._releases.discard)
-        await shield(release)
+        return release
 
     async def _releasing(
         self,
-        runner: UUID,
-        identifier: UUID,
-        outcome: JobReleaseOutcome,
+        release: JobRelease,
         /,
+        *,
+        deadline: float,
     ) -> None:
-        try:
+        loop = get_running_loop()
+        # retried until the deadline of the claim, and for _RELEASE_TIME_MIN at least
+        ending: float = max(deadline, loop.time() + _RELEASE_TIME_MIN)
+        delay: float = _RETRY_DELAY_MIN
+        failures: int = 0
+        while True:
             try:
-                await self._store_session.release(
-                    JobRelease(
-                        runner=runner,
-                        identifier=identifier,
-                        outcome=outcome,
+                async with timeout_at(ending):
+                    await self._store_session.release(release)
+
+                return
+
+            except (CancelledError, Exception) as exc:
+                releasing: Task[Any] | None = current_task()
+                assert releasing is not None  # nosec: B101
+                if releasing.cancelling():
+                    if isinstance(exc, CancelledError):
+                        raise  # abandoned by the shutdown
+
+                    # abandoned by the shutdown, and the store ended the cancelled call with
+                    # another failure: it may be closed by now, never retried
+                    return
+
+                if isinstance(exc, CancelledError):
+                    # the store raised a cancellation nobody requested, which its contract rules
+                    # out - retried like any other failure of the store
+                    ctx.log_error(
+                        "Store raised a cancellation releasing job %s, which it must never do",
+                        release.identifier,
                     )
-                )
 
-            except JobContentRejected:
-                if not isinstance(outcome, JobFinish):
-                    raise
-
-                # the result cannot be held, the job fails instead of running again
-                ctx.log_error(
-                    "Store rejected the result of job %s",
-                    identifier,
-                )
-                await self._store_session.release(
-                    JobRelease(
-                        runner=runner,
-                        identifier=identifier,
+                elif isinstance(exc, JobContentRejected) and isinstance(release.outcome, JobFinish):
+                    # the result cannot be held, the job fails instead of running again
+                    ctx.log_error(
+                        "Store rejected the result of job %s",
+                        release.identifier,
+                    )
+                    release = release.updating(
                         outcome=JobFail(detail=JobContentRejected.__qualname__),
                     )
-                )
+                    continue
 
-        except BaseException as exc:
-            # the job stays claimed until its deadline passes, the claim after it counts it
-            # as a try - the same as a crash of the runtime
-            ctx.log_error(
-                "Releasing job %s failed: %s",
-                identifier,
-                exc.__class__.__qualname__,
-            )
+                failures += 1
+                if loop.time() + delay >= ending:
+                    # the job stays claimed until its deadline passes, the claim after it counts
+                    # it as a try - the same as a crash of the runtime
+                    ctx.log_error(
+                        "Releasing job %s gave up after %d failures: %s",
+                        release.identifier,
+                        failures,
+                        exc.__class__.__qualname__,
+                    )
+                    return
 
-    async def _idle(self) -> None:
-        delay: float = self._idle_delay
-        self._idle_delay = min(delay * 2, _IDLE_DELAY_MAX)
-        await sleep(delay)
+                if failures == 1:  # the ones after it until the end are only debugged
+                    ctx.log_error(
+                        "Releasing job %s failed: %s, retrying until the deadline of its claim",
+                        release.identifier,
+                        exc.__class__.__qualname__,
+                    )
+
+                else:
+                    ctx.log_debug(
+                        "Releasing job %s failed again: %s",
+                        release.identifier,
+                        exc.__class__.__qualname__,
+                    )
+
+            await sleep(delay)
+            delay = min(delay * 2, _RETRY_DELAY_MAX)
 
     async def _run(
         self,
         request: JobRequest,
         /,
         *,
-        claimed: float,
+        deadline: float,
     ) -> JobReleaseOutcome:
         try:
             job: JobFunction[Any, Any] = JobsRegistry.job(request.name)
@@ -299,28 +532,39 @@ class JobsExecutor:
             )
             return JobFail(detail=exc.__class__.__qualname__)
 
-        limit: Timeout = timeout_at(claimed + job._time_limit)  # pyright: ignore[reportPrivateUsage]
-        assert self._runtime is not None  # nosec: B101
-        current: Token[tuple[UUID, JobsRuntime]] = JobsExecutor._current.set(
-            (request.identifier, self._runtime)
+        limit: Timeout = timeout_at(deadline)
+        context: Context = copy_context()
+        context.run(JobsExecutor._current.set, (request.identifier, self._runtime))
+        # a task of its own for each try, so a cancellation the job requests of its own task
+        # ends the try and never reaches the worker
+        attempt: Task[State | KeyboardInterrupt | SystemExit] = get_running_loop().create_task(
+            _attempt(
+                job,
+                request,
+                argument,
+                limit=limit,
+            ),
+            context=context,
         )
+        # stopped by the shutdown, or with the executor when it stops unexpectedly
+        stopped: bool = False
+        while not attempt.done():
+            try:
+                await wait((attempt,))
+
+            except CancelledError:  # the try is cancelled and still waited for
+                stopped = True
+                attempt.cancel()
+
+        result: State | KeyboardInterrupt | SystemExit
         try:
-            async with limit:
-                # a scope of its own for each try, which logs its failure and holds the
-                # tasks the job spawns
-                # which is linked to the scope which spawned the job, in a trace of its own
-                async with ctx.scope(
-                    request.name,
-                    kind="consumer",
-                    links=() if request.origin is Missing else (request.origin,),
-                ):
-                    result: State = await job._run_validated(argument)  # pyright: ignore[reportPrivateUsage]
+            result = attempt.result()
 
         except BaseException as exc:
-            if isinstance(exc, CancelledError) and _cancelling():
-                raise  # stopping
+            if stopped or not self._runtime.open:
+                return JobReturn()  # stopped by the runtime, not counted
 
-            # a cancellation the job raised itself is a failure like any other
+            # a cancellation the job requested itself is a failure like any other
             return self._failed(
                 job,
                 request,
@@ -328,14 +572,19 @@ class JobsExecutor:
                 expired=limit.expired(),
             )
 
-        finally:
-            JobsExecutor._current.reset(current)
+        if isinstance(result, KeyboardInterrupt | SystemExit):
+            raise result  # ends the runtime, the try counts as failed
 
+        if stopped or not self._runtime.open:
+            # the job ignored the cancellation of the runtime - its result is not taken
+            return JobReturn()
+
+        # also past the time limit, when the job ignored its cancellation - the store takes a
+        # late result while the job is pending
         return self._finished(
             job,
             request,
             result=result,
-            expired=limit.expired(),
         )
 
     def _finished(
@@ -345,20 +594,7 @@ class JobsExecutor:
         /,
         *,
         result: State,
-        expired: bool,
     ) -> JobReleaseOutcome:
-        if _cancelling():
-            # the job ignored the cancellation of the shutdown, its result is not taken
-            raise CancelledError()
-
-        if expired:  # the job ignored its cancellation, the result came too late
-            return self._failed(
-                job,
-                request,
-                exception=TimeoutError(),
-                expired=True,
-            )
-
         if not isinstance(result, job._result):  # pyright: ignore[reportPrivateUsage]
             ctx.log_error(
                 "Job %s returned %s instead of %s",
@@ -379,10 +615,6 @@ class JobsExecutor:
         exception: BaseException,
         expired: bool,
     ) -> JobFail | JobRetry:
-        if _cancelling():
-            # cancelled meanwhile, the job turned its cancellation into another exception
-            raise CancelledError() from exception
-
         # the job may turn the cancellation of its time limit into another exception as well
         failure: BaseException = TimeoutError() if expired else exception
         if (
@@ -400,7 +632,26 @@ class JobsExecutor:
         return JobFail(detail=failure.__class__.__qualname__)
 
 
-def _cancelling() -> bool:
-    task: Task[Any] | None = current_task()
-    assert task is not None  # nosec: B101
-    return task.cancelling() > 0
+async def _attempt(
+    job: JobFunction[Any, Any],
+    request: JobRequest,
+    argument: State,
+    /,
+    *,
+    limit: Timeout,
+) -> State | KeyboardInterrupt | SystemExit:
+    try:
+        async with limit:
+            # a scope of its own for each try, which logs its failure and holds the tasks the
+            # job spawns, linked to the scope which spawned the job, in a trace of its own
+            async with ctx.scope(
+                request.name,
+                kind="consumer",
+                links=() if request.origin is Missing else (request.origin,),
+            ):
+                return await job._run_validated(argument)  # pyright: ignore[reportPrivateUsage]
+
+    except (KeyboardInterrupt, SystemExit) as signal:
+        # returned rather than raised, which asyncio would raise out of the event loop at once,
+        # before the try is given back and the runtime shut down
+        return signal

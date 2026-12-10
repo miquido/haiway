@@ -198,6 +198,8 @@ values once and refuses to rebind or delete them:
 from collections.abc import Callable
 from typing import Any, NoReturn, final
 
+from haiway.types import assign
+
 @final
 class RetryPolicy:
     attempts: int
@@ -212,9 +214,9 @@ class RetryPolicy:
         attempts: int = 3,
         on_retry: Callable[[int], None] | None = None,
     ) -> None:
-        object.__setattr__(self, "attempts", attempts)
-        object.__setattr__(self, "backoff_seconds", backoff_seconds)
-        object.__setattr__(self, "on_retry", on_retry)
+        assign(self, "attempts", attempts)
+        assign(self, "backoff_seconds", backoff_seconds)
+        assign(self, "on_retry", on_retry)
 
     def __setattr__(self, name: str, value: Any) -> NoReturn:
         raise AttributeError(f"Can't modify immutable RetryPolicy, attribute - '{name}'")

@@ -1,10 +1,11 @@
-from asyncio import CancelledError, Event, ensure_future, sleep
-from collections.abc import AsyncIterator
+import logging
+from asyncio import CancelledError, Event, Task, all_tasks, current_task, ensure_future, sleep
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any
 
-from pytest import mark, raises
+from pytest import LogCaptureFixture, mark, raises
 
 from haiway import State, ctx
 from haiway.context.disposables import ContextDisposables, Disposables
@@ -452,3 +453,84 @@ async def test_cancelled_again_during_failed_preparation_cleanup_waits() -> None
         await task
 
     assert disposed.is_set()
+
+
+@mark.asyncio
+async def test_cleanup_cancelled_itself_ends_failed_preparation_as_cancelled() -> None:
+    cleanups: list[Task[Any]] = []
+    known: set[Task[Any]] = all_tasks()
+
+    class PreparedDisposable:
+        async def __aenter__(self) -> Any:
+            return ExampleState(value="prepared")
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+        ) -> None:
+            current = current_task()
+            assert current is not None
+            # the cleanup running this disposal, as a loop shutting down cancels it
+            cleanups.extend(all_tasks() - known - {current})
+            await Event().wait()
+
+    failure = RuntimeError("preparation failed")
+    disposables = Disposables(
+        (
+            PreparedDisposable(),
+            MockDisposable(enter_exception=failure),
+        )
+    )
+    entering = ensure_future(disposables.__aenter__())
+    known.add(entering)
+    while not cleanups:
+        await sleep(0)
+
+    (cleanup,) = cleanups
+    cleanup.cancel()
+    with raises(CancelledError) as cancelled:
+        await entering
+
+    # the entry itself was never cancelled - the cancellation of its cleanup goes on
+    assert cancelled.value.__cause__ is failure
+
+
+@mark.asyncio
+async def test_cleanup_failing_while_cancelled_ends_failed_preparation_as_cancelled(
+    caplog: LogCaptureFixture,
+) -> None:
+    entering: Task[Any]
+    cleanup_failure = RuntimeError("cleanup failed")
+
+    class PreparedDisposable:
+        async def __aenter__(self) -> Any:
+            return ExampleState(value="prepared")
+
+        def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+        ) -> Coroutine[Any, Any, None]:
+            # the cleanup fails while the entry waiting for it is cancelled
+            entering.cancel()
+            raise cleanup_failure
+
+    failure = RuntimeError("preparation failed")
+    disposables = Disposables(
+        (
+            PreparedDisposable(),
+            MockDisposable(enter_exception=failure),
+        )
+    )
+    entering = ensure_future(disposables.__aenter__())
+    with caplog.at_level(logging.ERROR), raises(CancelledError) as cancelled:
+        await entering
+
+    assert cancelled.value.__cause__ is failure
+    (record,) = caplog.records
+    assert record.getMessage() == "Disposables cleanup failed during cancellation"
+    assert record.exc_info is not None
+    assert record.exc_info[1] is cleanup_failure

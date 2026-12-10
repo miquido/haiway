@@ -65,7 +65,9 @@ class JobFunction[Argument: State, Result: State](
         )
         assert not self._variadic_keyword_arguments  # nosec: B101
         self.name: str = name if name is not None else function.__name__
-        assert self.name  # nosec: B101
+        if not self.name:
+            raise ValueError("Job name has to be a non-empty string")
+
         check_time_limit(self.name, time_limit)
 
         if isinstance(retry_limit, bool) or retry_limit < 0:
@@ -143,6 +145,14 @@ class JobsRegistry:
     def limits(cls) -> Mapping[str, float]:
         # the time limit of each registered job by its name, as claims take them
         return {name: job._time_limit for name, job in cls._registry.items()}  # pyright: ignore[reportPrivateUsage]
+
+    @classmethod
+    def registered(
+        cls,
+        job: JobFunction[Any, Any],
+    ) -> bool:
+        # the very job registered under its name, not another one of the same name
+        return cls._registry.get(job.name) is job
 
     @classmethod
     def job(

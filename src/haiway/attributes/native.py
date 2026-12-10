@@ -54,7 +54,7 @@ from haiway.attributes.annotations import (
     ValidableAttribute,
 )
 from haiway.attributes.attribute import Attribute
-from haiway.types.frozen import same_copy, same_deepcopy
+from haiway.types import Missing, same_copy, same_deepcopy
 
 __all__ = (
     "ConversionHooks",
@@ -672,8 +672,21 @@ def _entry(field: Attribute) -> tuple[Any, ...]:
         field.spec,
         field._validated_default,  # pyright: ignore[reportPrivateUsage]
         # what gives the default as declared, for the extension to tell whether it can be kept
-        field.default if field.default.constant else None,
+        _declared_default(field),
     )
+
+
+def _declared_default(field: Attribute) -> Callable[[], Any] | None:
+    # what gives the default as declared when it is the same every time, `None` when it
+    # is computed - no default at all is the same `Missing` every time
+    if field.default is None:
+        return _no_default
+
+    return field.default if field.default.constant else None
+
+
+def _no_default() -> Any:
+    return Missing
 
 
 def install(

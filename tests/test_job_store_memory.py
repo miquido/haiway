@@ -140,7 +140,7 @@ async def test_empty_limits_match_nothing(session: JobsStoreSession) -> None:
     assert await session.claim(JobClaim(runner=RUNNER, limits={})) is None
 
 
-async def test_deadline_is_the_start_plus_the_limit_of_the_claimed_name(
+async def test_claimable_is_the_deadline_of_the_start_plus_the_limit_of_the_claimed_name(
     session: JobsStoreSession,
 ) -> None:
     await session.record(JobSpawn(name="a", argument="1"))
@@ -156,7 +156,8 @@ async def test_deadline_is_the_start_plus_the_limit_of_the_claimed_name(
         (attempt,) = summary.attempts
         assert attempt.runner == RUNNER
         assert before <= attempt.started <= after
-        assert (attempt.deadline - attempt.started).total_seconds() == limit
+        assert isinstance(summary.claimable, datetime)
+        assert (summary.claimable - attempt.started).total_seconds() == limit
         assert attempt.end is Missing
         assert summary.status == "claimed"
 
@@ -289,7 +290,9 @@ async def test_release_of_a_settled_job_is_ignored(session: JobsStoreSession) ->
     assert summary.status == "finished"
 
 
-async def test_release_after_a_reclaim_is_ignored(session: JobsStoreSession) -> None:
+async def test_late_result_after_a_reclaim_finishes_the_job_once(
+    session: JobsStoreSession,
+) -> None:
     await session.record(JobSpawn(name="a", argument="1"))
     request: JobRequest = await claimed(session, limits={"a": SHORT})
     await asyncio.sleep(PASSED)
@@ -302,11 +305,15 @@ async def test_release_after_a_reclaim_is_ignored(session: JobsStoreSession) -> 
         JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobRetry(delay=0))
     )
 
-    assert isinstance(await session.fetch(JobFetch(identifier=request.identifier)), JobPending)
+    assert await session.fetch(JobFetch(identifier=request.identifier)) == JobResult(
+        name="a", identifier=request.identifier, content="1"
+    )
     (summary,) = await summaries(session)
     assert len(summary.attempts) == 2
-    assert summary.attempts[-1].end is Missing
-    assert summary.status == "claimed"
+    assert isinstance(summary.attempts[0].end, JobAttemptFinished)
+    assert summary.attempts[-1].end is Missing  # the newer claim is not stopped
+    assert summary.claimable is Missing
+    assert summary.status == "finished"
 
 
 async def test_release_after_the_claim_gave_the_job_back_is_ignored(
@@ -345,7 +352,8 @@ async def test_retry_keeps_the_job_pending_until_the_retry_comes(
     (summary,) = await summaries(session)
     (attempt,) = summary.attempts
     assert isinstance(attempt.end, JobAttemptRetried)
-    retry: datetime = attempt.end.retry
+    assert isinstance(summary.claimable, datetime)
+    retry: datetime = summary.claimable
     assert before <= attempt.end.ended <= after
     assert before.timestamp() + SHORT <= retry.timestamp() <= after.timestamp() + SHORT
     assert summary.status == "pending"
@@ -600,7 +608,8 @@ async def test_retried_attempt_carries_the_detail_and_the_retry_time(
     end: JobAttemptEnd | Missing = summary.attempts[-1].end
     assert isinstance(end, JobAttemptRetried)
     assert end.detail == "ValueError"
-    assert (end.retry - end.ended).total_seconds() == 60
+    assert isinstance(summary.claimable, datetime)
+    assert (summary.claimable - end.ended).total_seconds() == 60
     assert summary.status == "pending"
 
 
@@ -684,3 +693,27 @@ async def test_cancelled_jobs_count_as_settled_for_the_eviction(
         await session.cancel(JobCancel(identifier=identifier))
 
     assert await session.fetch(JobFetch(identifier=first)) is Missing
+
+
+async def test_claims_keep_their_order_across_returns_retries_and_evictions(
+    session: JobsStoreSession,
+) -> None:
+    # every job claimed, given back and settled again leaves the order of the rest as it was
+    recorded: list[UUID] = [
+        await session.record(JobSpawn(name="a" if index % 2 else "b", argument="1"))
+        for index in range(300)
+    ]
+    returned: JobRequest = await claimed(session)
+    await session.release(
+        JobRelease(runner=RUNNER, identifier=returned.identifier, outcome=JobRetry(delay=0.0))
+    )
+    handed: list[UUID] = []
+    while (request := await session.claim(JobClaim(runner=RUNNER, limits=LIMITS))) is not None:
+        handed.append(request.identifier)
+        await session.release(
+            JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobFinish(content="1"))
+        )
+
+    assert handed == [*recorded[1:], recorded[0]]
+    assert returned.identifier == recorded[0]
+    assert await session.fetch(JobFetch(identifier=recorded[0])) == result(recorded[0], "b")

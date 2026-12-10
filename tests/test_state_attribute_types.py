@@ -30,7 +30,6 @@ from haiway import (
     Validator,
     Verifier,
 )
-from haiway.attributes.annotations import TextRedaction
 
 
 class Mode(StrEnum):
@@ -364,7 +363,7 @@ def test_annotations_alias_description_redaction_and_specification(
     assert str(state) == "Dynamic(external: <hidden>)"
     assert state_type.__FIELDS__[0].alias == "external"
     assert state_type.__FIELDS__[0].description == "described"
-    assert state_type.__FIELDS__[0].redaction == TextRedaction("<hidden>")
+    assert state_type.__FIELDS__[0].redaction == "<hidden>"
     assert state_type.__FIELDS__[0].specification == {
         "type": "string",
         "description": "specified",

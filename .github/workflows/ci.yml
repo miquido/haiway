@@ -16,6 +16,8 @@ permissions:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    # a hung test is cut off instead of holding the runner for hours - a run takes minutes
+    timeout-minutes: 20
     strategy:
       # each configuration reports on its own - one failing says nothing of the rest
       fail-fast: false
@@ -64,6 +66,7 @@ jobs:
   # and a longer fuzz of the JSON it reads - what catches memory errors tests would miss
   sanitize:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7
@@ -88,6 +91,7 @@ jobs:
   # on the free-threaded build with the GIL kept off keeps it that way
   free-threading:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7

@@ -162,8 +162,8 @@ async def test_tasks_and_threads_release_the_states_they_saw() -> None:
     released: list[str] = []
 
     @asynchronous
-    def read_in_thread() -> str:
-        return ctx.state(Payload).name
+    def read_in_thread(payload: Payload) -> str:
+        return payload.name
 
     async def read_in_task() -> str:
         await asyncio.sleep(0)
@@ -173,7 +173,7 @@ async def test_tasks_and_threads_release_the_states_they_saw() -> None:
         async with ctx.scope("tasks", _payload("shared", released)):
             names: Sequence[str] = await asyncio.gather(
                 *(ctx.spawn(read_in_task) for _ in range(20)),
-                *(read_in_thread() for _ in range(5)),
+                *(read_in_thread(ctx.state(Payload)) for _ in range(5)),
             )
             assert set(names) == {"shared"}
 
@@ -188,16 +188,16 @@ async def test_executor_threads_do_not_keep_the_states_of_their_first_caller() -
     released: list[str] = []
 
     @asynchronous(executor=ThreadPoolExecutor(max_workers=1))
-    def read_in_thread() -> str:
-        return ctx.state(Payload).name
+    def read_in_thread(payload: Payload) -> str:
+        return payload.name
 
     with _collector_held_off():
         async with ctx.scope("first", _payload("first", released)):
-            assert await read_in_thread() == "first"
+            assert await read_in_thread(ctx.state(Payload)) == "first"
 
         assert await _released(released, ["first"])
         async with ctx.scope("second", _payload("second", released)):
-            assert await read_in_thread() == "second"  # the very same thread
+            assert await read_in_thread(ctx.state(Payload)) == "second"  # the very same thread
 
         assert await _released(released, ["first", "second"])
 
@@ -264,8 +264,7 @@ async def test_states_and_records_are_shared_by_threads_and_tasks_as_they_are() 
     document: str = snapshot.to_json()
 
     @asynchronous
-    def convert_in_thread() -> tuple[str, int, int]:
-        state: Snapshot = ctx.state(Snapshot)
+    def convert_in_thread(state: Snapshot) -> tuple[str, int, int]:
         return state.to_json(), hash(state), threading.get_ident()
 
     async def update_in_task(index: int) -> Snapshot:
@@ -273,7 +272,9 @@ async def test_states_and_records_are_shared_by_threads_and_tasks_as_they_are() 
         return ctx.state(Snapshot).updating(items=(index,))
 
     async with ctx.scope("shared", snapshot):
-        converted = await asyncio.gather(*(convert_in_thread() for _ in range(8)))
+        converted = await asyncio.gather(
+            *(convert_in_thread(ctx.state(Snapshot)) for _ in range(8))
+        )
         updated = await asyncio.gather(*(ctx.spawn(update_in_task, index) for index in range(20)))
 
     assert {json for json, _, _ in converted} == {document}

@@ -106,11 +106,19 @@ def test_to_json_refuses_non_finite_floats(value: float) -> None:
 
 @pytest.mark.parametrize(
     "payload",
-    ['{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}', '{"a": 1e400}'],
+    ['{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}'],
 )
-def test_from_json_refuses_what_is_not_a_finite_number(payload: str) -> None:
+def test_from_json_refuses_non_finite_tokens(payload: str) -> None:
     with pytest.raises(ValueError):
         Map.from_json(payload)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [('{"a": 1e400}', float("inf")), ('{"a": -1e400}', float("-inf"))],
+)
+def test_from_json_reads_overflowing_numbers_as_infinity(payload: str, expected: float) -> None:
+    assert Map.from_json(payload)["a"] == expected
 
 
 def test_to_str_matches_str() -> None:

@@ -337,7 +337,8 @@ class PostgresConnection(State):
         -------
         PostgresTransactionContext
             Async context manager that commits on success and rolls back when an
-            exception escapes the block.
+            exception escapes the block - except a cancellation, which
+            terminates the connection instead.
 
         Notes
         -----
@@ -345,6 +346,18 @@ class PostgresConnection(State):
         active becomes a savepoint. A savepoint carries no attributes of its
         own, so ``readonly`` and ``deferrable`` apply to the outermost
         transaction only, and a mismatching ``isolation`` is rejected.
+
+        With :class:`haiway.postgres.client.PostgresConnectionPool`, a
+        cancellation leaving the block - including one raised by an expiring
+        ``asyncio.timeout`` around it - terminates the connection rather than
+        rolling back, and the server rolls the transaction back when the
+        session ends. Awaiting the rollback could wait forever on a connection
+        the server no longer answers, which is exactly when a cancellation tends
+        to arrive. The terminated connection is dropped from the pool rather
+        than reused, and it takes the enclosing transaction with it when the
+        cancelled block is a savepoint, so a caller that catches the
+        cancellation or the timeout inside an outer transaction can no longer
+        use the connection, and committing that transaction fails.
         """
         return self._transaction_preparing(
             isolation=isolation,

@@ -229,8 +229,7 @@ class JobRequest(State):
         An equivalent of the JSON text the job was recorded with.
     attempt : int
         The number of tries of the job, this claim included, ``1`` for the first. Claims which
-        passed their deadline without a release count, claims given back with ``JobReturn`` do
-        not.
+        passed their deadline count, claims given back with ``JobReturn`` before it do not.
     origin : ObservabilityLink | Missing
         The position of the scope which spawned the job, or ``Missing`` when it was spawned
         outside of any scope or the store does not hold it. The scope of each try is linked to it.
@@ -267,7 +266,7 @@ class JobSpawn(State):
 @final
 class JobClaim(State):
     """
-    A request for the oldest claimable job of any of the names.
+    A request for the job of any of the names which is claimable the longest.
 
     Attributes
     ----------
@@ -345,7 +344,8 @@ class JobReturn(State):
     The release of a claim which gives the job back without a failure.
 
     The job can be claimed again at once and the claim is not counted as a try, as when a
-    runtime stops while the job runs.
+    runtime stops while the job runs. A return after the deadline of the claim is ignored:
+    the claim counts as a try which timed out.
 
     Attributes
     ----------
@@ -367,7 +367,7 @@ class JobRelease(State):
     Attributes
     ----------
     runner : UUID
-        The runner which made the last claim of the job.
+        The runner which made the claim.
     identifier : UUID
         The identifier of the job.
     outcome : JobReleaseOutcome
@@ -436,7 +436,9 @@ class JobQuery(State):
 @final
 class JobAttemptFinished(State):
     """
-    The end of an attempt which finished the job.
+    The end of an attempt released with a result.
+
+    The result finished the job, unless the job was settled already.
 
     Attributes
     ----------
@@ -453,7 +455,11 @@ class JobAttemptFinished(State):
 @final
 class JobAttemptFailed(State):
     """
-    The end of an attempt which failed the job.
+    The end of an attempt released with a failure.
+
+    The failure failed the job when the attempt was the last claim of a pending job and its
+    deadline had not passed. Otherwise it is recorded on the attempt only, also for a release
+    which gave the job back to be retried.
 
     Attributes
     ----------
@@ -462,8 +468,8 @@ class JobAttemptFailed(State):
     ended : datetime
         When the attempt ended, by the clock of the store.
     detail : str | Missing
-        The qualified name of the exception type which failed the job, never its message,
-        or ``Missing`` when there is none.
+        The qualified name of the exception type of the failure, never its message, or
+        ``Missing`` when there is none.
     """
 
     kind: Literal["failed"] = "failed"
@@ -474,7 +480,10 @@ class JobAttemptFailed(State):
 @final
 class JobAttemptRetried(State):
     """
-    The end of an attempt which gave the job back to be claimed again.
+    The end of an attempt which gave the job back to be claimed again after a failure.
+
+    The job is claimable again from the time of its retry, as ``JobSummary.claimable`` holds
+    until the next claim.
 
     Attributes
     ----------
@@ -485,14 +494,11 @@ class JobAttemptRetried(State):
     detail : str | Missing
         The qualified name of the exception type of the failure being retried, never its
         message, or ``Missing`` when there is none.
-    retry : datetime
-        When the job can be claimed again, by the clock of the store.
     """
 
     kind: Literal["retried"] = "retried"
     ended: datetime
     detail: str | Missing = Missing
-    retry: datetime
 
 
 @final
@@ -522,6 +528,12 @@ class JobAttempt(State):
     """
     One claim of a job.
 
+    The deadline of a claim is its start with the time limit of the name added. It is held
+    by ``JobSummary.claimable`` while the claim is the last one of a pending job and has no
+    end. A claim released after its deadline, or once a newer claim was made, is late: its
+    release is recorded on the attempt, and settles the job only with a result. Two late
+    releases record nothing: a return, and a result of a job which already failed.
+
     Attributes
     ----------
     runner : UUID
@@ -529,16 +541,13 @@ class JobAttempt(State):
         runner may release it.
     started : datetime
         When the claim was made, by the clock of the store.
-    deadline : datetime
-        When the claim expires, by the clock of the store. Once it passed without a release
-        the job can be claimed again.
     end : JobAttemptEnd | Missing
-        How the claim ended, ``Missing`` while it runs and after it expired without a release.
+        How the claim was released, ``Missing`` while it runs and when no release was
+        recorded.
     """
 
     runner: UUID
     started: datetime
-    deadline: datetime
     end: JobAttemptEnd | Missing = Missing
 
 
@@ -557,27 +566,35 @@ class JobSummary(State):
         The claims of the job, oldest first.
     created : datetime
         When the job was recorded, by the clock of the store.
+    claimable : datetime | Missing
+        From when the job can be claimed, by the clock of the store, ``Missing`` exactly when
+        it is settled - finished, failed or cancelled. Its creation time until its first
+        claim, then the deadline of each claim, unless a release before that deadline gives
+        the job back: the time of its retry after a ``JobRetry`` and the time it was given
+        back after a ``JobReturn``. Claims hand out the job claimable the longest first.
     cancelled : datetime | Missing
         When the job was cancelled, by the clock of the store, ``Missing`` when it was not.
     status : JobStatus
-        ``"cancelled"`` when the job was cancelled, otherwise derived from the last attempt:
-        ``"pending"`` without attempts, ``"claimed"`` while
-        the last attempt has no end and its deadline has not passed by the local clock, and
-        ``"pending"`` once
-        it has, ``"finished"`` when it ended finished, ``"failed"`` when it ended failed and
-        ``"pending"`` when it ended retried or returned.
+        Derived: ``"cancelled"`` when the job was cancelled, otherwise for a settled job
+        ``"finished"`` when any attempt ended finished - a failure never settles a job
+        through an attempt which is not the last, and a late result never ends an attempt
+        of a failed job - and ``"failed"`` when none did. A job which is not settled is
+        ``"claimed"`` while its last attempt has no end and ``claimable`` has not passed by
+        the local clock, and ``"pending"`` otherwise.
     updated : datetime
         When the job last changed state, by the clock of the store, derived and never stored:
-        the time it was cancelled when it was, otherwise for the last attempt the time it
-        ended, or its deadline when it has no end and the deadline has passed by the local
-        clock - as ``status`` reads it - or the time it started, and the creation time of the
-        job without attempts.
+        the time it was cancelled when it was, the end of its first attempt which ended
+        finished when it finished, and the end of its last attempt when it failed. For a job
+        which is not settled the end of its last attempt, or without an end its deadline when
+        it passed by the local clock - as ``status`` reads it - or its start, and the creation
+        time of the job without attempts.
     """
 
     name: str
     identifier: UUID
     attempts: Sequence[JobAttempt]
     created: datetime
+    claimable: datetime | Missing
     cancelled: datetime | Missing = Missing
 
     @property
@@ -588,30 +605,43 @@ class JobSummary(State):
         if not self.attempts:
             return self.created
 
-        attempt: JobAttempt = self.attempts[-1]
-        if attempt.end is not Missing:
-            return attempt.end.ended
+        last: JobAttempt = self.attempts[-1]
+        match self.claimable:
+            case missing.Missing:  # finished by its first finished attempt, failed by its last
+                return min(
+                    (
+                        attempt.end.ended
+                        for attempt in self.attempts
+                        if isinstance(attempt.end, JobAttemptFinished)
+                    ),
+                    default=last.started if last.end is Missing else last.end.ended,
+                )
 
-        return attempt.deadline if attempt.deadline <= datetime.now(UTC) else attempt.started
+            case claimable:
+                if last.end is not Missing:
+                    return last.end.ended
+
+                # the deadline of the last attempt, which passed or not
+                return claimable if claimable <= datetime.now(UTC) else last.started
 
     @property
     def status(self) -> JobStatus:
         if self.cancelled is not Missing:
             return "cancelled"
 
-        if not self.attempts:
-            return "pending"
+        match self.claimable:
+            case missing.Missing:
+                if any(isinstance(attempt.end, JobAttemptFinished) for attempt in self.attempts):
+                    return "finished"
 
-        attempt: JobAttempt = self.attempts[-1]
-        match attempt.end:
-            case JobAttemptFinished():
-                return "finished"
-
-            case JobAttemptFailed():
                 return "failed"
 
-            case JobAttemptRetried() | JobAttemptReturned():
-                return "pending"
+            case claimable:
+                if (
+                    self.attempts
+                    and self.attempts[-1].end is Missing
+                    and claimable > datetime.now(UTC)
+                ):
+                    return "claimed"
 
-            case missing.Missing:
-                return "claimed" if attempt.deadline > datetime.now(UTC) else "pending"
+                return "pending"

@@ -1,19 +1,24 @@
-from typing import Any, final
+from typing import Any, cast, final
 
 from haiway._native import nstruct
-from haiway.attributes.annotations import AttributeAnnotation, Redaction, attribute_redaction
+from haiway.attributes.annotations import AttributeAnnotation, attribute_redaction
 from haiway.attributes.specification import type_specification
 from haiway.types import (
+    Default,
     DefaultValue,
     Missing,
     TypeSpecification,
+    assign,
+    refuse_assignment,
+    refuse_deletion,
+    same_copy,
+    same_deepcopy,
 )
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 
-__all__ = ("Attribute",)
-
-# bound once, the attributes are made for each of the attributes of each class
-_bind = object.__setattr__
+__all__ = (
+    "Attribute",
+    "declared_default",
+)
 
 
 @final
@@ -32,9 +37,11 @@ class Attribute:
         declared, ``name`` otherwise.
     alias : str | None
         Alias declared with ``Alias``, ``None`` when there is none.
-    redaction : Redaction | None
-        How the value is rendered when the attribute is marked as ``Sensitive``, derived
-        from its annotation, ``None`` when it is not sensitive.
+    default : DefaultValue | None
+        Default declared for the attribute, ``None`` when there is none.
+    redaction : str | None
+        What the value is rendered as when the attribute is marked as ``Sensitive``,
+        derived from its annotation, ``None`` when it is not sensitive.
     description : str | None
         Description declared with ``Description``, ``None`` when there is none.
     required : bool
@@ -44,9 +51,9 @@ class Attribute:
 
     name: str
     annotation: AttributeAnnotation
-    default: DefaultValue
+    default: DefaultValue | None
     spec: Any
-    redaction: Redaction | None
+    redaction: str | None
     alias: str | None
     key: str
     __slots__ = (
@@ -64,20 +71,20 @@ class Attribute:
         *,
         name: str,
         annotation: AttributeAnnotation,
-        default: DefaultValue,
+        default: DefaultValue | None,
         spec: Any,
     ) -> None:
-        _bind(self, "name", name)
-        _bind(self, "annotation", annotation)
-        _bind(self, "default", default)
-        _bind(self, "spec", spec)
-        _bind(self, "redaction", attribute_redaction(annotation))
+        assign(self, "name", name)
+        assign(self, "annotation", annotation)
+        assign(self, "default", default)
+        assign(self, "spec", spec)
+        assign(self, "redaction", attribute_redaction(annotation))
         # read for each rendering and whenever the class is worked with - held, not asked
         # of the annotation each time. the key is the name this attribute is rendered or
         # serialized under: the alias when one was declared, the declared name otherwise
         alias: str | None = annotation.alias
-        _bind(self, "alias", alias)
-        _bind(self, "key", alias if alias is not None else name)
+        assign(self, "alias", alias)
+        assign(self, "key", alias if alias is not None else name)
 
     @property
     def description(self) -> str | None:
@@ -87,7 +94,7 @@ class Attribute:
     def required(self) -> bool:
         # an attribute can be left out when it has a default or when its spec accepts
         # `Missing` - it is what both the schema and the signature derive from
-        return not self.default.available and not nstruct.accepts_missing(self.spec)
+        return self.default is None and not nstruct.accepts_missing(self.spec)
 
     @property
     def specification(self) -> TypeSpecification | None:
@@ -116,9 +123,23 @@ class Attribute:
         return nstruct.validate(self.spec, value)
 
     def _validated_default(self) -> Any:
-        return self._validate(self.default())
+        return self._validate(Missing if self.default is None else self.default())
 
     __copy__ = same_copy
     __deepcopy__ = same_deepcopy
     __setattr__ = refuse_assignment
     __delattr__ = refuse_deletion
+
+
+def declared_default(
+    value: DefaultValue | Any | Missing,
+    /,
+) -> DefaultValue | None:
+    # `Missing`, `Default()` and `Default(Missing)` all declare no default at all
+    if isinstance(value, DefaultValue):
+        return None if value.constant and value() is Missing else value
+
+    if value is Missing:
+        return None
+
+    return cast(DefaultValue, Default(value))

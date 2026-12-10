@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Awaitable
 from types import TracebackType
 from typing import Any, NoReturn, cast, final
 
+from haiway.types import assign
 from haiway.utils.exceptions import thrown_exception
 from haiway.utils.loops import loop_safe
 
@@ -73,31 +74,31 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
         assert limit is None or limit > 0  # nosec: B101
 
         self._loop: AbstractEventLoop
-        object.__setattr__(
+        assign(
             self,
             "_loop",
             loop or get_running_loop(),
         )
         self._queue: deque[Element]
-        object.__setattr__(
+        assign(
             self,
             "_queue",
             deque(elements, maxlen=limit),
         )
         self._waiting: Future[Element] | None
-        object.__setattr__(
+        assign(
             self,
             "_waiting",
             None,
         )
         self._finish_reason: BaseException | None
-        object.__setattr__(
+        assign(
             self,
             "_finish_reason",
             None,
         )
         self._finish_traceback: TracebackType | None
-        object.__setattr__(
+        assign(
             self,
             "_finish_traceback",
             None,
@@ -217,7 +218,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             if clear:
                 # the consumer is released here as well - an element already handed to
                 # it must not be put back after the buffer has been dropped
-                object.__setattr__(
+                assign(
                     self,
                     "_waiting",
                     None,
@@ -226,12 +227,12 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             return  # already finished keeps its reason
 
         reason: BaseException = StopAsyncIteration() if exception is None else exception
-        object.__setattr__(
+        assign(
             self,
             "_finish_traceback",
             reason.__traceback__,
         )
-        object.__setattr__(
+        assign(
             self,
             "_finish_reason",
             reason,
@@ -246,7 +247,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
         if clear:
             # the consumer is released - an element already handed to it
             # must not be put back after the buffer has been dropped
-            object.__setattr__(
+            assign(
                 self,
                 "_waiting",
                 None,
@@ -323,7 +324,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
         # create a new future to wait for next
         waiting: Future[Element] = self._loop.create_future()
         try:
-            object.__setattr__(
+            assign(
                 self,
                 "_waiting",
                 waiting,
@@ -349,7 +350,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
 
         finally:
             # cleanup
-            object.__setattr__(
+            assign(
                 self,
                 "_waiting",
                 None,

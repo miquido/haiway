@@ -19,6 +19,8 @@ from uuid import UUID
 
 from asyncpg import Record
 
+from haiway.types import assign
+
 if TYPE_CHECKING:
     from haiway.postgres.state import PostgresConnection
 
@@ -213,7 +215,7 @@ class PostgresRow(Mapping[str, PostgresValue]):
             Raw record returned by ``asyncpg``.
         """
         self._record: Record
-        object.__setattr__(
+        assign(
             self,
             "_record",
             record,

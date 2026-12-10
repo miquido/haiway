@@ -7,8 +7,16 @@ from haiway.attributes import State
 from haiway.context import ctx
 from haiway.context.observability import ObservabilityAttribute
 from haiway.helpers.statemethods import statemethod
-from haiway.types import FlatObject, Map, Meta
-from haiway.types.frozen import refuse_assignment, refuse_deletion, same_copy, same_deepcopy
+from haiway.types import (
+    FlatObject,
+    Map,
+    Meta,
+    assign,
+    refuse_assignment,
+    refuse_deletion,
+    same_copy,
+    same_deepcopy,
+)
 
 __all__ = (
     "MQMessage",
@@ -75,9 +83,9 @@ class MQMessageSource:
         destination: str,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        object.__setattr__(self, "system", system)
-        object.__setattr__(self, "destination", destination)
-        object.__setattr__(
+        assign(self, "system", system)
+        assign(self, "destination", destination)
+        assign(
             self,
             "attributes",
             Map[str, ObservabilityAttribute]() if attributes is None else attributes,
@@ -164,11 +172,11 @@ class MQMessage[Content]:
         source: MQMessageSource | None = None,
     ) -> None:
         # frozen - each value is bound once, right here
-        object.__setattr__(self, "content", content)
-        object.__setattr__(self, "meta", meta)
-        object.__setattr__(self, "source", source)
-        object.__setattr__(self, "_acknowledge", acknowledge)
-        object.__setattr__(self, "_reject", reject)
+        assign(self, "content", content)
+        assign(self, "meta", meta)
+        assign(self, "source", source)
+        assign(self, "_acknowledge", acknowledge)
+        assign(self, "_reject", reject)
 
     def map[MappedContent](
         self,

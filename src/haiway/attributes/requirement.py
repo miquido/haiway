@@ -4,6 +4,7 @@ from collections.abc import Callable, Collection, Iterable, Sequence, Set
 from typing import Any, Literal, NoReturn, Self, cast, final
 
 from haiway.attributes.path import AttributePath
+from haiway.types import assign
 
 __all__ = ("AttributeRequirement",)
 
@@ -328,7 +329,7 @@ class AttributeRequirement[Root]:
             A function that validates the requirement, raising ValueError if not met
         """  # noqa: E501
         self.lhs: Any
-        object.__setattr__(
+        assign(
             self,
             "lhs",
             lhs,
@@ -343,19 +344,19 @@ class AttributeRequirement[Root]:
             "and",
             "or",
         ]
-        object.__setattr__(
+        assign(
             self,
             "operator",
             operator,
         )
         self.rhs: Any
-        object.__setattr__(
+        assign(
             self,
             "rhs",
             rhs,
         )
         self._check: Callable[[Root], None]
-        object.__setattr__(
+        assign(
             self,
             "_check",
             check,

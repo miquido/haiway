@@ -53,7 +53,7 @@ from haiway.attributes.annotations import (
     resolve_self_attribute,
     selected_extras,
 )
-from haiway.attributes.attribute import Attribute
+from haiway.attributes.attribute import Attribute, declared_default
 from haiway.attributes.generics import (
     Variance,
     VariancesCell,
@@ -69,7 +69,6 @@ from haiway.attributes.specification import object_specification, unique_anchors
 from haiway.attributes.validation import ValidationError
 from haiway.types import (
     BasicObject,
-    Default,
     DefaultValue,
     Map,
     Meta,
@@ -83,7 +82,7 @@ from haiway.types.basic import (
     spelled_once,
 )
 from haiway.types.guards import is_iterable, is_mapping
-from haiway.types.strict_json import finite_float, refused_constant
+from haiway.types.strict_json import refused_constant
 
 __all__ = ("State",)
 
@@ -246,7 +245,10 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
         # the fields the origin already resolved them into. a specialization is
         # the only class with a base declaring fields, and it has exactly one
         defaults: MutableMapping[str, Any] = {
-            field.name: field.default for base in bases for field in getattr(base, "__FIELDS__", ())
+            field.name: field.default
+            for base in bases
+            for field in getattr(base, "__FIELDS__", ())
+            if field.default is not None
         }
         # the declared defaults have to leave the namespace - `type.__new__`
         # refuses a slot shadowed by a class variable of the same name, and a
@@ -748,7 +750,7 @@ def _declared_fields(
         Attribute(
             name=key,
             annotation=attribute,
-            default=_resolve_default(defaults.get(key, Missing)),
+            default=declared_default(defaults.get(key, Missing)),
             spec=native.compile(attribute),
         )
         for key, attribute in attributes.items()
@@ -794,15 +796,6 @@ def _refuse_mutable_default(
             " which every instance would share - declare it with DefaultFactory or"
             " Default(factory=...) to make one for each of them"
         )
-
-
-def _resolve_default(
-    value: DefaultValue | Any | Missing,
-) -> DefaultValue:
-    if isinstance(value, DefaultValue):
-        return value
-
-    return cast(DefaultValue, Default(value))
 
 
 def _compatible(
@@ -1468,7 +1461,6 @@ class State(nstruct.Struct, metaclass=StateMeta):
                     value,
                     cls=decoder,
                     parse_constant=refused_constant,
-                    parse_float=finite_float,
                 ),
                 ignore_extra,
             )
@@ -1527,7 +1519,6 @@ class State(nstruct.Struct, metaclass=StateMeta):
                 value,
                 cls=decoder,
                 parse_constant=refused_constant,
-                parse_float=finite_float,
             )
 
         except ValidationError as exc:
@@ -1699,11 +1690,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
         """
         attributes: str = ", ".join(
             f"{field.key}:"
-            f" {
-                getattr(self, field.name)
-                if field.redaction is None
-                else field.redaction.render(getattr(self, field.name))
-            }"
+            f" {getattr(self, field.name) if field.redaction is None else field.redaction}"
             for field in self.__FIELDS__
         )
         return f"{self.__class__.__name__}({attributes})"
@@ -1721,11 +1708,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
         """
         attributes: str = ", ".join(
             f"{field.key}:"
-            f" {
-                repr(getattr(self, field.name))
-                if field.redaction is None
-                else repr(field.redaction.render(getattr(self, field.name)))
-            }"
+            f" {repr(getattr(self, field.name)) if field.redaction is None else field.redaction}"
             for field in self.__FIELDS__
         )
         return f"{self.__class__.__name__}({attributes})"

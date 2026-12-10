@@ -1,7 +1,7 @@
 import asyncio
 from base64 import urlsafe_b64encode
 from collections.abc import Generator, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from json import dumps
 from types import TracebackType
 from typing import Any
@@ -30,14 +30,18 @@ from haiway.context.jobs.types import (
     JobClaim,
     JobContentRejected,
     JobError,
+    JobFail,
     JobFetch,
     JobFinish,
     JobPending,
     JobQuery,
     JobRelease,
+    JobReleaseOutcome,
     JobResult,
     JobRetry,
+    JobReturn,
     JobSpawn,
+    JobStatus,
 )
 from haiway.postgres import (
     PostgresConnectionPool,
@@ -276,6 +280,21 @@ async def test_foreign_tokens_are_refused(
 
 
 @pytest.mark.asyncio
+async def test_a_token_nested_too_deeply_to_decode_is_refused(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # deep enough to overflow the stack of the JSON decoder, which raises RecursionError
+    token = urlsafe_b64encode(b"[" * 10_000_000).decode()
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        with raises(ValueError, match="Invalid job pagination token"):
+            await session.query(JobQuery(pagination=Pagination.of(token=token, limit=5)))
+
+        assert len(pool.connection.calls) == before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [0, -5, 1001])
 async def test_query_refuses_a_limit_out_of_range_before_any_statement(
     monkeypatch: MonkeyPatch,
@@ -355,9 +374,72 @@ async def test_claim_looks_up_the_names_sorted(monkeypatch: MonkeyPatch) -> None
     async with store.open() as session:
         assert await session.claim(JobClaim(runner=RUNNER, limits={"b": 1.0, "a": 2.0})) is None
 
-    statement, args = pool.connection.calls[-2]  # the transaction commits after it
+    statement, args = pool.connection.calls[-1]
     assert statement == jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT
     assert args == (["a", "b"], None, None)
+
+
+@pytest.mark.asyncio
+async def test_claim_without_a_candidate_opens_no_transaction(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        assert await session.claim(JobClaim(runner=RUNNER, limits={"job": 1.0})) is None
+
+    assert [statement for statement, _ in pool.connection.calls[before:]] == [
+        jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT
+    ]
+
+
+@pytest.mark.asyncio
+async def test_claim_locks_rechecks_and_attempts_a_candidate_in_one_transaction(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    # the recheck decides on ready alone: a claimable time is held exactly by a pending job
+    assert "status" not in jobs_module.JOB_CLAIM_RECHECK_STATEMENT
+    # every statement of the claim answers from this one row
+    pool.connection.rows = [
+        {
+            "identifier": IDENTIFIER,
+            "name": "job",
+            "claimable": NOW,
+            "ready": True,
+            "attempts": 1,
+            "tries": 0,
+            "argument": "{}",
+            "origin": None,
+        }
+    ]
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        request = await session.claim(JobClaim(runner=RUNNER, limits={"job": 5.0}))
+
+    assert request is not None
+    assert request.identifier == IDENTIFIER
+    assert request.attempt == 1
+    assert pool.connection.calls[before:] == [
+        (jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT, (["job"], None, None)),
+        ("BEGIN", ()),
+        (jobs_module.JOB_CLAIM_LOCK_STATEMENT, (IDENTIFIER,)),
+        (jobs_module.JOB_CLAIM_RECHECK_STATEMENT, (IDENTIFIER,)),
+        (jobs_module.JOB_CLAIM_ATTEMPT_STATEMENT, (IDENTIFIER, 2, RUNNER, 5.0)),
+        ("COMMIT", ()),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_claim_reports_a_value_it_cannot_decode_as_a_storage_failure(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"identifier": IDENTIFIER, "name": "job"}]  # no creation time
+    async with store.open() as session:
+        with raises(PostgresException, match="claim read a value it cannot decode") as caught:
+            await session.claim(JobClaim(runner=RUNNER, limits={"job": 5.0}))
+
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert caught.value.sqlstate is None
 
 
 @pytest.mark.asyncio
@@ -395,7 +477,197 @@ async def test_query_filters_are_bound_not_interpolated(monkeypatch: MonkeyPatch
 
     statement, args = pool.connection.calls[-1]
     assert "DROP TABLE" not in statement
-    assert args == ([IDENTIFIER], ["x'; DROP TABLE haiway_jobs; --"], ["pending"], 5)
+    assert args == ([IDENTIFIER], ["x'; DROP TABLE haiway_jobs; --"], "pending", "pending", 5)
+
+
+@pytest.mark.asyncio
+async def test_query_without_a_status_filter_reads_no_last_attempt(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        await session.query(JobQuery(names={"job"}, pagination=Pagination.of(limit=5)))
+
+    statement, args = pool.connection.calls[-1]
+    assert "LATERAL" not in statement
+    assert args == (["job"], 5)
+
+
+def _conditions(statement: str) -> list[str]:
+    where: str = statement[statement.index("\n    WHERE ") + len("\n    WHERE ") :]
+    return where[: where.index("\n    ORDER BY")].split("\n      AND ")
+
+
+_DERIVED: str = f"({jobs_module.JOB_STATUS_EXPRESSION}) = $2::TEXT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses", "conditions", "args"),
+    [
+        ({"finished"}, ["j.status = $1::TEXT"], ("finished", 5)),
+        ({"failed"}, ["j.status = $1::TEXT"], ("failed", 5)),
+        ({"cancelled"}, ["j.status = $1::TEXT"], ("cancelled", 5)),
+        (
+            {"finished", "failed", "cancelled"},
+            ["j.status = ANY($1::TEXT[])"],
+            (["cancelled", "failed", "finished"], 5),
+        ),
+        ({"pending", "claimed"}, ["j.status = $1::TEXT"], ("pending", 5)),
+        (
+            {"pending", "claimed", "failed"},
+            ["j.status = ANY($1::TEXT[])"],
+            (["failed", "pending"], 5),
+        ),
+        (
+            {"pending", "claimed", "finished", "failed", "cancelled"},
+            ["j.status = ANY($1::TEXT[])"],
+            (["cancelled", "failed", "finished", "pending"], 5),
+        ),
+    ],
+)
+async def test_query_without_a_lone_pending_or_claimed_compares_only_the_stored_status(
+    monkeypatch: MonkeyPatch,
+    statuses: set[JobStatus],
+    conditions: list[str],
+    args: tuple[object, ...],
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        await session.query(JobQuery(statuses=statuses, pagination=Pagination.of(limit=5)))
+
+    statement, arguments = pool.connection.calls[-1]
+    # a stored 'pending' is pending or claimed, so asking for both reads no last attempt either
+    assert "LATERAL" not in statement
+    assert "CASE" not in statement
+    assert _conditions(statement) == conditions
+    assert arguments == args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses", "conditions", "args"),
+    [
+        ({"pending"}, ["j.status = $1::TEXT", _DERIVED], ("pending", "pending", 5)),
+        ({"claimed"}, ["j.status = $1::TEXT", _DERIVED], ("pending", "claimed", 5)),
+        (
+            {"finished", "claimed"},
+            ["j.status = ANY($1::TEXT[])", f"(j.status <> 'pending' OR {_DERIVED})"],
+            (["finished", "pending"], "claimed", 5),
+        ),
+        (
+            {"pending", "failed", "cancelled"},
+            ["j.status = ANY($1::TEXT[])", f"(j.status <> 'pending' OR {_DERIVED})"],
+            (["cancelled", "failed", "pending"], "pending", 5),
+        ),
+    ],
+)
+async def test_query_by_pending_or_claimed_alone_derives_the_status_of_pending_rows(
+    monkeypatch: MonkeyPatch,
+    statuses: set[JobStatus],
+    conditions: list[str],
+    args: tuple[object, ...],
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        await session.query(JobQuery(statuses=statuses, pagination=Pagination.of(limit=5)))
+
+    statement, arguments = pool.connection.calls[-1]
+    assert statement.count("LATERAL") == 1
+    assert statement.index("LATERAL") < statement.index("WHERE")
+    assert statement.count("CASE") == 1
+    assert _conditions(statement) == conditions
+    assert arguments == args
+
+
+@pytest.mark.asyncio
+async def test_query_by_status_keeps_the_keyset_and_the_order_of_the_page(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    token: str = _token(NOW.isoformat(), str(IDENTIFIER))
+    async with store.open() as session:
+        await session.query(
+            JobQuery(
+                names={"job"},
+                statuses={"finished", "claimed"},
+                pagination=Pagination.of(token=token, limit=5),
+            )
+        )
+
+    statement, arguments = pool.connection.calls[-1]
+    assert _conditions(statement) == [
+        "j.name = ANY($1::TEXT[])",
+        "j.status = ANY($2::TEXT[])",
+        f"(j.status <> 'pending' OR ({jobs_module.JOB_STATUS_EXPRESSION}) = $3::TEXT)",
+        "(j.created, j.identifier) > ($4::TIMESTAMPTZ, $5::UUID)",
+    ]
+    assert "    ORDER BY j.created, j.identifier\n    LIMIT $6::BIGINT" in statement
+    assert arguments == (["job"], ["finished", "pending"], "claimed", NOW, IDENTIFIER, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    (JobFinish(content="{}"), JobFail(detail="ValueError"), JobRetry(delay=1.0), JobReturn()),
+    ids=("finished", "failed", "retried", "returned"),
+)
+async def test_release_locks_the_job_whatever_its_status_and_ends_the_attempt_in_one_statement(
+    monkeypatch: MonkeyPatch,
+    outcome: JobReleaseOutcome,
+) -> None:
+    store, pool = _store(monkeypatch)
+    # a settled job is locked as well: a late release still ends its attempt
+    assert "status" not in jobs_module.JOB_RELEASE_LOCK_STATEMENT
+    pool.connection.rows = [{"identifier": IDENTIFIER}]
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        await session.release(JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=outcome))
+
+    match outcome:
+        case JobFinish():
+            arguments = ("finished", None, None, "{}")
+
+        case JobFail():
+            arguments = ("failed", "ValueError", None, None)
+
+        case JobRetry():
+            arguments = ("retried", None, 1.0, None)
+
+        case JobReturn():
+            arguments = ("returned", None, None, None)
+
+    assert pool.connection.calls[before:] == [
+        ("BEGIN", ()),
+        (jobs_module.JOB_RELEASE_LOCK_STATEMENT, (IDENTIFIER,)),
+        (jobs_module.JOB_RELEASE_STATEMENT, (RUNNER, IDENTIFIER, *arguments)),
+        ("COMMIT", ()),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_release_of_a_job_the_store_does_not_hold_ends_after_the_lock(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        await session.release(
+            JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=JobFinish(content="{}"))
+        )
+
+    assert [statement for statement, _ in pool.connection.calls[before:]] == [
+        "BEGIN",
+        jobs_module.JOB_RELEASE_LOCK_STATEMENT,
+        "COMMIT",
+    ]
+
+
+def test_schema_indexes_jobs_by_stored_status_in_creation_order() -> None:
+    assert (
+        "CREATE INDEX haiway_jobs_statuses ON haiway_jobs (status, created, identifier);"
+        in jobs_module.JOBS_SCHEMA_VERSION_1
+    )
 
 
 @pytest.mark.asyncio
@@ -458,7 +730,6 @@ async def test_query_refuses_an_unknown_outcome_naming_it(monkeypatch: MonkeyPat
             "created": NOW,
             "attempt_runner": RUNNER,
             "attempt_started": NOW,
-            "attempt_deadline": NOW,
             "attempt_ended": NOW,
             "attempt_outcome": "paused",
         }
@@ -471,8 +742,7 @@ async def test_query_refuses_an_unknown_outcome_naming_it(monkeypatch: MonkeyPat
 @pytest.mark.asyncio
 async def test_query_builds_the_end_of_every_attempt(monkeypatch: MonkeyPatch) -> None:
     store, pool = _store(monkeypatch)
-    later = NOW + timedelta(seconds=5)
-    attempt = {"attempt_runner": RUNNER, "attempt_started": NOW, "attempt_deadline": NOW}
+    attempt = {"attempt_runner": RUNNER, "attempt_started": NOW}
     pool.connection.rows = [
         {"identifier": IDENTIFIER, "name": "job", "created": NOW, **attempt},
         {
@@ -483,7 +753,6 @@ async def test_query_builds_the_end_of_every_attempt(monkeypatch: MonkeyPatch) -
             "attempt_ended": NOW,
             "attempt_outcome": "retried",
             "attempt_detail": "ValueError",
-            "attempt_retry": later,
         },
         {
             "identifier": IDENTIFIER,
@@ -508,7 +777,7 @@ async def test_query_builds_the_end_of_every_attempt(monkeypatch: MonkeyPatch) -
     (summary,) = page.items
     assert [attempt.end for attempt in summary.attempts] == [
         Missing,
-        JobAttemptRetried(ended=NOW, detail="ValueError", retry=later),
+        JobAttemptRetried(ended=NOW, detail="ValueError"),
         JobAttemptFailed(ended=NOW),
         JobAttemptFinished(ended=NOW),
     ]
@@ -523,7 +792,6 @@ async def test_query_groups_attempts_and_hands_a_token_for_a_full_page_only(
     attempt = {
         "attempt_runner": RUNNER,
         "attempt_started": NOW,
-        "attempt_deadline": NOW,
     }
     pool.connection.rows = [
         {
@@ -673,6 +941,21 @@ async def test_migrate_releases_lock_and_pool_when_a_migration_fails(
     assert pool.closed == 1
 
 
+@pytest.mark.asyncio
+async def test_migrate_awaits_nothing_more_when_cancelled_in_a_migration(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection_pool, pool = _pool(monkeypatch, version=None)
+    pool.connection.errors = {"CREATE TABLE haiway_jobs (": asyncio.CancelledError()}
+    with raises(asyncio.CancelledError):
+        await migrate_postgres_jobs(connection_pool)
+
+    statements = [statement.strip() for statement, _ in pool.connection.calls]
+    assert jobs_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() not in statements
+    assert jobs_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip() not in statements
+    assert pool.closed == 1
+
+
 def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
     assert "haiway_jobs_migrations" not in jobs_module.JOBS_SCHEMA_VERSION_1
     for index in ("haiway_jobs_claim", "haiway_jobs_created", "haiway_jobs_names"):
@@ -680,8 +963,27 @@ def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
     assert "failure_reason" not in jobs_module.JOBS_SCHEMA_VERSION_1
     for dropped in ("failure_detail", "updated"):
         assert dropped not in jobs_module.JOBS_SCHEMA_VERSION_1
-    for column in ("ended TIMESTAMPTZ", "outcome TEXT", "detail TEXT", "retry TIMESTAMPTZ"):
+    for column in ("ended TIMESTAMPTZ", "outcome TEXT", "detail TEXT", "claimable TIMESTAMPTZ"):
         assert column in jobs_module.JOBS_SCHEMA_VERSION_1
+    # the deadline of a claim and the time of a retry are the claimable time of the job only
+    for dropped in ("deadline TIMESTAMPTZ", "retry TIMESTAMPTZ"):
+        assert dropped not in jobs_module.JOBS_SCHEMA_VERSION_1
+
+
+def test_schema_claims_by_the_claimable_time_and_clears_it_exactly_when_settled() -> None:
+    schema: str = jobs_module.JOBS_SCHEMA_VERSION_1
+    assert (
+        "CREATE INDEX haiway_jobs_claim ON haiway_jobs (name, claimable, identifier)\n"
+        "    WHERE status = 'pending';" in schema
+    )
+    assert (
+        "CONSTRAINT haiway_jobs_claimable_check"
+        " CHECK ((status = 'pending') = (claimable IS NOT NULL))" in schema
+    )
+    assert "claimable = NULL" in jobs_module.JOB_CANCEL_STATEMENT
+    assert "statement_timestamp(),\n    statement_timestamp()\n" in (
+        jobs_module.JOB_INSERT_STATEMENT
+    )
 
 
 @pytest.mark.asyncio
@@ -738,7 +1040,7 @@ async def test_content_the_database_cannot_hold_is_rejected_without_the_content(
     store, pool = _store(monkeypatch)
     pool.connection.rows = [{"status": "pending"}]
     pool.connection.errors = {
-        "INSERT INTO haiway_jobs" if operation == "record" else "WITH attempt AS": error
+        "INSERT INTO haiway_jobs" if operation == "record" else "WITH target AS": error
     }
     async with store.open() as session:
         with raises(JobContentRejected) as caught:

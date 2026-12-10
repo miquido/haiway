@@ -22,6 +22,7 @@ from haiway.helpers import (
     HTTPResponse,
     HTTPTimeoutError,
 )
+from haiway.types import assign
 from haiway.utils.exceptions import thrown_exception
 
 __all__ = ("HTTPXClient",)
@@ -153,12 +154,12 @@ class HTTPXClient:
                 **extra,
             )
 
-        object.__setattr__(
+        assign(
             self,
             "_prepare_client",
             prepare_client,
         )
-        object.__setattr__(
+        assign(
             self,
             "_client",
             prepare_client(),
@@ -192,7 +193,7 @@ class HTTPXClient:
         with the same configuration before entering the context.
         """
         if self._client.is_closed:
-            object.__setattr__(
+            assign(
                 self,
                 "_client",
                 self._prepare_client(),

@@ -847,8 +847,26 @@ def _same(left: State | None, right: State | None) -> bool:
     if left is None or right is None:
         return left is right
 
-    # NaN is not equal to itself - the spelling of both is what has to match
-    return type(left) is type(right) and left.to_json() == right.to_json()
+    # NaN is not equal to itself, so compare spellings. This oracle permits NaN and
+    # infinities for comparison even though the production JSON encoder rejects them.
+    return type(left) is type(right) and json.dumps(
+        left.to_basic_object(), allow_nan=True
+    ) == json.dumps(right.to_basic_object(), allow_nan=True)
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        (float("inf"), float("inf"), True),
+        (float("-inf"), float("-inf"), True),
+        (float("nan"), float("nan"), True),
+        (float("inf"), float("-inf"), False),
+        (float("nan"), float("inf"), False),
+        (float("inf"), 1.0, False),
+    ],
+)
+def test_same_compares_non_finite_state_values(left: float, right: float, expected: bool) -> None:
+    assert _same(Other(kind="other", ratio=left), Other(kind="other", ratio=right)) is expected
 
 
 def _oracle(cls: type[State], document: str | bytes) -> State | None:
@@ -998,12 +1016,25 @@ def test_native_json_skips_what_the_standard_library_reads(seed: int) -> None:
         assert _same(read, expected), document
 
 
-@pytest.mark.parametrize("ratio", ["NaN", "Infinity", "-Infinity", "1e400", "-1e400"])
-def test_non_finite_numbers_are_not_read_natively(ratio: str) -> None:
+@pytest.mark.parametrize("ratio", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_tokens_are_not_read_natively(ratio: str) -> None:
     document: str = '{"kind": "other", "ratio": ' + ratio + "}"
     assert nstruct.from_json(Other, document, False, False) is None
     with pytest.raises(ValueError):
         Other.from_json(document)
+
+
+@pytest.mark.parametrize(
+    ("ratio", "expected"),
+    [("1e400", float("inf")), ("-1e400", float("-inf"))],
+)
+def test_overflowing_numbers_are_not_read_natively_but_accepted(
+    ratio: str,
+    expected: float,
+) -> None:
+    document: str = '{"kind": "other", "ratio": ' + ratio + "}"
+    assert nstruct.from_json(Other, document, False, False) is None
+    assert Other.from_json(document).ratio == expected
 
 
 def test_validation_errors_keep_their_position_natively() -> None:

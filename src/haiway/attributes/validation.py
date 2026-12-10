@@ -8,6 +8,8 @@ from typing import (
     runtime_checkable,
 )
 
+from haiway.types import assign
+
 __all__ = (
     "Validating",
     "ValidationError",
@@ -179,7 +181,7 @@ class Validator[Type]:
         /,
     ) -> None:
         self.validator: Validating[Type]
-        object.__setattr__(
+        assign(
             self,
             "validator",
             validator,
@@ -216,7 +218,7 @@ class Verifier[Type]:
         /,
     ) -> None:
         self.verifier: Verifying[Type]
-        object.__setattr__(
+        assign(
             self,
             "verifier",
             verifier,

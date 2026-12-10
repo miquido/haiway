@@ -28,7 +28,7 @@ from uuid import UUID
 from haiway.attributes import State, Verifier
 from haiway.context.identifier import ContextIdentifier, random_identifier
 from haiway.context.types import ContextMissing
-from haiway.types import Missing
+from haiway.types import Missing, assign
 from haiway.utils.formatting import escape_controls, format_log_message, format_str
 
 __all__ = (
@@ -422,49 +422,49 @@ class Observability:  # avoiding State inheritance to prevent propagation as sco
     ) -> None:
         self.trace_identifying: ObservabilityTraceIdentifying
         assert isinstance(trace_identifying, ObservabilityTraceIdentifying)  # nosec: B101
-        object.__setattr__(
+        assign(
             self,
             "trace_identifying",
             trace_identifying,
         )
         self.log_recording: ObservabilityLogRecording
         assert isinstance(log_recording, ObservabilityLogRecording)  # nosec: B101
-        object.__setattr__(
+        assign(
             self,
             "log_recording",
             log_recording,
         )
         self.metric_recording: ObservabilityMetricRecording
         assert isinstance(metric_recording, ObservabilityMetricRecording)  # nosec: B101
-        object.__setattr__(
+        assign(
             self,
             "metric_recording",
             metric_recording,
         )
         self.event_recording: ObservabilityEventRecording
         assert isinstance(event_recording, ObservabilityEventRecording)  # nosec: B101
-        object.__setattr__(
+        assign(
             self,
             "event_recording",
             event_recording,
         )
         self.attributes_recording: ObservabilityAttributesRecording
         assert isinstance(attributes_recording, ObservabilityAttributesRecording)  # nosec: B101
-        object.__setattr__(
+        assign(
             self,
             "attributes_recording",
             attributes_recording,
         )
         self.scope_entering: ObservabilityScopeEntering
         assert isinstance(scope_entering, ObservabilityScopeEntering)  # nosec: B101
-        object.__setattr__(
+        assign(
             self,
             "scope_entering",
             scope_entering,
         )
         self.scope_exiting: ObservabilityScopeExiting
         assert isinstance(scope_exiting, ObservabilityScopeExiting)  # nosec: B101
-        object.__setattr__(
+        assign(
             self,
             "scope_exiting",
             scope_exiting,
@@ -473,7 +473,7 @@ class Observability:  # avoiding State inheritance to prevent propagation as sco
         assert trace_context_encoding is None or isinstance(  # nosec: B101
             trace_context_encoding, ObservabilityTraceContextEncoding
         )
-        object.__setattr__(
+        assign(
             self,
             "trace_context_encoding",
             trace_context_encoding if trace_context_encoding is not None else _no_trace_context,
@@ -482,7 +482,7 @@ class Observability:  # avoiding State inheritance to prevent propagation as sco
         assert level_checking is None or isinstance(  # nosec: B101
             level_checking, ObservabilityLevelChecking
         )
-        object.__setattr__(
+        assign(
             self,
             "level_checking",
             level_checking,

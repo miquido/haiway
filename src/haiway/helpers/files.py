@@ -11,13 +11,25 @@ from asyncio import (
     wait,
 )
 from collections.abc import Awaitable, Callable, Coroutine, MutableSequence, Sequence
-from errno import ELOOP, EMLINK, ENOENT, ENOTDIR
 from pathlib import Path
-from stat import S_ISLNK, S_ISREG
 from types import TracebackType
-from typing import Any, Final, NamedTuple, Protocol, final, overload, runtime_checkable
+from typing import Any, Final, Literal, Protocol, final, overload, runtime_checkable
 
 from haiway.attributes import State
+from haiway.helpers._directories import (
+    DIRECTORY_FLAGS,
+    DIRECTORY_HANDLES,
+    FILE_FLAGS,
+    NO_FOLLOW,
+    NO_FOLLOW_ERRORS,
+    FileException,
+    close_abandoned,
+    create_directory,
+    open_failures,
+    open_file,
+    regular_file,
+    relative_parts,
+)
 from haiway.helpers.asynchrony import asynchronous
 from haiway.helpers.statemethods import statemethod
 
@@ -40,23 +52,10 @@ else:
         return None
 
 
-# O_NOFOLLOW is POSIX only - where it is missing the open follows a link like any
-# other path, so the entry has to be examined before it, see `_refused_link`
-NO_FOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
-# without it Windows translates line endings and stops reading at Ctrl-Z
-_BINARY: Final[int] = getattr(os, "O_BINARY", 0)
 _READ_CHUNK: Final[int] = 64 * 1024
-# platforms disagree on which error a refused symlink produces
-_NO_FOLLOW_ERRORS: Final[frozenset[int]] = frozenset((ELOOP, EMLINK))
-# flags for stepping into a single path component - the component has to be a
-# directory and must not be a link, so a planted link is refused instead of
-# silently redirecting everything below it
-_DIRECTORY_FLAGS: Final[int] = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | NO_FOLLOW | _BINARY
-# opening relative to a directory descriptor is POSIX only - without it each
-# path can only be resolved in full, leaving the ancestors up to the platform
-_DIRECTORY_HANDLES: Final[bool] = (
-    NO_FOLLOW != 0 and os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd
-)
+# macOS rejects a pread of more than INT_MAX bytes, where os.read clamps the count
+# itself - a larger file is read in more than one call instead
+_READ_MAX: Final[int] = 2**31 - 1
 # waiting for a file lock is polled from the event loop, backing off between the
 # attempts - see `_lock_file_handle` for why it can't simply block
 _LOCK_RETRY_MIN: Final[float] = 0.005
@@ -78,7 +77,7 @@ __all__ = (
 
 
 @final
-class Paths(NamedTuple):
+class Paths(State):
     """
     Traversed filesystem entries grouped by type.
     Attributes
@@ -91,15 +90,6 @@ class Paths(NamedTuple):
 
     files: Sequence[Path]
     directories: Sequence[Path]
-
-
-@final
-class FileException(Exception):
-    """
-    File operation failure.
-    Raised by file and directory helpers when opening, reading, writing,
-    traversing, or closing resources fails.
-    """
 
 
 @runtime_checkable
@@ -123,13 +113,18 @@ class PathTraversing(Protocol):
 class FileReading(Protocol):
     """
     Protocol for asynchronous file reading operations.
-    Implementations read the entire file contents and return them as bytes.
-    The file position is managed internally and reading always returns the
-    complete file contents from the beginning.
+    Implementations read the bytes of the file starting at the offset `start`,
+    at most `length` of them, or all of them up to the end of the file when
+    `length` is None. A range reaching past the end of the file returns only the
+    bytes the file has, none when it starts past the end. The file position is
+    managed internally, so every read depends only on its own range.
     """
 
     async def __call__(
         self,
+        *,
+        start: int,
+        length: int | None,
     ) -> bytes: ...
 
 
@@ -235,29 +230,52 @@ class File(State):
     @classmethod
     async def read(
         cls,
+        *,
+        start: int = 0,
+        length: int | None = None,
     ) -> bytes: ...
     @overload
     async def read(
         self,
+        *,
+        start: int = 0,
+        length: int | None = None,
     ) -> bytes: ...
     @statemethod
     async def read(
         self,
+        *,
+        start: int = 0,
+        length: int | None = None,
     ) -> bytes:
         """
-        Read the complete contents of the file.
+        Read the contents of the file, or a byte range of them.
+        Parameters
+        ----------
+        start : int, optional
+            Offset of the first byte to read. Default is 0, the beginning of
+            the file
+        length : int | None, optional
+            The number of bytes to read, or None to read up to the end of the
+            file. Default is None
         Returns
         -------
         bytes
-            The complete file contents as bytes
+            The bytes of the requested range - fewer than `length` when the
+            file ends before the range does, and empty when `start` is at or
+            past the end of the file
         Raises
         ------
         FileException
-            If reading the file fails
+            If reading the file fails, including a range the platform rejects,
+            such as a negative `start` or `length`
         ContextStateMissing
             If no file is currently open in the context
         """
-        return await self._reading()
+        return await self._reading(
+            start=start,
+            length=length,
+        )
 
     @overload
     @classmethod
@@ -315,52 +333,28 @@ def _open_file_handle(
     path: Path,
     *,
     create: bool,
-    exclusive: bool,
     mode: int = 0o600,
 ) -> int:
-    if exclusive and sys.platform == "win32":
-        raise FileException("exclusive file locking is not supported on Windows")
     if not path.name:
         raise FileException(f"Not a file path: {path}")
-    try:
-        # never traverse a symlink - a link planted at the target would otherwise
-        # redirect reads and writes to a file chosen by whoever created it
-        flags: int = os.O_RDWR | NO_FOLLOW | _BINARY
-
-        if _refused_link(path):
-            raise FileException(f"File is a symbolic link: {path}")
-
-        file_handle: int = _open_file(
+    if not DIRECTORY_HANDLES:
+        return _open_file_path(
             path,
-            flags=flags,
             create=create,
             mode=mode,
         )
-        try:
-            # O_NOFOLLOW refuses a link and nothing else - a fifo or a device
-            # planted at the target would still be opened, and read unbounded
-            if not S_ISREG(os.fstat(file_handle).st_mode):
-                raise FileException(f"Not a regular file: {path}")
 
-        except BaseException:
-            os.close(file_handle)
-            raise
-
-        return file_handle
-
-    except OSError as exc:
-        if exc.errno == ENOENT and not create:
-            raise FileException(f"File does not exist: {path}") from exc
-        if exc.errno in _NO_FOLLOW_ERRORS and path.is_symlink():
-            raise FileException(f"File is a symbolic link: {path}") from exc
-        raise FileException(f"Failed to open file: {path}") from exc
+    return _open_file(
+        path,
+        create=create,
+        mode=mode,
+    )
 
 
 async def _opened_file_handle(
     path: Path,
     *,
     create: bool,
-    exclusive: bool,
     mode: int,
 ) -> int:
     # the descriptor is produced in an executor thread which cancellation cannot
@@ -370,7 +364,6 @@ async def _opened_file_handle(
         _open_file_handle(
             path,
             create=create,
-            exclusive=exclusive,
             mode=mode,
         )
     )
@@ -389,11 +382,7 @@ def _discard_file_handle(
     if opening.cancelled() or opening.exception() is not None:
         return  # nothing was opened
 
-    try:
-        os.close(opening.result())
-
-    except OSError:
-        pass  # abandoned already, there is nobody left to tell it failed
+    close_abandoned(opening.result())
 
 
 async def _lock_file_handle(
@@ -421,161 +410,66 @@ def _open_file(
     path: Path,
     /,
     *,
-    flags: int,
     create: bool,
     mode: int,
 ) -> int:
-    # directories carry the executable bit of the requested file mode, so they
-    # stay traversable for exactly the same principals
-    directory_mode: int = _directory_mode(mode)
-    if not _DIRECTORY_HANDLES:
-        if create:
-            _create_directory(
-                path.parent,
-                mode=directory_mode,
-            )
+    with open_failures(path, create=create):
+        # a relative path is anchored at the working directory, which the operating
+        # system reports already resolved - the walk can start at the anchor itself
+        absolute: Path = path if path.is_absolute() else Path(os.getcwd(), path)
+        anchor: int = os.open(absolute.anchor, DIRECTORY_FLAGS)
 
-        # no directory handle to sync here, so a freshly created entry is left
-        # exactly as durable as the platform chooses to make it
-        return os.open(path, flags | os.O_CREAT if create else flags, mode)
-
-    # the parent chain is walked one component at a time, so the file is opened
-    # relative to a directory reached without traversing a single link
-    directory_handle: int = _open_directory_handle(
-        path.parent,
-        create=create,
-        mode=directory_mode,
-    )
     try:
-        if not create:
-            return os.open(path.name, flags, dir_fd=directory_handle)
-
-        # an existing file is opened as it is - only an entry created here has
-        # to be made durable, so the directory is not synced on every open
-        try:
-            return os.open(path.name, flags, mode, dir_fd=directory_handle)
-
-        except FileNotFoundError:
-            pass  # a link pointing nowhere fails differently, and is refused
-
-        try:
-            file_handle: int = os.open(
-                path.name,
-                flags | os.O_CREAT | os.O_EXCL,
-                mode,
-                dir_fd=directory_handle,
-            )
-
-        except FileExistsError:
-            # created concurrently, or a link planted in the meantime - opening
-            # it as an existing entry applies the very same checks
-            return os.open(path.name, flags, mode, dir_fd=directory_handle)
-
-        try:
-            # syncing the contents of a new file does not make the entry
-            # pointing at it outlive a crash - the directory holds that
-            os.fsync(directory_handle)
-
-        except OSError:
-            os.close(file_handle)
-            raise
-
-        return file_handle
-
-    finally:
-        os.close(directory_handle)
-
-
-def _open_directory_handle(
-    path: Path,
-    /,
-    *,
-    create: bool,
-    mode: int,
-) -> int:
-    # a relative path is anchored at the working directory, which the operating
-    # system reports already resolved - the walk can start at the anchor itself
-    absolute: Path = path if path.is_absolute() else Path(os.getcwd(), path)
-    traversed: Path = Path(absolute.anchor)
-    handle: int = os.open(traversed, _DIRECTORY_FLAGS)
-    try:
-        for part in absolute.parts[1:]:
-            traversed = traversed / part
-            next_handle: int = _open_subdirectory(
-                part,
-                path=traversed,
-                directory_handle=handle,
-                create=create,
-                mode=mode,
-            )
-            os.close(handle)
-            handle = next_handle
-
-        return handle
-
-    except BaseException:
-        os.close(handle)
-        raise
-
-
-def _open_subdirectory(
-    name: str,
-    /,
-    *,
-    path: Path,
-    directory_handle: int,
-    create: bool,
-    mode: int,
-) -> int:
-    try:
-        return _open_directory(
-            name,
+        # the parent chain is walked one component at a time, so the file is opened
+        # relative to a directory reached without traversing a single link
+        return open_file(
+            anchor,
+            absolute.parts[1:],
+            directory=Path(absolute.anchor),
             path=path,
-            directory_handle=directory_handle,
+            create=create,
+            mode=mode,
+            # directories carry the executable bit of the requested file mode, so
+            # they stay traversable for exactly the same principals
+            directory_mode=_directory_mode(mode),
         )
 
-    except OSError as exc:
-        # a link pointing nowhere is refused as a link, never treated as missing
-        if exc.errno != ENOENT or not create:
-            raise
-
-    try:
-        os.mkdir(name, mode, dir_fd=directory_handle)
-
-    except FileExistsError:
-        pass  # created concurrently - its mode is up to whoever won
-
-    return _open_directory(
-        name,
-        path=path,
-        directory_handle=directory_handle,
-    )
+    finally:
+        os.close(anchor)
 
 
-def _open_directory(
-    name: str,
+def _open_file_path(
+    path: Path,
     /,
     *,
-    path: Path,
-    directory_handle: int,
+    create: bool,
+    mode: int,
 ) -> int:
-    try:
-        return os.open(name, _DIRECTORY_FLAGS, dir_fd=directory_handle)
+    # used where opening relative to a directory handle is unavailable - each path
+    # is resolved in full, leaving its ancestors up to the platform
+    with open_failures(path, create=create):
+        try:
+            if _refused_link(path):
+                raise FileException(f"File is a symbolic link: {path}")
 
-    except OSError as exc:
-        # asking for a directory makes some platforms report a refused link as
-        # "not a directory" instead - the entry itself tells the two apart, and
-        # the refusal already happened, this only explains it
-        if exc.errno in _NO_FOLLOW_ERRORS or (
-            exc.errno == ENOTDIR
-            and _is_link(
-                name,
-                directory_handle=directory_handle,
+            if create:
+                create_directory(
+                    path.parent,
+                    mode=_directory_mode(mode),
+                )
+
+            # no directory handle to sync here, so a freshly created entry is left
+            # exactly as durable as the platform chooses to make it
+            return regular_file(
+                os.open(path, FILE_FLAGS | os.O_CREAT if create else FILE_FLAGS, mode),
+                path=path,
             )
-        ):
-            raise FileException(f"Directory is a symbolic link: {path}") from exc
 
-        raise
+        except OSError as exc:
+            if exc.errno in NO_FOLLOW_ERRORS and path.is_symlink():
+                raise FileException(f"File is a symbolic link: {path}") from exc
+
+            raise
 
 
 def _refused_link(
@@ -595,47 +489,6 @@ def _refused_link(
         return False  # unreadable - the open reports what is wrong with it
 
 
-def _is_link(
-    name: str,
-    /,
-    *,
-    directory_handle: int,
-) -> bool:
-    try:
-        return S_ISLNK(os.lstat(name, dir_fd=directory_handle).st_mode)
-
-    except OSError:
-        return False  # gone already - it can no longer be described
-
-
-def _create_directory(
-    path: Path,
-    /,
-    *,
-    mode: int,
-) -> None:
-    # used where opening relative to a directory descriptor is unavailable -
-    # `Path.mkdir(parents=True)` creates the missing ancestors without passing
-    # the mode on, leaving them at the process umask default - each level is
-    # created on its own instead, so the whole chain is restricted alike
-    missing: list[Path] = []
-    current: Path = path
-    while not current.exists():
-        missing.append(current)
-        parent: Path = current.parent
-        if parent == current:
-            break  # reached the anchor - nothing above it can be created
-
-        current = parent
-
-    for directory in reversed(missing):
-        try:
-            directory.mkdir(mode=mode)
-
-        except FileExistsError:
-            pass  # created concurrently - its mode is up to whoever won
-
-
 def _directory_mode(
     mode: int,
     /,
@@ -652,27 +505,52 @@ def _directory_mode(
 @asynchronous
 def _read_file_contents(
     file_handle: int,
+    *,
+    start: int,
+    length: int | None,
 ) -> bytes:
     try:
-        # Read all bytes to EOF, avoiding TOCTOU on externally changing file size.
-        # The first chunk covers the whole file as it is now, plus the byte
-        # proving there is nothing more to read.
-        chunk_size: int = max(os.fstat(file_handle).st_size + 1, _READ_CHUNK)
+        # Read to EOF or to the end of the range, avoiding TOCTOU on externally
+        # changing file size. The first chunk covers the rest of the file as it
+        # is now, plus the byte proving there is nothing more to read - bounded
+        # by the whole file, so a bogus start can't inflate the buffer.
+        size: int = os.fstat(file_handle).st_size
+        chunk_size: int = min(max(min(size - start, size) + 1, _READ_CHUNK), _READ_MAX)
         chunks: MutableSequence[bytes] = []
-        # operations of a file run one at a time - the offset is this one's alone
-        os.lseek(file_handle, 0, os.SEEK_SET)
+        offset: int = start
+        remaining: int | None = length
+        if sys.platform == "win32":
+            # no pread - operations of a file run one at a time, so the offset
+            # of the descriptor is this one's alone
+            os.lseek(file_handle, start, os.SEEK_SET)
+
         while True:
-            chunk: bytes = os.read(file_handle, chunk_size)
+            # a negative length goes through as it is, the platform rejects it
+            requested: int = chunk_size if remaining is None else min(chunk_size, remaining)
+            chunk: bytes
+            if sys.platform == "win32":
+                chunk = os.read(file_handle, requested)
+
+            else:
+                chunk = os.pread(file_handle, requested, offset)
+
             if not chunk:
                 break
 
             chunks.append(chunk)
+            offset += len(chunk)
             chunk_size = _READ_CHUNK
+            if remaining is not None:
+                remaining -= len(chunk)
+                if remaining == 0:
+                    break
 
         return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
-    except OSError as exc:
-        raise FileException("Failed to read file content") from exc
+    except (OSError, OverflowError) as exc:
+        raise FileException(
+            f"Failed to read file content (start: {start}, length: {length})"
+        ) from exc
 
 
 @asynchronous
@@ -781,37 +659,47 @@ class FileAccessContext:
     # ordered on the loop rather than locked, including those abandoned by their
     # callers, which keep running in their executor threads.
     __slots__ = (
-        "_create",
         "_entry",
         "_exclusive",
-        "_mode",
+        "_opening",
         "path",
     )
 
     def __init__(
         self,
-        path: Path | str,
-        create: bool,
+        path: Path,
+        opening: Callable[[], Awaitable[int]],
+        /,
+        *,
         exclusive: bool,
-        mode: int = 0o600,
     ) -> None:
-        self.path: Path = Path(path)
-        self._create: bool = create
+        # The descriptor the opening returns is owned by the context from then on. An
+        # opening whose caller stops waiting for it (cancellation) must close whatever
+        # it opens itself - the context never sees it.
+        self.path: Path = path
+        self._opening: Callable[[], Awaitable[int]] = opening
         self._exclusive: bool = exclusive
-        self._mode: int = mode
-        self._entry: _FileEntry | None = None
+        self._entry: _FileEntry | Literal["opening"] | None = None
 
     async def __aenter__(self) -> File:
         if self._entry is not None:
             raise FileException(f"File is already open: {self.path}")
 
+        # refused before opening, which could create the file only to drop it again
+        if self._exclusive and sys.platform == "win32":
+            raise FileException("exclusive file locking is not supported on Windows")
+
         loop: AbstractEventLoop = get_running_loop()
-        file_handle: int = await _opened_file_handle(
-            self.path,
-            create=self._create,
-            exclusive=self._exclusive,
-            mode=self._mode,
-        )
+        # claimed before the first suspension, so that entering it meanwhile is refused
+        # instead of opening a second descriptor, which one of the two would leak
+        self._entry = "opening"
+        try:
+            file_handle: int = await self._opening()
+
+        except BaseException:
+            self._entry = None
+            raise
+
         try:
             if self._exclusive:
                 await _lock_file_handle(file_handle)
@@ -819,14 +707,26 @@ class FileAccessContext:
         except BaseException:
             # cancellation included - waiting for the lock is meant to be given
             # up on, the descriptor opened for it is not meant to be left behind
+            self._entry = None
             _close_file_handle(file_handle, exclusive=False)
             raise
 
         entry: _FileEntry = _FileEntry(file_handle, loop)
         self._entry = entry
 
-        async def read_file() -> bytes:
-            return await self._operation(entry, _read_file_contents)
+        async def read_file(
+            *,
+            start: int,
+            length: int | None,
+        ) -> bytes:
+            return await self._operation(
+                entry,
+                lambda handle: _read_file_contents(
+                    handle,
+                    start=start,
+                    length=length,
+                ),
+            )
 
         async def write_file(content: bytes) -> None:
             await self._operation(
@@ -867,8 +767,8 @@ class FileAccessContext:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        entry: _FileEntry | None = self._entry
-        if entry is None:
+        entry: _FileEntry | Literal["opening"] | None = self._entry
+        if not isinstance(entry, _FileEntry):
             raise FileException(f"File is closed: {self.path}")
 
         if get_running_loop() is not entry.loop:
@@ -897,6 +797,24 @@ class FileAccessContext:
             entry.file_handle,
             exclusive=self._exclusive,
         )
+
+
+def _file_access(
+    path: Path | str,
+    create: bool,
+    exclusive: bool,
+    mode: int,
+) -> FileAccessContext:
+    file_path: Path = Path(path)
+    return FileAccessContext(
+        file_path,
+        lambda: _opened_file_handle(
+            file_path,
+            create=create,
+            mode=mode,
+        ),
+        exclusive=exclusive,
+    )
 
 
 async def _after_previous[Result](
@@ -957,7 +875,10 @@ def _traverse_path_contents(
             if recursive:
                 pending.extend(reversed(found))
 
-        return Paths(tuple(files), tuple(directories))
+        return Paths(
+            files=files,
+            directories=directories,
+        )
 
     except OSError as exc:
         raise FileException(f"Failed to traverse directory: {root}") from exc
@@ -967,8 +888,9 @@ def _traverse_path_contents(
 class Directory(State):
     """
     State container for traversing a single directory root.
-    The instance stores a root path and exposes `Directory.traverse()` as a
-    context-aware statemethod so callers can list files and directories using
+    The instance stores a root path and exposes `Directory.traverse()` and
+    `Directory.access()` as context-aware statemethods so callers can list files
+    and directories, and open files by their names within the directory, using
     the active Haiway scope. Both implementations are carried over to every
     nested directory, so a custom backend stays in use across a whole subtree.
     """
@@ -1009,6 +931,88 @@ class Directory(State):
             accessing=self._accessing,
         )
 
+    @overload
+    @classmethod
+    def access(  # pyright: ignore[reportInconsistentOverload]
+        cls,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess: ...
+    @overload
+    def access(
+        self,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess: ...
+    @statemethod
+    def access(
+        self,
+        name: str,
+        *,
+        create: bool = False,
+        exclusive: bool = False,
+        mode: int = 0o600,
+    ) -> FileAccess:
+        """
+        Prepare access to a file in the directory for reading and writing.
+
+        The name is checked to stay within the directory, joined with its path and
+        opened through the configured file access implementation, exactly as
+        ``Files.access`` opens a path. The directory holds no descriptor - its path
+        is walked component by component when the access is entered, refusing a
+        symbolic link at any of them on POSIX platforms, as ``Files.access`` does.
+        On Windows only the final component is checked for a link, and the name
+        check does not cover reserved device names (``CON``, ``NUL``, ``COM1`` and
+        the like) or alternate data streams (``name:stream``).
+
+        Parameters
+        ----------
+        name : str
+            Relative name of the file within the directory, split on the path
+            separators of the platform and joined with the path of the directory
+            as given - an empty component, or one made of dots and spaces alone
+            (``"."``, ``".."``, ``"..."``), is refused rather than dropped.
+        create : bool, optional
+            If True, create the file and parent directories if they don't exist.
+            If False, raise FileException for missing files. Default is False
+        exclusive : bool, optional
+            If True, acquire an exclusive advisory ``flock`` for the duration of the
+            context, waiting for a conflicting holder to release it. Unavailable on
+            Windows. Default is False
+        mode : int, optional
+            Permission bits applied to a file created by this call, as in
+            ``Files.access``. Default is ``0o600``
+
+        Returns
+        -------
+        FileAccess
+            A file access context manager providing the file through ``File``.
+
+        Raises
+        ------
+        FileException
+            At call time, if the name is absolute, carries a drive or a root in
+            any component, or has an empty component or one made of dots and spaces
+            alone. On entering, as ``Files.access`` does, a name the platform
+            refuses (NUL) included.
+        ContextMissing
+            If called on the class outside of any context scope.
+        ContextStateMissing
+            If called on the class in a scope with no directory.
+        """
+        return self._accessing(
+            self.path.joinpath(*relative_parts(name)),
+            create=create,
+            exclusive=exclusive,
+            mode=mode,
+        )
+
     path: Path
     _traversing: PathTraversing
     _accessing: FileAccessing
@@ -1017,7 +1021,7 @@ class Directory(State):
         self,
         path: Path | str,
         traversing: PathTraversing = _traverse_path_contents,
-        accessing: FileAccessing = FileAccessContext,
+        accessing: FileAccessing = _file_access,
     ) -> None:
         super().__init__(
             path=Path(path),
@@ -1185,7 +1189,7 @@ class Files(State):
     def __init__(
         self,
         traversing: PathTraversing = _traverse_path_contents,
-        accessing: FileAccessing = FileAccessContext,
+        accessing: FileAccessing = _file_access,
     ) -> None:
         super().__init__(
             _traversing=traversing,

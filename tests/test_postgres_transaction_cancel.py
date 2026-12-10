@@ -1,0 +1,469 @@
+from asyncio import CancelledError, Event, Task, create_task, timeout, wait
+from collections.abc import Coroutine, Generator, Mapping, Sequence
+from datetime import UTC, datetime
+from types import TracebackType
+from typing import Any, Literal
+from uuid import UUID
+
+import pytest
+from pytest import MonkeyPatch, mark, raises
+
+pytest.importorskip("asyncpg", reason="requires the postgres extra")
+
+from asyncpg.exceptions import InterfaceError
+
+from haiway import ctx
+from haiway.context.jobs.types import JobClaim
+from haiway.postgres import (
+    PostgresConnection,
+    PostgresConnectionPool,
+    PostgresException,
+    PostgresJobStore,
+)
+from haiway.postgres import client as client_module
+from haiway.postgres import jobs as jobs_module
+from haiway.postgres.client import (
+    _ConnectionContext,  # pyright: ignore[reportPrivateUsage]
+)
+
+
+class _DriverConnection:
+    """asyncpg pool connection proxy on a half-open connection.
+
+    The server never answers once the block is left by an exception, so a
+    rollback awaits forever - unless ``stalled`` is off. The same holds for
+    releasing a connection whose statement was cancelled, which waits for the
+    server to acknowledge the cancellation, unless it was terminated. The
+    ``hanging`` statement is never answered. Terminating detaches the proxy
+    like asyncpg does, so a second call raises ``InterfaceError``.
+    """
+
+    def __init__(
+        self,
+        *,
+        stalled: bool,
+        hanging: str | None = None,
+        rows: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    ) -> None:
+        self.stalled: bool = stalled
+        self.hanging: str | None = hanging
+        self.rows: Mapping[str, Sequence[Mapping[str, Any]]] = rows or {}
+        self.hanging_entered: Event = Event()
+        self.events: list[str] = []
+        self.terminated: bool = False
+        self.transactions: int = 0
+        self.unacknowledged: bool = False
+
+    def is_in_transaction(self) -> bool:
+        return self.transactions > 0
+
+    async def fetch(
+        self,
+        statement: str,
+        *args: Any,
+    ) -> Sequence[Mapping[str, Any]]:
+        self.events.append("fetch")
+        if statement == self.hanging:
+            self.unacknowledged = True  # only a cancellation leaves the wait below
+            self.hanging_entered.set()
+            await Event().wait()
+
+        return self.rows.get(statement, ())
+
+    def transaction(
+        self,
+        **options: Any,
+    ) -> _DriverTransaction:
+        return _DriverTransaction(self)
+
+    def terminate(self) -> None:
+        self.events.append("terminate")
+        if self.terminated:
+            raise InterfaceError(
+                "cannot call Connection.terminate(): connection has been released back to the pool"
+            )
+
+        self.terminated = True
+
+
+class _DriverTransaction:
+    def __init__(
+        self,
+        connection: _DriverConnection,
+    ) -> None:
+        self._connection: _DriverConnection = connection
+
+    async def __aenter__(self) -> None:
+        self._connection.events.append("begin")
+        self._connection.transactions += 1
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self._connection.terminated:
+            # asyncpg checks the connection before completing the transaction
+            raise InterfaceError(
+                "cannot call Transaction.__aexit__(): the underlying connection is closed"
+            )
+
+        self._connection.transactions -= 1
+        if exc_val is None:
+            self._connection.events.append("commit")
+            return
+
+        self._connection.events.append("rollback")
+        if self._connection.stalled:
+            await Event().wait()  # the cancellation acknowledgement never arrives
+
+
+class _AcquireContext:
+    def __init__(
+        self,
+        connection: _DriverConnection,
+    ) -> None:
+        self._connection: _DriverConnection = connection
+
+    async def __aenter__(self) -> Any:
+        return self._connection
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self._connection.events.append("release")
+        if (
+            self._connection.unacknowledged
+            and self._connection.stalled
+            and not self._connection.terminated
+        ):
+            await Event().wait()  # the cancellation acknowledgement never arrives
+
+
+class _Pool:
+    def __init__(
+        self,
+        connection: _DriverConnection,
+    ) -> None:
+        self._connection: _DriverConnection = connection
+
+    def __await__(self) -> Generator[Any, None, _Pool]:
+        async def ready() -> _Pool:
+            return self
+
+        return ready().__await__()
+
+    async def close(self) -> None:
+        pass
+
+    def acquire(
+        self,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
+        return _AcquireContext(self._connection)
+
+    def get_size(self) -> int:
+        return 1
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+def _connection_context(
+    connection: _DriverConnection,
+    cancelled_fetch: Literal["release", "terminate"] = "release",
+) -> Any:
+    return _ConnectionContext(
+        _pool=_Pool(connection),  # pyright: ignore[reportArgumentType]
+        _acquire_timeout=None,
+        _cancelled_fetch=cancelled_fetch,
+    )
+
+
+def _connection_pool(
+    monkeypatch: MonkeyPatch,
+    connection: _DriverConnection,
+) -> PostgresConnectionPool:
+    def create_pool(*_: Any, **__: Any) -> _Pool:
+        return _Pool(connection)
+
+    monkeypatch.setattr(client_module, "create_pool", create_pool)
+    return PostgresConnectionPool(connection_limit=1)
+
+
+async def _finished(
+    call: Coroutine[None, None, None],
+    /,
+    *,
+    cancel_when: Event | None = None,
+) -> Task[None]:
+    # leaving the block awaits nothing that talks to the server, so it is over almost
+    # at once - the bound only turns a stalled rollback into a failure instead of a hang
+    task: Task[None] = create_task(call)
+    try:
+        if cancel_when is not None:
+            await cancel_when.wait()
+            task.cancel()
+
+        done, _ = await wait((task,), timeout=1)
+        assert task in done, "leaving the transaction never completed"
+
+    finally:
+        task.cancel()  # unblocks a stalled rollback when the assertion above failed
+
+    return task
+
+
+@mark.asyncio
+async def test_cancelled_transaction_terminates_instead_of_awaiting_the_rollback() -> None:
+    connection = _DriverConnection(stalled=True)
+    entered = Event()
+
+    async def stalled_call() -> None:
+        async with _connection_context(connection) as postgres:
+            assert isinstance(postgres, PostgresConnection)
+            async with postgres.transaction():
+                entered.set()
+                await Event().wait()  # a statement the server never answers
+
+    async with ctx.scope("test"):
+        task = await _finished(stalled_call(), cancel_when=entered)
+
+    assert task.cancelled()
+    assert connection.events == ["begin", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_expiring_timeout_terminates_the_transaction_and_raises_timeout() -> None:
+    # the timeout cancels the block and turns the cancellation into a timeout only
+    # outside of it, so the transaction sees the cancellation
+    connection = _DriverConnection(stalled=True)
+
+    async def stalled_call() -> None:
+        async with timeout(0.01):
+            async with _connection_context(connection) as postgres:
+                async with postgres.transaction():
+                    await Event().wait()
+
+    async with ctx.scope("test"):
+        task = await _finished(stalled_call())
+
+    with raises(TimeoutError):
+        task.result()
+
+    assert connection.events == ["begin", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_failing_transaction_still_rolls_back() -> None:
+    connection = _DriverConnection(stalled=False)
+
+    async with ctx.scope("test"):
+        with raises(ValueError, match="body failed"):
+            async with _connection_context(connection) as postgres:
+                async with postgres.transaction():
+                    raise ValueError("body failed")
+
+    assert connection.events == ["begin", "rollback", "release"]
+
+
+@mark.asyncio
+async def test_cancelled_nested_transaction_propagates_the_cancellation() -> None:
+    # the savepoint terminates the connection, so the outer transaction left by the
+    # same cancellation finds it gone - which must neither hang nor replace it
+    connection = _DriverConnection(stalled=True)
+    entered = Event()
+
+    async def stalled_call() -> None:
+        async with _connection_context(connection) as postgres:
+            async with postgres.transaction():
+                async with postgres.transaction():
+                    entered.set()
+                    await Event().wait()
+
+    async with ctx.scope("test"):
+        task = await _finished(stalled_call(), cancel_when=entered)
+
+    assert task.cancelled()
+    assert connection.events == ["begin", "begin", "terminate", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_outer_transaction_cannot_commit_after_a_cancelled_savepoint() -> None:
+    # a savepoint stopped by a timeout costs the whole connection, so the outer
+    # transaction carrying on has lost its work and the commit says so
+    connection = _DriverConnection(stalled=True)
+
+    async def recovering_call() -> None:
+        async with _connection_context(connection) as postgres:
+            async with postgres.transaction():
+                with raises(TimeoutError):
+                    async with timeout(0.01):
+                        async with postgres.transaction():
+                            await Event().wait()
+
+    async with ctx.scope("test"):
+        task = await _finished(recovering_call())
+
+    with raises(PostgresException, match="Failed to commit"):
+        task.result()
+
+    assert connection.events == ["begin", "begin", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_failed_termination_does_not_replace_the_cancellation() -> None:
+    class _BrokenConnection(_DriverConnection):
+        def terminate(self) -> None:
+            raise RuntimeError("terminate boom")
+
+    connection = _BrokenConnection(stalled=True)
+
+    async def cancelled_call() -> None:
+        async with _connection_context(connection) as postgres:
+            async with postgres.transaction():
+                raise CancelledError()
+
+    async with ctx.scope("test"):
+        task = await _finished(cancelled_call())
+
+    assert task.cancelled()
+    assert connection.events == ["begin", "release"]
+
+
+# the schema check of the store reads the latest version, and the claim finds one candidate
+_STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
+    jobs_module.JOBS_MIGRATIONS_LATEST_STATEMENT: ({"version": jobs_module.JOBS_LATEST_VERSION},),
+    jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
+        {
+            "identifier": UUID(int=2),
+            "name": "job",
+            "claimable": datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
+        },
+    ),
+}
+
+
+async def _claim(
+    connection_pool: PostgresConnectionPool,
+) -> None:
+    async with PostgresJobStore(connection_pool).open() as session:
+        await session.claim(JobClaim(runner=UUID(int=1), limits={"job": 5.0}))
+
+
+@mark.asyncio
+async def test_cancelled_claim_terminates_the_candidate_query(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # the candidate query runs outside of a transaction block, so releasing its connection
+    # would wait for the server to acknowledge the cancelled statement
+    connection = _DriverConnection(
+        stalled=True,
+        hanging=jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT,
+        rows=_STORE_ROWS,
+    )
+
+    async with ctx.scope("test"):
+        task = await _finished(
+            _claim(_connection_pool(monkeypatch, connection)),
+            cancel_when=connection.hanging_entered,
+        )
+
+    assert task.cancelled()
+    assert connection.events == ["fetch", "release", "fetch", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_cancelled_claim_in_its_transaction_terminates_only_once(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # a statement within the transaction block is terminated by the block alone
+    connection = _DriverConnection(
+        stalled=True,
+        hanging=jobs_module.JOB_CLAIM_LOCK_STATEMENT,
+        rows=_STORE_ROWS,
+    )
+
+    async with ctx.scope("test"):
+        task = await _finished(
+            _claim(_connection_pool(monkeypatch, connection)),
+            cancel_when=connection.hanging_entered,
+        )
+
+    assert task.cancelled()
+    assert connection.events == [
+        "fetch",
+        "release",
+        "fetch",
+        "begin",
+        "fetch",
+        "terminate",
+        "release",
+    ]
+
+
+@mark.asyncio
+async def test_cancelled_plain_fetch_releases_without_terminating(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # the server acknowledges the cancellation, so the release completes
+    connection = _DriverConnection(stalled=False, hanging="SELECT 1")
+
+    async def cancelled_call() -> None:
+        async with _connection_pool(monkeypatch, connection) as postgres:
+            async with postgres.acquire_connection() as postgres_connection:
+                await postgres_connection.fetch("SELECT 1")
+
+    async with ctx.scope("test"):
+        task = await _finished(cancelled_call(), cancel_when=connection.hanging_entered)
+
+    assert task.cancelled()
+    assert connection.events == ["fetch", "release"]
+
+
+@mark.asyncio
+async def test_failed_fetch_termination_does_not_replace_the_cancellation() -> None:
+    class _BrokenConnection(_DriverConnection):
+        def terminate(self) -> None:
+            raise RuntimeError("terminate boom")
+
+    connection = _BrokenConnection(stalled=False, hanging="SELECT 1")
+
+    async def cancelled_call() -> None:
+        async with _connection_context(connection, "terminate") as postgres:
+            await postgres.fetch("SELECT 1")
+
+    async with ctx.scope("test"):
+        task = await _finished(cancelled_call(), cancel_when=connection.hanging_entered)
+
+    assert task.cancelled()
+    assert connection.events == ["fetch", "release"]
+
+
+@mark.asyncio
+async def test_fetch_detached_by_a_lost_connection_keeps_the_cancellation() -> None:
+    # asyncpg detaches the proxy when the connection is lost, so every call on it raises -
+    # the lost connection has nothing left to terminate
+    class _DetachedConnection(_DriverConnection):
+        def is_in_transaction(self) -> bool:
+            raise InterfaceError(
+                "cannot call Connection.is_in_transaction():"
+                " connection has been released back to the pool"
+            )
+
+    connection = _DetachedConnection(stalled=False, hanging="SELECT 1")
+
+    async def cancelled_call() -> None:
+        async with _connection_context(connection, "terminate") as postgres:
+            await postgres.fetch("SELECT 1")
+
+    async with ctx.scope("test"):
+        task = await _finished(cancelled_call(), cancel_when=connection.hanging_entered)
+
+    assert task.cancelled()
+    assert connection.events == ["fetch", "release"]
