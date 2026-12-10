@@ -63,6 +63,7 @@ __all__ = (
 
 # the stored statuses, a job claimed is a pending one by the stored status
 type _StoredStatus = Literal["pending", "failed", "finished", "cancelled"]
+type _SettledStatus = Literal["failed", "finished", "cancelled"]
 _STORED_STATUSES: Final[tuple[_StoredStatus, ...]] = get_args(_StoredStatus.__value__)
 
 # the sqlstates of JSON text JSONB cannot hold: characters it refuses, text which is not JSON, and
@@ -613,20 +614,36 @@ class _PostgresJobs:
                 conditions.append(f"{column} = ANY(${len(arguments)}::{type_name})")
 
         if statuses is not None:
-            # the status reads the last attempt, joined only for this filter
-            joins.append(JOB_QUERY_LAST_ATTEMPT_JOIN)
-            arguments.append(sorted(statuses))
-            conditions.append(f"({JOB_STATUS_EXPRESSION}) = ANY(${len(arguments)}::TEXT[])")
-            # implied by the exact status, only to let the status index find the rows: one stored
-            # status is compared by equality, which the index scans in the order of the page
-            match sorted({_implied_stored_status(status) for status in statuses}):
-                case [stored]:
-                    arguments.append(stored)
+            settled, pending = _status_filter(statuses)
+            stored: list[_StoredStatus] = sorted(
+                [*settled, "pending"] if pending is not None else settled
+            )
+            # one stored status is compared by equality, which the index scans in the order of
+            # the page
+            match stored:
+                case [single]:
+                    arguments.append(single)
                     conditions.append(f"j.status = ${len(arguments)}::TEXT")
 
-                case stored:
-                    arguments.append(stored)
+                case many:
+                    arguments.append(many)
                     conditions.append(f"j.status = ANY(${len(arguments)}::TEXT[])")
+
+            match pending:
+                case "pending" | "claimed":
+                    joins.append(JOB_QUERY_LAST_ATTEMPT_JOIN)
+                    arguments.append(pending)
+                    derived: str = f"({JOB_STATUS_EXPRESSION}) = ${len(arguments)}::TEXT"
+                    # a settled row asked for matches by its stored status, which the status
+                    # expression returns as is, so the expression is compared only for pending
+                    # rows: the planner cannot estimate it and would take the settled rows as rare
+                    # as well
+                    conditions.append(
+                        f"(j.status <> 'pending' OR {derived})" if settled else derived
+                    )
+
+                case "any" | None:
+                    pass
 
         if after is not None:
             arguments.extend(after)
@@ -1004,7 +1021,8 @@ WHERE j.identifier = $1::UUID;\
 """
 
 # the status of a job as JobSummary derives it, by the clock of the database: a settled job is
-# finished exactly when it has a finished attempt, which the stored status holds
+# finished exactly when it has a finished attempt, which the stored status holds. A settled status
+# is the stored one, so a query compares this only to tell pending from claimed
 JOB_STATUS_EXPRESSION: Final[str] = """\
 CASE
     WHEN j.status <> 'pending' THEN j.status
@@ -1017,15 +1035,31 @@ END\
 """
 
 
-# the stored status of every job JOB_STATUS_EXPRESSION lists as the status: cancelled, finished
-# and failed only for the stored status of the same name, pending and claimed only for 'pending'
-def _implied_stored_status(status: JobStatus) -> _StoredStatus:
-    match status:
-        case "pending" | "claimed":
-            return "pending"
+# the settled statuses asked and which of the jobs stored as 'pending' are asked: a settled status
+# is the stored one, while pending and claimed are both stored as 'pending' and only
+# JOB_STATUS_EXPRESSION tells them apart, so asking for both takes any of them
+def _status_filter(
+    statuses: Set[JobStatus],
+) -> tuple[list[_SettledStatus], Literal["pending", "claimed", "any"] | None]:
+    settled: list[_SettledStatus] = []
+    pending: set[Literal["pending", "claimed"]] = set()
+    for status in statuses:
+        match status:
+            case "pending" | "claimed":
+                pending.add(status)
 
-        case "finished" | "failed" | "cancelled":
-            return status
+            case "finished" | "failed" | "cancelled":
+                settled.append(status)
+
+    match sorted(pending):
+        case []:
+            return settled, None
+
+        case [exact]:
+            return settled, exact
+
+        case _:
+            return settled, "any"
 
 
 # the page is cut before its attempts are joined, one statement reads both

@@ -1159,6 +1159,19 @@ async def test_query_filters_by_statuses(session: JobsStoreSession) -> None:
         states["failed"],
         states["pending"],
     ]
+    # a settled status mixed with one of pending and claimed tells those two apart all the same
+    assert await listed(session, statuses={"claimed", "finished"}) == [
+        states["claimed"],
+        states["finished"],
+    ]
+    assert await listed(session, statuses={"pending", "finished"}) == [
+        states["finished"],
+        states["pending"],
+    ]
+    assert await listed(session, statuses={"pending", "claimed"}) == [
+        states["claimed"],
+        states["pending"],
+    ]
     assert await listed(session, statuses=set(states)) == list(states.values())
 
 
@@ -1346,6 +1359,25 @@ async def test_query_pages_keep_the_filters_given_with_each_page(
     assert [item.identifier for item in page.items] == kept[2:4]
     page = await session.query(JobQuery(names={"a"}, pagination=page.pagination))
     assert [item.identifier for item in page.items] == kept[4:]
+
+
+@pytest.mark.asyncio
+async def test_query_pages_keep_a_mixed_status_filter(session: JobsStoreSession) -> None:
+    states: dict[JobStatus, UUID] = {}
+    # a claim takes the oldest claimable job: the pending one is made last
+    for status in ("claimed", "finished", "failed", "pending"):
+        states[status] = await MAKERS[status][0](session)
+
+    statuses: set[JobStatus] = {"claimed", "finished"}
+    page = await session.query(JobQuery(statuses=statuses, pagination=Pagination.of(limit=1)))
+    assert [item.identifier for item in page.items] == [states["claimed"]]
+    page = await session.query(JobQuery(statuses=statuses, pagination=page.pagination))
+    assert [item.identifier for item in page.items] == [states["finished"]]
+    if page.pagination.token is None:
+        return  # the store knows the page was the last one
+
+    page = await session.query(JobQuery(statuses=statuses, pagination=page.pagination))
+    assert page.items == ()
 
 
 # origin

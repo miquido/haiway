@@ -477,7 +477,7 @@ async def test_query_filters_are_bound_not_interpolated(monkeypatch: MonkeyPatch
 
     statement, args = pool.connection.calls[-1]
     assert "DROP TABLE" not in statement
-    assert args == ([IDENTIFIER], ["x'; DROP TABLE haiway_jobs; --"], ["pending"], "pending", 5)
+    assert args == ([IDENTIFIER], ["x'; DROP TABLE haiway_jobs; --"], "pending", "pending", 5)
 
 
 @pytest.mark.asyncio
@@ -493,52 +493,117 @@ async def test_query_without_a_status_filter_reads_no_last_attempt(
     assert args == (["job"], 5)
 
 
-@pytest.mark.asyncio
-async def test_query_with_a_status_filter_reads_the_last_attempt(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    store, pool = _store(monkeypatch)
-    async with store.open() as session:
-        await session.query(JobQuery(statuses={"claimed"}, pagination=Pagination.of(limit=5)))
+def _conditions(statement: str) -> list[str]:
+    where: str = statement[statement.index("\n    WHERE ") + len("\n    WHERE ") :]
+    return where[: where.index("\n    ORDER BY")].split("\n      AND ")
 
-    statement, _ = pool.connection.calls[-1]
-    assert statement.count("LATERAL") == 1
-    assert statement.index("LATERAL") < statement.index("WHERE")
+
+_DERIVED: str = f"({jobs_module.JOB_STATUS_EXPRESSION}) = $2::TEXT"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("statuses", "condition", "stored"),
+    ("statuses", "conditions", "args"),
     [
-        ({"pending"}, "j.status = $2::TEXT", "pending"),
-        ({"claimed"}, "j.status = $2::TEXT", "pending"),
-        ({"pending", "claimed"}, "j.status = $2::TEXT", "pending"),
-        ({"finished"}, "j.status = $2::TEXT", "finished"),
-        ({"failed"}, "j.status = $2::TEXT", "failed"),
-        ({"cancelled"}, "j.status = $2::TEXT", "cancelled"),
-        ({"finished", "failed"}, "j.status = ANY($2::TEXT[])", ["failed", "finished"]),
+        ({"finished"}, ["j.status = $1::TEXT"], ("finished", 5)),
+        ({"failed"}, ["j.status = $1::TEXT"], ("failed", 5)),
+        ({"cancelled"}, ["j.status = $1::TEXT"], ("cancelled", 5)),
+        (
+            {"finished", "failed", "cancelled"},
+            ["j.status = ANY($1::TEXT[])"],
+            (["cancelled", "failed", "finished"], 5),
+        ),
+        ({"pending", "claimed"}, ["j.status = $1::TEXT"], ("pending", 5)),
+        (
+            {"pending", "claimed", "failed"},
+            ["j.status = ANY($1::TEXT[])"],
+            (["failed", "pending"], 5),
+        ),
         (
             {"pending", "claimed", "finished", "failed", "cancelled"},
-            "j.status = ANY($2::TEXT[])",
-            ["cancelled", "failed", "finished", "pending"],
+            ["j.status = ANY($1::TEXT[])"],
+            (["cancelled", "failed", "finished", "pending"], 5),
         ),
     ],
 )
-async def test_query_by_status_narrows_to_the_stored_status_it_implies(
+async def test_query_without_a_lone_pending_or_claimed_compares_only_the_stored_status(
     monkeypatch: MonkeyPatch,
     statuses: set[JobStatus],
-    condition: str,
-    stored: str | list[str],
+    conditions: list[str],
+    args: tuple[object, ...],
 ) -> None:
     store, pool = _store(monkeypatch)
     async with store.open() as session:
         await session.query(JobQuery(statuses=statuses, pagination=Pagination.of(limit=5)))
 
-    statement, args = pool.connection.calls[-1]
-    # the exact status is still compared, the stored one only lets an index find the rows
-    assert f"({jobs_module.JOB_STATUS_EXPRESSION}) = ANY($1::TEXT[])" in statement
-    assert condition in statement
-    assert args == (sorted(statuses), stored, 5)
+    statement, arguments = pool.connection.calls[-1]
+    # a stored 'pending' is pending or claimed, so asking for both reads no last attempt either
+    assert "LATERAL" not in statement
+    assert "CASE" not in statement
+    assert _conditions(statement) == conditions
+    assert arguments == args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses", "conditions", "args"),
+    [
+        ({"pending"}, ["j.status = $1::TEXT", _DERIVED], ("pending", "pending", 5)),
+        ({"claimed"}, ["j.status = $1::TEXT", _DERIVED], ("pending", "claimed", 5)),
+        (
+            {"finished", "claimed"},
+            ["j.status = ANY($1::TEXT[])", f"(j.status <> 'pending' OR {_DERIVED})"],
+            (["finished", "pending"], "claimed", 5),
+        ),
+        (
+            {"pending", "failed", "cancelled"},
+            ["j.status = ANY($1::TEXT[])", f"(j.status <> 'pending' OR {_DERIVED})"],
+            (["cancelled", "failed", "pending"], "pending", 5),
+        ),
+    ],
+)
+async def test_query_by_pending_or_claimed_alone_derives_the_status_of_pending_rows(
+    monkeypatch: MonkeyPatch,
+    statuses: set[JobStatus],
+    conditions: list[str],
+    args: tuple[object, ...],
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        await session.query(JobQuery(statuses=statuses, pagination=Pagination.of(limit=5)))
+
+    statement, arguments = pool.connection.calls[-1]
+    assert statement.count("LATERAL") == 1
+    assert statement.index("LATERAL") < statement.index("WHERE")
+    assert statement.count("CASE") == 1
+    assert _conditions(statement) == conditions
+    assert arguments == args
+
+
+@pytest.mark.asyncio
+async def test_query_by_status_keeps_the_keyset_and_the_order_of_the_page(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    token: str = _token(NOW.isoformat(), str(IDENTIFIER))
+    async with store.open() as session:
+        await session.query(
+            JobQuery(
+                names={"job"},
+                statuses={"finished", "claimed"},
+                pagination=Pagination.of(token=token, limit=5),
+            )
+        )
+
+    statement, arguments = pool.connection.calls[-1]
+    assert _conditions(statement) == [
+        "j.name = ANY($1::TEXT[])",
+        "j.status = ANY($2::TEXT[])",
+        f"(j.status <> 'pending' OR ({jobs_module.JOB_STATUS_EXPRESSION}) = $3::TEXT)",
+        "(j.created, j.identifier) > ($4::TIMESTAMPTZ, $5::UUID)",
+    ]
+    assert "    ORDER BY j.created, j.identifier\n    LIMIT $6::BIGINT" in statement
+    assert arguments == (["job"], ["finished", "pending"], "claimed", NOW, IDENTIFIER, 5)
 
 
 @pytest.mark.asyncio
