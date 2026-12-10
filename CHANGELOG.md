@@ -12,6 +12,11 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   action which may orphan a descendant that left the group (for example a command started in a new
   session), which the exit could not find otherwise. Best effort and never raising; no effect once
   the scope has begun exiting or on systems without a process table.
+- [`SubprocessMarker`](docs/features/processes.md#marker) lets a launcher learn the Linux marker of a
+  `Subprocess.running(..., marker=...)` scope before the start: `SubprocessMarker.fresh()` issues
+  one, `environment` holds the entries to copy into environments the program builds for its
+  descendants (`HAIWAY_SUBPROCESS` on Linux, nothing elsewhere), so the exit still kills them once
+  orphaned. A marker is single use: a later `running()` call given it raises `SubprocessException`.
 
 ## 0.71.0
 

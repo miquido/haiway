@@ -75,7 +75,9 @@ async with Subprocess.running(
   `dict(os.environ)` to inherit the current one. It is copied when `running()` is called, later
   changes of the mapping have no effect.
 - On Linux the variable `HAIWAY_SUBPROCESS` is added to the environment and overrides a value of
-  that name given by the caller. It is used to find descendants at shutdown.
+  that name given by the caller. It is used to find descendants at shutdown (see [Marker](#marker)).
+- `marker` is the `SubprocessMarker` of this call. When it is not given, a fresh one private to the
+  call is used.
 - `descriptors` lists the only file descriptors inherited by the process besides the standard
   streams.
 - `directory` is the working directory.
@@ -192,6 +194,40 @@ once the scope has begun exiting or has exited. A call still reading when the ex
 it finds to the set the exit kills. Concurrent calls each add what they find, and a cancelled call
 records nothing. The recorded set only grows until the scope exits.
 
+### Marker
+
+On Linux every process carrying the `HAIWAY_SUBPROCESS` value of the scope is killed at exit, which
+finds descendants orphaned outside the tree. Descendants inherit the variable, but a program which
+starts its commands with an environment it builds itself (for example only the variables listed in
+its configuration) drops it. Issue the marker before the start with `SubprocessMarker.fresh()`, copy
+`marker.environment` into that configuration and pass the marker to `running()`:
+
+```python
+marker = SubprocessMarker.fresh()
+configuration = {"shell_environment": {"PATH": "/usr/bin:/bin", **marker.environment}}
+async with ctx.scope(
+    "agent",
+    disposables=(
+        Subprocess.running(
+            "agent-server",
+            "--config",
+            json.dumps(configuration),
+            environment=dict(os.environ),
+            directory=".",
+            marker=marker,
+        ),
+    ),
+):
+    ...
+```
+
+`marker.environment` holds the single entry `HAIWAY_SUBPROCESS` on Linux and is empty on every other
+platform, where passing a marker changes nothing. haiway chooses the value; a marker is single use:
+the first `running()` call it is passed to uses it, whether its manager is entered or not, and every
+later call raises `SubprocessException` (`Subprocess marker was already used`) - the sweep of one
+scope would otherwise kill what the other left. A call refused for another reason (Windows, an
+invalid `grace`) leaves the marker unused. Copies of a marker are the marker itself.
+
 ### Cancellation
 
 Cleanup runs as a task of its own which a cancellation of the scope does not interrupt: it completes
@@ -205,7 +241,8 @@ the processes are killed before the cancellation goes on.
 
 `SubprocessException` is raised, and is marked final:
 
-- by `running()`: on Windows, or when `grace` is not finite or not positive
+- by `running()`: on Windows, when `grace` is not finite or not positive, or when `marker` was
+  passed to an earlier call
 - on entry: when the process fails to start, or the pipes fail to open, or when the manager was
   already entered (`Subprocess can be started only once`)
 - on exit: when the process does not exit after the stop, or the descendants could not be stopped

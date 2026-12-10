@@ -30,13 +30,14 @@ from threading import Lock
 from types import TracebackType
 from typing import BinaryIO, Final, Literal, NamedTuple, cast, final, overload
 from uuid import uuid4
+from weakref import WeakSet
 
 from haiway.attributes import State
 from haiway.context import ctx
 from haiway.helpers.statemethods import statemethod
 from haiway.utils.completion import completed
 
-__all__ = ("Subprocess", "SubprocessException")
+__all__ = ("Subprocess", "SubprocessException", "SubprocessMarker")
 
 _STARTED_EVENT: Final[str] = "subprocess.started"
 _STOPPED_EVENT: Final[str] = "subprocess.stopped"
@@ -50,6 +51,67 @@ _ENVIRONMENT_CHUNK: Final[int] = 64 * 1024
 @final
 class SubprocessException(Exception):
     """Subprocess startup, platform or lifecycle failure."""
+
+
+@final
+class SubprocessMarker:
+    """Single-use marker of the processes started by one `Subprocess.running` call.
+
+    On Linux the scope exit finds orphaned descendants by the environment
+    variable HAIWAY_SUBPROCESS carrying this value. Launchers which build the
+    environments of descendants themselves copy `environment` into them, so
+    the sweep still finds those descendants.
+
+    A marker is used by the first `Subprocess.running` call it is passed to,
+    whether its scope is entered or not; every later call refuses it. Copies
+    are the marker itself.
+    """
+
+    __slots__ = ("__weakref__", "_value")
+
+    @classmethod
+    def fresh(cls) -> SubprocessMarker:
+        """Issue a new marker with a random value.
+
+        Returns
+        -------
+        SubprocessMarker
+            Marker not yet used by any `Subprocess.running` call.
+        """
+        return cls()
+
+    def __init__(self) -> None:
+        self._value: Final[str] = uuid4().hex
+
+    def __copy__(self) -> SubprocessMarker:
+        return self
+
+    def __deepcopy__(
+        self,
+        memo: dict[int, object],
+    ) -> SubprocessMarker:
+        return self
+
+    @property
+    def environment(self) -> Mapping[str, str]:
+        """Environment entries to copy into environments of descendants.
+
+        Returns
+        -------
+        Mapping[str, str]
+            On Linux the single entry HAIWAY_SUBPROCESS with the value of the
+            marker, empty on every other platform.
+        """
+        if sys.platform == "linux":
+            return {_MARKER: self._value}
+
+        return {}
+
+
+# the markers used by a running call - checked and added under the lock, so exactly one call
+# uses a marker whatever thread or loop it runs on. weak, a marker nobody holds is never reused
+_USED_MARKERS: Final[WeakSet[SubprocessMarker]] = WeakSet()
+_USING_MARKER: Final[Lock] = Lock()
 
 
 @final
@@ -908,6 +970,7 @@ if sys.platform != "win32":
         directory: Path | str
         descriptors: tuple[int, ...]
         grace: float
+        marker: _Marker
 
     def _start_failed(
         error: Exception,
@@ -958,7 +1021,6 @@ if sys.platform != "win32":
     ) -> _Running:
         # Run as a task of its own, whose frames alone refer to the launch parameters: every
         # exception is translated, the original - its frames hold them - is dropped.
-        marker: _Marker = uuid4().hex if sys.platform == "linux" else None
         pipes: list[ReadTransport] = []
         write_ends: list[int] = []
         failure: SubprocessException
@@ -977,7 +1039,7 @@ if sys.platform != "win32":
                     stdout=write_ends[0],
                     stderr=write_ends[1],
                     cwd=launch.directory,
-                    env={**launch.environment, _MARKER: marker}
+                    env={**launch.environment, _MARKER: launch.marker}
                     if sys.platform == "linux"
                     else launch.environment,
                     start_new_session=True,
@@ -1011,7 +1073,7 @@ if sys.platform != "win32":
                 ),
                 recorded=recorded,
                 pipes=(stdout_transport, stderr_transport),
-                marker=marker,
+                marker=launch.marker,
             )
 
         raise failure  # outside of any handler, so nothing it replaces is kept as its context
@@ -1139,6 +1201,7 @@ class Subprocess(State):
         directory: Path | str,
         descriptors: Sequence[int] = (),
         grace: float = 2.0,
+        marker: SubprocessMarker | None = None,
     ) -> AbstractAsyncContextManager[Subprocess]:
         """Start a process on scope entry and stop its tree on exit.
 
@@ -1157,6 +1220,11 @@ class Subprocess(State):
             Additional file descriptors inherited by the child.
         grace : float, optional
             Finite positive seconds allowed for each shutdown step.
+        marker : SubprocessMarker | None, optional
+            Marker of the processes of this call, used by it: issued by the
+            launcher beforehand when it has to copy `marker.environment` into
+            environments it builds for descendants. None issues a fresh one
+            private to this call.
 
         Returns
         -------
@@ -1175,9 +1243,10 @@ class Subprocess(State):
         Raises
         ------
         SubprocessException
-            If POSIX is unavailable, grace is invalid, the context manager is
-            entered again, or startup/cleanup fails. A startup failure is
-            recorded as the subprocess.start_failed event first.
+            If POSIX is unavailable, grace is invalid, the marker was passed
+            to an earlier call, the context manager is entered again, or
+            startup/cleanup fails. A startup failure is recorded as the
+            subprocess.start_failed event first.
 
         Notes
         -----
@@ -1187,11 +1256,13 @@ class Subprocess(State):
         warning. Linux also finds orphaned
         descendants through an inherited environment marker: the variable
         HAIWAY_SUBPROCESS is added to the environment on Linux only and
-        overrides a value of the same name. On macOS and other POSIX systems,
-        processes left in the group of a program which exited before they
-        were inspected may survive, as may a child that escapes its group
-        and is orphaned before inspection; on Linux, one which removes the
-        marker may. On Linux and macOS, `snapshot` records descendants
+        overrides a value of the same name. A program which starts its
+        descendants with an environment of its own passes them the marker
+        when the launcher copies `marker.environment` into it. On macOS and
+        other POSIX systems, processes left in the group of a program which
+        exited before they were inspected may survive, as may a child that
+        escapes its group and is orphaned before inspection; on Linux, one
+        which removes the marker may. On Linux and macOS, `snapshot` records descendants
         before an action which may orphan them, so the exit kills them even
         then. This is resource management, not a sandbox for hostile
         programs.
@@ -1207,6 +1278,14 @@ class Subprocess(State):
         if not math.isfinite(grace) or grace <= 0:
             raise SubprocessException("Subprocess grace must be finite and positive")
 
+        used: SubprocessMarker = SubprocessMarker.fresh() if marker is None else marker
+        # uniqueness policy: the sweep of one scope would otherwise kill what another left
+        with _USING_MARKER:
+            if used in _USED_MARKERS:
+                raise SubprocessException("Subprocess marker was already used")
+
+            _USED_MARKERS.add(used)
+
         return _SubprocessScope(
             _Launch(
                 executable=executable,
@@ -1215,6 +1294,7 @@ class Subprocess(State):
                 directory=directory,
                 descriptors=tuple(descriptors),
                 grace=grace,
+                marker=used.environment[_MARKER] if sys.platform == "linux" else None,
             )
         )
 

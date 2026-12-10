@@ -60,7 +60,7 @@ from haiway.helpers.message_queue import (
     MQMessageSource,
     MQQueue,
 )
-from haiway.helpers.processes import Subprocess, SubprocessException
+from haiway.helpers.processes import Subprocess, SubprocessException, SubprocessMarker
 from haiway.helpers.retries import retry
 from haiway.helpers.statemethods import statemethod
 from haiway.helpers.temporary import (
@@ -115,6 +115,7 @@ __all__ = (
     "Paths",
     "Subprocess",
     "SubprocessException",
+    "SubprocessMarker",
     "TemporaryAccessing",
     "TemporaryCopying",
     "TemporaryDirectory",

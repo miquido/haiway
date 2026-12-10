@@ -19,7 +19,7 @@ The main public helpers exported from `haiway.helpers` are:
 - `Configuration`, `ConfigurationRepository`, `ConfigurationMissing`, `ConfigurationInvalid`
 - `File`, `Files`, `Directory`, `FileException`, `Paths`
 - `TemporaryDirectory`
-- `Subprocess`, `SubprocessException`
+- `Subprocess`, `SubprocessException`, `SubprocessMarker`
 - `HTTPClient`, `HTTPClientError`, `HTTPTimeoutError`, `HTTPConnectionError`,
   `HTTPBodyConsumedError`, `HTTPBody`, `HTTPHeaders`, `HTTPQueryParams`, `HTTPRequesting`,
   `HTTPResponse`, `HTTPStatusCode`

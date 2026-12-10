@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import copy
 import ctypes
 import errno
 import gc
@@ -24,7 +25,7 @@ from uuid import uuid4
 import pytest
 
 from haiway import Observability, ObservabilityLevel, Subprocess, ctx
-from haiway.helpers import SubprocessException
+from haiway.helpers import SubprocessException, SubprocessMarker
 from haiway.helpers import processes as processes_module
 
 if sys.platform != "win32":
@@ -1272,6 +1273,107 @@ async def test_marker_is_passed_on_linux_only() -> None:
         marked = (await process.stdout.read()).strip()
 
     assert marked == str(sys.platform == "linux").encode()
+
+
+def test_fresh_markers_differ_and_expose_the_linux_entry_only() -> None:
+    first = SubprocessMarker.fresh()
+    second = SubprocessMarker.fresh()
+    assert first._value != second._value
+    for marker in (first, second):
+        assert marker.environment == (
+            {"HAIWAY_SUBPROCESS": marker._value} if sys.platform == "linux" else {}
+        )
+
+
+@pytest.mark.asyncio
+async def test_passed_marker_is_the_one_the_child_gets() -> None:
+    marker = SubprocessMarker.fresh()
+    code = "import os; print(repr(os.environ.get('HAIWAY_SUBPROCESS')))"
+    async with python(code, grace=GRACE, marker=marker) as process:
+        received = (await process.stdout.read()).strip()
+
+    # on macOS nothing is added
+    assert received == repr(marker.environment.get("HAIWAY_SUBPROCESS")).encode()
+
+
+# the program starts a grandchild in a session of its own with an environment it builds itself,
+# holding only the given entries - as a launcher configured with them would - and exits
+REBUILT_ENVIRONMENT = """
+import subprocess, sys
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    env={environment!r},
+    start_new_session=True,
+)
+print(child.pid, flush=True)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passed", [True, False], ids=["passed", "not passed"])
+async def test_orphan_given_the_marker_by_a_rebuilt_environment_is_stopped(passed: bool) -> None:
+    marker = SubprocessMarker.fresh()
+    code = REBUILT_ENVIRONMENT.format(environment=dict(marker.environment))
+    child: int | None = None
+    try:
+        # the program exits first: the grace bounds only the reads, slow under the sanitizers
+        async with python(code, grace=5, **({"marker": marker} if passed else {})) as process:
+            child = int(await process.stdout.readline())
+            async with asyncio.timeout(5):
+                assert await process.wait() == 0  # orphaned before any inspection
+
+        # not passed, the scope sweeps a marker of its own which the orphan does not carry
+        assert await gone(child) if passed else alive(child)
+
+    finally:
+        if child is not None:
+            kill(child)
+
+
+@pytest.mark.asyncio
+async def test_used_marker_is_refused() -> None:
+    unentered = SubprocessMarker.fresh()
+    python("pass", marker=unentered)
+    with pytest.raises(SubprocessException, match="marker was already used"):
+        python("pass", marker=unentered)
+
+    entered = SubprocessMarker.fresh()
+    async with python("pass", grace=GRACE, marker=entered) as process:
+        await process.wait()
+
+    for reused in (entered, copy.copy(entered), copy.deepcopy(entered)):
+        with pytest.raises(SubprocessException, match="marker was already used"):
+            python("pass", marker=reused)
+
+
+def test_marker_is_kept_by_a_refused_call() -> None:
+    marker = SubprocessMarker.fresh()
+    with pytest.raises(SubprocessException, match="grace"):
+        python("pass", grace=0, marker=marker)
+
+    python("pass", marker=marker)
+
+
+def test_marker_is_used_by_exactly_one_of_concurrent_calls() -> None:
+    marker = SubprocessMarker.fresh()
+    callers = 8
+    ready = threading.Barrier(callers)
+
+    def call(_: int) -> bool:
+        ready.wait(timeout=5)
+        try:
+            python("pass", marker=marker)
+
+        except SubprocessException:
+            return False
+
+        return True
+
+    with ThreadPoolExecutor(max_workers=callers) as executor:
+        accepted = list(executor.map(call, range(callers)))
+
+    assert accepted.count(True) == 1
 
 
 @pytest.mark.asyncio
