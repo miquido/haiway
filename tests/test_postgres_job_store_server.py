@@ -120,7 +120,8 @@ class Database:
         )
 
     async def expire(self, identifier: UUID) -> None:
-        # the last claim was made an hour ago and passed its deadline, the claimable time
+        # the last claim was made an hour ago and passed its deadline, the claimable time - which
+        # only a pending job has
         await self.admin.execute(
             "UPDATE haiway_job_attempts SET started = started - interval '1 hour'"
             " WHERE job = $1 AND number = (SELECT max(number) FROM haiway_job_attempts"
@@ -129,7 +130,7 @@ class Database:
         )
         await self.admin.execute(
             "UPDATE haiway_jobs SET claimable = statement_timestamp() - interval '1 second'"
-            " WHERE identifier = $1",
+            " WHERE identifier = $1 AND status = 'pending'",
             identifier,
         )
 
@@ -1438,7 +1439,7 @@ async def test_unknown_status_raises_naming_the_value(
     (paused,) = await recorded(session, 1)
     await database.admin.execute("ALTER TABLE haiway_jobs DROP CONSTRAINT haiway_jobs_status_check")
     await database.admin.execute(
-        "UPDATE haiway_jobs SET status = 'paused' WHERE identifier = $1", paused
+        "UPDATE haiway_jobs SET status = 'paused', claimable = NULL WHERE identifier = $1", paused
     )
     with pytest.raises(PostgresException, match="paused"):
         await session.fetch(JobFetch(identifier=paused))
