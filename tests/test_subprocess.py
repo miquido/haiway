@@ -2187,3 +2187,318 @@ def test_reads_work_in_a_child_of_fork() -> None:
 
     _, status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(status) == 0
+
+
+# an intermediate in the group of the program, which starts a grandchild in a session of its own
+# without the marker: once the intermediate is gone, neither the tree nor the sweep reaches it
+DETACHING = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", '''
+import subprocess, sys, time
+grandchild = subprocess.Popen(
+    ["/usr/bin/env", "-u", "HAIWAY_SUBPROCESS",
+     sys.executable, "-c", "import time; time.sleep(61)"],
+    start_new_session=True,
+)
+print("grandchild", grandchild.pid, flush=True)
+time.sleep(61)
+'''])
+time.sleep(61)
+"""
+
+
+async def detached(process: Subprocess, pids: list[int]) -> tuple[int, int]:
+    # the intermediate and the grandchild, added to the pids to clean up as soon as known
+    name, grandchild = (await process.stdout.readline()).split()
+    assert name == b"grandchild"
+    pids.append(int(grandchild))
+    entry = processes_module._entry(int(grandchild))
+    assert isinstance(entry, processes_module._Entry)
+    pids.append(entry.ppid)
+    return entry.ppid, int(grandchild)
+
+
+async def orphan(intermediate: int, grandchild: int) -> None:
+    kill(intermediate)
+    async with asyncio.timeout(5):
+        # reparented, out of the tree of the program - not at once on macOS
+        while True:
+            entry = processes_module._entry(grandchild)
+            assert isinstance(entry, processes_module._Entry)
+            if entry.ppid != intermediate:
+                return
+
+            await asyncio.sleep(0.01)
+
+
+def warnings_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def recorded(process: Subprocess) -> list[Any]:
+    return process._recorded.known
+
+
+def gated_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    results: list[tuple[threading.Event, Any]],
+) -> list[None]:
+    # the first reads wait for their gate, bounded so a failure cannot hold the inspector, and
+    # return the table given for them, or what a given function makes of the real read. Later
+    # reads are real. Returns one item per read started
+    original = processes_module._table
+    started: list[None] = []
+
+    def read(markers: frozenset[str]) -> Any:
+        index = len(started)
+        started.append(None)
+        if index < len(results):
+            gate, result = results[index]
+            gate.wait(timeout=5)
+            return result(original(markers)) if callable(result) else result
+
+        return original(markers)
+
+    monkeypatch.setattr(processes_module, "_table", read)
+    return started
+
+
+async def reads_started(started: list[None], count: int) -> None:
+    async with asyncio.timeout(5):
+        while len(started) < count:
+            await asyncio.sleep(0.01)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_snapshot_keeps_orphaned_descendants_killed_at_exit() -> None:
+    pids: list[int] = []
+    try:
+        async with ctx.scope("test", disposables=(python(DETACHING, grace=GRACE),)):
+            process = ctx.state(Subprocess)
+            pids.append(process.pid)
+            intermediate, grandchild = await detached(process, pids)
+            await Subprocess.snapshot()
+            await orphan(intermediate, grandchild)
+
+        assert await gone(grandchild)
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_of_reaped_process_reads_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    started = gated_reads(monkeypatch, [])
+    with caplog.at_level(logging.WARNING):
+        async with python("pass", grace=GRACE) as process:
+            async with asyncio.timeout(5):
+                assert await process.wait() == 0
+
+            assert await process.snapshot() is None
+            assert started == []
+            assert recorded(process) == []
+
+    assert warnings_logged(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_snapshot_after_exit_has_no_effect(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pid: int | None = None
+    try:
+        async with python(SLEEPING, grace=GRACE) as process:
+            pid = process.pid
+
+        started = gated_reads(monkeypatch, [])
+        with caplog.at_level(logging.WARNING):
+            assert await process.snapshot() is None
+
+        assert started == []
+        assert warnings_logged(caplog) == []
+
+    finally:
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_failed_snapshot_is_logged_not_raised(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def failing(markers: frozenset[str]) -> Any:
+        raise OSError(errno.EIO, "Input/output error")
+
+    pid: int | None = None
+    try:
+        async with python(SLEEPING, grace=GRACE) as process:
+            pid = process.pid
+            monkeypatch.setattr(processes_module, "_table", failing)
+            with caplog.at_level(logging.WARNING):
+                await process.snapshot()
+
+            assert f"Subprocess {pid} snapshot was incomplete: discovery OSError" in caplog.text
+            assert recorded(process) == []
+            monkeypatch.undo()
+
+    finally:
+        if pid is not None:
+            kill(pid)
+
+
+def listing(*found: Any) -> Any:
+    # a read listing the given identities as children of their group leader
+    return table(
+        {
+            item.pid: processes_module._Entry(ppid=item.pgid, identity=item, zombie=False)
+            for item in found
+        }
+    )
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_concurrent_and_cancelled_snapshots_lose_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gates = [threading.Event() for _ in range(3)]
+    pid: int | None = None
+    try:
+        async with python(SLEEPING, grace=GRACE) as process:
+            pid = process.pid
+            first, second, dropped = (
+                processes_module._ProcessIdentity(pid=FREE_PID + offset, pgid=pid, started=1)
+                for offset in range(3)
+            )
+            started = gated_reads(
+                monkeypatch,
+                [
+                    (gates[0], listing(first)),
+                    (gates[1], listing(second)),
+                    (gates[2], listing(first, second, dropped)),
+                ],
+            )
+            # two reads of their own: the second is requested while the first runs
+            reading = asyncio.create_task(process.snapshot())
+            await reads_started(started, 1)
+            following = asyncio.create_task(process.snapshot())
+            await asyncio.sleep(0.05)  # requested, waiting behind the first read
+            gates[1].set()
+            gates[0].set()
+            async with asyncio.timeout(5):
+                await asyncio.gather(reading, following)
+
+            assert len(started) == 2
+            assert sorted(recorded(process)) == [first, second]
+
+            # cancelled while its read runs: the read completes, nothing of it is recorded
+            cancelled = asyncio.create_task(process.snapshot())
+            await reads_started(started, 3)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+
+            assert sorted(recorded(process)) == [first, second]
+            gates[2].set()
+            async with asyncio.timeout(5):
+                await process.snapshot()  # a real read, behind the cancelled one
+
+            assert len(started) == 4
+            assert sorted(recorded(process)) == [first, second]
+
+    finally:
+        for gate in gates:
+            gate.set()
+
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_snapshot_reading_when_exit_begins_still_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = threading.Event()
+    pids: list[int] = []
+    try:
+        async with python(DETACHING, grace=1.0) as process:
+            pids.append(process.pid)
+            intermediate, grandchild = await detached(process, pids)
+            await orphan(intermediate, grandchild)
+
+            def adopted(found: Any) -> Any:
+                # the orphan listed in the tree, as if read before it was orphaned
+                entry = found.entries[grandchild]
+                found.entries[grandchild] = entry._replace(ppid=process.pid)
+                return found
+
+            started = gated_reads(monkeypatch, [(gate, adopted)])
+            reading = asyncio.create_task(process.snapshot())
+            await reads_started(started, 1)
+            # released once the exit has begun and taken the recorded set over
+            asyncio.get_running_loop().call_later(0.1, gate.set)
+
+        async with asyncio.timeout(5):
+            await reading
+
+        assert await gone(grandchild)
+
+    finally:
+        gate.set()
+        for pid in pids:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since", ["exited", "reused"])
+async def test_recorded_process_is_verified_before_the_kill(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    since: str,
+) -> None:
+    pids: list[int] = []
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with python(DETACHING, grace=GRACE) as process:
+                pids.append(process.pid)
+                intermediate, grandchild = await detached(process, pids)
+                await process.snapshot()
+                assert grandchild in [item.pid for item in recorded(process)]
+                await orphan(intermediate, grandchild)
+                if since == "exited":
+                    kill(grandchild)
+                    assert await gone(grandchild)
+
+                else:
+                    # its identifier now names a process started at another time
+                    original = processes_module._entry
+
+                    def entry(pid: int) -> Any:
+                        found = original(pid)
+                        if pid == grandchild and isinstance(found, processes_module._Entry):
+                            return found._replace(
+                                identity=found.identity._replace(started=found.identity.started + 1)
+                            )
+                        return found
+
+                    monkeypatch.setattr(processes_module, "_entry", entry)
+
+        assert warnings_logged(caplog) == []
+        if since == "reused":
+            await asyncio.sleep(0.2)
+            assert alive(grandchild)
+
+    finally:
+        monkeypatch.undo()
+        for pid in pids:
+            kill(pid)

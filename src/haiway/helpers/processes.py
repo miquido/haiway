@@ -52,6 +52,24 @@ class SubprocessException(Exception):
     """Subprocess startup, platform or lifecycle failure."""
 
 
+@final
+class _Recorded:
+    # The descendants found by Subprocess.snapshot and by the stop of its scope, which kills them.
+    # One list for both: every change replaces its contents on the loop of the process in one step
+    # after a read, so no concurrent snapshot or rescan loses an entry. Defined on every platform,
+    # Subprocess declares a field of it.
+    __slots__ = ("grace", "known", "stopping")
+
+    def __init__(
+        self,
+        grace: float,
+    ) -> None:
+        self.grace: float = grace
+        self.known: list[_ProcessIdentity] = []
+        # set once the scope exit begins: later snapshots do nothing, the stop rescans by itself
+        self.stopping: bool = False
+
+
 # POSIX only - `Subprocess.running` refuses Windows. Every platform rule is a literal
 # `sys.platform` comparison the type checker narrows: the process table is read through libproc
 # on macOS and /proc on Linux, other systems stop the process group alone (see `_rescanned`);
@@ -778,9 +796,10 @@ if sys.platform != "win32":
 
     class _Running(NamedTuple):
         subprocess: Subprocess
+        # shared with the subprocess, whose snapshots add to it
+        recorded: _Recorded
         pipes: tuple[ReadTransport, ReadTransport]
         marker: _Marker
-        grace: float
 
     async def _killed_verified(
         known: tuple[_ProcessIdentity, ...],
@@ -821,6 +840,20 @@ if sys.platform != "win32":
 
         return kills
 
+    def _incomplete(
+        subprocess: Subprocess,
+        step: Literal["snapshot", "cleanup"],
+        issues: list[str],
+        /,
+    ) -> None:
+        if issues:
+            ctx.log_warning(
+                "Subprocess %d %s was incomplete: %s",
+                subprocess.pid,
+                step,
+                ", ".join(dict.fromkeys(issues)),  # each note once, in order
+            )
+
     async def _stop(
         running: _Running,
         /,
@@ -828,9 +861,10 @@ if sys.platform != "win32":
         # every step is attempted whatever the previous ones did. what could not be inspected
         # is reported once, what could not be stopped is raised
         subprocess: Subprocess = running.subprocess
-        grace: float = running.grace
+        grace: float = running.recorded.grace
         issues: list[str] = []
-        known: list[_ProcessIdentity] = []
+        # what snapshots recorded - a snapshot still reading adds to it in place
+        known: list[_ProcessIdentity] = running.recorded.known
         marked: tuple[_ProcessIdentity, ...] = ()
         kills: _Kills = _Kills(unverified=0, refused=0)
         try:
@@ -865,12 +899,7 @@ if sys.platform != "win32":
             if kills.unverified:
                 issues.append(f"{kills.unverified} unverifiable processes")
 
-            if issues:
-                ctx.log_warning(
-                    "Subprocess %d cleanup was incomplete: %s",
-                    subprocess.pid,
-                    ", ".join(dict.fromkeys(issues)),  # each note once, in order
-                )
+            _incomplete(subprocess, "cleanup", issues)
 
     class _Launch(NamedTuple):
         executable: str
@@ -972,11 +1001,17 @@ if sys.platform != "win32":
             raise
 
         else:
+            recorded: _Recorded = _Recorded(launch.grace)
             return _Running(
-                subprocess=Subprocess(process=process, stdout=stdout, stderr=stderr),
+                subprocess=Subprocess(
+                    process=process,
+                    stdout=stdout,
+                    stderr=stderr,
+                    recorded=recorded,
+                ),
+                recorded=recorded,
                 pipes=(stdout_transport, stderr_transport),
                 marker=marker,
-                grace=launch.grace,
             )
 
         raise failure  # outside of any handler, so nothing it replaces is kept as its context
@@ -1041,6 +1076,7 @@ if sys.platform != "win32":
 
             self._state = "used"
             subprocess: Subprocess = running.subprocess
+            running.recorded.stopping = True
             stopping: Task[None] = create_task(_stop(running))
             try:
                 cancellation: CancelledError | None = await completed(stopping)
@@ -1155,7 +1191,9 @@ class Subprocess(State):
         processes left in the group of a program which exited before they
         were inspected may survive, as may a child that escapes its group
         and is orphaned before inspection; on Linux, one which removes the
-        marker may. This is resource management, not a sandbox for hostile
+        marker may. On Linux and macOS, `snapshot` records descendants
+        before an action which may orphan them, so the exit kills them even
+        then. This is resource management, not a sandbox for hostile
         programs.
         """
         if sys.platform == "win32":
@@ -1216,9 +1254,48 @@ class Subprocess(State):
         """
         return await self._process.wait()
 
+    @overload
+    @classmethod
+    async def snapshot(cls) -> None: ...
+    @overload
+    async def snapshot(self) -> None: ...
+    @statemethod
+    async def snapshot(self) -> None:
+        """Record the current descendants for the scope exit to kill.
+
+        Reads the process table once, bounded by the grace of the scope,
+        and records the process group while the process is not reaped, the
+        descendants of the process and the descendants of what earlier
+        snapshots recorded. The scope exit kills what was recorded, with
+        each process verified by its start time right before the signal,
+        even when it was orphaned and left the tree since. Call it right
+        before an action which may orphan descendants, such as asking the
+        program to stop a command it runs.
+
+        Best effort: an incomplete read is logged as a warning
+        ``Subprocess <pid> snapshot was incomplete: ...`` and never raised.
+        Has no effect on systems without an inspectable process table
+        (other than Linux and macOS), and once the scope has begun exiting
+        or has exited. A snapshot still reading when the exit begins adds
+        what it finds to the set the exit kills.
+
+        Raises
+        ------
+        CancelledError
+            When the call is cancelled; it records nothing then.
+        """
+        recorded: _Recorded = self._recorded
+        if recorded.stopping:
+            return  # the exit rescans on its own
+
+        issues: list[str] = []
+        await _rescanned(self, recorded.known, recorded.grace, issues)
+        _incomplete(self, "snapshot", issues)
+
     stdout: StreamReader
     stderr: StreamReader
     _process: Process
+    _recorded: _Recorded
 
     def __init__(
         self,
@@ -1226,5 +1303,6 @@ class Subprocess(State):
         process: Process,
         stdout: StreamReader,
         stderr: StreamReader,
+        recorded: _Recorded,
     ) -> None:
-        super().__init__(_process=process, stdout=stdout, stderr=stderr)
+        super().__init__(_process=process, stdout=stdout, stderr=stderr, _recorded=recorded)

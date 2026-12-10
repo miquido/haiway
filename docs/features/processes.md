@@ -14,6 +14,8 @@ pass it as a disposable to `ctx.scope(...)`. Entering the same manager twice rai
 - `pid`: the process identifier
 - `returncode`: the exit code, `None` while running and negative when a signal ended the process
 - `wait()`: waits for the process to exit and returns the exit code
+- `snapshot()`: records the current descendants for the scope exit to kill (see
+  [Recording descendants](#recording-descendants))
 
 ## Usage
 
@@ -116,7 +118,8 @@ On exit the scope stops the process in these steps. Every step is attempted what
 ones did, and each wait is bounded by `grace`.
 
 1. Snapshot the descendants of the process (Linux and macOS): the members of its group and their
-   descendants, each identified by its pid and start time.
+   descendants, each identified by its pid and start time, together with the descendants of what
+   `snapshot()` recorded before.
 1. Close stdin and wait up to `grace` for the process to exit.
 1. Snapshot the descendants again.
 1. Send SIGTERM to the process group and wait up to `grace` for the group to become empty. The wait
@@ -124,28 +127,30 @@ ones did, and each wait is bounded by `grace`.
 1. If the process is still not reaped and the group survived, snapshot the descendants once more and
    send SIGKILL to the group.
 1. On Linux, find the processes carrying the `HAIWAY_SUBPROCESS` marker of this scope.
-1. Send SIGKILL to the discovered descendants and marked processes. Descendants still in the group
-   of the program already received the group SIGTERM while the program was running; those outside
-   the group, and the marked processes, receive SIGKILL alone. A discovered descendant leading a
-   group of its own takes that group with it, a marked process never does. Each target is verified
-   right before the signal by its start time, so one which reused the identifier is skipped. On
-   Linux a single process is signalled through a pidfd opened before the check, which excludes reuse
-   entirely; where there is no pidfd (macOS, Linux without kernel support) and for the kill of a
-   group a short window remains between the check and the signal. The host process, its group and
-   all its ancestors up to init are never signalled.
+1. Send SIGKILL to the discovered and recorded descendants and marked processes. Descendants still
+   in the group of the program already received the group SIGTERM while the program was running;
+   those outside the group, and the marked processes, receive SIGKILL alone. A discovered descendant
+   leading a group of its own takes that group with it, a marked process never does. Each target is
+   verified right before the signal by its start time, so one which reused the identifier is
+   skipped. On Linux a single process is signalled through a pidfd opened before the check, which
+   excludes reuse entirely; where there is no pidfd (macOS, Linux without kernel support) and for
+   the kill of a group a short window remains between the check and the signal. The host process,
+   its group and all its ancestors up to init are never signalled.
 1. Wait up to `grace` for the process to exit.
 
 Once the launched program has been reaped, its process group is never signalled again - no SIGTERM,
 SIGKILL or signal 0 - because its process id may be reused by an unrelated process group. From then
 on only processes proven to belong to its tree are killed: those found by a snapshot taken while it
-was still running and their verified descendants, and on Linux the processes carrying the marker.
-While the program runs, the group is signalled as described above. When the program is already
-reaped and nothing was found, the snapshots read no process table; the Linux marker sweep still
-reads `/proc` on every stop.
+was still running, including those recorded by `snapshot()`, and their verified descendants, and on
+Linux the processes carrying the marker. While the program runs, the group is signalled as described
+above. When the program is already reaped and nothing was found, the snapshots read no process
+table; the Linux marker sweep still reads `/proc` on every stop.
 
 The consequence: on macOS, children still in the group of a program which already exited, and not
-found by an earlier snapshot, may survive. On other POSIX systems, which have no process table, any
-group member left after the program exits survives.
+found by an earlier snapshot, may survive. So may a descendant in a session of its own which is
+orphaned before the exit inspects it - also on Linux when it removed the marker - unless
+`snapshot()` recorded it. On other POSIX systems, which have no process table, any group member left
+after the program exits survives.
 
 Discovery and the verified kill normally run on one dedicated worker thread, not on the default
 executor of the application, and each wait for a read is bounded by `grace`. Stops which request a
@@ -157,6 +162,35 @@ wait for the group, the marker sweep, the verified kill and the final wait), sev
 three on other POSIX systems, which have no discovery. Usually the process exits in step 2 and the
 rest is skipped or immediate. Finally, the stdin buffer is discarded and the pipes are closed, even
 if a surviving child still holds them.
+
+### Recording descendants
+
+The exit finds descendants only while they are still in the tree of the process. One which leaves
+its group (a new session) and is then orphaned, because the process killed its parent, is reparented
+to init and no longer found. `snapshot()` reads the process table once, bounded by `grace`, and
+records the process group while the process is not reaped, its descendants and the descendants of
+what earlier calls recorded. The exit starts from that set and kills what was recorded with the
+verified kill of step 7, so a recorded process which exited since, or whose identifier names another
+process by now, is left alone.
+
+Call it right before an action which may orphan descendants, for example before asking a long-lived
+program to stop a command it runs:
+
+```python
+async with ctx.scope("agent", disposables=(Subprocess.running(...),)):
+    process = ctx.state(Subprocess)
+    ...
+    await Subprocess.snapshot()  # the command and what it started detached
+    process.stdin.write(b'{"type": "interrupt"}\n')
+    await process.stdin.drain()
+```
+
+It is best effort like the discovery of the exit: a failed or timed-out read is logged as a warning
+`Subprocess <pid> snapshot was incomplete: ...` with the notes listed under [Errors](#errors), and
+never raised. It has no effect on systems without a process table (other POSIX systems), and none
+once the scope has begun exiting or has exited. A call still reading when the exit begins adds what
+it finds to the set the exit kills. Concurrent calls each add what they find, and a cancelled call
+records nothing. The recorded set only grows until the scope exits.
 
 ### Cancellation
 
@@ -215,7 +249,8 @@ cancelled after the process was created records started and then stopped, or
 of a `ctx.scope` events are not recorded and logs go to the root logger.
 
 An incomplete discovery or kill step logs a warning `Subprocess <pid> cleanup was incomplete: ...`
-with the process identifier and these notes only, each at most once:
+(`Subprocess <pid> snapshot was incomplete: ...` for `snapshot()`) with the process identifier and
+these notes only, each at most once:
 
 - a discovery failure or timeout, by error type (`discovery <Type>`)
 - `N unreadable processes` - processes whose read failed unexpectedly
@@ -241,7 +276,7 @@ is logged as an error with its traceback and the cleanup goes on.
 The helper manages cooperative programs and is not a sandbox for hostile ones. Limits:
 
 - A child that escapes its group and is orphaned before a snapshot on macOS, or a descendant that
-  drops the marker on Linux, can survive.
+  drops the marker on Linux, can survive unless `snapshot()` recorded it before.
 - The Linux marker sweep runs once, so a descendant forking between the sweep and its kill can
   survive.
 - A launched program which itself uses `Subprocess`, or otherwise sets `HAIWAY_SUBPROCESS`, replaces

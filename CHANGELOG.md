@@ -2,6 +2,17 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Added
+
+- [`Subprocess.snapshot()`](docs/features/processes.md#recording-descendants) records the current
+  descendants of a running process, read from the process table on Linux and macOS, for the scope
+  exit to kill with the same verified kill as the descendants it finds itself. Call it before an
+  action which may orphan a descendant that left the group (for example a command started in a new
+  session), which the exit could not find otherwise. Best effort and never raising; no effect once
+  the scope has begun exiting or on systems without a process table.
+
 ## 0.71.0
 
 Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.70.x
