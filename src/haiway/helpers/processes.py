@@ -28,15 +28,26 @@ from functools import cache, partial
 from pathlib import Path
 from threading import Lock
 from types import TracebackType
-from typing import BinaryIO, Final, Literal, NamedTuple, cast, final, overload
+from typing import (
+    BinaryIO,
+    Final,
+    Literal,
+    NamedTuple,
+    NoReturn,
+    SupportsIndex,
+    cast,
+    final,
+    overload,
+)
 from uuid import uuid4
+from weakref import WeakSet
 
 from haiway.attributes import State
 from haiway.context import ctx
 from haiway.helpers.statemethods import statemethod
 from haiway.utils.completion import completed
 
-__all__ = ("Subprocess", "SubprocessException")
+__all__ = ("Subprocess", "SubprocessException", "SubprocessMarker")
 
 _STARTED_EVENT: Final[str] = "subprocess.started"
 _STOPPED_EVENT: Final[str] = "subprocess.stopped"
@@ -50,6 +61,86 @@ _ENVIRONMENT_CHUNK: Final[int] = 64 * 1024
 @final
 class SubprocessException(Exception):
     """Subprocess startup, platform or lifecycle failure."""
+
+
+@final
+class SubprocessMarker:
+    """Single-use marker of the processes started by one `Subprocess.running` call.
+
+    On Linux the scope exit finds orphaned descendants by the environment
+    variable HAIWAY_SUBPROCESS carrying this value. Launchers which build the
+    environments of descendants themselves copy `environment` into them, so
+    the sweep still finds those descendants.
+
+    A marker is used by the first `Subprocess.running` call it is passed to,
+    whether its scope is entered or not; every later call refuses it. It is
+    bound to the process which issued it: a child of fork refuses an inherited
+    one, and the scope of a call given one is entered only in that process.
+    Copies are the marker itself, and pickling raises TypeError: an unpickled
+    marker would be a second, unused one with the same value.
+    """
+
+    __slots__ = ("__weakref__", "_issuer", "_value")
+
+    @classmethod
+    def fresh(cls) -> SubprocessMarker:
+        """Issue a new marker with a random value.
+
+        Returns
+        -------
+        SubprocessMarker
+            Marker not yet used by any `Subprocess.running` call.
+        """
+        return cls()
+
+    def __init__(self) -> None:
+        self._value: Final[str] = uuid4().hex
+        # a child of fork holds a copy: launching with it would share the sweep with the parent
+        self._issuer: Final[int] = os.getpid()
+
+    def __copy__(self) -> SubprocessMarker:
+        return self
+
+    def __deepcopy__(
+        self,
+        memo: dict[int, object],
+    ) -> SubprocessMarker:
+        return self
+
+    def __reduce_ex__(
+        self,
+        protocol: SupportsIndex,
+        /,
+    ) -> NoReturn:
+        # single use is checked by identity: a marker rebuilt by unpickling would be a second,
+        # unused one with the same value, whose sweep would kill what the first scope left
+        raise TypeError("SubprocessMarker cannot be pickled")
+
+    @property
+    def issuer(self) -> int:
+        """Process which issued the marker, the only one which may use it.
+
+        Returns
+        -------
+        int
+            Process identifier of the issuer.
+        """
+        return self._issuer
+
+    @property
+    def environment(self) -> Mapping[str, str]:
+        """Environment entries to copy into environments of descendants.
+
+        Returns
+        -------
+        Mapping[str, str]
+            On Linux the single entry HAIWAY_SUBPROCESS with the value of the
+            marker, empty on every other platform.
+        """
+        if sys.platform == "linux":
+            return {_MARKER: self._value}
+
+        return {}
 
 
 # POSIX only - `Subprocess.running` refuses Windows. Every platform rule is a literal
@@ -88,6 +179,41 @@ if sys.platform != "win32":
         # processes which failed to be read, and processes which refused to be read
         unreadable: int
         refused: int
+
+    @final
+    class _Recorded:
+        # The descendants recorded by Subprocess.snapshot and by the stop of its scope, which
+        # kills them. Used on the loop of the process only. Each record takes its roots and
+        # merges what it found in one step after a read - fresher first, nothing recorded
+        # before is dropped - so no concurrent snapshot or rescan loses an entry. Once the stop
+        # began no snapshot starts a read; one already reading still records what it finds.
+        __slots__ = ("_identities", "_stage")
+
+        def __init__(self) -> None:
+            self._identities: tuple[_ProcessIdentity, ...] = ()
+            self._stage: Literal["recording", "stopping"] = "recording"
+
+        @property
+        def identities(self) -> tuple[_ProcessIdentity, ...]:
+            return self._identities
+
+        @property
+        def stopping(self) -> bool:
+            return self._stage == "stopping"
+
+        def begin_stop(self) -> None:
+            self._stage = "stopping"
+
+        def record(
+            self,
+            table: _Table,
+            group: int | None,
+            /,
+        ) -> None:
+            # the group, given only while the process is not reaped, and what was recorded are the
+            # roots: what earlier records found is followed into this read
+            fresh: tuple[_ProcessIdentity, ...] = _descendants(table, group, self._identities)
+            self._identities = (*fresh, *(item for item in self._identities if item not in fresh))
 
     class _ForeignProcessTable(Exception):
         pass
@@ -639,11 +765,50 @@ if sys.platform != "win32":
 
     _reads: Final[_Reads] = _Reads()
 
+    @final
+    class _UsedMarkers:
+        # The markers used by a running call - checked and added under the lock, so exactly one
+        # call uses a marker whatever thread or loop it runs on. Weak: a marker nobody holds is
+        # never reused.
+        __slots__ = ("_lock", "_used")
+
+        def __init__(self) -> None:
+            self._lock: Lock = Lock()
+            self._used: WeakSet[SubprocessMarker] = WeakSet()
+
+        def forked(self) -> None:
+            # the markers of the parent are refused by their issuer, and stay used should a
+            # descendant reuse its pid
+            self._lock = Lock()
+
+        def use(
+            self,
+            marker: SubprocessMarker,
+            /,
+        ) -> None:
+            _issued_here(marker)
+            with self._lock:
+                if marker in self._used:
+                    raise SubprocessException("Subprocess marker was already used")
+
+                self._used.add(marker)
+
+    _used_markers: Final[_UsedMarkers] = _UsedMarkers()
+
+    def _issued_here(
+        marker: SubprocessMarker,
+        /,
+    ) -> None:
+        # uniqueness policy across fork: each process sweeps only the markers it issued
+        if marker.issuer != os.getpid():
+            raise SubprocessException("Subprocess marker was issued by another process")
+
     def _forked() -> None:
-        # a child of fork has no inspector thread and may have its lock held by a thread it
-        # did not inherit - both are recreated, nothing of the parent's reads is waited for
+        # a child of fork has no inspector thread and may have its locks held by a thread it
+        # did not inherit - they are recreated, nothing of the parent's reads is waited for
         _inspector.cache_clear()
         _reads.forked()
+        _used_markers.forked()
 
     os.register_at_fork(after_in_child=_forked)
 
@@ -694,18 +859,18 @@ if sys.platform != "win32":
 
     async def _rescanned(
         subprocess: Subprocess,
-        known: list[_ProcessIdentity],
+        recorded: _Recorded,
         grace: float,
         issues: list[str],
         /,
     ) -> None:
-        # Adds what the process left running, fresher first: its group and descendants while it
-        # is not reaped, and the descendants of what was found before.
+        # Records what the process left running: its group and descendants while it is not
+        # reaped, and the descendants of what was recorded before.
         if sys.platform != "darwin" and sys.platform != "linux":
             return  # no process table to read - only the group is stopped
 
-        if not known and _group(subprocess) is None:
-            return  # reaped, and nothing found before to start from
+        if not recorded.identities and _group(subprocess) is None:
+            return  # reaped, and nothing recorded to start from
 
         table: _Table | None = await _discovered(None, grace, issues)
         if table is None:
@@ -713,12 +878,11 @@ if sys.platform != "win32":
 
         # read after the table: not reaped now, it was not reaped during the whole read, and every
         # member listed there belongs to its group
-        fresh: tuple[_ProcessIdentity, ...] = _descendants(table, _group(subprocess), known)
-        known[:] = (*fresh, *(item for item in known if item not in fresh))
+        recorded.record(table, _group(subprocess))
 
     async def _terminated(
         subprocess: Subprocess,
-        known: list[_ProcessIdentity],
+        recorded: _Recorded,
         grace: float,
         issues: list[str],
         /,
@@ -726,12 +890,12 @@ if sys.platform != "win32":
         # Closes stdin, then sends SIGTERM and SIGKILL to the group while the process is not
         # reaped, each step given the grace. Returns the strongest signal the group received.
         # snapshot before closing stdin: descendants can otherwise be orphaned first
-        await _rescanned(subprocess, known, grace, issues)
+        await _rescanned(subprocess, recorded, grace, issues)
         subprocess.stdin.close()
         with suppress(TimeoutError):
             await wait_for(subprocess.wait(), grace)
 
-        await _rescanned(subprocess, known, grace, issues)
+        await _rescanned(subprocess, recorded, grace, issues)
         if not _signal_group(subprocess, signal.SIGTERM):
             return None
 
@@ -741,7 +905,7 @@ if sys.platform != "win32":
         while _signal_group(subprocess, 0):
             if loop.time() >= deadline:
                 # what a process which survived SIGTERM started on it
-                await _rescanned(subprocess, known, grace, issues)
+                await _rescanned(subprocess, recorded, grace, issues)
                 return (
                     signal.SIGKILL if _signal_group(subprocess, signal.SIGKILL) else signal.SIGTERM
                 )
@@ -778,6 +942,8 @@ if sys.platform != "win32":
 
     class _Running(NamedTuple):
         subprocess: Subprocess
+        # shared with the subprocess, whose snapshots record into it
+        recorded: _Recorded
         pipes: tuple[ReadTransport, ReadTransport]
         marker: _Marker
         grace: float
@@ -821,6 +987,20 @@ if sys.platform != "win32":
 
         return kills
 
+    def _incomplete(
+        subprocess: Subprocess,
+        step: Literal["snapshot", "cleanup"],
+        issues: list[str],
+        /,
+    ) -> None:
+        if issues:
+            ctx.log_warning(
+                "Subprocess %d %s was incomplete: %s",
+                subprocess.pid,
+                step,
+                ", ".join(dict.fromkeys(issues)),  # each note once, in order
+            )
+
     async def _stop(
         running: _Running,
         /,
@@ -828,22 +1008,25 @@ if sys.platform != "win32":
         # every step is attempted whatever the previous ones did. what could not be inspected
         # is reported once, what could not be stopped is raised
         subprocess: Subprocess = running.subprocess
+        # read at each use: a snapshot still reading records into it until the kill
+        recorded: _Recorded = running.recorded
         grace: float = running.grace
         issues: list[str] = []
-        known: list[_ProcessIdentity] = []
         marked: tuple[_ProcessIdentity, ...] = ()
         kills: _Kills = _Kills(unverified=0, refused=0)
         try:
-            signalled: signal.Signals | None = await _terminated(subprocess, known, grace, issues)
+            signalled: signal.Signals | None = await _terminated(
+                subprocess, recorded, grace, issues
+            )
             if sys.platform == "linux":
                 swept: _Table | None = await _discovered(running.marker, grace, issues)
                 if swept is not None:
                     marked = tuple(swept.marked.get(running.marker, ()))
 
             reaping: Exception | None = None
-            if known or marked:
+            if recorded.identities or marked:
                 try:
-                    kills = await _killed_verified(tuple(known), marked, grace)
+                    kills = await _killed_verified(recorded.identities, marked, grace)
 
                 except Exception as exc:
                     # raised as the cause of the failure, once the process was waited for
@@ -856,8 +1039,8 @@ if sys.platform != "win32":
             # here, its reads of the process table blocking the loop briefly
 
             _signal_group(subprocess, signal.SIGKILL)
-            if known or marked:
-                kills = _killed_when_cancelled(known, marked, issues)
+            if recorded.identities or marked:
+                kills = _killed_when_cancelled(recorded.identities, marked, issues)
 
             raise
 
@@ -865,12 +1048,7 @@ if sys.platform != "win32":
             if kills.unverified:
                 issues.append(f"{kills.unverified} unverifiable processes")
 
-            if issues:
-                ctx.log_warning(
-                    "Subprocess %d cleanup was incomplete: %s",
-                    subprocess.pid,
-                    ", ".join(dict.fromkeys(issues)),  # each note once, in order
-                )
+            _incomplete(subprocess, "cleanup", issues)
 
     class _Launch(NamedTuple):
         executable: str
@@ -879,6 +1057,8 @@ if sys.platform != "win32":
         directory: Path | str
         descriptors: tuple[int, ...]
         grace: float
+        # None: a fresh value for each start
+        marker: SubprocessMarker | None
 
     def _start_failed(
         error: Exception,
@@ -929,10 +1109,16 @@ if sys.platform != "win32":
     ) -> _Running:
         # Run as a task of its own, whose frames alone refer to the launch parameters: every
         # exception is translated, the original - its frames hold them - is dropped.
-        marker: _Marker = uuid4().hex if sys.platform == "linux" else None
         pipes: list[ReadTransport] = []
         write_ends: list[int] = []
         failure: SubprocessException
+        marker: _Marker
+        if sys.platform == "linux":
+            marker = uuid4().hex if launch.marker is None else launch.marker.environment[_MARKER]
+
+        else:
+            marker = None
+
         try:
             try:
                 stdout_transport, stdout, write_end = await _open_pipe()
@@ -972,8 +1158,16 @@ if sys.platform != "win32":
             raise
 
         else:
+            recorded: _Recorded = _Recorded()
             return _Running(
-                subprocess=Subprocess(process=process, stdout=stdout, stderr=stderr),
+                subprocess=Subprocess(
+                    process=process,
+                    stdout=stdout,
+                    stderr=stderr,
+                    recorded=recorded,
+                    grace=launch.grace,
+                ),
+                recorded=recorded,
                 pipes=(stdout_transport, stderr_transport),
                 marker=marker,
                 grace=launch.grace,
@@ -998,6 +1192,9 @@ if sys.platform != "win32":
         async def __aenter__(self) -> Subprocess:
             if not isinstance(self._state, _Launch):
                 raise SubprocessException("Subprocess can be started only once")
+
+            if self._state.marker is not None:
+                _issued_here(self._state.marker)
 
             # handed over and dropped in one step, and a task which did not start the process is
             # dropped before anything is raised through this frame: the cancellation or traceback
@@ -1041,6 +1238,7 @@ if sys.platform != "win32":
 
             self._state = "used"
             subprocess: Subprocess = running.subprocess
+            running.recorded.begin_stop()
             stopping: Task[None] = create_task(_stop(running))
             try:
                 cancellation: CancelledError | None = await completed(stopping)
@@ -1083,6 +1281,12 @@ if sys.platform != "win32":
             elif exc_val is None:
                 raise failure
 
+else:
+    # only the type of the Subprocess field, which must resolve on every platform
+    @final
+    class _Recorded:
+        pass
+
 
 @final
 class Subprocess(State):
@@ -1103,6 +1307,7 @@ class Subprocess(State):
         directory: Path | str,
         descriptors: Sequence[int] = (),
         grace: float = 2.0,
+        marker: SubprocessMarker | None = None,
     ) -> AbstractAsyncContextManager[Subprocess]:
         """Start a process on scope entry and stop its tree on exit.
 
@@ -1121,6 +1326,11 @@ class Subprocess(State):
             Additional file descriptors inherited by the child.
         grace : float, optional
             Finite positive seconds allowed for each shutdown step.
+        marker : SubprocessMarker | None, optional
+            Marker of the processes of this call, used by it: issued by the
+            launcher beforehand when it has to copy `marker.environment` into
+            environments it builds for descendants. None uses a fresh one
+            for each start.
 
         Returns
         -------
@@ -1139,9 +1349,11 @@ class Subprocess(State):
         Raises
         ------
         SubprocessException
-            If POSIX is unavailable, grace is invalid, the context manager is
-            entered again, or startup/cleanup fails. A startup failure is
-            recorded as the subprocess.start_failed event first.
+            If POSIX is unavailable, grace is invalid, the marker was passed
+            to an earlier call or issued by another process, the context
+            manager is entered again or, given a marker, in another process,
+            or startup/cleanup fails. A startup failure is recorded as the
+            subprocess.start_failed event first.
 
         Notes
         -----
@@ -1151,11 +1363,15 @@ class Subprocess(State):
         warning. Linux also finds orphaned
         descendants through an inherited environment marker: the variable
         HAIWAY_SUBPROCESS is added to the environment on Linux only and
-        overrides a value of the same name. On macOS and other POSIX systems,
-        processes left in the group of a program which exited before they
-        were inspected may survive, as may a child that escapes its group
-        and is orphaned before inspection; on Linux, one which removes the
-        marker may. This is resource management, not a sandbox for hostile
+        overrides a value of the same name. A program which starts its
+        descendants with an environment of its own passes them the marker
+        when the launcher copies `marker.environment` into it. On macOS and
+        other POSIX systems, processes left in the group of a program which
+        exited before they were inspected may survive, as may a child that
+        escapes its group and is orphaned before inspection; on Linux, one
+        which removes the marker may. On Linux and macOS, `snapshot` records descendants
+        before an action which may orphan them, so the exit kills them even
+        then. This is resource management, not a sandbox for hostile
         programs.
         """
         if sys.platform == "win32":
@@ -1169,6 +1385,10 @@ class Subprocess(State):
         if not math.isfinite(grace) or grace <= 0:
             raise SubprocessException("Subprocess grace must be finite and positive")
 
+        if marker is not None:
+            # uniqueness policy: the sweep of one scope would otherwise kill what another left
+            _used_markers.use(marker)
+
         return _SubprocessScope(
             _Launch(
                 executable=executable,
@@ -1177,6 +1397,7 @@ class Subprocess(State):
                 directory=directory,
                 descriptors=tuple(descriptors),
                 grace=grace,
+                marker=marker,
             )
         )
 
@@ -1216,9 +1437,57 @@ class Subprocess(State):
         """
         return await self._process.wait()
 
+    @overload
+    @classmethod
+    async def snapshot(cls) -> None: ...
+    @overload
+    async def snapshot(self) -> None: ...
+    @statemethod
+    async def snapshot(self) -> None:
+        """Record the current descendants for the scope exit to kill.
+
+        Reads the process table once, bounded by the grace of the scope,
+        and records the process group while the process is not reaped, the
+        descendants of the process and the descendants of what earlier
+        snapshots recorded. The scope exit kills what was recorded, with
+        each process verified by its start time right before the signal,
+        even when it was orphaned and left the tree since. Call it right
+        before an action which may orphan descendants, such as asking the
+        program to stop a command it runs.
+
+        Call it on the event loop of the scope which entered the process; it
+        is not thread-safe.
+
+        Best effort: an incomplete read is logged as a warning
+        ``Subprocess <pid> snapshot was incomplete: ...`` and never raised.
+        Has no effect on systems without an inspectable process table
+        (other than Linux and macOS), and once the scope has begun exiting
+        or has exited. A snapshot still reading when the exit begins records
+        what it finds before the exit kills whenever the exit reads the
+        process table after it: always on Linux, and on macOS unless the exit
+        finds the process reaped and nothing recorded - it reads nothing more
+        then, and what such a snapshot finds is not killed.
+
+        Raises
+        ------
+        CancelledError
+            When the call is cancelled; it records nothing then.
+        """
+        if sys.platform == "win32":
+            return  # a Subprocess is never running there
+
+        if self._recorded.stopping:
+            return  # the exit rescans on its own
+
+        issues: list[str] = []
+        await _rescanned(self, self._recorded, self._grace, issues)
+        _incomplete(self, "snapshot", issues)
+
     stdout: StreamReader
     stderr: StreamReader
     _process: Process
+    _recorded: _Recorded
+    _grace: float
 
     def __init__(
         self,
@@ -1226,5 +1495,13 @@ class Subprocess(State):
         process: Process,
         stdout: StreamReader,
         stderr: StreamReader,
+        recorded: _Recorded,
+        grace: float,
     ) -> None:
-        super().__init__(_process=process, stdout=stdout, stderr=stderr)
+        super().__init__(
+            _process=process,
+            stdout=stdout,
+            stderr=stderr,
+            _recorded=recorded,
+            _grace=grace,
+        )

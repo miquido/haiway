@@ -2,6 +2,25 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Added
+
+- [`Subprocess.snapshot()`](docs/features/processes.md#recording-descendants) records the current
+  descendants of a running process, read from the process table on Linux and macOS, for the scope
+  exit to kill with the same verified kill as the descendants it finds itself. Call it before an
+  action which may orphan a descendant that left the group (for example a command started in a new
+  session), which the exit could not find otherwise. Best effort and never raising; no effect once
+  the scope has begun exiting or on systems without a process table.
+- [`SubprocessMarker`](docs/features/processes.md#marker) lets a launcher learn the Linux marker of a
+  `Subprocess.running(..., marker=...)` scope before the start: `SubprocessMarker.fresh()` issues
+  one, `environment` holds the entries to copy into environments the program builds for its
+  descendants (`HAIWAY_SUBPROCESS` on Linux, nothing elsewhere), so the exit still kills them once
+  orphaned. A marker is single use: a later `running()` call given it raises `SubprocessException`,
+  and pickling it raises `TypeError`. It is bound to the process which issued it (`issuer`): a child
+  of fork refuses inherited markers with `SubprocessException`, also when entering a manager
+  created with one. A manager created without a marker uses a fresh value for each start.
+
 ## 0.71.0
 
 Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.70.x

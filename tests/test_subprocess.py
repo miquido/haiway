@@ -1,10 +1,12 @@
 import asyncio
 import contextlib
+import copy
 import ctypes
 import errno
 import gc
 import logging
 import os
+import pickle
 import signal
 import subprocess
 import sys
@@ -14,7 +16,7 @@ import traceback
 import tracemalloc
 import warnings
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import FrameType, ModuleType, TracebackType
@@ -24,7 +26,7 @@ from uuid import uuid4
 import pytest
 
 from haiway import Observability, ObservabilityLevel, Subprocess, ctx
-from haiway.helpers import SubprocessException
+from haiway.helpers import SubprocessException, SubprocessMarker
 from haiway.helpers import processes as processes_module
 
 if sys.platform != "win32":
@@ -1274,6 +1276,115 @@ async def test_marker_is_passed_on_linux_only() -> None:
     assert marked == str(sys.platform == "linux").encode()
 
 
+def test_fresh_markers_differ_and_expose_the_linux_entry_only() -> None:
+    first = SubprocessMarker.fresh()
+    second = SubprocessMarker.fresh()
+    assert first._value != second._value
+    for marker in (first, second):
+        assert marker.issuer == os.getpid()
+        assert marker.environment == (
+            {"HAIWAY_SUBPROCESS": marker._value} if sys.platform == "linux" else {}
+        )
+
+
+@pytest.mark.asyncio
+async def test_passed_marker_is_the_one_the_child_gets() -> None:
+    marker = SubprocessMarker.fresh()
+    code = "import os; print(repr(os.environ.get('HAIWAY_SUBPROCESS')))"
+    async with python(code, grace=GRACE, marker=marker) as process:
+        received = (await process.stdout.read()).strip()
+
+    # on macOS nothing is added
+    assert received == repr(marker.environment.get("HAIWAY_SUBPROCESS")).encode()
+
+
+# the program starts a grandchild in a session of its own with an environment it builds itself,
+# holding only the given entries - as a launcher configured with them would - and exits
+REBUILT_ENVIRONMENT = """
+import subprocess, sys
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    env={environment!r},
+    start_new_session=True,
+)
+print(child.pid, flush=True)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passed", [True, False], ids=["passed", "not passed"])
+async def test_orphan_given_the_marker_by_a_rebuilt_environment_is_stopped(passed: bool) -> None:
+    marker = SubprocessMarker.fresh()
+    code = REBUILT_ENVIRONMENT.format(environment=dict(marker.environment))
+    child: int | None = None
+    try:
+        # the program exits first: the grace bounds only the reads, slow under the sanitizers
+        async with python(code, grace=5, **({"marker": marker} if passed else {})) as process:
+            child = int(await process.stdout.readline())
+            async with asyncio.timeout(5):
+                assert await process.wait() == 0  # orphaned before any inspection
+
+        # not passed, the scope sweeps a marker of its own which the orphan does not carry
+        assert await gone(child) if passed else alive(child)
+
+    finally:
+        if child is not None:
+            kill(child)
+
+
+@pytest.mark.asyncio
+async def test_used_marker_is_refused() -> None:
+    unentered = SubprocessMarker.fresh()
+    python("pass", marker=unentered)
+    with pytest.raises(SubprocessException, match="marker was already used"):
+        python("pass", marker=unentered)
+
+    entered = SubprocessMarker.fresh()
+    async with python("pass", grace=GRACE, marker=entered) as process:
+        await process.wait()
+
+    for reused in (entered, copy.copy(entered), copy.deepcopy(entered)):
+        with pytest.raises(SubprocessException, match="marker was already used"):
+            python("pass", marker=reused)
+
+
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_marker_cannot_be_pickled(protocol: int) -> None:
+    # an unpickled copy would be a second unused marker with the same value
+    with pytest.raises(TypeError, match="SubprocessMarker cannot be pickled"):
+        pickle.dumps(SubprocessMarker.fresh(), protocol=protocol)
+
+
+def test_marker_is_kept_by_a_refused_call() -> None:
+    marker = SubprocessMarker.fresh()
+    with pytest.raises(SubprocessException, match="grace"):
+        python("pass", grace=0, marker=marker)
+
+    python("pass", marker=marker)
+
+
+def test_marker_is_used_by_exactly_one_of_concurrent_calls() -> None:
+    marker = SubprocessMarker.fresh()
+    callers = 8
+    ready = threading.Barrier(callers)
+
+    def call(_: int) -> bool:
+        ready.wait(timeout=5)
+        try:
+            python("pass", marker=marker)
+
+        except SubprocessException:
+            return False
+
+        return True
+
+    with ThreadPoolExecutor(max_workers=callers) as executor:
+        accepted = list(executor.map(call, range(callers)))
+
+    assert accepted.count(True) == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("executable", "directory", "message"),
@@ -1785,7 +1896,20 @@ async def test_members_of_reaped_program_group_are_not_adopted(
         FREE_PID + 2: processes_module._Entry(ppid=1, identity=found_before, zombie=False),
     }
 
-    known: list[Any] = [found_before]
+    leader = FREE_PID + 4
+    recorded = processes_module._Recorded()
+    recorded.record(
+        table(
+            {
+                leader: processes_module._Entry(ppid=1, identity=identity(leader), zombie=False),
+                FREE_PID + 2: processes_module._Entry(
+                    ppid=leader, identity=found_before, zombie=False
+                ),
+            }
+        ),
+        leader,
+    )
+    assert recorded.identities == (found_before,)
     issues: list[str] = []
     reads: list[None] = []
 
@@ -1794,10 +1918,10 @@ async def test_members_of_reaped_program_group_are_not_adopted(
         return table(entries)
 
     monkeypatch.setattr(processes_module, "_table", read)
-    await processes_module._rescanned(process, known, 1.0, issues)
+    await processes_module._rescanned(process, recorded, 1.0, issues)
     assert reads == [None]
     assert issues == []
-    assert known == [found_before]
+    assert recorded.identities == (found_before,)
 
 
 @inspectable
@@ -2187,3 +2311,463 @@ def test_reads_work_in_a_child_of_fork() -> None:
 
     _, status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(status) == 0
+
+
+def test_markers_work_in_a_child_of_fork() -> None:
+    used = SubprocessMarker.fresh()
+    python("pass", marker=used)
+    # the lock of the used markers is held by another thread while this one forks: the child
+    # inherits the lock held, but not the thread which would release it
+    holding = threading.Event()
+    forked = threading.Event()
+
+    def hold() -> None:
+        with processes_module._used_markers._lock:
+            holding.set()
+            forked.wait(timeout=5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert holding.wait(timeout=5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # forking a threaded process
+        child = os.fork()
+
+    if child == 0:
+        try:
+            python("pass", marker=SubprocessMarker.fresh())  # takes the lock
+            try:
+                python("pass", marker=used)
+
+            except SubprocessException:
+                os._exit(0)  # issued by the parent
+
+        except BaseException:
+            os._exit(1)
+
+        os._exit(2)
+
+    forked.set()
+    holder.join()
+    # bounded: a child hanging on the inherited lock is killed and fails the test
+    deadline = time.monotonic() + 5
+    while (status := os.waitpid(child, os.WNOHANG)) == (0, 0):
+        if time.monotonic() > deadline:
+            kill(child)
+            os.waitpid(child, 0)
+            pytest.fail("the child of fork hangs on the lock of the used markers")
+
+        time.sleep(0.01)
+
+    assert os.waitstatus_to_exitcode(status[1]) == 0
+
+
+def exit_code_in_child_of_fork(child: Callable[[], int], /) -> int:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # forking a threaded process
+        pid = os.fork()
+
+    if pid == 0:
+        code = 1
+        try:
+            code = child()
+
+        finally:
+            os._exit(code)
+
+    # bounded: a hanging child is killed and fails the test
+    deadline = time.monotonic() + 10
+    while (status := os.waitpid(pid, os.WNOHANG)) == (0, 0):
+        if time.monotonic() > deadline:
+            kill(pid)
+            os.waitpid(pid, 0)
+            pytest.fail("the child of fork hangs")
+
+        time.sleep(0.01)
+
+    return os.waitstatus_to_exitcode(status[1])
+
+
+def test_marker_issued_before_fork_is_refused_in_the_child() -> None:
+    marker = SubprocessMarker.fresh()
+
+    def child() -> int:
+        try:
+            python("pass", marker=marker)
+
+        except SubprocessException as exc:
+            if "issued by another process" not in str(exc) or marker.issuer == os.getpid():
+                return 3
+
+            python("pass", marker=SubprocessMarker.fresh())  # issued in the child
+            return 0
+
+        return 2  # accepted: both processes would launch with one marker
+
+    assert exit_code_in_child_of_fork(child) == 0
+    python("pass", marker=marker)  # still unused in the process which issued it
+
+
+def test_manager_given_a_marker_is_entered_only_in_the_issuing_process() -> None:
+    scope = python("pass", grace=GRACE, marker=SubprocessMarker.fresh())
+
+    async def entered() -> int:
+        async with scope as process:
+            return await process.wait()
+
+    def child() -> int:
+        try:
+            asyncio.run(entered())
+
+        except SubprocessException as exc:
+            return 0 if "issued by another process" in str(exc) else 3
+
+        return 2  # started: both processes would launch with one marker
+
+    assert exit_code_in_child_of_fork(child) == 0
+    assert asyncio.run(entered()) == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+def test_manager_without_marker_entered_on_both_sides_of_fork_uses_two_markers() -> None:
+    scope = python("import os; print(os.environ['HAIWAY_SUBPROCESS'])", grace=GRACE)
+
+    async def received() -> bytes:
+        async with scope as process:
+            return (await process.stdout.read()).strip()
+
+    read_end, write_end = os.pipe()
+
+    def child() -> int:
+        os.write(write_end, asyncio.run(received()))
+        return 0
+
+    try:
+        code = exit_code_in_child_of_fork(child)
+
+    finally:
+        os.close(write_end)
+
+    with os.fdopen(read_end, "rb") as reading:
+        theirs = reading.read()
+
+    assert code == 0
+    ours = asyncio.run(received())
+    assert theirs
+    assert ours
+    assert theirs != ours
+
+
+# an intermediate in the group of the program, which starts a grandchild in a session of its own
+# without the marker: once the intermediate is gone, neither the tree nor the sweep reaches it
+DETACHING = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", '''
+import subprocess, sys, time
+grandchild = subprocess.Popen(
+    ["/usr/bin/env", "-u", "HAIWAY_SUBPROCESS",
+     sys.executable, "-c", "import time; time.sleep(61)"],
+    start_new_session=True,
+)
+print("grandchild", grandchild.pid, flush=True)
+time.sleep(61)
+'''])
+time.sleep(61)
+"""
+
+
+async def detached(process: Subprocess, pids: list[int]) -> tuple[int, int]:
+    # the intermediate and the grandchild, added to the pids to clean up as soon as known
+    name, grandchild = (await process.stdout.readline()).split()
+    assert name == b"grandchild"
+    pids.append(int(grandchild))
+    entry = processes_module._entry(int(grandchild))
+    assert isinstance(entry, processes_module._Entry)
+    pids.append(entry.ppid)
+    return entry.ppid, int(grandchild)
+
+
+async def orphan(intermediate: int, grandchild: int) -> None:
+    kill(intermediate)
+    async with asyncio.timeout(5):
+        # reparented, out of the tree of the program - not at once on macOS
+        while True:
+            entry = processes_module._entry(grandchild)
+            assert isinstance(entry, processes_module._Entry)
+            if entry.ppid != intermediate:
+                return
+
+            await asyncio.sleep(0.01)
+
+
+def warnings_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def recorded(process: Subprocess) -> list[Any]:
+    return list(process._recorded.identities)
+
+
+def gated_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    results: list[tuple[threading.Event, Any]],
+) -> list[None]:
+    # the first reads wait for their gate, bounded so a failure cannot hold the inspector, and
+    # return the table given for them, or what a given function makes of the real read. Later
+    # reads are real. Returns one item per read started
+    original = processes_module._table
+    started: list[None] = []
+
+    def read(markers: frozenset[str]) -> Any:
+        index = len(started)
+        started.append(None)
+        if index < len(results):
+            gate, result = results[index]
+            gate.wait(timeout=5)
+            return result(original(markers)) if callable(result) else result
+
+        return original(markers)
+
+    monkeypatch.setattr(processes_module, "_table", read)
+    return started
+
+
+async def reads_started(started: list[None], count: int) -> None:
+    async with asyncio.timeout(5):
+        while len(started) < count:
+            await asyncio.sleep(0.01)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_snapshot_keeps_orphaned_descendants_killed_at_exit() -> None:
+    pids: list[int] = []
+    try:
+        async with ctx.scope("test", disposables=(python(DETACHING, grace=GRACE),)):
+            process = ctx.state(Subprocess)
+            pids.append(process.pid)
+            intermediate, grandchild = await detached(process, pids)
+            await Subprocess.snapshot()
+            await orphan(intermediate, grandchild)
+
+        assert await gone(grandchild)
+
+    finally:
+        for pid in pids:
+            kill(pid)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_of_reaped_process_reads_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    started = gated_reads(monkeypatch, [])
+    with caplog.at_level(logging.WARNING):
+        async with python("pass", grace=GRACE) as process:
+            async with asyncio.timeout(5):
+                assert await process.wait() == 0
+
+            assert await process.snapshot() is None
+            assert started == []
+            assert recorded(process) == []
+
+    assert warnings_logged(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_snapshot_after_exit_has_no_effect(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pid: int | None = None
+    try:
+        async with python(SLEEPING, grace=GRACE) as process:
+            pid = process.pid
+
+        started = gated_reads(monkeypatch, [])
+        with caplog.at_level(logging.WARNING):
+            assert await process.snapshot() is None
+
+        assert started == []
+        assert warnings_logged(caplog) == []
+
+    finally:
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_failed_snapshot_is_logged_not_raised(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def failing(markers: frozenset[str]) -> Any:
+        raise OSError(errno.EIO, "Input/output error")
+
+    pid: int | None = None
+    try:
+        async with python(SLEEPING, grace=GRACE) as process:
+            pid = process.pid
+            monkeypatch.setattr(processes_module, "_table", failing)
+            with caplog.at_level(logging.WARNING):
+                await process.snapshot()
+
+            assert f"Subprocess {pid} snapshot was incomplete: discovery OSError" in caplog.text
+            assert recorded(process) == []
+            monkeypatch.undo()
+
+    finally:
+        if pid is not None:
+            kill(pid)
+
+
+def listing(*found: Any) -> Any:
+    # a read listing the given identities as children of their group leader
+    return table(
+        {
+            item.pid: processes_module._Entry(ppid=item.pgid, identity=item, zombie=False)
+            for item in found
+        }
+    )
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_concurrent_and_cancelled_snapshots_lose_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gates = [threading.Event() for _ in range(3)]
+    pid: int | None = None
+    try:
+        async with python(SLEEPING, grace=GRACE) as process:
+            pid = process.pid
+            first, second, dropped = (
+                processes_module._ProcessIdentity(pid=FREE_PID + offset, pgid=pid, started=1)
+                for offset in range(3)
+            )
+            started = gated_reads(
+                monkeypatch,
+                [
+                    (gates[0], listing(first)),
+                    (gates[1], listing(second)),
+                    (gates[2], listing(first, second, dropped)),
+                ],
+            )
+            # two reads of their own: the second is requested while the first runs
+            reading = asyncio.create_task(process.snapshot())
+            await reads_started(started, 1)
+            following = asyncio.create_task(process.snapshot())
+            await asyncio.sleep(0.05)  # requested, waiting behind the first read
+            gates[1].set()
+            gates[0].set()
+            async with asyncio.timeout(5):
+                await asyncio.gather(reading, following)
+
+            assert len(started) == 2
+            assert sorted(recorded(process)) == [first, second]
+
+            # cancelled while its read runs: the read completes, nothing of it is recorded
+            cancelled = asyncio.create_task(process.snapshot())
+            await reads_started(started, 3)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+
+            assert sorted(recorded(process)) == [first, second]
+            gates[2].set()
+            async with asyncio.timeout(5):
+                await process.snapshot()  # a real read, behind the cancelled one
+
+            assert len(started) == 4
+            assert sorted(recorded(process)) == [first, second]
+
+    finally:
+        for gate in gates:
+            gate.set()
+
+        if pid is not None:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+async def test_snapshot_reading_when_exit_begins_still_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = threading.Event()
+    pids: list[int] = []
+    try:
+        async with python(DETACHING, grace=1.0) as process:
+            pids.append(process.pid)
+            intermediate, grandchild = await detached(process, pids)
+            await orphan(intermediate, grandchild)
+
+            def adopted(found: Any) -> Any:
+                # the orphan listed in the tree, as if read before it was orphaned
+                entry = found.entries[grandchild]
+                found.entries[grandchild] = entry._replace(ppid=process.pid)
+                return found
+
+            started = gated_reads(monkeypatch, [(gate, adopted)])
+            reading = asyncio.create_task(process.snapshot())
+            await reads_started(started, 1)
+            # released once the exit has begun and taken the recorded set over
+            asyncio.get_running_loop().call_later(0.1, gate.set)
+
+        async with asyncio.timeout(5):
+            await reading
+
+        assert await gone(grandchild)
+
+    finally:
+        gate.set()
+        for pid in pids:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since", ["exited", "reused"])
+async def test_recorded_process_is_verified_before_the_kill(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    since: str,
+) -> None:
+    pids: list[int] = []
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with python(DETACHING, grace=GRACE) as process:
+                pids.append(process.pid)
+                intermediate, grandchild = await detached(process, pids)
+                await process.snapshot()
+                assert grandchild in [item.pid for item in recorded(process)]
+                await orphan(intermediate, grandchild)
+                if since == "exited":
+                    kill(grandchild)
+                    assert await gone(grandchild)
+
+                else:
+                    # its identifier now names a process started at another time
+                    original = processes_module._entry
+
+                    def entry(pid: int) -> Any:
+                        found = original(pid)
+                        if pid == grandchild and isinstance(found, processes_module._Entry):
+                            return found._replace(
+                                identity=found.identity._replace(started=found.identity.started + 1)
+                            )
+                        return found
+
+                    monkeypatch.setattr(processes_module, "_entry", entry)
+
+        assert warnings_logged(caplog) == []
+        if since == "reused":
+            await asyncio.sleep(0.2)
+            assert alive(grandchild)
+
+    finally:
+        monkeypatch.undo()
+        for pid in pids:
+            kill(pid)
