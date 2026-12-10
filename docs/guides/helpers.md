@@ -101,8 +101,8 @@ See [Configuration](configuration.md) for the repository model and examples.
   and `write()` methods.
 - `TemporaryDirectory.prepared(...)` creates a private temporary directory when its scope is entered
   and removes it, with its contents, when the scope exits. Its state exposes the directory `path`
-  and the `write(...)` and `copy(...)` operations, which create new files and copy a file or
-  directory tree into it. It requires POSIX. See
+  and the `write(...)`, `copy(...)` and `access(...)` operations, which create new files, copy a
+  file or directory tree into it and open a file in it. It requires POSIX. See
   [Temporary Directories](../features/file-access.md#temporary-directories) for details.
 - `Subprocess.running(...)` starts a process when its scope is entered and stops it, with the
   descendants it finds, when the scope exits. It yields the `Subprocess` state with `stdin`,

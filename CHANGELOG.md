@@ -31,6 +31,15 @@ have to be recreated, custom job stores have to be updated, and `Paths`, `FileRe
   `length` (default `None`, up to the end of the file) to read a byte range. A range reaching past
   the end returns the bytes the file has, a range the platform rejects, such as a negative `start`,
   raises `FileException`. Every read depends only on its own range.
+- [`TemporaryDirectory.access`](docs/features/file-access.md#temporary-directories) and
+  [`Directory.access`](docs/features/file-access.md#directoryaccess) open a file by its name within
+  the directory, with the `create`, `exclusive` and `mode` of `Files.access`. Names must be relative,
+  with no drive or root in any component and no component that is empty or made of dots and spaces
+  alone (`..` included), the rule `TemporaryDirectory.write` and `copy` apply to their names as
+  well. Symbolic links are refused at every component on POSIX; on Windows
+  `Directory.access` checks the final component only, as `Files.access` does. A temporary directory
+  opens the file from the directory it holds open, so it stays inside it even after the directory
+  is moved; created files and folders are owner-only.
 - `JobMissingException`, raised by `Job.result()` when the store does not hold the job, with the
   `name` and `identifier` of the job.
 - `JobSummary.claimable`, the time from which a pending job can be claimed, `Missing` once the job
@@ -98,6 +107,9 @@ have to be recreated, custom job stores have to be updated, and `Paths`, `FileRe
   nothing changes. Set `command_timeout` of `PostgresConnectionPool.of(...)`, or
   `POSTGRES_COMMAND_TIMEOUT`, to bound statements stalled on a dead connection. See
   [Transactions](docs/features/postgres.md#transactions).
+- `Files.access` raises `FileException`, with the original error as `__cause__`, for a path the
+  platform refuses, such as one with NUL, and for a missing working directory, where it raised
+  `ValueError` or `OSError` before.
 - **Breaking:** `Paths`, the result of `PathTraversing`, is a `State` with `files` and `directories`
   instead of a `NamedTuple`. Construct it with keywords, `Paths(files=..., directories=...)`, and
   read the fields by name: unpacking, indexing and positional construction no longer work. Custom

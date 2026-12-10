@@ -113,6 +113,33 @@ Only regular files are accepted, so a fifo or a device planted at the target is 
 Path components are not normalized - a `..` in the path still leads out of the directory preceding
 it.
 
+### Directory.access()
+
+`Directory.access(name, *, create=False, exclusive=False, mode=0o600)` opens a file by its name
+within the directory, with the same options and the same behavior as `Files.access`:
+
+```python
+from haiway import Directory, ctx
+
+async def main() -> None:
+    async with ctx.scope("data", Directory("data")):
+        async with Directory.access("reports/today.txt", create=True) as file:
+            await file.write(b"report")
+```
+
+The name must stay within the directory: an absolute name, a drive or a root in any component (on
+Windows `C:x`, `x/C:y`, a rooted `\x`, and UNC paths such as `\\server\share\x`) and a `..`
+component are refused with `FileException` when `access` is called. The name is split on the path
+separators of the platform and joined with the path of the directory as given, never normalized: an
+empty component (`a/`, `a//b`) or one made of dots and spaces alone (`.`, `./x`, `...`, `.. `, which
+Windows trims to `..`) is refused at call time as well, instead of being dropped. A name the
+platform refuses, such as one with NUL, fails with `FileException` when the access is entered. The
+directory holds no descriptor - its path is walked component by component when the access is
+entered, refusing a symbolic link at any of them on POSIX, as `Files.access` does. On Windows only
+the final component is checked for a link, as `Files.access` checks it. The name check does not
+cover Windows reserved device names (`CON`, `NUL`, `COM1` and the like) or alternate data streams
+(`name:stream`) either - such a name passes it and reaches the platform as given.
+
 ## Error Handling
 
 File and directory helpers raise `FileException` for operational failures (open, read, write,
@@ -340,9 +367,9 @@ keyword-only `start` and `length` arguments, with `length=None` meaning up to th
 `TemporaryDirectory.prepared(...)` creates a private directory when its scope is entered and removes
 it, with everything inside, when the scope exits - on success, on error and on cancellation. It
 requires POSIX: `prepared` raises `FileException` on platforms without descriptor-relative,
-no-follow opening (Windows). Its immutable `State` exposes the directory `path` and two operations,
-`write` for a new file and `copy` for a file or a directory tree. Optional initial content is a
-`Mapping[str, str | bytes]`.
+no-follow opening (Windows). Its immutable `State` exposes the directory `path` and three
+operations, `write` for a new file, `copy` for a file or a directory tree, and `access` opening a
+file in it for reading and writing. Optional initial content is a `Mapping[str, str | bytes]`.
 
 ### Usage
 
@@ -360,6 +387,10 @@ async def main() -> None:
     ):
         data = await TemporaryDirectory.copy(Path("fixtures/data"), name="input")
         print(data)
+        async with TemporaryDirectory.access("out/result.bin", create=True) as file:
+            await file.write(b"result")
+            header = await file.read(start=0, length=4)
+            print(header)
 ```
 
 Or on its own with `async with`:
@@ -381,11 +412,12 @@ async def main() -> None:
 - **Initial content**: `prepared` snapshots the mapping when called and writes its files before
   entering the scope. A failed or cancelled preparation removes the directory and any files already
   written.
-- **Names**: names passed to `write` and `copy` are relative to the directory and are split on `/`
-  as given, not normalized. Absolute names, `..` components and NUL are refused with
-  `FileException`. An empty name or component (`""`, `a/`, `a//b`) fails because the system cannot
-  name what it is asked for, a final `.` (`a/.`) fails as an entry which exists, and a `.` in the
-  middle (`a/./b`) is accepted as `a/b`. Missing folders on the way are created owner-only.
+- **Names**: names passed to `write`, `copy` and `access` are relative to the directory and are
+  split on `/` as given, never normalized. Absolute names and a component which is empty (`""`,
+  `a/`, `a//b`) or made of dots and spaces alone (`.`, `..`, `a/./b`, `...`) are refused with
+  `FileException`, by `access` when it is called. A name the platform refuses, such as one with NUL,
+  fails with `FileException` when `write` or `copy` runs and when the context of `access` is
+  entered. Missing folders on the way are created owner-only.
 - **`write`**: creates the file exclusively, so an existing name fails. Text is encoded as UTF-8.
   The file receives `mode` (default `0o600`, masked to the owner bits) and its absolute path is
   returned.
@@ -396,6 +428,16 @@ async def main() -> None:
   `copy(".", name="x")` is refused; it works only when `parent` lies outside the working directory.
   Links, fifos, sockets and devices are refused, as the source or inside a tree. Files keep their
   permission bits masked to the owner, directories are `0o700`, and the source is never modified.
+- **`access`**: returns a `FileAccess` context like `Files.access`, with the same `create`,
+  `exclusive` and `mode` options, opening the file when it is entered. The file is reached from the
+  directory held open, so it is opened inside the directory even after the directory was moved and
+  something else was put under its path. A file created this way receives `mode` masked to the owner
+  bits, and the folders created on the way are owner-only; they are not rolled back when opening
+  fails and go with the directory. Without `create` nothing is created. An existing file is opened
+  as it is, and `File.write` replaces its content. The opening runs one at a time with the other
+  operations; waiting for an exclusive lock follows it and holds up nothing else. An access still
+  open when the scope exits keeps working on its open file - the scope does not wait for it, and the
+  file is removed with the directory.
 - **Rollback**: a failed `write` or `copy` rolls back, on a best-effort basis, only what that call
   created - its file, the copy's own tree (removed whole, anything put into it meanwhile included)
   and the folders it created, which are removed only while empty. A file another tool wrote into
@@ -411,12 +453,13 @@ async def main() -> None:
 - The directory is created by `mkdtemp`, private to the current user, and held open by descriptor
   until it is removed.
 - Requested modes are masked to the owner bits (no group, other, setuid, setgid or sticky bit), and
-  the process umask narrows the mode of everything created, folders included. Nothing is
-  overwritten, and descriptors are not inherited by child processes.
-- A symbolic link is never followed to reach the copy source itself, an entry of a copied tree or
-  anything created in the directory - they are refused. Symbolic links among the ancestors of a copy
-  source, in `parent` and in the working directory are followed, and the directory's own path is
-  resolved.
+  the process umask narrows the mode of everything created, folders included. `write` and `copy`
+  never overwrite an existing entry; `access` opens an existing file, and `File.write` replaces its
+  content. Descriptors are not inherited by child processes.
+- A symbolic link is never followed to reach the copy source itself, an entry of a copied tree,
+  anything created in the directory or a file opened with `access` - they are refused. Symbolic
+  links among the ancestors of a copy source, in `parent` and in the working directory are followed,
+  and the directory's own path is resolved.
 - Removal refuses a directory substituted under its name and links are never followed during it.
   Directories left without permissions are made owner-accessible first.
 - `parent` and the working directory should not be writable by other users. Creation inside such a
@@ -437,7 +480,7 @@ before anything is created.
 
 ### Errors
 
-Every failure of `prepared`, entering the scope, `write` and `copy` is a `FileException`:
+Every failure of `prepared`, entering the scope, `write`, `copy` and `access` is a `FileException`:
 
 - `prepared` raises at call time for a prefix with a path separator and on unsupported platforms.
 - Entering the scope raises for a creation failure, including a prefix or a parent the platform
@@ -447,8 +490,14 @@ Every failure of `prepared`, entering the scope, `write` and `copy` is a `FileEx
 - `write` and `copy` raise when the name or source is refused, the entry exists, a copy fails, the
   scope is closed, the call comes from another event loop than the one that entered the scope, or
   the default executor is unavailable (shut down).
-- Outside any `ctx.scope`, calling `write` or `copy` through the class raises `ContextMissing`;
-  inside a scope with no temporary directory it raises `ContextStateMissing`.
+- `access` raises when called with a name breaking the rule of relative names (see Names) or after
+  the scope exited. Entering its context raises when the context is open already, the scope is
+  closed, it is entered from another event loop than the one that entered the scope, the default
+  executor is unavailable (shut down), the platform refuses the name (NUL), the file does not exist
+  without `create`, a symbolic link is met, the file is not a regular one, opening fails, or
+  acquiring the exclusive lock fails.
+- Outside any `ctx.scope`, calling `write`, `copy` or `access` through the class raises
+  `ContextMissing`; inside a scope with no temporary directory it raises `ContextStateMissing`.
 
 Where a `FileException` wraps an underlying error it is the `__cause__`. Text content that cannot be
 encoded as UTF-8 deliberately carries none, so the content is not reachable from the error. Errors
@@ -465,9 +514,12 @@ sensitive wherever those are.
   completes. Retrying a timed-out write therefore does not pile up writes.
 - Leaving the scope stops every operation still queued or running, including ones other tasks are
   still awaiting - their callers get `FileException` ("Temporary directory closed before the
-  operation finished"). A write already running is the exception: it completes, and a caller still
-  waiting for it receives its path, which is then removed with the directory. Once the scope is
-  being left, new operations fail with `FileException`.
+  operation finished"). A write or an `access` opening already running is the exception: it
+  completes, and a caller still waiting for it receives its path, or its `File`, and the file is
+  then removed with the directory. Once the scope is being left, new operations fail with
+  `FileException`.
+- When the caller entering an `access` is cancelled, an opening still queued never starts, and a
+  descriptor opened for it anyway is closed.
 - Exit waits only for the call currently running in a thread before removing the directory. A copy
   ends at its next file or chunk boundary, but a call blocked in the kernel (for example on a
   stalled network file system) holds the exit for as long as it stays blocked.
