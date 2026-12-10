@@ -16,7 +16,7 @@ import traceback
 import tracemalloc
 import warnings
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import FrameType, ModuleType, TracebackType
@@ -1281,6 +1281,7 @@ def test_fresh_markers_differ_and_expose_the_linux_entry_only() -> None:
     second = SubprocessMarker.fresh()
     assert first._value != second._value
     for marker in (first, second):
+        assert marker.issuer == os.getpid()
         assert marker.environment == (
             {"HAIWAY_SUBPROCESS": marker._value} if sys.platform == "linux" else {}
         )
@@ -2334,12 +2335,12 @@ def test_markers_work_in_a_child_of_fork() -> None:
 
     if child == 0:
         try:
-            python("pass")
+            python("pass", marker=SubprocessMarker.fresh())  # takes the lock
             try:
                 python("pass", marker=used)
 
             except SubprocessException:
-                os._exit(0)  # used before the fork, still used
+                os._exit(0)  # issued by the parent
 
         except BaseException:
             os._exit(1)
@@ -2359,6 +2360,102 @@ def test_markers_work_in_a_child_of_fork() -> None:
         time.sleep(0.01)
 
     assert os.waitstatus_to_exitcode(status[1]) == 0
+
+
+def exit_code_in_child_of_fork(child: Callable[[], int], /) -> int:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # forking a threaded process
+        pid = os.fork()
+
+    if pid == 0:
+        code = 1
+        try:
+            code = child()
+
+        finally:
+            os._exit(code)
+
+    # bounded: a hanging child is killed and fails the test
+    deadline = time.monotonic() + 10
+    while (status := os.waitpid(pid, os.WNOHANG)) == (0, 0):
+        if time.monotonic() > deadline:
+            kill(pid)
+            os.waitpid(pid, 0)
+            pytest.fail("the child of fork hangs")
+
+        time.sleep(0.01)
+
+    return os.waitstatus_to_exitcode(status[1])
+
+
+def test_marker_issued_before_fork_is_refused_in_the_child() -> None:
+    marker = SubprocessMarker.fresh()
+
+    def child() -> int:
+        try:
+            python("pass", marker=marker)
+
+        except SubprocessException as exc:
+            if "issued by another process" not in str(exc) or marker.issuer == os.getpid():
+                return 3
+
+            python("pass", marker=SubprocessMarker.fresh())  # issued in the child
+            return 0
+
+        return 2  # accepted: both processes would launch with one marker
+
+    assert exit_code_in_child_of_fork(child) == 0
+    python("pass", marker=marker)  # still unused in the process which issued it
+
+
+def test_manager_given_a_marker_is_entered_only_in_the_issuing_process() -> None:
+    scope = python("pass", grace=GRACE, marker=SubprocessMarker.fresh())
+
+    async def entered() -> int:
+        async with scope as process:
+            return await process.wait()
+
+    def child() -> int:
+        try:
+            asyncio.run(entered())
+
+        except SubprocessException as exc:
+            return 0 if "issued by another process" in str(exc) else 3
+
+        return 2  # started: both processes would launch with one marker
+
+    assert exit_code_in_child_of_fork(child) == 0
+    assert asyncio.run(entered()) == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+def test_manager_without_marker_entered_on_both_sides_of_fork_uses_two_markers() -> None:
+    scope = python("import os; print(os.environ['HAIWAY_SUBPROCESS'])", grace=GRACE)
+
+    async def received() -> bytes:
+        async with scope as process:
+            return (await process.stdout.read()).strip()
+
+    read_end, write_end = os.pipe()
+
+    def child() -> int:
+        os.write(write_end, asyncio.run(received()))
+        return 0
+
+    try:
+        code = exit_code_in_child_of_fork(child)
+
+    finally:
+        os.close(write_end)
+
+    with os.fdopen(read_end, "rb") as reading:
+        theirs = reading.read()
+
+    assert code == 0
+    ours = asyncio.run(received())
+    assert theirs
+    assert ours
+    assert theirs != ours
 
 
 # an intermediate in the group of the program, which starts a grandchild in a session of its own

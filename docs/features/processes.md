@@ -76,8 +76,8 @@ async with Subprocess.running(
   changes of the mapping have no effect.
 - On Linux the variable `HAIWAY_SUBPROCESS` is added to the environment and overrides a value of
   that name given by the caller. It is used to find descendants at shutdown (see [Marker](#marker)).
-- `marker` is the `SubprocessMarker` of this call. When it is not given, a fresh one private to the
-  call is used.
+- `marker` is the `SubprocessMarker` of this call. When it is not given, each start of the manager
+  uses a fresh value of its own.
 - `descriptors` lists the only file descriptors inherited by the process besides the standard
   streams.
 - `directory` is the working directory.
@@ -233,6 +233,15 @@ scope would otherwise kill what the other left. A call refused for another reaso
 invalid `grace`) leaves the marker unused. Copies of a marker are the marker itself, and pickling
 one raises `TypeError`: an unpickled marker would be a second, unused one with the same value.
 
+A marker is bound to the process which issued it, whose identifier `marker.issuer` holds, on every
+platform. A child of `os.fork()` inherits the markers of its parent but may not use them:
+`running()` given one raises `SubprocessException`
+(`Subprocess marker was issued by another process`), and so does entering, in another process, a
+manager created with a marker. Otherwise the parent and the child would launch with one value, and
+the scope exit of each would kill the programs of the other. Markers issued in the child after the
+fork work as usual. A manager created without a marker may be entered in a child of fork: every
+start uses a fresh value.
+
 ### Cancellation
 
 Cleanup runs as a task of its own which a cancellation of the scope does not interrupt: it completes
@@ -247,9 +256,10 @@ the processes are killed before the cancellation goes on.
 `SubprocessException` is raised, and is marked final:
 
 - by `running()`: on Windows, when `grace` is not finite or not positive, or when `marker` was
-  passed to an earlier call
-- on entry: when the process fails to start, or the pipes fail to open, or when the manager was
-  already entered (`Subprocess can be started only once`)
+  passed to an earlier call or was issued by another process
+- on entry: when the process fails to start, or the pipes fail to open, when the manager was already
+  entered (`Subprocess can be started only once`), or when it was created with a marker issued by
+  another process
 - on exit: when the process does not exit after the stop, or the descendants could not be stopped
   (also when the system refuses SIGKILL, with EPERM, to a member of the tree which still runs), or
   when the manager is not running (`Subprocess is not running`)

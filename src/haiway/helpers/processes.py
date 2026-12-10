@@ -73,12 +73,14 @@ class SubprocessMarker:
     the sweep still finds those descendants.
 
     A marker is used by the first `Subprocess.running` call it is passed to,
-    whether its scope is entered or not; every later call refuses it. Copies
-    are the marker itself, and pickling raises TypeError: an unpickled marker
-    would be a second, unused one with the same value.
+    whether its scope is entered or not; every later call refuses it. It is
+    bound to the process which issued it: a child of fork refuses an inherited
+    one, and the scope of a call given one is entered only in that process.
+    Copies are the marker itself, and pickling raises TypeError: an unpickled
+    marker would be a second, unused one with the same value.
     """
 
-    __slots__ = ("__weakref__", "_value")
+    __slots__ = ("__weakref__", "_issuer", "_value")
 
     @classmethod
     def fresh(cls) -> SubprocessMarker:
@@ -93,6 +95,8 @@ class SubprocessMarker:
 
     def __init__(self) -> None:
         self._value: Final[str] = uuid4().hex
+        # a child of fork holds a copy: launching with it would share the sweep with the parent
+        self._issuer: Final[int] = os.getpid()
 
     def __copy__(self) -> SubprocessMarker:
         return self
@@ -111,6 +115,17 @@ class SubprocessMarker:
         # single use is checked by identity: a marker rebuilt by unpickling would be a second,
         # unused one with the same value, whose sweep would kill what the first scope left
         raise TypeError("SubprocessMarker cannot be pickled")
+
+    @property
+    def issuer(self) -> int:
+        """Process which issued the marker, the only one which may use it.
+
+        Returns
+        -------
+        int
+            Process identifier of the issuer.
+        """
+        return self._issuer
 
     @property
     def environment(self) -> Mapping[str, str]:
@@ -762,7 +777,8 @@ if sys.platform != "win32":
             self._used: WeakSet[SubprocessMarker] = WeakSet()
 
         def forked(self) -> None:
-            # the markers used before the fork stay used in the child
+            # the markers of the parent are refused by their issuer, and stay used should a
+            # descendant reuse its pid
             self._lock = Lock()
 
         def use(
@@ -770,6 +786,7 @@ if sys.platform != "win32":
             marker: SubprocessMarker,
             /,
         ) -> None:
+            _issued_here(marker)
             with self._lock:
                 if marker in self._used:
                     raise SubprocessException("Subprocess marker was already used")
@@ -777,6 +794,14 @@ if sys.platform != "win32":
                 self._used.add(marker)
 
     _used_markers: Final[_UsedMarkers] = _UsedMarkers()
+
+    def _issued_here(
+        marker: SubprocessMarker,
+        /,
+    ) -> None:
+        # uniqueness policy across fork: each process sweeps only the markers it issued
+        if marker.issuer != os.getpid():
+            raise SubprocessException("Subprocess marker was issued by another process")
 
     def _forked() -> None:
         # a child of fork has no inspector thread and may have its locks held by a thread it
@@ -1032,7 +1057,8 @@ if sys.platform != "win32":
         directory: Path | str
         descriptors: tuple[int, ...]
         grace: float
-        marker: _Marker
+        # None: a fresh value for each start
+        marker: SubprocessMarker | None
 
     def _start_failed(
         error: Exception,
@@ -1086,6 +1112,13 @@ if sys.platform != "win32":
         pipes: list[ReadTransport] = []
         write_ends: list[int] = []
         failure: SubprocessException
+        marker: _Marker
+        if sys.platform == "linux":
+            marker = uuid4().hex if launch.marker is None else launch.marker.environment[_MARKER]
+
+        else:
+            marker = None
+
         try:
             try:
                 stdout_transport, stdout, write_end = await _open_pipe()
@@ -1101,7 +1134,7 @@ if sys.platform != "win32":
                     stdout=write_ends[0],
                     stderr=write_ends[1],
                     cwd=launch.directory,
-                    env={**launch.environment, _MARKER: launch.marker}
+                    env={**launch.environment, _MARKER: marker}
                     if sys.platform == "linux"
                     else launch.environment,
                     start_new_session=True,
@@ -1136,7 +1169,7 @@ if sys.platform != "win32":
                 ),
                 recorded=recorded,
                 pipes=(stdout_transport, stderr_transport),
-                marker=launch.marker,
+                marker=marker,
                 grace=launch.grace,
             )
 
@@ -1159,6 +1192,9 @@ if sys.platform != "win32":
         async def __aenter__(self) -> Subprocess:
             if not isinstance(self._state, _Launch):
                 raise SubprocessException("Subprocess can be started only once")
+
+            if self._state.marker is not None:
+                _issued_here(self._state.marker)
 
             # handed over and dropped in one step, and a task which did not start the process is
             # dropped before anything is raised through this frame: the cancellation or traceback
@@ -1293,8 +1329,8 @@ class Subprocess(State):
         marker : SubprocessMarker | None, optional
             Marker of the processes of this call, used by it: issued by the
             launcher beforehand when it has to copy `marker.environment` into
-            environments it builds for descendants. None issues a fresh one
-            private to this call.
+            environments it builds for descendants. None uses a fresh one
+            for each start.
 
         Returns
         -------
@@ -1314,8 +1350,9 @@ class Subprocess(State):
         ------
         SubprocessException
             If POSIX is unavailable, grace is invalid, the marker was passed
-            to an earlier call, the context manager is entered again, or
-            startup/cleanup fails. A startup failure is recorded as the
+            to an earlier call or issued by another process, the context
+            manager is entered again or, given a marker, in another process,
+            or startup/cleanup fails. A startup failure is recorded as the
             subprocess.start_failed event first.
 
         Notes
@@ -1348,9 +1385,9 @@ class Subprocess(State):
         if not math.isfinite(grace) or grace <= 0:
             raise SubprocessException("Subprocess grace must be finite and positive")
 
-        used: SubprocessMarker = SubprocessMarker.fresh() if marker is None else marker
-        # uniqueness policy: the sweep of one scope would otherwise kill what another left
-        _used_markers.use(used)
+        if marker is not None:
+            # uniqueness policy: the sweep of one scope would otherwise kill what another left
+            _used_markers.use(marker)
 
         return _SubprocessScope(
             _Launch(
@@ -1360,7 +1397,7 @@ class Subprocess(State):
                 directory=directory,
                 descriptors=tuple(descriptors),
                 grace=grace,
-                marker=used.environment[_MARKER] if sys.platform == "linux" else None,
+                marker=marker,
             )
         )
 

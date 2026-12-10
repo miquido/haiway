@@ -17,7 +17,9 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   one, `environment` holds the entries to copy into environments the program builds for its
   descendants (`HAIWAY_SUBPROCESS` on Linux, nothing elsewhere), so the exit still kills them once
   orphaned. A marker is single use: a later `running()` call given it raises `SubprocessException`,
-  and pickling it raises `TypeError`.
+  and pickling it raises `TypeError`. It is bound to the process which issued it (`issuer`): a child
+  of fork refuses inherited markers with `SubprocessException`, also when entering a manager
+  created with one. A manager created without a marker uses a fresh value for each start.
 
 ## 0.71.0
 
