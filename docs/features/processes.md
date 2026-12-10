@@ -19,8 +19,8 @@ pass it as a disposable to `ctx.scope(...)`. Entering the same manager twice rai
 
 ## Usage
 
-Passed to `ctx.scope(...)`, the state is available through `ctx.state(Subprocess)`. `wait()` can
-also be called on the class, which resolves the state from the context.
+Passed to `ctx.scope(...)`, the state is available through `ctx.state(Subprocess)`. `wait()` and
+`snapshot()` can also be called on the class, which resolves the state from the context.
 
 ```python
 import asyncio
@@ -190,9 +190,13 @@ async with ctx.scope("agent", disposables=(Subprocess.running(...),)):
 It is best effort like the discovery of the exit: a failed or timed-out read is logged as a warning
 `Subprocess <pid> snapshot was incomplete: ...` with the notes listed under [Errors](#errors), and
 never raised. It has no effect on systems without a process table (other POSIX systems), and none
-once the scope has begun exiting or has exited. A call still reading when the exit begins adds what
-it finds to the set the exit kills. Concurrent calls each add what they find, and a cancelled call
-records nothing. The recorded set only grows until the scope exits.
+once the scope has begun exiting or has exited. A call still reading when the exit begins records
+what it finds before the exit kills whenever the exit reads the process table after it: always on
+Linux, where the marker sweep reads it, and on macOS unless the exit finds the process reaped and
+nothing recorded - then it reads nothing more, and what such a call finds is not killed. Concurrent
+calls each add what they find, and a cancelled call records nothing. The recorded set only grows
+until the scope exits. Call it on the event loop of the scope which entered the process; it is not
+thread-safe.
 
 ### Marker
 
@@ -226,7 +230,8 @@ platform, where passing a marker changes nothing. haiway chooses the value; a ma
 the first `running()` call it is passed to uses it, whether its manager is entered or not, and every
 later call raises `SubprocessException` (`Subprocess marker was already used`) - the sweep of one
 scope would otherwise kill what the other left. A call refused for another reason (Windows, an
-invalid `grace`) leaves the marker unused. Copies of a marker are the marker itself.
+invalid `grace`) leaves the marker unused. Copies of a marker are the marker itself, and pickling
+one raises `TypeError`: an unpickled marker would be a second, unused one with the same value.
 
 ### Cancellation
 

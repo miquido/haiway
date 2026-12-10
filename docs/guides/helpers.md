@@ -106,7 +106,8 @@ See [Configuration](configuration.md) for the repository model and examples.
   [Temporary Directories](../features/file-access.md#temporary-directories) for details.
 - `Subprocess.running(...)` starts a process when its scope is entered and stops it, with the
   descendants it finds, when the scope exits. It yields the `Subprocess` state with `stdin`,
-  `stdout` and `stderr` streams, `pid`, `returncode` and `wait()`. It requires POSIX. See
+  `stdout` and `stderr` streams, `pid`, `returncode`, `wait()` and `snapshot()`, which records the
+  current descendants for the exit to kill. It requires POSIX. See
   [Subprocesses](../features/processes.md) for details.
 - `HTTPClient` is a typed facade over an injected `requesting` implementation.
 - `MQQueue` is a typed facade over publishing and consuming protocols, and `MQMessage` carries

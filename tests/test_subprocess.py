@@ -6,6 +6,7 @@ import errno
 import gc
 import logging
 import os
+import pickle
 import signal
 import subprocess
 import sys
@@ -1347,6 +1348,13 @@ async def test_used_marker_is_refused() -> None:
             python("pass", marker=reused)
 
 
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_marker_cannot_be_pickled(protocol: int) -> None:
+    # an unpickled copy would be a second unused marker with the same value
+    with pytest.raises(TypeError, match="SubprocessMarker cannot be pickled"):
+        pickle.dumps(SubprocessMarker.fresh(), protocol=protocol)
+
+
 def test_marker_is_kept_by_a_refused_call() -> None:
     marker = SubprocessMarker.fresh()
     with pytest.raises(SubprocessException, match="grace"):
@@ -1887,7 +1895,20 @@ async def test_members_of_reaped_program_group_are_not_adopted(
         FREE_PID + 2: processes_module._Entry(ppid=1, identity=found_before, zombie=False),
     }
 
-    known: list[Any] = [found_before]
+    leader = FREE_PID + 4
+    recorded = processes_module._Recorded()
+    recorded.record(
+        table(
+            {
+                leader: processes_module._Entry(ppid=1, identity=identity(leader), zombie=False),
+                FREE_PID + 2: processes_module._Entry(
+                    ppid=leader, identity=found_before, zombie=False
+                ),
+            }
+        ),
+        leader,
+    )
+    assert recorded.identities == (found_before,)
     issues: list[str] = []
     reads: list[None] = []
 
@@ -1896,10 +1917,10 @@ async def test_members_of_reaped_program_group_are_not_adopted(
         return table(entries)
 
     monkeypatch.setattr(processes_module, "_table", read)
-    await processes_module._rescanned(process, known, 1.0, issues)
+    await processes_module._rescanned(process, recorded, 1.0, issues)
     assert reads == [None]
     assert issues == []
-    assert known == [found_before]
+    assert recorded.identities == (found_before,)
 
 
 @inspectable
@@ -2291,6 +2312,55 @@ def test_reads_work_in_a_child_of_fork() -> None:
     assert os.waitstatus_to_exitcode(status) == 0
 
 
+def test_markers_work_in_a_child_of_fork() -> None:
+    used = SubprocessMarker.fresh()
+    python("pass", marker=used)
+    # the lock of the used markers is held by another thread while this one forks: the child
+    # inherits the lock held, but not the thread which would release it
+    holding = threading.Event()
+    forked = threading.Event()
+
+    def hold() -> None:
+        with processes_module._used_markers._lock:
+            holding.set()
+            forked.wait(timeout=5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert holding.wait(timeout=5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # forking a threaded process
+        child = os.fork()
+
+    if child == 0:
+        try:
+            python("pass")
+            try:
+                python("pass", marker=used)
+
+            except SubprocessException:
+                os._exit(0)  # used before the fork, still used
+
+        except BaseException:
+            os._exit(1)
+
+        os._exit(2)
+
+    forked.set()
+    holder.join()
+    # bounded: a child hanging on the inherited lock is killed and fails the test
+    deadline = time.monotonic() + 5
+    while (status := os.waitpid(child, os.WNOHANG)) == (0, 0):
+        if time.monotonic() > deadline:
+            kill(child)
+            os.waitpid(child, 0)
+            pytest.fail("the child of fork hangs on the lock of the used markers")
+
+        time.sleep(0.01)
+
+    assert os.waitstatus_to_exitcode(status[1]) == 0
+
+
 # an intermediate in the group of the program, which starts a grandchild in a session of its own
 # without the marker: once the intermediate is gone, neither the tree nor the sweep reaches it
 DETACHING = """
@@ -2338,7 +2408,7 @@ def warnings_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 def recorded(process: Subprocess) -> list[Any]:
-    return process._recorded.known
+    return list(process._recorded.identities)
 
 
 def gated_reads(
