@@ -9,6 +9,10 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - `Files.traverse` and `Directory.traverse` no longer check the root before listing it: a missing
   root or one which is not a directory is reported by the listing itself, still as `FileException`,
   now with the `OSError` as its cause.
+- `AsyncQueue` and `AsyncStream` finished without an exception raise a new `StopAsyncIteration` on
+  each read instead of one kept instance, so ending an iteration no longer leaves the source and
+  the consumer's frames in a reference cycle. A queue or stream finished with an exception still
+  raises that same exception.
 
 ## 0.72.0
 
