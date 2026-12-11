@@ -6,7 +6,6 @@ import os
 import sys
 import tempfile
 import threading
-import time
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -137,6 +136,24 @@ class Disposal:
             raise self.exiting()
 
 
+class Reraising:
+    async def __aenter__(self) -> tuple[()]:
+        return ()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        try:
+            if exc_val is not None:
+                raise exc_val
+
+        finally:
+            del exc_val  # its traceback holds this frame - the cycle would be of this test
+
+
 class FailingSynchronously:
     async def __aenter__(self) -> tuple[()]:
         return ()
@@ -175,6 +192,26 @@ async def test_context_disposables_exit_failure() -> None:
     async def scenario() -> None:
         async with ContextDisposables.of(Disposal(exiting=Failure)):
             pass
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+async def test_disposables_exit_reraised() -> None:
+    async def scenario() -> None:
+        async with Disposables((Reraising(),)):
+            raise Failure()
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+async def test_context_disposables_exit_reraised() -> None:
+    async def scenario() -> None:
+        async with ContextDisposables.of(Reraising()):
+            raise Failure()
 
     async with leaving_no_cycles():
         await raised(scenario, Failure)
@@ -300,6 +337,33 @@ async def test_subprocess_descendants_kill_failure(monkeypatch: pytest.MonkeyPat
 
 @inspectable
 @pytest.mark.asyncio
+async def test_subprocess_descendants_kill_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+
+    def blocked(*args: Any) -> Any:
+        release.wait(5)  # past the grace, released once the stop gave up on it
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(processes_module, "_kill_verified", blocked)
+    pids: list[int] = []
+
+    async def scenario() -> None:
+        async with python(GRANDCHILD.format(after=SLEEPING), grace=0.3) as process:
+            pids.append(process.pid)
+            pids.append(int(await process.stdout.readline()))  # a descendant to kill
+
+    try:
+        async with leaving_no_cycles():
+            await raised(scenario, SubprocessException)
+
+    finally:
+        release.set()
+        for pid in pids:
+            kill(pid)
+
+
+@inspectable
+@pytest.mark.asyncio
 async def test_subprocess_discovery_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     def failing(markers: frozenset[str]) -> Any:
         raise OSError(errno.EIO, "Input/output error")
@@ -398,11 +462,12 @@ async def test_temporary_directory_creation_cancelled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     creating = threading.Event()
+    release = threading.Event()
 
     def slow_mkdtemp(*, prefix: str, **options: Path | None) -> str:
         result: str = tempfile.mkdtemp(prefix=prefix, dir=options["dir"])
         creating.set()
-        time.sleep(0.05)  # hold the thread past the cancellation
+        release.wait(5)  # held until cancelled
         return result
 
     monkeypatch.setattr(temporary_module, "mkdtemp", slow_mkdtemp)
@@ -411,17 +476,26 @@ async def test_temporary_directory_creation_cancelled(
         async with TemporaryDirectory.prepared(parent=tmp_path):
             pass
 
-    async with leaving_no_cycles():
-        running: asyncio.Task[None] = asyncio.create_task(scenario())
-        await asyncio.to_thread(creating.wait, 1)
-        running.cancel()
-        try:
-            await running
+    try:
+        async with leaving_no_cycles():
+            running: asyncio.Task[None] = asyncio.create_task(scenario())
+            assert await asyncio.to_thread(creating.wait, 5)
+            running.cancel()
+            release.set()
+            try:
+                await running
 
-        except asyncio.CancelledError:
-            pass
+            except asyncio.CancelledError:
+                pass
 
-        del running
+            else:
+                pytest.fail("CancelledError not raised")
+
+            finally:
+                del running
+
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio
@@ -442,11 +516,12 @@ async def test_temporary_directory_write_cancelled(
 ) -> None:
     known: set[asyncio.Task[Any]] = asyncio.all_tasks()
     started = threading.Event()
+    release = threading.Event()
     original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
 
     def slow(handle: int, content: bytes | memoryview, /) -> None:
         started.set()
-        time.sleep(0.05)  # hold the thread past the cancellation
+        release.wait(5)  # held until cancelled
         original(handle, content)
 
     monkeypatch.setattr(temporary_module, "_write_all", slow)
@@ -455,17 +530,26 @@ async def test_temporary_directory_write_cancelled(
         async with TemporaryDirectory.prepared(parent=tmp_path) as directory:
             await directory.write("file.txt", "content")
 
-    async with leaving_no_cycles():
-        running: asyncio.Task[None] = asyncio.create_task(scenario())
-        await asyncio.to_thread(started.wait, 1)
-        cancel_others(known, running)  # the operation itself, its waiter left alone
-        try:
-            await running
+    try:
+        async with leaving_no_cycles():
+            running: asyncio.Task[None] = asyncio.create_task(scenario())
+            assert await asyncio.to_thread(started.wait, 5)
+            cancel_others(known, running)  # the operation itself, its waiter left alone
+            release.set()
+            try:
+                await running
 
-        except asyncio.CancelledError:
-            pass
+            except asyncio.CancelledError:
+                pass
 
-        del running
+            else:
+                pytest.fail("CancelledError not raised")
+
+            finally:
+                del running
+
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio
@@ -486,11 +570,12 @@ async def test_temporary_directory_removal_cancelled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     removing = threading.Event()
+    release = threading.Event()
     original = temporary_module._remove_contents  # pyright: ignore[reportPrivateUsage]
 
     def slow(handle: int, /) -> None:
         removing.set()
-        time.sleep(0.05)  # hold the thread past the cancellation
+        release.wait(5)  # held until cancelled
         original(handle)
 
     monkeypatch.setattr(temporary_module, "_remove_contents", slow)
@@ -499,17 +584,26 @@ async def test_temporary_directory_removal_cancelled(
         async with TemporaryDirectory.prepared(parent=tmp_path):
             pass
 
-    async with leaving_no_cycles():
-        running: asyncio.Task[None] = asyncio.create_task(scenario())
-        await asyncio.to_thread(removing.wait, 1)
-        running.cancel()
-        try:
-            await running
+    try:
+        async with leaving_no_cycles():
+            running: asyncio.Task[None] = asyncio.create_task(scenario())
+            assert await asyncio.to_thread(removing.wait, 5)
+            running.cancel()
+            release.set()
+            try:
+                await running
 
-        except asyncio.CancelledError:
-            pass
+            except asyncio.CancelledError:
+                pass
 
-        del running
+            else:
+                pytest.fail("CancelledError not raised")
+
+            finally:
+                del running
+
+    finally:
+        release.set()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX file locking")

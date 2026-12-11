@@ -11,6 +11,7 @@ from asyncio import (
     StreamReaderProtocol,
     StreamWriter,
     Task,
+    Timeout,
     create_subprocess_exec,
     create_task,
     get_running_loop,
@@ -962,9 +963,10 @@ if sys.platform != "win32":
         grace: float,
         /,
     ) -> _Kills:
+        limit: Timeout = timeout(grace)
         try:
             # not `wait_for`, whose frame would hold the future, and so a failure it raises
-            async with timeout(grace):
+            async with limit:
                 return await get_running_loop().run_in_executor(
                     _inspector(), partial(_kill_verified, known, marked)
                 )
@@ -973,6 +975,18 @@ if sys.platform != "win32":
             # the inspector refuses work once shut down, at interpreter exit - the kill runs
             # here instead, its reads blocking the loop briefly
             return _kill_verified(known, marked)
+
+        except TimeoutError:
+            if not limit.expired():
+                raise  # raised by the kill itself
+
+        finally:
+            del limit  # holds the task of the stop
+
+        # raised outside of the handler: the timeout of the limit holds, through the frame of its
+        # exit, the task of the stop - kept as the cause of what the stop raises, it would keep
+        # both alive in a cycle
+        raise TimeoutError()
 
     def _killed_when_cancelled(
         known: Iterable[_ProcessIdentity],

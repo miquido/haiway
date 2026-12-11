@@ -245,8 +245,8 @@ class Disposables:
 
         finally:
             # what is raised holds this frame through its traceback - kept by a local, it
-            # would keep itself
-            del disposing, cancellation, errors
+            # would keep itself, the error given here included when a disposable reraises it
+            del disposing, cancellation, errors, exc_val, exc_tb
 
     def extended(
         self,
@@ -376,6 +376,9 @@ class ContextDisposables:
                 exc_tb,
             )
             self._context_state = None
+            # a disposable reraising the error given here raises it through this frame - kept
+            # by a parameter, it would keep itself
+            del exc_val, exc_tb
 
 
 _NO_DISPOSABLES: Final[Disposables] = Disposables(())
