@@ -424,12 +424,13 @@ exception type name of a failure, never its message). The attempt holds no deadl
 when the job is settled. It is the creation time of a new job, then the deadline of each claim - the
 claim time plus the `time_limit` of its registration - unless a release before that deadline gives
 the job back: after a failed try which is retried the attempt ends as `retried` and `claimable` is
-the retry time, and after a try cut off by the shutdown of its runtime which ends before its
-deadline it ends as `returned` and `claimable` is the time of the release, so the job is claimable
-again at once and the attempt is not counted as a try. A try cut off by the shutdown which ends past
-its deadline is released as a failed try which timed out, like one cancelled by its time limit. A
-release after the deadline is late and is recorded on its attempt only, except that a result
-finishes a job which is still pending and a return records nothing, see
+the retry time, and after a try cut off by the shutdown of its runtime which ends without a result
+before its deadline it ends as `returned` and `claimable` is the time of the release, so the job is
+claimable again at once and the attempt is not counted as a try. A try cut off by the shutdown which
+ends without a result past its deadline is released as a failed try which timed out, like one
+cancelled by its time limit, and one which returns a result finishes the job. A release after the
+deadline is late and is recorded on its attempt only, except that a result finishes a job which is
+still pending and a return records nothing, see
 [Deadlines and Late Releases](../guides/jobs.md#deadlines-and-late-releases). The `status` column of
 `haiway_jobs` is `pending` until a release finishes or fails the job, or `cancelled` once
 `Jobs.cancel(...)` cancelled it, and the status listed is derived from it, from `claimable` and from

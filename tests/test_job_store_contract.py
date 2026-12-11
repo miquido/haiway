@@ -1850,7 +1850,7 @@ async def test_try_stopped_by_the_shutdown_past_its_deadline_fails_with_timeout(
 
 
 @pytest.mark.asyncio
-async def test_result_returned_after_the_shutdown_past_the_deadline_is_not_taken(
+async def test_result_returned_after_the_shutdown_past_the_deadline_finishes_the_job(
     kind: Kind,
     session: JobsStoreSession,
 ) -> None:
@@ -1877,11 +1877,46 @@ async def test_result_returned_after_the_shutdown_past_the_deadline_is_not_taken
         await asyncio.wait_for(expired.wait(), 5)
 
     found: JobSummary = await summary(session, job.identifier)
-    # the deadline of the runtime ends no later than the one of the store, so the failure arrives
-    # late or just in time: either way the attempt ends as failed and the try is counted
+    # a late result is taken while the job is pending, also once the runtime stopped the try
+    assert found.status == "finished"
     assert len(found.attempts) == 1
-    assert isinstance(found.attempts[0].end, JobAttemptFailed)
-    assert found.attempts[0].end.detail == "TimeoutError"
+    assert isinstance(found.attempts[0].end, JobAttemptFinished)
+    outcome = await session.fetch(JobFetch(identifier=job.identifier))
+    assert isinstance(outcome, JobResult)
+    assert json.loads(outcome.content) == {"text": "late"}
+
+
+@pytest.mark.asyncio
+async def test_result_returned_after_the_shutdown_before_the_deadline_finishes_the_job(
+    kind: Kind,
+    session: JobsStoreSession,
+) -> None:
+    started: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name=f"contract_shutdown_result_{kind}", retry_limit=0, time_limit=LONG)
+    async def returning_at_shutdown(request: Text) -> Text:
+        started.set()
+        try:
+            await asyncio.sleep(LONG)
+
+        except asyncio.CancelledError:  # the shutdown, ignored
+            pass
+
+        return Text(text="kept")
+
+    async with Jobs.scope(store=stopping_by(session)):
+        job: Job[Text] = await Jobs.spawn(returning_at_shutdown, Text())
+        await asyncio.wait_for(started.wait(), 5)
+
+    found: JobSummary = await summary(session, job.identifier)
+    # the result is taken, not given back to run the job and its side effects again
+    assert found.status == "finished"
+    assert len(found.attempts) == 1
+    assert isinstance(found.attempts[0].end, JobAttemptFinished)
+    outcome = await session.fetch(JobFetch(identifier=job.identifier))
+    assert isinstance(outcome, JobResult)
+    assert json.loads(outcome.content) == {"text": "kept"}
+    assert await claim(session, name=f"contract_shutdown_result_{kind}") is None
 
 
 @pytest.mark.asyncio

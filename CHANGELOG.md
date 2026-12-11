@@ -51,12 +51,15 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 ### Fixed
 
-- A try cut by the shutdown of a jobs runtime which ends past the deadline of its claim - for
-  example its body ignored a cancellation, or cleaned up for longer than the time left - is released
-  as a failed try which timed out (`detail` `"TimeoutError"`, retried while the job has tries left),
-  the same as a try cancelled by its time limit. It was released as a return, which arrives late and
-  records nothing, so the attempt stayed open without an outcome. A try which ends before its
-  deadline is still given back uncounted.
+- A try cut by the shutdown of a jobs runtime which ends without a result past the deadline of its
+  claim - for example its body cleaned up for longer than the time left - is released as a failed
+  try which timed out (`detail` `"TimeoutError"`, retried while the job has tries left), the same as
+  a try cancelled by its time limit. It was released as a return, which arrives late and records
+  nothing, so the attempt stayed open without an outcome. A try which ends without a result before
+  its deadline is still given back uncounted.
+- A try cut by the shutdown of a jobs runtime whose body ignores the cancellation and returns a
+  result finishes the job, before or after its deadline, like a late result while the runtime is
+  open. Its result was dropped and the job ran again, repeating its side effects.
 - `Jobs.query` on Postgres with a `names` filter no longer reads the whole history when a status
   is rare or absent for those names (950 ms at 5M jobs measured for one name): each name and stored
   status is read on its own from the new index `haiway_jobs_name_statuses`, which replaces

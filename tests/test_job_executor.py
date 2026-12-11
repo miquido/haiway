@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
@@ -340,7 +341,7 @@ async def test_job_raising_a_base_exception_fails_and_keeps_the_runtime_running(
 
 
 @mark.asyncio
-async def test_job_returning_after_the_cancellation_of_the_shutdown_is_given_back() -> None:
+async def test_job_returning_after_the_cancellation_of_the_shutdown_is_finished() -> None:
     started: asyncio.Event = asyncio.Event()
 
     @Jobs.register(name="executor_swallows_shutdown")
@@ -360,8 +361,10 @@ async def test_job_returning_after_the_cancellation_of_the_shutdown_is_given_bac
         await asyncio.wait_for(started.wait(), 5)
 
     stored: Stored = store.jobs[spawned.identifier]
-    assert stored.outcome is None  # its result is not taken
-    assert stored.returns == 1
+    # its result is taken, not given back to run the job again
+    assert isinstance(stored.outcome, JobResult)
+    assert json.loads(stored.outcome.content) == {"n": 42}
+    assert stored.returns == 0
 
 
 class SlowRelease(MemoryStore):

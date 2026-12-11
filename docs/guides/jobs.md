@@ -424,11 +424,11 @@ which logs its exception like any scope and joins the tasks the job spawned when
 - **Tries.** `JobRequest.attempt` counts the tries of the job, this claim included, `1` for the
   first. A claim which passed its deadline counts as a try which timed out: a runtime which crashed,
   a release the store failed, or a claim the store made while the runtime had given up waiting for
-  its answer. A try cut by the shutdown of a runtime which ends before its deadline does not, while
-  one which ends past its deadline counts as a try which timed out, the same as one cancelled by its
-  time limit. A job claimed once its tries are used up fails with `TimeoutError` at once, without
-  running. With the default `retry_limit=0` a job whose claim was lost is therefore failed, not run
-  again.
+  its answer. A try cut by the shutdown of a runtime which ends without a result before its deadline
+  does not, while one which ends without a result past its deadline counts as a try which timed out,
+  the same as one cancelled by its time limit. A job claimed once its tries are used up fails with
+  `TimeoutError` at once, without running. With the default `retry_limit=0` a job whose claim was
+  lost is therefore failed, not run again.
 
 ### Deadlines and Late Releases
 
@@ -466,10 +466,11 @@ Execution is therefore at-least-once. A job can run more than once when
   result to arrive finishes the job, and both tries did their side effects
 
 Each of them but the shutdown needs a try left: with the default `retry_limit=0` a lost claim fails
-the job instead. A try cut by the shutdown of a runtime which ends before the deadline of its claim
-is given back and not counted as a try. One which ends past that deadline is released as a failed
-try which timed out instead, and a return which still reaches the store late records nothing and the
-claim stays counted. Write job bodies to be idempotent.
+the job instead. A try cut by the shutdown of a runtime which ends without a result before the
+deadline of its claim is given back and not counted as a try. One which ends without a result past
+that deadline is released as a failed try which timed out instead, and a return which still reaches
+the store late records nothing and the claim stays counted. A try which returns a result finishes
+the job, at the shutdown as well. Write job bodies to be idempotent.
 
 A release is made by the runner of its claim only, since every claim gets a runner identifier of its
 own: a release of another runner, or of a job the store does not hold, is ignored.
@@ -482,13 +483,15 @@ Leaving the block closes the runtime:
    `JobsMissing` in the code which entered the block. Entering a `JobsBinding` of the runtime raises
    `JobsMissing` from here on. The running jobs and the bindings entered before keep using the
    runtime until the shutdown completes, and the jobs operations refuse it after that.
-1. Claiming stops and the running tries are cancelled at once. Each is given back to the store with
-   a return, however it ends - also when its body ignores the cancellation and returns: its attempt
-   ends as returned, the claim is not counted as a try, and any runtime sharing the store can claim
-   the job at once. A try which ends past the deadline of its claim - its body ignored the
-   cancellation, or cleaned up for longer than the time left - is released as a failed try with the
-   `detail` `"TimeoutError"` instead, the same as a try cancelled by its time limit, and retried
-   while the job has tries left. A return which reaches the store after the deadline of the claim is
+1. Claiming stops and the running tries are cancelled at once. A try which ends without a result
+   before the deadline of its claim is given back to the store with a return: its attempt ends as
+   returned, the claim is not counted as a try, and any runtime sharing the store can claim the job
+   at once. A try which ends without a result past the deadline - its body cleaned up for longer
+   than the time left, or ignored the cancellation of its time limit - is released as a failed try
+   with the `detail` `"TimeoutError"` instead, the same as a try cancelled by its time limit, and
+   retried while the job has tries left. A try whose body ignores the cancellation and returns a
+   result, before or after the deadline, finishes the job like a late result while the runtime is
+   open, so it is not run again. A return which reaches the store after the deadline of the claim is
    late: it records nothing and the claim stays counted as a try.
 1. The shutdown waits for the running tries without a bound: a job which ignores its cancellation
    holds up the exit until it ends.
@@ -500,11 +503,11 @@ Leaving the block closes the runtime:
    crash.
 1. The store is closed.
 
-A job whose try the shutdown cuts and which ends before its deadline is not failed: it stays
-pending, and another runtime - a replacement process of a deploy - runs it again from the start.
-Pending jobs which were never claimed stay in the store for the next runtime. A second cancellation
-of the task leaving the block does not cut the shutdown short: it runs to its end, and the
-cancellation is raised after it.
+A job whose try the shutdown cuts and which ends without a result before its deadline is not failed:
+it stays pending, and another runtime - a replacement process of a deploy - runs it again from the
+start. Pending jobs which were never claimed stay in the store for the next runtime. A second
+cancellation of the task leaving the block does not cut the shutdown short: it runs to its end, and
+the cancellation is raised after it.
 
 A `SystemExit` or `KeyboardInterrupt` stops the runtime when it is raised by a job body, by its
 `retry_delay` or `retry_catching`, or by anything the runtime runs for the try - decoding the

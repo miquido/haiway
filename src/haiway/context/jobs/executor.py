@@ -562,7 +562,17 @@ class JobsExecutor:
 
         except BaseException as exc:
             if stopped or not self._runtime.open:
-                return self._cut_by_shutdown(job, request, deadline=deadline)
+                if get_running_loop().time() < deadline:
+                    return JobReturn()  # stopped by the runtime in time, not counted
+
+                # past its deadline the try timed out: a return would be late and record nothing,
+                # leaving the claim open without an outcome
+                return self._failed(
+                    job,
+                    request,
+                    exception=exc,
+                    expired=True,
+                )
 
             # a cancellation the job requested itself is a failure like any other
             return self._failed(
@@ -575,36 +585,13 @@ class JobsExecutor:
         if isinstance(result, KeyboardInterrupt | SystemExit):
             raise result  # ends the runtime, the try counts as failed
 
-        if stopped or not self._runtime.open:
-            # the job ignored the cancellation of the runtime - its result is not taken
-            return self._cut_by_shutdown(job, request, deadline=deadline)
-
-        # also past the time limit, when the job ignored its cancellation - the store takes a
-        # late result while the job is pending
+        # also when the runtime stopped the try, or past the time limit, when the job ignored its
+        # cancellation - the store takes a late result while the job is pending, and a result
+        # given back would run the job and its side effects again
         return self._finished(
             job,
             request,
             result=result,
-        )
-
-    def _cut_by_shutdown(
-        self,
-        job: JobFunction[Any, Any],
-        request: JobRequest,
-        /,
-        *,
-        deadline: float,
-    ) -> JobReleaseOutcome:
-        if get_running_loop().time() < deadline:
-            return JobReturn()  # stopped by the runtime in time, not counted
-
-        # past its time limit the try timed out before the runtime stopped it: a return would be
-        # late and record nothing, leaving the claim open without an outcome
-        return self._failed(
-            job,
-            request,
-            exception=TimeoutError(),
-            expired=True,
         )
 
     def _finished(
