@@ -358,6 +358,77 @@ def test_to_json_converts_a_leaf_through_its_to_mapping() -> None:
         instance.to_basic_object()
 
 
+def test_to_mapping_recursive_converts_the_mapping_a_leaf_to_mapping_returns() -> None:
+    class Inner(State):
+        day: date
+
+    class Custom:
+        def to_mapping(self) -> Mapping[str, Any]:
+            return {"inner": Inner(day=date(2026, 1, 2)), "items": (1, 2)}
+
+    class Holder(State):
+        value: Any
+
+    instance = Holder(value=Custom())
+
+    # both conversions take the mapping it returns apart the same way - a State within
+    # it is converted, not handed out as it is
+    assert instance.to_mapping(recursive=True) == {
+        "value": {"inner": {"day": date(2026, 1, 2)}, "items": [1, 2]}
+    }
+    assert json.loads(instance.to_json()) == {
+        "value": {"inner": {"day": "2026-01-02"}, "items": [1, 2]}
+    }
+
+
+class _Growing(Mapping[str, Any]):
+    # a mapping whose walk adds to the one holding it, as code of the user may
+    def __init__(self, holder: dict[str, Any]) -> None:
+        self._holder = holder
+
+    def __getitem__(self, key: str) -> Any:
+        raise KeyError(key)
+
+    def __iter__(self) -> Any:
+        self._holder["late"] = 1
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
+class _Backed(Mapping[str, Any]):
+    # a mapping of the user over a dict, walked by the Python conversion of mappings
+    def __init__(self, items: dict[str, Any]) -> None:
+        self._items = items
+
+    def __getitem__(self, key: str) -> Any:
+        return self._items[key]
+
+    def __iter__(self) -> Any:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+def test_basic_object_walks_a_snapshot_of_the_items() -> None:
+    holder: dict[str, Any] = {}
+    holder["growing"] = _Growing(holder)
+
+    assert basic_object(holder) == {"growing": {}}
+
+
+def test_non_strict_conversion_walks_a_snapshot_of_the_items() -> None:
+    class Holder(State):
+        values: Any
+
+    items: dict[str, Any] = {}
+    items["growing"] = _Growing(items)
+
+    assert json.loads(Holder(values=_Backed(items)).to_json()) == {"values": {"growing": {}}}
+
+
 @pytest.mark.parametrize(
     ("key", "expected"),
     [
