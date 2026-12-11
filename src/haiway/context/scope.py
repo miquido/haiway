@@ -203,7 +203,13 @@ class ContextScope:
             exc_val: BaseException | None,
             exc_tb: TracebackType | None,
         ) -> None:
-            await disposables.__aexit__(exc_type, exc_val, exc_tb)
+            try:
+                await disposables.__aexit__(exc_type, exc_val, exc_tb)
+
+            finally:
+                # a disposable reraising the error given here raises it through this frame -
+                # kept by a parameter, it would keep itself
+                del exc_val
 
         unwinds.append(dispose)
         return prepared
@@ -311,7 +317,13 @@ async def _unwind(
             exc_val = exc
             exc_tb = exc.__traceback__
 
-    raise_collected(
-        collected,
-        message="Scope exit errors",
-    )
+    try:
+        raise_collected(
+            collected,
+            message="Scope exit errors",
+        )
+
+    finally:
+        # what is raised holds this frame through its traceback, and so does an error an
+        # element reraised - kept by a local or a parameter, it would keep itself
+        del collected, exc_val, exc_tb, frame_exception

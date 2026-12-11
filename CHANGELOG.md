@@ -87,6 +87,15 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - The conversion of values to basic values used by `Meta` walks a snapshot of the items of a mapping,
   as the conversion of `State` already did, so code run by converting a value can no longer change
   the mapping under the walk.
+- Exceptions raised by `ctx.scope` exits, scope tasks, `gather`, event subscriptions, jobs,
+  `Disposables`, `ContextDisposables`, `Subprocess.running`, `TemporaryDirectory` scopes and file
+  access no longer keep themselves alive through the frames they were raised from. Such an
+  exception, with its traceback and everything its frames hold, is freed as soon as it is dropped
+  rather than at the next garbage collection.
+- The guides and the `haiway` skill cover `TemporaryAccessing`, `Directory.access`,
+  `TemporaryDirectory.access`, partial reads with `File.read(start=..., length=...)`,
+  `Subprocess.snapshot()` and `SubprocessMarker`, and when to use `TemporaryDirectory` and
+  `Subprocess` over `tempfile` and `asyncio` subprocesses.
 
 ## 0.71.0
 

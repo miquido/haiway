@@ -18,7 +18,7 @@ The main public helpers exported from `haiway.helpers` are:
   (with `stream2_concurrently`, `stream3_concurrently`, `stream4_concurrently`)
 - `Configuration`, `ConfigurationRepository`, `ConfigurationMissing`, `ConfigurationInvalid`
 - `File`, `Files`, `Directory`, `FileException`, `Paths`
-- `TemporaryDirectory`
+- `TemporaryDirectory`, `TemporaryWriting`, `TemporaryCopying`, `TemporaryAccessing`
 - `Subprocess`, `SubprocessException`, `SubprocessMarker`
 - `HTTPClient`, `HTTPClientError`, `HTTPTimeoutError`, `HTTPConnectionError`,
   `HTTPBodyConsumedError`, `HTTPBody`, `HTTPHeaders`, `HTTPQueryParams`, `HTTPRequesting`,
@@ -98,17 +98,28 @@ See [Configuration](configuration.md) for the repository model and examples.
 ## Files, Processes, HTTP, and Queues
 
 - `Files.access(...)` produces an async context manager that installs a `File` state with `read()`
-  and `write()` methods.
+  and `write()` methods. `File.read(start=..., length=...)` reads a byte range instead of the whole
+  file. See [Reading a Byte Range](../features/file-access.md#reading-a-byte-range).
+- `Directory.access(name, ...)` does the same for a file named relative to a `Directory`, which may
+  not lead out of it. See [Directory.access()](../features/file-access.md#directoryaccess).
 - `TemporaryDirectory.prepared(...)` creates a private temporary directory when its scope is entered
   and removes it, with its contents, when the scope exits. Its state exposes the directory `path`
   and the `write(...)`, `copy(...)` and `access(...)` operations, which create new files, copy a
-  file or directory tree into it and open a file in it. It requires POSIX. See
-  [Temporary Directories](../features/file-access.md#temporary-directories) for details.
+  file or directory tree into it and open a file in it. `TemporaryDirectory.access(name, ...)` opens
+  the file relative to the held-open directory and never through a symbolic link. The
+  `TemporaryAccessing` protocol behind it can be replaced, as can `TemporaryWriting` and
+  `TemporaryCopying` for the other two. It requires POSIX. See
+  [Temporary Directories](../features/file-access.md#temporary-directories) and
+  [Replacing the opener](../features/file-access.md#replacing-the-opener) for details.
 - `Subprocess.running(...)` starts a process when its scope is entered and stops it, with the
   descendants it finds, when the scope exits. It yields the `Subprocess` state with `stdin`,
   `stdout` and `stderr` streams, `pid`, `returncode`, `wait()` and `snapshot()`, which records the
-  current descendants for the exit to kill. It requires POSIX. See
-  [Subprocesses](../features/processes.md) for details.
+  current descendants for the exit to kill. `SubprocessMarker.fresh()` issues a marker to pass to
+  `running(marker=...)` and to copy into an environment a program builds for its own commands, so
+  that Linux finds what they orphan. It requires POSIX. See
+  [Subprocesses](../features/processes.md),
+  [Recording descendants](../features/processes.md#recording-descendants) and
+  [Marker](../features/processes.md#marker) for details.
 - `HTTPClient` is a typed facade over an injected `requesting` implementation.
 - `MQQueue` is a typed facade over publishing and consuming protocols, and `MQMessage` carries
   payload plus acknowledge/reject callbacks.

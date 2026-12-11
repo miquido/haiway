@@ -137,21 +137,21 @@ class Disposables:
             )
             raise  # reraise exception
 
+        finally:
+            # holds the failures of the preparation, raised through this frame below
+            del preparing
+
         try:
-            state: MutableSequence[State] = []
-            errors: MutableSequence[BaseException] = []
-            for result in results:
-                if isinstance(result, BaseException):
-                    errors.append(result)
-
-                elif isinstance(result, State):
-                    state.append(result)
-
-                else:
-                    state.extend(result)
-
+            # comprehensions leave no variable behind - one holding a failure raised
+            # through this frame would keep both alive in a cycle through its traceback
+            state: Sequence[State] = [
+                element
+                for result in results
+                if not isinstance(result, BaseException)
+                for element in ((result,) if isinstance(result, State) else result)
+            ]
             raise_collected(
-                errors,
+                tuple(result for result in results if isinstance(result, BaseException)),
                 message="Disposables preparation errors",
             )
 
@@ -166,6 +166,9 @@ class Disposables:
                 cause=exc,
             )
             raise  # reraise exception
+
+        finally:
+            del results  # the failures as well
 
     async def _dispose_abandoned(
         self,
@@ -222,22 +225,28 @@ class Disposables:
         errors: Sequence[BaseException] = tuple(
             result for result in disposing.result() if isinstance(result, BaseException)
         )
-        if cancellation is None:
-            raise_collected(
-                errors,
-                message="Disposables disposal errors",
-            )
-            return
+        try:
+            if cancellation is None:
+                raise_collected(
+                    errors,
+                    message="Disposables disposal errors",
+                )
+                return
 
-        # the cancellation takes precedence, yet the failures of disposal are not lost
-        for error in errors:
-            ContextObservability.record_log(
-                ObservabilityLevel.ERROR,
-                "Disposable failed while being disposed during cancellation",
-                exception=error,
-            )
+            # the cancellation takes precedence, yet the failures of disposal are not lost
+            for error in errors:
+                ContextObservability.record_log(
+                    ObservabilityLevel.ERROR,
+                    "Disposable failed while being disposed during cancellation",
+                    exception=error,
+                )
 
-        raise cancellation
+            raise cancellation
+
+        finally:
+            # what is raised holds this frame through its traceback - kept by a local, it
+            # would keep itself, the error given here included when a disposable reraises it
+            del disposing, cancellation, errors, exc_val, exc_tb
 
     def extended(
         self,
@@ -262,22 +271,28 @@ async def _cleaned_up(
     # it - in place of the cause unless the cause is a cancellation already
     cleaning: Future[None] = ensure_future(cleanup)
     cancellation: CancelledError | None = await completed(cleaning)
-    if cleaning.cancelled():  # by itself, as a loop shutting down cancels every task
-        cancellation = cancellation or CancelledError()
+    try:
+        if cleaning.cancelled():  # by itself, as a loop shutting down cancels every task
+            cancellation = cancellation or CancelledError()
 
-    elif (failure := cleaning.exception()) is not None:
-        if cancellation is None:
-            raise failure  # in place of the cause
+        elif cleaning.exception() is not None:
+            if cancellation is None:
+                cleaning.result()  # raises its failure, in place of the cause
 
-        # the cancellation takes precedence, yet the failure of the cleanup is not lost
-        ContextObservability.record_log(
-            ObservabilityLevel.ERROR,
-            "Disposables cleanup failed during cancellation",
-            exception=failure,
-        )
+            # the cancellation takes precedence, yet the failure of the cleanup is not lost
+            ContextObservability.record_log(
+                ObservabilityLevel.ERROR,
+                "Disposables cleanup failed during cancellation",
+                exception=cleaning.exception(),
+            )
 
-    if cancellation is not None and not isinstance(cause, CancelledError):
-        raise cancellation from cause
+        if cancellation is not None and not isinstance(cause, CancelledError):
+            raise cancellation from cause
+
+    finally:
+        # what is raised holds this frame through its traceback - kept by a local, it
+        # would keep itself
+        del cleaning, cancellation
 
 
 @final
@@ -361,6 +376,9 @@ class ContextDisposables:
                 exc_tb,
             )
             self._context_state = None
+            # a disposable reraising the error given here raises it through this frame - kept
+            # by a parameter, it would keep itself
+            del exc_val, exc_tb
 
 
 _NO_DISPOSABLES: Final[Disposables] = Disposables(())

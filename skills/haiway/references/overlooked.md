@@ -32,6 +32,10 @@ use.
 | cursor/offset paging loops | `Pagination.of(limit=..., token=...)` as the argument, `Paginated(items, pagination=...)` as the result |
 | string-built URLs | `URITemplate.of("https://{tenant}.x.com/f{/name}{?page}")` - `expand`, `match`, `matches` (RFC 6570 subset) |
 | `open(...)`, `pathlib` I/O in async code | `Files.access(path, create=...)`, `Files.traverse(path)` (`File`, `Directory`, `FileAccessing`; refuses symlinks, owner-only by default) |
+| `tempfile.TemporaryDirectory`, `mkdtemp` (POSIX) | `TemporaryDirectory.prepared(...)` (scoped, removed on exit; default parent is the working directory; relative names only) |
+| `open(dir / name)`, path joins inside a directory | `Directory.access(name, ...)`, `TemporaryDirectory.access(name, ...)` (opened relative to the directory, no `..`, no symlinks) |
+| reading a slice of a file by seek | `File.read(start=..., length=...)` |
+| `asyncio.create_subprocess_exec`, `subprocess.Popen` (POSIX) | `Subprocess.running(exe, *args, environment=..., directory=...)` (scope exit stops the whole tree; read `stdout`/`stderr` concurrently) |
 | ad-hoc settings loading | `Configuration` + `ConfigurationRepository` (`.volatile(...)` in tests) |
 | raw `httpx`/`aiohttp` client | `HTTPClient` with `haiway.httpx.HTTPXClient` |
 | raw `asyncpg`, `pika`, ASGI middleware, OpenTelemetry SDK calls | `haiway.postgres`, `haiway.rabbitmq`, `haiway.starlette`/`haiway.fastapi`, `haiway.opentelemetry` - see `integrations.md` |

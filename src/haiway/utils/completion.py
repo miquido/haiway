@@ -1,6 +1,9 @@
 from asyncio import CancelledError, Future, wait
 
-__all__ = ("completed",)
+__all__ = (
+    "completed",
+    "retrieved",
+)
 
 
 async def completed[Result](
@@ -27,3 +30,13 @@ async def completed[Result](
         cancellation.__traceback__ = None
 
     return cancellation
+
+
+def retrieved[Result](
+    work: Future[Result],
+    /,
+) -> None:
+    # a done callback for work nobody may be left to wait for - reading its failure keeps
+    # asyncio from reporting it as never retrieved
+    if not work.cancelled():
+        work.exception()

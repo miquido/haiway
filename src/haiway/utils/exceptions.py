@@ -83,6 +83,10 @@ def raise_collected(
                 exception.__context__ = fixed_context
                 raise
 
+            finally:
+                # its traceback holds this frame - kept by a local, it would keep itself
+                del exception, exceptions
+
         case _:
             if all(isinstance(exc, CancelledError) for exc in exceptions):
                 raise CancelledError()  # cancelled

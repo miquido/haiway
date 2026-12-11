@@ -147,7 +147,14 @@ class _ScopeTasks:
                     self._cancel()
 
         self._closed = True
-        return tuple(self._errors), self._dropped, cancellation
+        try:
+            return tuple(self._errors), self._dropped, cancellation
+
+        finally:
+            # handed over - kept here, an error raised through a frame holding this group
+            # would keep itself, and the cancellation holds this frame through its traceback
+            self._errors.clear()
+            del cancellation
 
     def _cancel(self) -> None:
         self._cancelling = True
@@ -237,29 +244,35 @@ class ScopeTaskGroup:
 
         # not logged again - each of the errors was logged when its task failed
         failure: BaseException | None = self._failure(errors, dropped) if errors else None
-        if cancellation is not None:
-            # cancellation requested while joining is never replaced by task errors
-            if cancellation is exc_val:
-                return  # already propagating
+        try:
+            if cancellation is not None:
+                # cancellation requested while joining is never replaced by task errors
+                if cancellation is exc_val:
+                    return  # already propagating
 
-            raise cancellation
+                raise cancellation
 
-        if failure is None:
-            return  # nothing to raise
+            if failure is None:
+                return  # nothing to raise
 
-        if exc_val is None:
-            raise failure
+            if exc_val is None:
+                raise failure
 
-        # the exception propagating through the body takes precedence over the errors of
-        # the tasks which failed alongside it - they are chained as its cause instead
-        # an explicit cause of the body error is never replaced - the failure was logged
-        # the body reraising the error of a task it awaited is that error itself
-        if (
-            not isinstance(exc_val, CancelledError)
-            and exc_val.__cause__ is None
-            and not _contains(failure, exc_val)
-        ):
-            exc_val.__cause__ = failure
+            # the exception propagating through the body takes precedence over the errors of
+            # the tasks which failed alongside it - they are chained as its cause instead
+            # an explicit cause of the body error is never replaced - the failure was logged
+            # the body reraising the error of a task it awaited is that error itself
+            if (
+                not isinstance(exc_val, CancelledError)
+                and exc_val.__cause__ is None
+                and not _contains(failure, exc_val)
+            ):
+                exc_val.__cause__ = failure
+
+        finally:
+            # what is raised holds this frame through its traceback - kept by a local, it
+            # would keep itself
+            del errors, failure, cancellation
 
     @staticmethod
     def _failure(
@@ -354,36 +367,42 @@ class ContextTaskGroup:
 
         failure: BaseException | None = None
         try:
-            await self._task_group.__aexit__(
-                exc_type,
-                exc_val,
-                exc_tb,
-            )
+            try:
+                await self._task_group.__aexit__(
+                    exc_type,
+                    exc_val,
+                    exc_tb,
+                )
 
-        except BaseExceptionGroup as exc:
-            # the group of the TaskGroup wraps the errors of its tasks with the non-cancellation
-            # exception propagating through its body, the latter twice when the body reraised
-            # the error of a failed task - unwrap it to surface the actual failures instead
-            failure = self._failure(exc, body_exception=exc_val)
+            except BaseExceptionGroup as exc:
+                # the group of the TaskGroup wraps the errors of its tasks with the non-cancellation
+                # exception propagating through its body, the latter twice when the body reraised
+                # the error of a failed task - unwrap it to surface the actual failures instead
+                failure = self._failure(exc, body_exception=exc_val)
 
-        finally:
-            ContextTaskGroup._context.reset(self._token)
-            self._token = None
-            self._task_group = None
+            finally:
+                ContextTaskGroup._context.reset(self._token)
+                self._token = None
+                self._task_group = None
 
-        if failure is None:
-            return  # nothing to raise
+            if failure is None:
+                return  # nothing to raise
 
-        if failure is exc_val:
-            # reraising the exception already propagating through the body does not chain it
+            if failure is exc_val:
+                # reraising the exception already propagating through the body does not chain it
+                raise failure
+
+            if exc_val is not None:
+                # the body was cancelled by the group on task failure - that cancellation is
+                # not a cause of the failure, hence not chained as its context
+                failure.__suppress_context__ = True
+
             raise failure
 
-        if exc_val is not None:
-            # the body was cancelled by the group on task failure - that cancellation is
-            # not a cause of the failure, hence not chained as its context
-            failure.__suppress_context__ = True
-
-        raise failure
+        finally:
+            # what is raised holds this frame through its traceback - kept by a local or a
+            # parameter, it would keep itself
+            del failure, exc_val
 
     @staticmethod
     def _failure(
