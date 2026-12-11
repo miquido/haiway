@@ -367,24 +367,24 @@ class ContextTaskGroup:
 
         failure: BaseException | None = None
         try:
-            await self._task_group.__aexit__(
-                exc_type,
-                exc_val,
-                exc_tb,
-            )
+            try:
+                await self._task_group.__aexit__(
+                    exc_type,
+                    exc_val,
+                    exc_tb,
+                )
 
-        except BaseExceptionGroup as exc:
-            # the group of the TaskGroup wraps the errors of its tasks with the non-cancellation
-            # exception propagating through its body, the latter twice when the body reraised
-            # the error of a failed task - unwrap it to surface the actual failures instead
-            failure = self._failure(exc, body_exception=exc_val)
+            except BaseExceptionGroup as exc:
+                # the group of the TaskGroup wraps the errors of its tasks with the non-cancellation
+                # exception propagating through its body, the latter twice when the body reraised
+                # the error of a failed task - unwrap it to surface the actual failures instead
+                failure = self._failure(exc, body_exception=exc_val)
 
-        finally:
-            ContextTaskGroup._context.reset(self._token)
-            self._token = None
-            self._task_group = None
+            finally:
+                ContextTaskGroup._context.reset(self._token)
+                self._token = None
+                self._task_group = None
 
-        try:
             if failure is None:
                 return  # nothing to raise
 

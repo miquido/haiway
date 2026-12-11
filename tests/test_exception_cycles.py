@@ -797,6 +797,36 @@ async def test_context_task_group_failure(body: type[Exception] | None) -> None:
 
 
 @pytest.mark.asyncio
+async def test_context_task_group_cancelled() -> None:
+    entered = asyncio.Event()
+
+    async def sleeping() -> None:
+        await asyncio.sleep(10)
+
+    async def scenario() -> None:
+        async with ContextTaskGroup():
+            ContextTaskGroup.run(sleeping)
+            entered.set()
+            await asyncio.sleep(10)
+
+    async with leaving_no_cycles():
+        running: asyncio.Task[None] = asyncio.create_task(scenario())
+        await entered.wait()
+        running.cancel()
+        try:
+            await running
+
+        except asyncio.CancelledError:
+            pass
+
+        else:
+            pytest.fail("CancelledError not raised")
+
+        finally:
+            del running
+
+
+@pytest.mark.asyncio
 async def test_gather_failure() -> None:
     async def succeeding() -> None:
         pass
