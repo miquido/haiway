@@ -707,8 +707,9 @@ class AliasAttribute:
         else:
             self._target.annotation = target
 
+        # a copy annotates what this alias resolved to, its own annotations included
         for copy in self._target.copies:
-            copy.resolve(target)
+            copy.resolve(self._target.annotation)
 
         self._target.copies.clear()
 

@@ -206,6 +206,27 @@ def test_type_aliases_of_the_same_name_are_not_taken_for_one_another() -> None:
     assert _refuses(holder, (1,))
 
 
+class _Described(TypedDict):
+    plain: Annotated[_DescribedTree, Description("plain")]
+    optional: NotRequired[Annotated[_DescribedTree, Description("optional")]]
+
+
+type _DescribedTree = str | _Described
+
+
+def test_a_recursive_alias_annotated_again_keeps_its_first_annotations() -> None:
+    described: Any = _holder(_DescribedTree).__SELF_ATTRIBUTE__.attributes["v"]
+    typed_dict: Any = next(
+        alternative
+        for alternative in described.alternatives
+        if isinstance(alternative, TypedDictAttribute)
+    )
+
+    assert typed_dict.attributes["plain"].description == "plain"
+    assert typed_dict.attributes["optional"].description == "optional"
+    assert not typed_dict.attributes["optional"].required
+
+
 # generic type aliases given their arguments where they are used
 
 

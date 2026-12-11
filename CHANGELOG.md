@@ -13,6 +13,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - A generic State given a recursive alias whose value holds that same specialization, such as
   `Box[J]` for `type J = str | Sequence[Box[J]]`, is refused with a `TypeError` instead of failing
   with a `RecursionError`. It is still not supported.
+- A recursive alias used by an attribute which is annotated again, by `NotRequired` or a default of a
+  State field, keeps the annotations it was given first, such as its `Description`. They were lost.
 - Errors of a bound or constraints name unions as written, such as `'int | str'`, instead of
   `'Union'`.
 
