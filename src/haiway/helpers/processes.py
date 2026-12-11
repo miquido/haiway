@@ -220,6 +220,8 @@ if sys.platform != "win32":
     class _ForeignProcessTable(Exception):
         pass
 
+    # process-wide on purpose, accepted by the user: one reader thread serves every scope, so a
+    # read stuck in the kernel blocks one thread rather than one per stop
     @cache
     def _inspector() -> ThreadPoolExecutor:
         # every read of the process table runs on this one thread, never on the default executor.
@@ -765,6 +767,8 @@ if sys.platform != "win32":
 
             return _table(asked)
 
+    # process-wide on purpose, accepted by the user: stops of every scope, thread and loop share
+    # the pending read instead of queueing one each behind the single reader thread
     _reads: Final[_Reads] = _Reads()
 
     @final
@@ -795,6 +799,8 @@ if sys.platform != "win32":
 
                 self._used.add(marker)
 
+    # process-wide on purpose, accepted by the user: a marker is single use across every thread
+    # and event loop, which no narrower owner could check
     _used_markers: Final[_UsedMarkers] = _UsedMarkers()
 
     def _issued_here(
