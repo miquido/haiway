@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import ntpath
 import os
@@ -298,8 +299,48 @@ async def test_files_access_traverse_requires_existing_directory(tmp_path: Path)
     files_access = Files()
 
     async with ctx.scope("files-missing", files_access):
-        with pytest.raises(FileException, match="Directory does not exist"):
+        with pytest.raises(FileException, match="Directory does not exist") as failure:
             await Files.traverse(missing)
+
+    # reported by the listing itself, not by a check made before it
+    assert isinstance(failure.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.asyncio
+async def test_files_access_traverse_requires_directory(tmp_path: Path) -> None:
+    file_path = tmp_path / "file.txt"
+    file_path.write_bytes(b"x")
+    files_access = Files()
+
+    async with ctx.scope("files-not-directory", files_access):
+        with pytest.raises(FileException, match="Path is not a directory") as failure:
+            await Files.traverse(file_path)
+
+    assert isinstance(failure.value.__cause__, NotADirectoryError)
+
+
+@pytest.mark.asyncio
+async def test_files_access_traverse_reports_vanished_subdirectory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vanished = tmp_path / "vanished"
+    vanished.mkdir()
+    listing = os.scandir
+
+    def vanishing(path: Path) -> Any:
+        if path == vanished:  # removed after its parent was listed
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+
+        return listing(path)
+
+    monkeypatch.setattr(os, "scandir", vanishing)
+    async with ctx.scope("files-vanished", Files()):
+        # the root exists - only its traversal failed
+        with pytest.raises(FileException, match="Failed to traverse directory") as failure:
+            await Files.traverse(tmp_path, recursive=True)
+
+    assert isinstance(failure.value.__cause__, FileNotFoundError)
 
 
 @pytest.mark.asyncio

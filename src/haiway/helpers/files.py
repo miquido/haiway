@@ -12,6 +12,7 @@ from asyncio import (
 )
 from collections.abc import Awaitable, Callable, Coroutine, MutableSequence, Sequence
 from contextlib import suppress
+from errno import ENOENT, ENOTDIR
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Final, Literal, Protocol, final, overload, runtime_checkable
@@ -842,14 +843,9 @@ def _traverse_path_contents(
     recursive: bool,
 ) -> Paths:
     root: Path = Path(path)
-    if not root.exists():
-        raise FileException(f"Directory does not exist: {root}")
-
-    if not root.is_dir():
-        raise FileException(f"Path is not a directory: {root}")
-
     files: MutableSequence[Path] = []
     directories: MutableSequence[Path] = []
+    listed: Path = root
     try:
         # depth first, each directory listed once - the type of an entry comes
         # with the listing, so nothing is described again with a call of its own,
@@ -858,7 +854,8 @@ def _traverse_path_contents(
         pending: MutableSequence[Path] = [root]
         while pending:
             found: MutableSequence[Path] = []
-            with os.scandir(pending.pop()) as entries:
+            listed = pending.pop()
+            with os.scandir(listed) as entries:
                 for entry in entries:
                     # links are refused everywhere else, they are no result here
                     if entry.is_symlink():
@@ -882,6 +879,14 @@ def _traverse_path_contents(
         )
 
     except OSError as exc:
+        # only the root itself is reported as missing - a directory vanishing deeper down
+        # is a failure of the traversal of that root
+        if listed is root and exc.errno == ENOENT:
+            raise FileException(f"Directory does not exist: {root}") from exc
+
+        if listed is root and exc.errno == ENOTDIR:
+            raise FileException(f"Path is not a directory: {root}") from exc
+
         raise FileException(f"Failed to traverse directory: {root}") from exc
 
 

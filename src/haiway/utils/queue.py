@@ -5,7 +5,7 @@ from types import TracebackType
 from typing import Any, NoReturn, cast, final
 
 from haiway.types import assign
-from haiway.utils.exceptions import thrown_exception
+from haiway.utils.exceptions import finish_exception, thrown_exception
 from haiway.utils.loops import loop_safe
 
 __all__ = (
@@ -91,7 +91,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             "_waiting",
             None,
         )
-        self._finish_reason: BaseException | None
+        self._finish_reason: BaseException | type[StopAsyncIteration] | None
         assign(
             self,
             "_finish_reason",
@@ -226,11 +226,13 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
 
             return  # already finished keeps its reason
 
-        reason: BaseException = StopAsyncIteration() if exception is None else exception
+        reason: BaseException | type[StopAsyncIteration] = (
+            StopAsyncIteration if exception is None else exception
+        )
         assign(
             self,
             "_finish_traceback",
-            reason.__traceback__,
+            None if exception is None else exception.__traceback__,
         )
         assign(
             self,
@@ -242,7 +244,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             return
 
         if not self._waiting.done():
-            self._waiting.set_exception(reason.with_traceback(self._finish_traceback))
+            self._waiting.set_exception(finish_exception(reason, self._finish_traceback))
 
         if clear:
             # the consumer is released - an element already handed to it
@@ -287,7 +289,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             return self._queue.popleft()
 
         if self._finish_reason is not None:  # check if is finished
-            raise self._finish_reason.with_traceback(self._finish_traceback)
+            raise finish_exception(self._finish_reason, self._finish_traceback)
 
         raise AsyncQueueEmpty()
 
@@ -319,7 +321,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             return self._queue.popleft()
 
         if self._finish_reason is not None:  # check if is finished
-            raise self._finish_reason.with_traceback(self._finish_traceback)
+            raise finish_exception(self._finish_reason, self._finish_traceback)
 
         # create a new future to wait for next
         waiting: Future[Element] = self._loop.create_future()
@@ -355,6 +357,8 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
                 "_waiting",
                 None,
             )
+            # holds what it raised through this frame - kept by a local, it would keep itself
+            del waiting
 
     async def asend(
         self,

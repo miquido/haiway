@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 import haiway
-from haiway import JobException, Jobs, State, TemporaryDirectory, ctx
+from haiway import AsyncQueue, AsyncStream, JobException, Jobs, State, TemporaryDirectory, ctx
 from haiway.context.disposables import ContextDisposables, Disposables
 from haiway.context.jobs import InMemoryJobsStore, JobClaim, JobRequest
 from haiway.context.tasks import ContextTaskGroup
@@ -916,6 +916,52 @@ async def test_job_claim_breach() -> None:
             await Jobs.spawn(claimed, Request())
             _, running = await asyncio.wait(executor, timeout=5)  # stopped by the breach
             assert not running, "executor not stopped"
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True], ids=["finished", "waiting"])
+@pytest.mark.parametrize("source", [AsyncQueue[int], AsyncStream[int]], ids=["queue", "stream"])
+async def test_source_finished_iteration(
+    source: Callable[[], AsyncQueue[int] | AsyncStream[int]],
+    waiting: bool,
+) -> None:
+    async def scenario() -> None:
+        finished: AsyncQueue[int] | AsyncStream[int] = source()
+        if waiting:  # ended while the consumer waits for an element
+            asyncio.get_running_loop().call_soon(finished.finish)
+
+        else:
+            finished.finish()
+
+        async for _ in finished:
+            pass
+
+        async for _ in finished:  # every later read ends it the same way
+            pass
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())
+
+
+@pytest.mark.asyncio
+async def test_queue_finished_reads() -> None:
+    async def scenario() -> None:
+        finished: AsyncQueue[int] = AsyncQueue()
+        finished.finish()
+        try:
+            finished.pending_next()
+
+        except StopAsyncIteration:
+            pass  # dropped here, unlike pytest.raises which keeps it
+
+        try:
+            await finished.next()
+
+        except StopAsyncIteration:
+            pass
 
     async with leaving_no_cycles():
         await asyncio.create_task(scenario())
