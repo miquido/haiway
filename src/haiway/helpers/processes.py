@@ -16,6 +16,7 @@ from asyncio import (
     get_running_loop,
     shield,
     sleep,
+    timeout,
     wait_for,
     wrap_future,
 )
@@ -45,7 +46,7 @@ from weakref import WeakSet
 from haiway.attributes import State
 from haiway.context import ctx
 from haiway.helpers.statemethods import statemethod
-from haiway.utils.completion import completed
+from haiway.utils.completion import completed, retrieved
 
 __all__ = ("Subprocess", "SubprocessException", "SubprocessMarker")
 
@@ -831,23 +832,28 @@ if sys.platform != "win32":
 
         inspecting: AsyncFuture[_Table] = wrap_future(reading)
         # shared with other requests: neither cancelled by this wait nor left unconsumed by it
-        inspecting.add_done_callback(lambda done: done.cancelled() or done.exception())
+        inspecting.add_done_callback(retrieved)
         try:
-            table: _Table = await wait_for(shield(inspecting), grace)
+            # not `wait_for`, whose frame would hold the future, and so a failure it raises
+            async with timeout(grace):
+                table: _Table = await shield(inspecting)
 
         except _ForeignProcessTable:
             issues.append("process table of another PID namespace")
             return None
 
-        except (OSError, ValueError, TimeoutError) as exc:
+        except Exception as exc:
+            if not isinstance(exc, OSError | ValueError | TimeoutError):
+                # a defect rather than a condition of the system - the cleanup goes on without it
+                ctx.log_error("Subprocess discovery failed", exception=exc)
+
             issues.append(f"discovery {type(exc).__name__}")
             return None
 
-        except Exception as exc:
-            # a defect rather than a condition of the system - the cleanup goes on without it
-            ctx.log_error("Subprocess discovery failed", exception=exc)
-            issues.append(f"discovery {type(exc).__name__}")
-            return None
+        finally:
+            # both hold a failure caught here, whose traceback holds this frame - kept by a
+            # local, it would keep itself
+            del reading, inspecting
 
         if table.unreadable:
             issues.append(f"{table.unreadable} unreadable processes")
@@ -922,10 +928,12 @@ if sys.platform != "win32":
         grace: float,
         /,
     ) -> None:
-        try:
+        with suppress(TimeoutError):
             await wait_for(subprocess.wait(), grace)
 
-        except TimeoutError:
+        # raised outside of the handler: an error chaining the timeout, kept by the task of the
+        # stop, would keep both alive in a cycle - the frame of the timeout holds that task
+        if subprocess.returncode is None:
             raise SubprocessException(
                 "Subprocess did not exit, its process group could not be signalled"
                 if signalled is None
@@ -955,12 +963,11 @@ if sys.platform != "win32":
         /,
     ) -> _Kills:
         try:
-            return await wait_for(
-                get_running_loop().run_in_executor(
+            # not `wait_for`, whose frame would hold the future, and so a failure it raises
+            async with timeout(grace):
+                return await get_running_loop().run_in_executor(
                     _inspector(), partial(_kill_verified, known, marked)
-                ),
-                grace,
-            )
+                )
 
         except RuntimeError:
             # the inspector refuses work once shut down, at interpreter exit - the kill runs
@@ -1024,15 +1031,21 @@ if sys.platform != "win32":
                     marked = tuple(swept.marked.get(running.marker, ()))
 
             reaping: Exception | None = None
-            if recorded.identities or marked:
-                try:
-                    kills = await _killed_verified(recorded.identities, marked, grace)
+            try:
+                if recorded.identities or marked:
+                    try:
+                        kills = await _killed_verified(recorded.identities, marked, grace)
 
-                except Exception as exc:
-                    # raised as the cause of the failure, once the process was waited for
-                    reaping = exc
+                    except Exception as exc:
+                        # raised as the cause of the failure, once the process was waited for
+                        reaping = exc
 
-            await _exited(subprocess, signalled, reaping, kills.refused, grace)
+                await _exited(subprocess, signalled, reaping, kills.refused, grace)
+
+            finally:
+                # caught here, its traceback holds this frame - kept by a local, it would
+                # keep itself
+                del reaping
 
         except CancelledError:
             # what can be killed is, before the cancellation goes on - so the verified kill runs
@@ -1203,27 +1216,32 @@ if sys.platform != "win32":
             starting: Task[_Running] = create_task(_start(self._state))
             self._state = "used"
             cancellation: CancelledError | None = await completed(starting)
-            if starting.cancelled():
-                del starting
-                # nothing was started - a fresh cancellation unless the entry was cancelled
-                raise cancellation or CancelledError()
+            failure: BaseException | None = None if starting.cancelled() else starting.exception()
+            try:
+                if starting.cancelled() or failure is not None:
+                    del starting
+                    if failure is not None:
+                        failure.__traceback__ = None  # the frames of the start as well
 
-            failure: BaseException | None = starting.exception()
-            if failure is not None:
-                del starting
-                failure.__traceback__ = None  # the frames of the start as well
-                raise cancellation or failure  # nothing was started
+                    # nothing was started - the cancellation of the entry, the failure of the
+                    # start, or a fresh cancellation when the start was cancelled by itself
+                    raise cancellation or failure or CancelledError()
 
-            running: _Running = starting.result()
-            self._state = running
-            subprocess: Subprocess = running.subprocess
-            ctx.record_debug(event=_STARTED_EVENT, attributes={"process.pid": subprocess.pid})
-            if cancellation is not None:
-                # starting a process is not cancellable once handed to the OS - it is stopped
-                await self.__aexit__(CancelledError, cancellation, None)
-                raise cancellation
+                running: _Running = starting.result()
+                self._state = running
+                subprocess: Subprocess = running.subprocess
+                ctx.record_debug(event=_STARTED_EVENT, attributes={"process.pid": subprocess.pid})
+                if cancellation is not None:
+                    # starting a process is not cancellable once handed to the OS - it is stopped
+                    await self.__aexit__(CancelledError, cancellation, None)
+                    raise cancellation
 
-            return subprocess
+                return subprocess
+
+            finally:
+                # what is raised holds this frame through its traceback - kept by a local, it
+                # would keep itself
+                del cancellation, failure
 
         async def __aexit__(
             self,
@@ -1260,26 +1278,36 @@ if sys.platform != "win32":
                     pipe.close()
 
             failure: BaseException | None = None if stopping.cancelled() else stopping.exception()
-            if failure is not None:
-                ctx.record_error(
-                    event=_STOP_FAILED_EVENT,
-                    attributes={
-                        "process.pid": subprocess.pid,
-                        "error.type": type(failure).__name__,
-                    },
-                )
-                if cancellation is not None or exc_val is not None:
-                    # not raised - it must not take the place of what the scope ended with
-                    ctx.log_error("Failed to stop subprocess %d", subprocess.pid, exception=failure)
+            try:
+                if failure is not None:
+                    ctx.record_error(
+                        event=_STOP_FAILED_EVENT,
+                        attributes={
+                            "process.pid": subprocess.pid,
+                            "error.type": type(failure).__name__,
+                        },
+                    )
+                    if cancellation is not None or exc_val is not None:
+                        # not raised - it must not take the place of what the scope ended with
+                        ctx.log_error(
+                            "Failed to stop subprocess %d", subprocess.pid, exception=failure
+                        )
 
-            if cancellation is not None:
-                raise cancellation
+                if cancellation is not None:
+                    raise cancellation
 
-            if failure is None:
-                ctx.record_debug(event=_STOPPED_EVENT, attributes={"process.pid": subprocess.pid})
+                if failure is None:
+                    ctx.record_debug(
+                        event=_STOPPED_EVENT, attributes={"process.pid": subprocess.pid}
+                    )
 
-            elif exc_val is None:
-                raise failure
+                elif exc_val is None:
+                    raise failure
+
+            finally:
+                # what is raised holds this frame through its traceback - kept by a local, it
+                # would keep itself
+                del stopping, cancellation, failure
 
 else:
     # only the type of the Subprocess field, which must resolve on every platform

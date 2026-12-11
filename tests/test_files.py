@@ -1046,12 +1046,61 @@ async def test_postponed_close_releases_exclusive_lock(
 
 
 @pytest.mark.asyncio
-async def test_abandoned_close_swallows_failures() -> None:
-    read_end, write_end = os.pipe()
-    os.close(read_end)
-    os.close(write_end)
-    # already closed - closing again fails, and nobody is left to be told
-    files_module._close_abandoned_file_handle(read_end, exclusive=False)  # pyright: ignore[reportPrivateUsage]
+async def test_abandoned_close_swallows_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    write = files_module._write_file_contents.__wrapped__  # pyright: ignore[reportFunctionMemberAccess, reportPrivateUsage]
+
+    def blocked_write(file_handle: int, *, content: bytes) -> None:
+        started.set()
+        release.wait(2)
+        write(file_handle, content=content)
+
+    monkeypatch.setattr(
+        files_module,
+        "_write_file_contents",
+        files_module.asynchronous(blocked_write),
+    )
+    close = files_module._close_file_handle  # pyright: ignore[reportPrivateUsage]
+    closed = asyncio.Event()
+
+    def failing_close(file_handle: int, *, exclusive: bool) -> None:
+        close(file_handle, exclusive=exclusive)
+        closed.set()
+        raise FileException("closing failed")
+
+    loop = asyncio.get_running_loop()
+    reported: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: reported.append(context))
+    try:
+        access = file_access(tmp_path / "abandoned.bin", create=True, exclusive=False)
+        file = await access.__aenter__()
+        monkeypatch.setattr(files_module, "_close_file_handle", failing_close)
+        writing = asyncio.create_task(file.write(b"x"))
+        await asyncio.to_thread(started.wait, 1)
+        exiting = asyncio.create_task(access.__aexit__(None, None, None))
+        await asyncio.sleep(0.05)
+        exiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await exiting
+
+        writing.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await writing
+
+        async with asyncio.timeout(2):
+            await closed.wait()
+
+        await asyncio.sleep(0)
+        # the close was postponed past its caller - nobody is left to be told it failed
+        assert reported == []
+
+    finally:
+        loop.set_exception_handler(None)
 
 
 @pytest.mark.asyncio

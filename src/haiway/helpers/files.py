@@ -11,6 +11,7 @@ from asyncio import (
     wait,
 )
 from collections.abc import Awaitable, Callable, Coroutine, MutableSequence, Sequence
+from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Final, Literal, Protocol, final, overload, runtime_checkable
@@ -32,6 +33,7 @@ from haiway.helpers._directories import (
 )
 from haiway.helpers.asynchrony import asynchronous
 from haiway.helpers.statemethods import statemethod
+from haiway.utils.completion import retrieved
 
 if sys.platform != "win32":
     from fcntl import LOCK_EX as _LOCK_EX
@@ -374,6 +376,10 @@ async def _opened_file_handle(
         opening.add_done_callback(_discard_file_handle)
         raise
 
+    finally:
+        # holds what it raised through this frame - kept by a local, it would keep itself
+        del opening
+
 
 def _discard_file_handle(
     opening: Future[int],
@@ -594,26 +600,18 @@ def _close_file_handle(
         except OSError as exc:
             unlock_error = exc
     try:
-        os.close(file_handle)
-    except OSError as exc:
+        try:
+            os.close(file_handle)
+        except OSError as exc:
+            if unlock_error is not None:
+                exc.add_note("unlock with flock(..., LOCK_UN) failed before close")
+            raise FileException("Failed to close file handle") from exc
         if unlock_error is not None:
-            exc.add_note("unlock with flock(..., LOCK_UN) failed before close")
-        raise FileException("Failed to close file handle") from exc
-    if unlock_error is not None:
-        raise FileException("Failed to unlock file handle") from unlock_error
+            raise FileException("Failed to unlock file handle") from unlock_error
 
-
-def _close_abandoned_file_handle(
-    file_handle: int,
-    /,
-    *,
-    exclusive: bool,
-) -> None:
-    try:
-        _close_file_handle(file_handle, exclusive=exclusive)
-
-    except FileException:
-        pass  # abandoned already, there is nobody left to tell it failed
+    finally:
+        # caught here, its traceback holds this frame - kept by a local, it would keep itself
+        del unlock_error
 
 
 @final
@@ -647,8 +645,7 @@ class _FileEntry:
         /,
     ) -> None:
         self.running.pop(running, None)
-        if not running.cancelled():
-            running.exception()  # nobody may be left to retrieve it
+        retrieved(running)
 
 
 @final
@@ -759,7 +756,12 @@ class FileAccessContext:
         running: Task[Result] = ensure_future(_after_previous(entry.last, start(entry.file_handle)))
         entry.running[running] = None
         running.add_done_callback(entry.finished)
-        return await shield(running)
+        try:
+            return await shield(running)
+
+        finally:
+            # holds what it raised through this frame - kept by a local, it would keep itself
+            del running
 
     async def __aexit__(
         self,
@@ -785,12 +787,11 @@ class FileAccessContext:
             except BaseException:
                 # closing is only postponed, never skipped - once the abandoned
                 # operations are done there is nothing left using the descriptor
-                draining.add_done_callback(
-                    lambda _: _close_abandoned_file_handle(
-                        entry.file_handle,
-                        exclusive=self._exclusive,
-                    )
-                )
+                def close(_: Future[Any]) -> None:
+                    with suppress(FileException):  # nobody is left to tell it failed
+                        _close_file_handle(entry.file_handle, exclusive=self._exclusive)
+
+                draining.add_done_callback(close)
                 raise
 
         _close_file_handle(

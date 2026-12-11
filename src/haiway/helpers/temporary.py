@@ -48,7 +48,7 @@ from haiway.helpers._directories import (
 )
 from haiway.helpers.files import FileAccess, FileAccessContext
 from haiway.helpers.statemethods import statemethod
-from haiway.utils.completion import completed
+from haiway.utils.completion import completed, retrieved
 
 __all__ = (
     "TemporaryAccessing",
@@ -839,8 +839,6 @@ async def _executed[Result](
     # may run it later or already be starting it - with a cancellation of the waiter to
     # deliver once the caller is done
     loop: AbstractEventLoop = get_running_loop()
-    cause: RuntimeError | None = None
-    cancellation: CancelledError | None = None
     try:
         # as `asynchronous` does it - neither the work nor a thread started for it
         # inherits the context of the caller
@@ -849,23 +847,31 @@ async def _executed[Result](
         )
 
     except RuntimeError as exc:  # shut down already, or the loop closing
-        cause = exc
+        # its traceback holds this frame - kept by a local, as the cause of an error made
+        # here, it would keep itself
+        return _unavailable(exc), None
 
-    else:
-        # Work in a thread cannot be stopped once started - it is waited for through any
-        # cancellation of the waiter. KeyboardInterrupt, SystemExit and GeneratorExit end
-        # the wait at once - the work owns the descriptors it uses, so nothing it works
-        # with is closed under it.
-        cancellation = await completed(submitted)
-        # cancelled by the executor shutting down, before it started
-        if not submitted.cancelled():
-            return submitted, cancellation
+    # Work in a thread cannot be stopped once started - it is waited for through any
+    # cancellation of the waiter. KeyboardInterrupt, SystemExit and GeneratorExit end
+    # the wait at once - the work owns the descriptors it uses, so nothing it works
+    # with is closed under it.
+    cancellation: CancelledError | None = await completed(submitted)
+    # cancelled by the executor shutting down, before it started
+    if submitted.cancelled():
+        return _unavailable(None), cancellation
 
+    return submitted, cancellation
+
+
+def _unavailable(
+    cause: RuntimeError | None,
+    /,
+) -> FileException:
     unavailable: FileException = FileException(
         "Temporary directory work could not run, the default executor is unavailable"
     )
     unavailable.__cause__ = cause
-    return unavailable, cancellation
+    return unavailable
 
 
 def _claimed[Result](
@@ -907,21 +913,27 @@ async def _finished[Result](
 
     claim: ThreadLock = ThreadLock()
     done, cancellation = await _executed(partial(_claimed, work, handle, claim))
-    if isinstance(done, FileException):
-        # not waited for, so given up - closed here unless the work took it already
-        if claim.acquire(blocking=False):
-            os.close(handle)
+    try:
+        if isinstance(done, FileException):
+            # not waited for, so given up - closed here unless the work took it already
+            if claim.acquire(blocking=False):
+                os.close(handle)
 
-        raise cancellation or done
+            raise cancellation or done
 
-    if cancellation is not None:
-        # retrieved, a failure as well - nobody else reads it
-        if done.exception() is None:
-            abandoning(done.result())
+        if cancellation is not None:
+            # retrieved, a failure as well - nobody else reads it
+            if done.exception() is None:
+                abandoning(done.result())
 
-        raise cancellation
+            raise cancellation
 
-    return done.result()
+        return done.result()
+
+    finally:
+        # what is raised holds this frame through its traceback - kept by a local, it
+        # would keep itself
+        del done, cancellation
 
 
 async def _timed[Result](
@@ -949,6 +961,9 @@ async def _timed[Result](
                 kind="histogram",
                 attributes={} if failure is None else {"error.type": _error_type(failure)},
             )
+
+        # its traceback holds this frame - kept by a local, it would keep itself
+        del failure
 
 
 async def _copied(
@@ -1096,7 +1111,12 @@ async def _removed(
         )
 
     if cancellation is not None:
-        raise cancellation
+        try:
+            raise cancellation
+
+        finally:
+            # its traceback holds this frame - kept by a local, it would keep itself
+            del cancellation, settled
 
 
 @final
@@ -1116,14 +1136,6 @@ class _Entered(NamedTuple):
     # operations not finished yet, abandoned ones included, each with its stop
     running: dict[Task[object], Event]
     serializing: Lock
-
-
-def _retrieved(
-    running: Task[object],
-    /,
-) -> None:
-    if not running.cancelled():
-        running.exception()  # nobody may be left to retrieve it
 
 
 def _kept(
@@ -1188,21 +1200,24 @@ class _TemporaryDirectoryScope:
         creation, cancellation = await _executed(
             partial(_create_blocking, idle.prefix, idle.parent)
         )
-        if isinstance(creation, FileException):
-            self._state = "exited"
-            raise cancellation or creation
+        self._state = "exited"  # unless entered right below
+        try:
+            if isinstance(creation, FileException):
+                raise cancellation or creation
 
-        failure: BaseException | None = creation.exception()
-        if failure is not None:
-            self._state = "exited"
-            raise cancellation or failure
+            if cancellation is not None and creation.exception() is not None:
+                raise cancellation
 
-        path, handle = creation.result()
-        if cancellation is not None:
-            # made after nobody waited for it any more - undone, not left behind
-            self._state = "exited"
-            await _removed(path, handle, ())
-            raise cancellation
+            path, handle = creation.result()  # raises the failure of the creation
+            if cancellation is not None:
+                # made after nobody waited for it any more - undone, not left behind
+                await _removed(path, handle, ())
+                raise cancellation
+
+        finally:
+            # what is raised holds this frame through its traceback - kept by a local, it
+            # would keep itself
+            del creation, cancellation
 
         self._state = _Entered(path, handle, get_running_loop(), copy_context(), {}, Lock())
         ctx.record_debug(event=_CREATED_EVENT, attributes={"path": str(path)})
@@ -1332,7 +1347,7 @@ class _TemporaryDirectoryScope:
         running: Task[Result] = create_task(execute())
         state.running[running] = stop
         running.add_done_callback(state.running.pop)
-        running.add_done_callback(_retrieved)
+        running.add_done_callback(retrieved)
         try:
             return await shield(running)
 
@@ -1359,6 +1374,10 @@ class _TemporaryDirectoryScope:
                 )
 
             raise
+
+        finally:
+            # holds what it raised through this frame - kept by a local, it would keep itself
+            del running
 
     async def __aexit__(
         self,
