@@ -48,6 +48,15 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - **Breaking:** the Postgres jobs schema of version 1 changed in place (the index
   `haiway_jobs_name_statuses` replaces `haiway_jobs_names`, and `haiway_jobs.status` has a
   statistics target of 1000): a database created before has to be recreated.
+- `hash()` of a `State` calls the hash of each value directly again, bringing it back to its speed
+  before 0.66.0; values with no hash of their own and containers holding them are hashed as before.
+- `==` of two instances of a `State` takes a value both hold as the very same object as equal
+  without comparing it when it is a `str`, `int`, `bool`, `None`, `bytes`, `tuple`, `frozenset`,
+  `frozendict` or a `State`. A `float` and instances of subclasses and other classes are still
+  compared, so a NaN stays unequal to itself.
+- `to_mapping(recursive=True)` converts the mapping returned by the `to_mapping()` of a value it does
+  not know itself, as `to_json()` already did: the `State`s, dataclasses and containers within it are
+  converted instead of being returned as they are.
 
 ### Fixed
 
@@ -71,21 +80,6 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   1000, so the claim keeps its index when ANALYZE misses the pending jobs.
 - The Postgres docs note that the `command_timeout` of the pool given to `migrate_postgres_jobs`
   bounds each migration as well.
-
-### Changed
-
-- `hash()` of a `State` calls the hash of each value directly again, bringing it back to its speed
-  before 0.66.0; values with no hash of their own and containers holding them are hashed as before.
-- `==` of two instances of a `State` takes a value both hold as the very same object as equal
-  without comparing it when it is a `str`, `int`, `bool`, `None`, `bytes`, `tuple`, `frozenset`,
-  `frozendict` or a `State`. A `float` and instances of subclasses and other classes are still
-  compared, so a NaN stays unequal to itself.
-- `to_mapping(recursive=True)` converts the mapping returned by the `to_mapping()` of a value it does
-  not know itself, as `to_json()` already did: the `State`s, dataclasses and containers within it are
-  converted instead of being returned as they are.
-
-### Fixed
-
 - Reading the signature of a callable which is not a Python function (a class, a builtin, a
   descriptor) no longer deadlocks when the hash of its owner, run by the cache of signatures, reads
   another signature: the cache takes no lock.
