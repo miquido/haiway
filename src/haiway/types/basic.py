@@ -182,7 +182,7 @@ def basic_object(
             mapping,
             strict=strict,
             path=path,
-            converted=basic_value,
+            conversion=basic_value,
         )
     )
 
@@ -220,7 +220,7 @@ def basic_key(
     return basic
 
 
-class BasicConversion(Protocol):
+class _BasicConversion(Protocol):
     def __call__(
         self,
         value: Any,
@@ -237,7 +237,7 @@ def basic_items(
     *,
     strict: bool,
     path: tuple[str, ...],
-    converted: BasicConversion,
+    conversion: _BasicConversion,
 ) -> Generator[Any]:
     # a snapshot - converting a value runs code of the user, and the mapping could be
     # changed by it, or by another thread, while it is walked
@@ -252,7 +252,7 @@ def basic_items(
 
         yield (
             key_basic,
-            converted(
+            conversion(
                 value,
                 strict=strict,
                 # the converted key - in strict mode always a `str`, so the path

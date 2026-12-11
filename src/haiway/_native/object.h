@@ -308,6 +308,22 @@ struct_hash(PyObject *self)
     return result;
 }
 
+static PyObject *struct_richcompare(PyObject *a, PyObject *b, int op);
+
+/* whether the very same value is taken for equal to itself, without comparing it - only when
+ * of exactly one of the types which are equal to themselves whatever they hold: not a float, as
+ * a NaN is not equal to itself, nor a subclass or another class, which may tell otherwise. The
+ * containers among them are, as the language takes what they hold for equal to itself by
+ * identity */
+static inline int
+equal_to_itself(PyObject *value)
+{
+    PyTypeObject *type = Py_TYPE(value);
+    return type == &PyUnicode_Type || type == &PyLong_Type || type == &PyBool_Type || Py_IsNone(value)
+        || type == &PyBytes_Type || type == &PyTuple_Type || type == &PyFrozenSet_Type || type == &PyFrozenDict_Type
+        || type->tp_richcompare == struct_richcompare;
+}
+
 static PyObject *
 struct_richcompare(PyObject *a, PyObject *b, int op)
 {
@@ -328,19 +344,7 @@ struct_richcompare(PyObject *a, PyObject *b, int op)
                     not_initialized(Py_TYPE(a));
                     return NULL;
                 }
-                /* the very same value is taken for equal to itself, without comparing it, only
-                 * when of exactly one of the types which are equal to themselves whatever they
-                 * hold - not a float, as a NaN is not equal to itself, nor a subclass or another
-                 * class, which may tell otherwise. The containers among them are, as the language
-                 * takes what they hold for equal to itself by identity */
-                if (x == y) {
-                    PyTypeObject *type = Py_TYPE(x);
-                    if (type == &PyUnicode_Type || type == &PyLong_Type || type == &PyBool_Type || Py_IsNone(x)
-                        || type == &PyBytes_Type || type == &PyTuple_Type || type == &PyFrozenSet_Type
-                        || type == &PyFrozenDict_Type || type->tp_richcompare == struct_richcompare) {
-                        continue;
-                    }
-                }
+                if (x == y && equal_to_itself(x)) continue;
                 PyObject *r = PyObject_RichCompare(x, y, Py_EQ);
                 if (r == NULL) return NULL;
                 eq = PyObject_IsTrue(r);

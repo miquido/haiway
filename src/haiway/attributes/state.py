@@ -1661,7 +1661,7 @@ def _basic_mapping(  # noqa: PLR0911
         return Map(_basic_fields(value, strict=strict, path=path))
 
     elif is_mapping(value):
-        return Map(basic_items(value, strict=strict, path=path, converted=_basic_mapping))
+        return Map(basic_items(value, strict=strict, path=path, conversion=_basic_mapping))
 
     elif is_iterable(value):
         return tuple(_basic_elements(value, strict=strict, path=path))
@@ -1683,7 +1683,7 @@ def _basic_mapping(  # noqa: PLR0911
                             converted,
                             strict=strict,
                             path=path,
-                            converted=_basic_mapping,
+                            conversion=_basic_mapping,
                         )
                     )
 
@@ -1773,13 +1773,14 @@ def _recursive_mapping(  # noqa: PLR0911
 
         return [_recursive_mapping(element) for element in elements]
 
-    elif hasattr(value, "to_mapping") and callable(value.to_mapping):
-        # the mapping it returns is converted, as the non-strict basic conversion converts it
-        converted: Any = value.to_mapping()
-        return _recursive_mapping(converted) if is_mapping(converted) else converted
-
     else:
-        return deepcopy(value)
+        to_mapping: Any = getattr(value, "to_mapping", None)
+        if not callable(to_mapping):
+            return deepcopy(value)
+
+        # the mapping it returns is converted, as the non-strict basic conversion converts it
+        converted: Any = to_mapping()
+        return _recursive_mapping(converted) if is_mapping(converted) else converted
 
 
 def _validated[Instance: State](cls: type[Instance], value: Any, ignore_extra: bool) -> Instance:
