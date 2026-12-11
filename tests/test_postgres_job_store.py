@@ -1,4 +1,5 @@
 import asyncio
+import re
 from base64 import urlsafe_b64encode
 from collections.abc import Generator, Mapping
 from datetime import UTC, datetime
@@ -236,7 +237,7 @@ async def test_token_of_a_full_page_is_read_back_as_its_keyset(monkeypatch: Monk
 
     statement, args = pool.connection.calls[-1]
     assert "(j.created, j.identifier) >" in statement
-    assert args == (NOW, IDENTIFIER, 1)
+    assert args == (NOW, IDENTIFIER)
 
 
 @pytest.mark.asyncio
@@ -477,7 +478,7 @@ async def test_query_filters_are_bound_not_interpolated(monkeypatch: MonkeyPatch
 
     statement, args = pool.connection.calls[-1]
     assert "DROP TABLE" not in statement
-    assert args == ([IDENTIFIER], ["x'; DROP TABLE haiway_jobs; --"], "pending", "pending", 5)
+    assert args == ([IDENTIFIER], ["x'; DROP TABLE haiway_jobs; --"], "pending", "pending")
 
 
 @pytest.mark.asyncio
@@ -489,8 +490,8 @@ async def test_query_without_a_status_filter_reads_no_last_attempt(
         await session.query(JobQuery(names={"job"}, pagination=Pagination.of(limit=5)))
 
     statement, args = pool.connection.calls[-1]
-    assert "LATERAL" not in statement
-    assert args == (["job"], 5)
+    assert "AS last" not in statement
+    assert args == (["job"], ["cancelled", "failed", "finished", "pending"])
 
 
 def _conditions(statement: str) -> list[str]:
@@ -505,24 +506,24 @@ _DERIVED: str = f"({jobs_module.JOB_STATUS_EXPRESSION}) = $2::TEXT"
 @pytest.mark.parametrize(
     ("statuses", "conditions", "args"),
     [
-        ({"finished"}, ["j.status = $1::TEXT"], ("finished", 5)),
-        ({"failed"}, ["j.status = $1::TEXT"], ("failed", 5)),
-        ({"cancelled"}, ["j.status = $1::TEXT"], ("cancelled", 5)),
+        ({"finished"}, ["j.status = $1::TEXT"], ("finished",)),
+        ({"failed"}, ["j.status = $1::TEXT"], ("failed",)),
+        ({"cancelled"}, ["j.status = $1::TEXT"], ("cancelled",)),
         (
             {"finished", "failed", "cancelled"},
             ["j.status = ANY($1::TEXT[])"],
-            (["cancelled", "failed", "finished"], 5),
+            (["cancelled", "failed", "finished"],),
         ),
-        ({"pending", "claimed"}, ["j.status = $1::TEXT"], ("pending", 5)),
+        ({"pending", "claimed"}, ["j.status = $1::TEXT"], ("pending",)),
         (
             {"pending", "claimed", "failed"},
             ["j.status = ANY($1::TEXT[])"],
-            (["failed", "pending"], 5),
+            (["failed", "pending"],),
         ),
         (
             {"pending", "claimed", "finished", "failed", "cancelled"},
             ["j.status = ANY($1::TEXT[])"],
-            (["cancelled", "failed", "finished", "pending"], 5),
+            (["cancelled", "failed", "finished", "pending"],),
         ),
     ],
 )
@@ -548,17 +549,17 @@ async def test_query_without_a_lone_pending_or_claimed_compares_only_the_stored_
 @pytest.mark.parametrize(
     ("statuses", "conditions", "args"),
     [
-        ({"pending"}, ["j.status = $1::TEXT", _DERIVED], ("pending", "pending", 5)),
-        ({"claimed"}, ["j.status = $1::TEXT", _DERIVED], ("pending", "claimed", 5)),
+        ({"pending"}, ["j.status = $1::TEXT", _DERIVED], ("pending", "pending")),
+        ({"claimed"}, ["j.status = $1::TEXT", _DERIVED], ("pending", "claimed")),
         (
             {"finished", "claimed"},
             ["j.status = ANY($1::TEXT[])", f"(j.status <> 'pending' OR {_DERIVED})"],
-            (["finished", "pending"], "claimed", 5),
+            (["finished", "pending"], "claimed"),
         ),
         (
             {"pending", "failed", "cancelled"},
             ["j.status = ANY($1::TEXT[])", f"(j.status <> 'pending' OR {_DERIVED})"],
-            (["cancelled", "failed", "pending"], "pending", 5),
+            (["cancelled", "failed", "pending"], "pending"),
         ),
     ],
 )
@@ -589,7 +590,6 @@ async def test_query_by_status_keeps_the_keyset_and_the_order_of_the_page(
     async with store.open() as session:
         await session.query(
             JobQuery(
-                names={"job"},
                 statuses={"finished", "claimed"},
                 pagination=Pagination.of(token=token, limit=5),
             )
@@ -597,13 +597,288 @@ async def test_query_by_status_keeps_the_keyset_and_the_order_of_the_page(
 
     statement, arguments = pool.connection.calls[-1]
     assert _conditions(statement) == [
-        "j.name = ANY($1::TEXT[])",
-        "j.status = ANY($2::TEXT[])",
-        f"(j.status <> 'pending' OR ({jobs_module.JOB_STATUS_EXPRESSION}) = $3::TEXT)",
-        "(j.created, j.identifier) > ($4::TIMESTAMPTZ, $5::UUID)",
+        "j.status = ANY($1::TEXT[])",
+        f"(j.status <> 'pending' OR ({jobs_module.JOB_STATUS_EXPRESSION}) = $2::TEXT)",
+        "(j.created, j.identifier) > ($3::TIMESTAMPTZ, $4::UUID)",
     ]
-    assert "    ORDER BY j.created, j.identifier\n    LIMIT $6::BIGINT" in statement
-    assert arguments == (["job"], ["finished", "pending"], "claimed", NOW, IDENTIFIER, 5)
+    assert "    ORDER BY j.created, j.identifier\n    LIMIT 5\n" in statement
+    assert arguments == (["finished", "pending"], "claimed", NOW, IDENTIFIER)
+
+
+# the branches of a page of names: what each joins to the names, what to the jobs, its conditions
+# and what follows them
+def _branches(statement: str) -> list[tuple[str, str, list[str], str]]:
+    page: str = statement[: statement.index("\n        ORDER BY created, identifier\n")]
+    branches: list[tuple[str, str, list[str], str]] = []
+    for branch in page.removeprefix(jobs_module.JOB_QUERY_NAMES_HEAD + "\n").split(
+        "\n        UNION ALL\n"
+    ):
+        names, _, rest = branch.partition("\n        CROSS JOIN LATERAL (\n")
+        jobs, _, rest = rest.partition("\n            WHERE ")
+        conditions, _, tail = rest.partition("\n            ORDER BY ")
+        branches.append(
+            (
+                names.removeprefix(
+                    "        SELECT p.identifier, p.created\n"
+                    "        FROM unnest($1::TEXT[]) AS n (name)"
+                ),
+                jobs.removeprefix(
+                    "            SELECT j.identifier, j.created\n            FROM haiway_jobs AS j"
+                ),
+                conditions.split("\n              AND "),
+                "            ORDER BY " + tail,
+            )
+        )
+
+    return branches
+
+
+_BRANCH_TAIL: str = (
+    "            ORDER BY j.created, j.identifier\n            LIMIT 5\n        ) AS p"
+)
+_STATUSES_JOIN: str = "\n        CROSS JOIN unnest($2::TEXT[]) AS s (status)"
+_LAST_ATTEMPT_JOIN: str = "\n" + "\n".join(
+    "        " + line for line in jobs_module.JOB_QUERY_LAST_ATTEMPT_JOIN.split("\n")
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses", "args", "branches"),
+    [
+        (
+            None,
+            (["a", "b"], ["cancelled", "failed", "finished", "pending"]),
+            [(_STATUSES_JOIN, "", ["j.name = n.name", "j.status = s.status"], _BRANCH_TAIL)],
+        ),
+        (
+            {"cancelled"},
+            (["a", "b"], ["cancelled"]),
+            [(_STATUSES_JOIN, "", ["j.name = n.name", "j.status = s.status"], _BRANCH_TAIL)],
+        ),
+        (
+            {"pending", "claimed", "failed"},
+            (["a", "b"], ["failed", "pending"]),
+            [(_STATUSES_JOIN, "", ["j.name = n.name", "j.status = s.status"], _BRANCH_TAIL)],
+        ),
+        (
+            {"claimed"},
+            (["a", "b"], "claimed"),
+            [
+                (
+                    "",
+                    _LAST_ATTEMPT_JOIN,
+                    [
+                        "j.name = n.name",
+                        "j.status = 'pending'",
+                        f"({jobs_module.JOB_STATUS_EXPRESSION}) = $2::TEXT",
+                    ],
+                    _BRANCH_TAIL,
+                )
+            ],
+        ),
+        (
+            {"pending", "cancelled", "finished"},
+            (["a", "b"], ["cancelled", "finished"], "pending"),
+            [
+                (_STATUSES_JOIN, "", ["j.name = n.name", "j.status = s.status"], _BRANCH_TAIL),
+                (
+                    "",
+                    _LAST_ATTEMPT_JOIN,
+                    [
+                        "j.name = n.name",
+                        "j.status = 'pending'",
+                        f"({jobs_module.JOB_STATUS_EXPRESSION}) = $3::TEXT",
+                    ],
+                    _BRANCH_TAIL,
+                ),
+            ],
+        ),
+    ],
+)
+async def test_query_by_names_reads_each_name_and_stored_status_on_its_own(
+    monkeypatch: MonkeyPatch,
+    statuses: set[JobStatus] | None,
+    args: tuple[object, ...],
+    branches: list[tuple[str, str, list[str], str]],
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        await session.query(
+            JobQuery(names={"b", "a"}, statuses=statuses, pagination=Pagination.of(limit=5))
+        )
+
+    statement, arguments = pool.connection.calls[-1]
+    # only a branch telling pending from claimed reads last attempts, before its own limit, and
+    # the page cut is read from the table
+    assert _branches(statement) == branches
+    assert statement.endswith(
+        "\n        ORDER BY created, identifier\n        LIMIT 5\n"
+        + jobs_module.JOB_QUERY_NAMES_PAGE_JOIN
+        + "\n"
+        + jobs_module.JOB_QUERY_TAIL
+    )
+    assert arguments == args
+
+
+@pytest.mark.asyncio
+async def test_query_by_names_keeps_the_keyset_in_every_branch(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    token: str = _token(NOW.isoformat(), str(IDENTIFIER))
+    async with store.open() as session:
+        await session.query(
+            JobQuery(
+                names={"job"},
+                statuses={"finished", "claimed"},
+                pagination=Pagination.of(token=token, limit=5),
+            )
+        )
+
+    statement, arguments = pool.connection.calls[-1]
+    keyset: str = "(j.created, j.identifier) > ($2::TIMESTAMPTZ, $3::UUID)"
+    assert _branches(statement) == [
+        (
+            "\n        CROSS JOIN unnest($4::TEXT[]) AS s (status)",
+            "",
+            ["j.name = n.name", "j.status = s.status", keyset],
+            _BRANCH_TAIL,
+        ),
+        (
+            "",
+            _LAST_ATTEMPT_JOIN,
+            [
+                "j.name = n.name",
+                "j.status = 'pending'",
+                f"({jobs_module.JOB_STATUS_EXPRESSION}) = $5::TEXT",
+                keyset,
+            ],
+            _BRANCH_TAIL,
+        ),
+    ]
+    assert arguments == (["job"], NOW, IDENTIFIER, ["finished"], "claimed")
+
+
+@pytest.mark.asyncio
+async def test_query_by_identifiers_and_names_reads_the_identifiers(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        await session.query(
+            JobQuery(identifiers={IDENTIFIER}, names={"job"}, pagination=Pagination.of(limit=5))
+        )
+
+    statement, arguments = pool.connection.calls[-1]
+    assert "unnest" not in statement
+    assert _conditions(statement) == [
+        "j.identifier = ANY($1::UUID[])",
+        "j.name = ANY($2::TEXT[])",
+    ]
+    assert arguments == ([IDENTIFIER], ["job"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filters", "pages"),
+    [
+        ({}, 1),
+        ({"statuses": {"pending"}}, 1),
+        ({"identifiers": {IDENTIFIER}}, 1),
+        ({"names": {"job"}}, 2),
+        ({"names": {"job"}, "statuses": {"pending", "failed"}}, 3),
+    ],
+)
+@pytest.mark.parametrize("limit", [1, 7, 1000])
+async def test_query_writes_its_limits_as_literals(
+    monkeypatch: MonkeyPatch,
+    filters: dict[str, Any],
+    pages: int,
+    limit: int,
+) -> None:
+    # a generic plan takes a parameter of LIMIT for a tenth of the table
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        await session.query(JobQuery(pagination=Pagination.of(limit=limit), **filters))
+
+    statement, arguments = pool.connection.calls[-1]
+    # the last attempt is one row whatever the page
+    attempts: int = statement.count("ORDER BY a.number DESC\n")
+    assert sorted(re.findall(r"LIMIT (\S+)", statement)) == sorted(
+        [str(limit)] * pages + ["1"] * attempts
+    )
+    assert limit not in arguments
+
+
+class _HostileLimit(int):
+    # compares, converts and renders as something else than the int it holds
+    def __int__(self) -> int:
+        return 5
+
+    def __index__(self) -> int:
+        return 5
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __ne__(self, other: object) -> bool:
+        return False
+
+    def __hash__(self) -> int:
+        return 5
+
+    def __lt__(self, other: object) -> bool:
+        return False
+
+    def __le__(self, other: object) -> bool:
+        return True
+
+    def __gt__(self, other: object) -> bool:
+        return False
+
+    def __ge__(self, other: object) -> bool:
+        return True
+
+    def __repr__(self) -> str:
+        return "5; DROP TABLE haiway_jobs"
+
+    def __format__(self, format_spec: str) -> str:
+        return "5; DROP TABLE haiway_jobs"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filters", [{}, {"names": {"job"}}])
+async def test_query_writes_the_int_a_subclass_holds_as_its_limit(
+    monkeypatch: MonkeyPatch,
+    filters: dict[str, Any],
+) -> None:
+    store, pool = _store(monkeypatch)
+    pagination = Pagination.of(limit=_HostileLimit(7))
+    assert type(pagination.limit) is _HostileLimit  # validation keeps the subclass
+    async with store.open() as session:
+        page = await session.query(JobQuery(pagination=pagination, **filters))
+
+    statement, _ = pool.connection.calls[-1]
+    assert "DROP" not in statement
+    assert set(re.findall(r"LIMIT (\S+)", statement)) == {"7"}
+    # an empty page is not full, whatever the subclass says of its equality
+    assert page.token is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 1001, 10**30])
+async def test_query_refuses_the_int_a_subclass_holds_out_of_range(
+    monkeypatch: MonkeyPatch,
+    limit: int,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        with raises(ValueError, match="limit"):
+            await session.query(JobQuery(pagination=Pagination.of(limit=_HostileLimit(limit))))
+
+        assert len(pool.connection.calls) == before
 
 
 @pytest.mark.asyncio
@@ -666,6 +941,23 @@ async def test_release_of_a_job_the_store_does_not_hold_ends_after_the_lock(
 def test_schema_indexes_jobs_by_stored_status_in_creation_order() -> None:
     assert (
         "CREATE INDEX haiway_jobs_statuses ON haiway_jobs (status, created, identifier);"
+        in jobs_module.JOBS_SCHEMA_VERSION_1
+    )
+
+
+def test_schema_indexes_jobs_by_name_and_stored_status_in_creation_order() -> None:
+    schema: str = jobs_module.JOBS_SCHEMA_VERSION_1
+    assert (
+        "CREATE INDEX haiway_jobs_name_statuses ON haiway_jobs (name, status, created, identifier);"
+        in schema
+    )
+    # every query by names reads the index above, which leads by the name as well
+    assert "haiway_jobs_names" not in schema
+
+
+def test_schema_samples_the_stored_status_finely_enough_to_see_pending_jobs() -> None:
+    assert (
+        "ALTER TABLE haiway_jobs ALTER COLUMN status SET STATISTICS 1000;"
         in jobs_module.JOBS_SCHEMA_VERSION_1
     )
 
@@ -958,7 +1250,7 @@ async def test_migrate_awaits_nothing_more_when_cancelled_in_a_migration(
 
 def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
     assert "haiway_jobs_migrations" not in jobs_module.JOBS_SCHEMA_VERSION_1
-    for index in ("haiway_jobs_claim", "haiway_jobs_created", "haiway_jobs_names"):
+    for index in ("haiway_jobs_claim", "haiway_jobs_created", "haiway_jobs_name_statuses"):
         assert index in jobs_module.JOBS_SCHEMA_VERSION_1
     assert "failure_reason" not in jobs_module.JOBS_SCHEMA_VERSION_1
     for dropped in ("failure_detail", "updated"):

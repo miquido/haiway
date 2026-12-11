@@ -47,27 +47,29 @@ class Jobs:
         job, which logs its failure and holds the tasks the job spawns. A cancellation the job
         requests of its own task fails its try like any other exception.
 
-        On exit it stops claiming and cancels the running jobs at once. Every try ending from
-        then on is given back to the store with a ``JobReturn`` - not counted as a try and
-        claimable at once by another runtime - however it ends, also when a job ignores the
-        cancellation and returns. Until the shutdown completes, the running jobs and the
-        bindings entered already keep using the runtime, while entering a binding raises
-        ``JobsMissing``. The shutdown waits for the running tries without a bound, so a job
+        On exit it stops claiming and cancels the running jobs at once. Every try ending from then
+        on before the deadline of its claim is given back to the store with a ``JobReturn`` - not
+        counted as a try and claimable at once by another runtime - however it ends, also when a job
+        ignores the cancellation and returns. One ending past the deadline is released as a failed
+        try with ``TimeoutError``, as on its time limit. Until the shutdown completes, the running
+        jobs and the bindings entered already keep using the runtime, while entering a binding
+        raises ``JobsMissing``. The shutdown waits for the running tries without a bound, so a job
         which ignores its cancellation holds up the exit until it ends. Then it waits up to 5
-        seconds for the claims in flight and the outcomes still being stored, and abandons the
-        rest: it cancels them and waits up to 1 second more for them to end, then leaves
-        those still running - once the store ends their calls, they neither retry nor give a
-        job back. Their jobs stay claimed until their deadlines pass and count as tries then,
-        as after a crash. A claim in flight when it stops is given back as well. Then it closes
-        the store. It runs to its end even when the task is cancelled again meanwhile, and the
-        cancellation is raised after it.
+        seconds for the claims in flight and the outcomes still being stored, and abandons the rest:
+        it cancels them and waits up to 1 second more for them to end, then leaves those still
+        running - once the store ends their calls, they neither retry nor give a job back. Their
+        jobs stay claimed until their deadlines pass and count as tries then, as after a crash. A
+        claim in flight when it stops is given back as well. Then it closes the store. It runs to
+        its end even when the task is cancelled again meanwhile, and the cancellation is raised
+        after it.
 
         A ``KeyboardInterrupt`` or ``SystemExit`` raised by a job, or by its ``retry_delay``
         or ``retry_catching``, ends the scope. Its own try counts as failed with the name of
         the exit type as its ``detail``: retried at once while the job has tries left, the job
         fails otherwise, so a job which always raises it stops a limited number of runtimes.
         Claiming stops and the other running tries are cancelled at once, as on exit, and every
-        other try ending from then on is given back with a ``JobReturn``. The task which
+        other try ending from then on is given back with a ``JobReturn``, or released as a
+        failed try with ``TimeoutError`` past its deadline. The task which
         entered the scope is cancelled, and
         the scope shuts down as on exit and raises the exit once the shutdown completes, in
         place of the cancellation. One raised by a task the job spawned is raised out of the
@@ -227,7 +229,8 @@ class Jobs:
             its own. Claims which passed their deadline without a release, of a runtime which
             stopped or crashed or whose release the store failed, count as tries as well: a
             job claimed once its tries are used up fails with ``TimeoutError`` at once,
-            without running. A try given back because the runtime stopped is not counted.
+            without running. A try given back because the runtime stopped is not counted,
+            unless it ended past its deadline, which counts as a try which timed out.
         retry_delay : Callable[[int, Exception], float] | float | int | None, default=None
             Seconds before a retry, as the ``delay`` of ``retry``: called with the number of
             the retry, ``1`` for the first, and the exception. The store counts them by its

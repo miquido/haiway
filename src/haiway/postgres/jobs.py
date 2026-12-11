@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from json import dumps, loads
 from math import ceil, isfinite
+from textwrap import indent
 from typing import Final, Literal, final, get_args
 from uuid import UUID, uuid7
 
@@ -594,7 +595,10 @@ class _PostgresJobs:
         names: Set[str] | None = query.names
         statuses: Set[JobStatus] | None = query.statuses
         pagination: Pagination = query.pagination
-        limit: int = pagination.limit
+        # the limit is written into the statement, as the exact int it holds: a subclass of int
+        # could compare and render otherwise. A bool is left as it is for the check to refuse
+        # the exact int an int subclass holds, which is written into the statement
+        limit: int = int.__index__(pagination.limit)
         check_page_limit(limit)
         after: tuple[datetime, UUID] | None = (
             None if pagination.token is None else _decode_token(pagination.token)
@@ -604,67 +608,15 @@ class _PostgresJobs:
         ):
             return Paginated((), pagination=pagination.with_token(None))
 
-        joins: list[str] = []
-        conditions: list[str] = []
-        arguments: list[PostgresValue] = []
-        for column, type_name, values in (
-            ("j.identifier", "UUID[]", identifiers),
-            ("j.name", "TEXT[]", names),
-        ):
-            if values is not None:
-                arguments.append(sorted(set(values), key=str))
-                conditions.append(f"{column} = ANY(${len(arguments)}::{type_name})")
+        statement: str
+        arguments: list[PostgresValue]
+        # identifiers bound the rows read by themselves, names do not
+        if names is not None and identifiers is None:
+            statement, arguments = _names_page(names, statuses, after, limit)
 
-        if statuses is not None:
-            settled, pending = _status_filter(statuses)
-            stored: list[_StoredStatus] = sorted(
-                [*settled, "pending"] if pending is not None else settled
-            )
-            # one stored status is compared by equality, which the index scans in the order of
-            # the page
-            match stored:
-                case [single]:
-                    arguments.append(single)
-                    conditions.append(f"j.status = ${len(arguments)}::TEXT")
+        else:
+            statement, arguments = _page(identifiers, names, statuses, after, limit)
 
-                case many:
-                    arguments.append(many)
-                    conditions.append(f"j.status = ANY(${len(arguments)}::TEXT[])")
-
-            match pending:
-                case "pending" | "claimed":
-                    joins.append(JOB_QUERY_LAST_ATTEMPT_JOIN)
-                    arguments.append(pending)
-                    derived: str = f"({JOB_STATUS_EXPRESSION}) = ${len(arguments)}::TEXT"
-                    # a settled row asked for matches by its stored status, which the status
-                    # expression returns as is, so the expression is compared only for pending
-                    # rows: the planner cannot estimate it and would take the settled rows as rare
-                    # as well
-                    conditions.append(
-                        f"(j.status <> 'pending' OR {derived})" if settled else derived
-                    )
-
-                case "any" | None:
-                    pass
-
-        if after is not None:
-            arguments.extend(after)
-            conditions.append(
-                f"(j.created, j.identifier) > (${len(arguments) - 1}::TIMESTAMPTZ,"
-                f" ${len(arguments)}::UUID)"
-            )
-
-        arguments.append(limit)
-        statement: str = "\n".join(
-            (
-                JOB_QUERY_HEAD,
-                *joins,
-                *(("    WHERE " + "\n      AND ".join(conditions),) if conditions else ()),
-                "    ORDER BY j.created, j.identifier",
-                f"    LIMIT ${len(arguments)}::BIGINT",
-                JOB_QUERY_TAIL,
-            )
-        )
         with _operation("query"):
             rows: Sequence[PostgresRow] = await self._run(statement, *arguments)
 
@@ -798,7 +750,7 @@ CREATE TABLE haiway_jobs (
     argument JSONB NOT NULL,
     -- where the job was spawned from, only to link the scopes of its tries
     origin JSONB CHECK (jsonb_typeof(origin) = 'object'),
-    -- the filter of the claim index and the key of the status index: 'pending' until a release
+    -- the filter of the claim index and a key of the status indexes: 'pending' until a release
     -- finishes or fails the job or it is cancelled. The status listed is derived from it, the
     -- claimable time and the last attempt
     status TEXT NOT NULL CHECK (status IN ('pending', 'failed', 'finished', 'cancelled')),
@@ -819,9 +771,14 @@ CREATE INDEX haiway_jobs_claim ON haiway_jobs (name, claimable, identifier)
 
 CREATE INDEX haiway_jobs_created ON haiway_jobs (created, identifier);
 
-CREATE INDEX haiway_jobs_names ON haiway_jobs (name, created, identifier);
+-- a query by names reads each name and stored status on its own, in the order of the page
+CREATE INDEX haiway_jobs_name_statuses ON haiway_jobs (name, status, created, identifier);
 
 CREATE INDEX haiway_jobs_statuses ON haiway_jobs (status, created, identifier);
+
+-- the pending jobs are few against the settled history: a sample of the default size can miss
+-- them all, and the claim would leave its index for the status index
+ALTER TABLE haiway_jobs ALTER COLUMN status SET STATISTICS 1000;
 
 CREATE TABLE haiway_job_attempts (
     job UUID NOT NULL REFERENCES haiway_jobs (identifier) ON DELETE CASCADE,
@@ -1064,6 +1021,174 @@ def _status_filter(
             return settled, "any"
 
 
+# the page of the jobs matching the filters, read by one scan in the order of the page
+def _page(
+    identifiers: Set[UUID] | None,
+    names: Set[str] | None,
+    statuses: Set[JobStatus] | None,
+    after: tuple[datetime, UUID] | None,
+    limit: int,
+) -> tuple[str, list[PostgresValue]]:
+    joins: list[str] = []
+    conditions: list[str] = []
+    arguments: list[PostgresValue] = []
+    for column, type_name, values in (
+        ("j.identifier", "UUID[]", identifiers),
+        ("j.name", "TEXT[]", names),
+    ):
+        if values is not None:
+            arguments.append(sorted(set(values), key=str))
+            conditions.append(f"{column} = ANY(${len(arguments)}::{type_name})")
+
+    if statuses is not None:
+        settled, pending = _status_filter(statuses)
+        stored: list[_StoredStatus] = sorted(
+            [*settled, "pending"] if pending is not None else settled
+        )
+        # one stored status is compared by equality, which the index scans in the order of
+        # the page
+        match stored:
+            case [single]:
+                arguments.append(single)
+                conditions.append(f"j.status = ${len(arguments)}::TEXT")
+
+            case many:
+                arguments.append(many)
+                conditions.append(f"j.status = ANY(${len(arguments)}::TEXT[])")
+
+        match pending:
+            case "pending" | "claimed":
+                joins.append(JOB_QUERY_LAST_ATTEMPT_JOIN)
+                arguments.append(pending)
+                derived: str = f"({JOB_STATUS_EXPRESSION}) = ${len(arguments)}::TEXT"
+                # a settled row asked for matches by its stored status, which the status
+                # expression returns as is, so the expression is compared only for pending
+                # rows: the planner cannot estimate it and would take the settled rows as rare
+                # as well
+                conditions.append(f"(j.status <> 'pending' OR {derived})" if settled else derived)
+
+            case "any" | None:
+                pass
+
+    if after is not None:
+        arguments.extend(after)
+        conditions.append(
+            f"(j.created, j.identifier) > (${len(arguments) - 1}::TIMESTAMPTZ,"
+            f" ${len(arguments)}::UUID)"
+        )
+
+    statement: str = "\n".join(
+        (
+            JOB_QUERY_HEAD,
+            *joins,
+            *(("    WHERE " + "\n      AND ".join(conditions),) if conditions else ()),
+            "    ORDER BY j.created, j.identifier",
+            f"    LIMIT {limit}",
+            JOB_QUERY_TAIL,
+        )
+    )
+    return statement, arguments
+
+
+# the page of the jobs of the names given, whatever else it is filtered by: the jobs of each name
+# and stored status are read on their own, by a scan of haiway_jobs_name_statuses in the order of
+# the page cut at its limit, and the page is cut from all of them. It reads at most names x
+# statuses x limit index entries however long the history - and the pending jobs of the names
+# when pending or claimed is asked alone - while one scan filtering by name and
+# status reads the whole history of a combination which is rare. The branches read only columns of
+# the index, which an index only scan returns in order: a scan of the table would be sorted, and
+# would read every row of its name and status when the planner expects fewer than the limit. The
+# page cut is read from the table afterwards. Pending or claimed asked alone are told apart in a
+# branch of their own, the only one reading the table and last attempts, of pending jobs only
+def _names_page(
+    names: Set[str],
+    statuses: Set[JobStatus] | None,
+    after: tuple[datetime, UUID] | None,
+    limit: int,
+) -> tuple[str, list[PostgresValue]]:
+    # the stored statuses read by their stored status alone, and the derived status of the jobs
+    # stored as 'pending' asked
+    stored: list[_StoredStatus]
+    derived: Literal["pending", "claimed"] | None = None
+    if statuses is None:
+        stored = [*_STORED_STATUSES]
+
+    else:
+        settled, pending = _status_filter(statuses)
+        match pending:
+            case "pending" | "claimed":
+                stored = [*settled]
+                derived = pending
+
+            case "any":
+                stored = [*settled, "pending"]
+
+            case None:
+                stored = [*settled]
+
+    arguments: list[PostgresValue] = [sorted(names)]
+    keyset: tuple[str, ...] = ()
+    if after is not None:
+        arguments.extend(after)
+        keyset = (
+            f"(j.created, j.identifier) > (${len(arguments) - 1}::TIMESTAMPTZ,"
+            f" ${len(arguments)}::UUID)",
+        )
+
+    # each branch: what is joined to the names, what to the jobs, and the conditions of the jobs
+    branches: list[tuple[Sequence[str], Sequence[str], Sequence[str]]] = []
+    if stored:
+        arguments.append(sorted(stored))
+        branches.append(
+            (
+                (f"        CROSS JOIN unnest(${len(arguments)}::TEXT[]) AS s (status)",),
+                (),
+                ("j.name = n.name", "j.status = s.status", *keyset),
+            )
+        )
+
+    if derived is not None:
+        arguments.append(derived)
+        branches.append(
+            (
+                (),
+                (indent(JOB_QUERY_LAST_ATTEMPT_JOIN, "        "),),
+                (
+                    "j.name = n.name",
+                    "j.status = 'pending'",
+                    f"({JOB_STATUS_EXPRESSION}) = ${len(arguments)}::TEXT",
+                    *keyset,
+                ),
+            )
+        )
+
+    statement: str = "\n".join(
+        (
+            JOB_QUERY_NAMES_HEAD,
+            "\n        UNION ALL\n".join(
+                "\n".join(
+                    (
+                        JOB_QUERY_NAMES_BRANCH_HEAD,
+                        *joined,
+                        JOB_QUERY_NAMES_BRANCH_JOBS,
+                        *join,
+                        "            WHERE " + "\n              AND ".join(branch_conditions),
+                        "            ORDER BY j.created, j.identifier",
+                        f"            LIMIT {limit}",
+                        "        ) AS p",
+                    )
+                )
+                for joined, join, branch_conditions in branches
+            ),
+            "        ORDER BY created, identifier",
+            f"        LIMIT {limit}",
+            JOB_QUERY_NAMES_PAGE_JOIN,
+            JOB_QUERY_TAIL,
+        )
+    )
+    return statement, arguments
+
+
 # the page is cut before its attempts are joined, one statement reads both
 JOB_QUERY_HEAD: Final[str] = """\
 WITH page AS (
@@ -1078,6 +1203,26 @@ JOB_QUERY_LAST_ATTEMPT_JOIN: Final[str] = """\
         ORDER BY a.number DESC
         LIMIT 1
     ) AS last ON TRUE\
+"""
+# the page of names is cut from what its branches read of the index, then read from the table
+JOB_QUERY_NAMES_HEAD: Final[str] = """\
+WITH page AS (
+    SELECT j.identifier, j.name, j.created, j.claimable, j.cancelled
+    FROM (\
+"""
+# a branch reads the index of names and statuses only, for each name given
+JOB_QUERY_NAMES_BRANCH_HEAD: Final[str] = """\
+        SELECT p.identifier, p.created
+        FROM unnest($1::TEXT[]) AS n (name)\
+"""
+JOB_QUERY_NAMES_BRANCH_JOBS: Final[str] = """\
+        CROSS JOIN LATERAL (
+            SELECT j.identifier, j.created
+            FROM haiway_jobs AS j\
+"""
+JOB_QUERY_NAMES_PAGE_JOIN: Final[str] = """\
+    ) AS p
+    JOIN haiway_jobs AS j ON j.identifier = p.identifier\
 """
 JOB_QUERY_TAIL: Final[str] = """\
 )

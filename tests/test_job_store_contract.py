@@ -1808,6 +1808,148 @@ async def test_a_result_the_store_cannot_hold_fails_the_job_once_through_the_run
     assert found.attempts[0].end.detail == "JobContentRejected"
 
 
+# shutdown of the runtime
+
+
+def stopping_by(session: JobsStoreSession) -> JobsStore:
+    @asynccontextmanager
+    async def opening() -> AsyncGenerator[JobsStoreSession]:
+        yield session
+
+    return JobsStore(opening=opening)
+
+
+@pytest.mark.asyncio
+async def test_try_stopped_by_the_shutdown_past_its_deadline_fails_with_timeout(
+    kind: Kind,
+    session: JobsStoreSession,
+) -> None:
+    expired: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name=f"contract_shutdown_expired_{kind}", retry_limit=0, time_limit=SHORT)
+    async def ignoring_the_time_limit(request: Text) -> Text:
+        try:
+            await asyncio.sleep(LONG)
+
+        except asyncio.CancelledError:  # the time limit, the job keeps waiting
+            expired.set()
+
+        await asyncio.sleep(LONG)  # stopped by the shutdown
+        return Text()
+
+    async with Jobs.scope(store=stopping_by(session)):
+        job: Job[Text] = await Jobs.spawn(ignoring_the_time_limit, Text())
+        await asyncio.wait_for(expired.wait(), 5)
+
+    found: JobSummary = await summary(session, job.identifier)
+    # the deadline of the runtime ends no later than the one of the store, so the failure arrives
+    # late or just in time: either way the attempt ends as failed and the try is counted
+    assert len(found.attempts) == 1
+    assert isinstance(found.attempts[0].end, JobAttemptFailed)
+    assert found.attempts[0].end.detail == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_result_returned_after_the_shutdown_past_the_deadline_is_not_taken(
+    kind: Kind,
+    session: JobsStoreSession,
+) -> None:
+    expired: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name=f"contract_shutdown_late_result_{kind}", retry_limit=0, time_limit=SHORT)
+    async def returning_late(request: Text) -> Text:
+        try:
+            await asyncio.sleep(LONG)
+
+        except asyncio.CancelledError:  # the time limit, the job keeps waiting
+            expired.set()
+
+        try:
+            await asyncio.sleep(LONG)
+
+        except asyncio.CancelledError:  # the shutdown, ignored too
+            pass
+
+        return Text(text="late")
+
+    async with Jobs.scope(store=stopping_by(session)):
+        job: Job[Text] = await Jobs.spawn(returning_late, Text())
+        await asyncio.wait_for(expired.wait(), 5)
+
+    found: JobSummary = await summary(session, job.identifier)
+    # the deadline of the runtime ends no later than the one of the store, so the failure arrives
+    # late or just in time: either way the attempt ends as failed and the try is counted
+    assert len(found.attempts) == 1
+    assert isinstance(found.attempts[0].end, JobAttemptFailed)
+    assert found.attempts[0].end.detail == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_try_stopped_by_the_shutdown_past_its_deadline_is_counted_and_retried(
+    kind: Kind,
+    session: JobsStoreSession,
+) -> None:
+    expired: asyncio.Event = asyncio.Event()
+    name: str = f"contract_shutdown_expired_retried_{kind}"
+
+    @Jobs.register(
+        name=name,
+        retry_limit=1,
+        retry_delay=0.0,
+        time_limit=SHORT,
+    )
+    async def ignoring_the_time_limit(request: Text) -> Text:
+        try:
+            await asyncio.sleep(LONG)
+
+        except asyncio.CancelledError:  # the time limit, the job keeps waiting
+            expired.set()
+
+        await asyncio.sleep(LONG)  # stopped by the shutdown
+        return Text()
+
+    async with Jobs.scope(store=stopping_by(session)):
+        job: Job[Text] = await Jobs.spawn(ignoring_the_time_limit, Text())
+        await asyncio.wait_for(expired.wait(), 5)
+
+    found: JobSummary = await summary(session, job.identifier)
+    assert len(found.attempts) == 1
+    # failed when the retry arrives past the deadline of the store, retried when it arrives just
+    # before it - which one depends on the clocks, the try is counted either way
+    assert isinstance(found.attempts[0].end, JobAttemptFailed | JobAttemptRetried)
+    assert found.attempts[0].end.detail == "TimeoutError"
+    again: JobRequest | None = await claim(session, name=name)
+    assert again is not None
+    assert again.attempt == 2
+
+
+@pytest.mark.asyncio
+async def test_try_stopped_by_the_shutdown_before_its_deadline_is_given_back_uncounted(
+    kind: Kind,
+    session: JobsStoreSession,
+) -> None:
+    started: asyncio.Event = asyncio.Event()
+    name: str = f"contract_shutdown_in_time_{kind}"
+
+    @Jobs.register(name=name, retry_limit=0)
+    async def waiting(request: Text) -> Text:
+        started.set()
+        await asyncio.sleep(LONG)
+        return Text()
+
+    async with Jobs.scope(store=stopping_by(session)):
+        job: Job[Text] = await Jobs.spawn(waiting, Text())
+        await asyncio.wait_for(started.wait(), 5)
+
+    found: JobSummary = await summary(session, job.identifier)
+    assert found.status == "pending"
+    assert len(found.attempts) == 1
+    assert isinstance(found.attempts[0].end, JobAttemptReturned)
+    again: JobRequest | None = await claim(session, name=name)
+    assert again is not None
+    assert again.attempt == 1
+
+
 # cancel
 
 

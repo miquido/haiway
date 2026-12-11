@@ -25,6 +25,10 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   keys, and Function and job parameters and results. A recursive one such as
   `type Tree[T] = T | Sequence[Tree[T]]` works with any arguments it gives itself unchanged, and one
   State can use `Tree[int]` and `Tree[str]` together.
+- [`Job.wait(interval=1.0)`](docs/guides/jobs.md#the-job-handle) reads the store every `interval`
+  seconds until the job is settled and returns what `result()` returns for a settled job, raising
+  its failure the same way. It has no limit of its own: bound it with `asyncio.timeout(...)`. An
+  `interval` which is not finite or not above `0` raises `ValueError`.
 
 ### Changed
 
@@ -41,6 +45,29 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   constraints of its parameter, or other arguments for itself within its own value (as
   `type Nest[T] = T | Nest[Sequence[T]]` does) is refused with a `TypeError` naming the alias, as a
   generic State is.
+- **Breaking:** the Postgres jobs schema of version 1 changed in place (the index
+  `haiway_jobs_name_statuses` replaces `haiway_jobs_names`, and `haiway_jobs.status` has a
+  statistics target of 1000): a database created before has to be recreated.
+
+### Fixed
+
+- A try cut by the shutdown of a jobs runtime which ends past the deadline of its claim - for
+  example its body ignored a cancellation, or cleaned up for longer than the time left - is released
+  as a failed try which timed out (`detail` `"TimeoutError"`, retried while the job has tries left),
+  the same as a try cancelled by its time limit. It was released as a return, which arrives late and
+  records nothing, so the attempt stayed open without an outcome. A try which ends before its
+  deadline is still given back uncounted.
+- `Jobs.query` on Postgres with a `names` filter no longer reads the whole history when a status
+  is rare or absent for those names (950 ms at 5M jobs measured for one name): each name and stored
+  status is read on its own from the new index `haiway_jobs_name_statuses`, which replaces
+  `haiway_jobs_names`, so a page reads at most names × stored statuses × `limit` index entries (and,
+  when `pending` or `claimed` is asked alone, the pending jobs of those names). A
+  page with many names and no status filter reads more than before (150 names, `limit=1000`: about
+  2 ms before, 76 ms now at 1.2M jobs). Page limits are written into the statements, so a generic
+  plan no longer assumes a tenth of the table, and the statistics target of `haiway_jobs.status` is
+  1000, so the claim keeps its index when ANALYZE misses the pending jobs.
+- The Postgres docs note that the `command_timeout` of the pool given to `migrate_postgres_jobs`
+  bounds each migration as well.
 
 ## 0.71.0
 

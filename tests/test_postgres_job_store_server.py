@@ -31,6 +31,7 @@ from haiway.context.jobs.types import (
     JobAttemptFailed,
     JobAttemptFinished,
     JobAttemptRetried,
+    JobCancel,
     JobClaim,
     JobContentRejected,
     JobError,
@@ -234,9 +235,18 @@ async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None
     assert {
         "haiway_jobs_claim",
         "haiway_jobs_created",
-        "haiway_jobs_names",
+        "haiway_jobs_name_statuses",
         "haiway_jobs_statuses",
     } <= indexes
+    assert "haiway_jobs_names" not in indexes
+    # pending jobs are rare in the sample of the planner, which a coarse one misses
+    assert (
+        await blank.admin.fetchval(
+            "SELECT attstattarget FROM pg_attribute"
+            " WHERE attrelid = 'haiway_jobs'::regclass AND attname = 'status'"
+        )
+        == 1000
+    )
     # it never touches the table of execute_migrations
     legacy = await blank.admin.fetchval("SELECT to_regclass($1)", f"{blank.schema}.migrations")
     assert legacy is None
@@ -1144,6 +1154,125 @@ async def test_query_filters_are_combined(
     assert await identifiers(statuses=set()) == []
     assert await identifiers(identifiers=set()) == []
     assert await identifiers(names={"nothing"}) == []
+
+
+type _Kind = JobStatus | Literal["expired", "given back"]
+
+
+async def _recorded_as(
+    database: Database,
+    session: JobsStoreSession,
+    name: str,
+    kind: _Kind,
+) -> tuple[UUID, str, JobStatus]:
+    # the job, its name and the status it is listed with
+    identifier = await session.record(JobSpawn(name=name, argument=ARGUMENT))
+    match kind:
+        case "finished" | "failed":
+            await database.admin.execute(
+                "INSERT INTO haiway_job_attempts (job, number, runner, started, ended, outcome)"
+                " VALUES ($1, 1, $2, statement_timestamp(), statement_timestamp(), $3)",
+                identifier,
+                RUNNER,
+                kind,
+            )
+            await database.admin.execute(
+                "UPDATE haiway_jobs SET status = $2, claimable = NULL,"
+                " result = CASE WHEN $2 = 'finished' THEN '1'::JSONB END"
+                " WHERE identifier = $1",
+                identifier,
+                kind,
+            )
+            return identifier, name, kind
+
+        case "cancelled":
+            await session.cancel(JobCancel(identifier=identifier))
+            return identifier, name, kind
+
+        case "claimed" | "expired" | "given back":
+            # an attempt open or retried, until an hour from now or since an hour ago
+            await database.admin.execute(
+                "INSERT INTO haiway_job_attempts (job, number, runner, started, ended, outcome)"
+                " VALUES ($1, 1, $2, statement_timestamp(),"
+                " CASE WHEN $3 THEN statement_timestamp() END, CASE WHEN $3 THEN 'retried' END)",
+                identifier,
+                RUNNER,
+                kind == "given back",
+            )
+            await database.admin.execute(
+                "UPDATE haiway_jobs SET claimable = statement_timestamp()"
+                " + CASE WHEN $2 THEN interval '-1 hour' ELSE interval '1 hour' END"
+                " WHERE identifier = $1",
+                identifier,
+                kind == "expired",
+            )
+            return identifier, name, "claimed" if kind == "claimed" else "pending"
+
+        case "pending":
+            return identifier, name, kind
+
+
+async def _every_page(
+    session: JobsStoreSession,
+    names: Set[str],
+    statuses: Set[JobStatus] | None,
+    limit: int,
+) -> list[tuple[UUID, JobStatus]]:
+    listed: list[tuple[UUID, JobStatus]] = []
+    pagination = Pagination.of(limit=limit)
+    while True:
+        page = await session.query(JobQuery(names=names, statuses=statuses, pagination=pagination))
+        listed.extend((summary.identifier, summary.status) for summary in page)
+        if page.token is None:
+            assert len(page) < limit
+            return listed
+
+        assert len(page) == limit
+        pagination = Pagination.of(token=page.token, limit=limit)
+
+
+@pytest.mark.asyncio
+async def test_query_by_names_and_statuses_pages_every_match_in_creation_order(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    # every name holds every status twice, recorded round robin: the order of recording is the
+    # order of creation
+    kinds: tuple[_Kind, ...] = (
+        "finished",
+        "failed",
+        "cancelled",
+        "claimed",
+        "pending",
+        "expired",
+        "given back",
+    )
+    jobs = [
+        await _recorded_as(database, session, name, kind)
+        for _ in range(2)
+        for kind in kinds
+        for name in ("a", "b", "c")
+    ]
+    every_name: Set[str] = {"a", "b", "c", *(f"absent.{number}" for number in range(150))}
+    for names in ({"a"}, {"c", "a"}, {"b", "absent"}, every_name):
+        for statuses in (
+            None,
+            {"pending"},
+            {"claimed"},
+            {"pending", "claimed"},
+            {"cancelled"},
+            {"finished", "claimed"},
+            {"pending", "failed", "cancelled"},
+            {"pending", "claimed", "finished", "failed", "cancelled"},
+        ):
+            expected = [
+                (identifier, status)
+                for identifier, name, status in jobs
+                if name in names and (statuses is None or status in statuses)
+            ]
+            for limit in (1, 4, 1000):
+                listed = await _every_page(session, names, statuses, limit)
+                assert listed == expected, (names, statuses, limit)
 
 
 @pytest.mark.asyncio
