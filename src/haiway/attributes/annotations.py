@@ -41,11 +41,15 @@ from haiway import types as haiway_types
 from haiway.attributes.generics import (
     QUALIFIERS,
     alias_value,
+    bind_type_arguments,
+    check_type_arguments,
     is_annotated,
     is_open_type_argument,
     peel_alias,
     refused_self_specialization,
+    stands_for_wrapper,
     type_parameters_of,
+    unspecialized_bindings,
     unspecialized_type,
 )
 from haiway.attributes.validation import (
@@ -1723,30 +1727,88 @@ class _OwnReference:
 
 @final
 class _AliasUse:
-    # a generic alias given its arguments, as seen from what the class being resolved
-    # is referred to by - the same alias resolves to something else for another of them
+    # a generic alias by what each of its parameters is bound to, in the order it declares
+    # them, as seen from what the class being resolved is referred to by - the same alias
+    # resolves to something else for another of them. a bound attribute is told apart by
+    # its identity, which is not taken by another one while the use holds it
     __slots__ = ("alias", "arguments", "references")
 
     def __init__(
         self,
-        alias: Any,
-        arguments: tuple[Any, ...],
+        alias: typing.TypeAliasType,
+        arguments: tuple[AttributeAnnotation, ...],
         references: frozenset[_OwnReference],
     ) -> None:
-        self.alias: Any = alias
-        self.arguments: tuple[Any, ...] = arguments
+        self.alias: typing.TypeAliasType = alias
+        self.arguments: tuple[AttributeAnnotation, ...] = arguments
         self.references: frozenset[_OwnReference] = references
 
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, _AliasUse)
             and self.alias is other.alias
-            and self.arguments == other.arguments
             and self.references == other.references
+            and len(self.arguments) == len(other.arguments)
+            and all(
+                argument is other_argument
+                for argument, other_argument in zip(self.arguments, other.arguments, strict=True)
+            )
         )
 
     def __hash__(self) -> int:
-        return hash((id(self.alias), self.arguments, self.references))
+        return hash(
+            (
+                id(self.alias),
+                tuple(id(argument) for argument in self.arguments),
+                self.references,
+            )
+        )
+
+
+def _equivalent(
+    left: Any,
+    right: Any,
+    /,
+    assumed: set[tuple[int, int]],
+) -> bool:
+    # whether two results of a resolution stand for the same, told by what they hold rather
+    # than by identity - a pair met again within itself, through recursion, is taken as equal.
+    # what is compared is held by the two compared first, so no identity is taken again
+    compared: tuple[int, int] = (id(left), id(right))
+    if left is right or compared in assumed:
+        return True
+
+    pairs: Iterable[tuple[Any, Any]] | None
+    match left:
+        case _ if type(left) is not type(right):
+            pairs = None
+
+        case tuple() | list():
+            elements: Sequence[Any] = cast(Sequence[Any], left)
+            pairs = zip(elements, right, strict=True) if len(elements) == len(right) else None
+
+        case AliasAttribute():
+            # what an alias still being resolved stands for is not known yet
+            pairs = (
+                zip(
+                    (left.type_alias, left.module, left.annotations, left.resolved),
+                    (right.type_alias, right.module, right.annotations, right.resolved),
+                    strict=True,
+                )
+                if left.is_resolved and right.is_resolved
+                else None
+            )
+
+        case _ if type(left).__repr__ is _record_text:
+            pairs = ((getattr(left, name), getattr(right, name)) for name in _slot_names(left))
+
+        case _:
+            return left == right
+
+    assumed.add(compared)
+    return pairs is not None and all(
+        _equivalent(element, other, assumed) for element, other in pairs
+    )
 
 
 def _generic_origin(cls: type[Any], /) -> type[Any]:
@@ -2428,36 +2490,146 @@ def _alias_errors(
         raise
 
 
-def _resolve_generic_type_alias(
-    annotation: typing.TypeAliasType,
+def _alias_parameters(
+    alias: typing.TypeAliasType,
+    # the alias itself, not specialized, or given its arguments
+    annotation: typing.TypeAliasType | GenericAlias,
     *,
-    arguments: Sequence[Any],
+    localns: Mapping[str, Any] | None,
+    module: str,
+    resolved_parameters: Mapping[str, AttributeAnnotation],
+    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+) -> Mapping[str, AttributeAnnotation]:
+    # what each parameter of a generic alias stands for within its value, as the parameters
+    # of a class do within it - and nothing of the class using the alias does
+    parameters: dict[str, AttributeAnnotation] = {}
+    match annotation:
+        case typing.TypeAliasType():
+            # not specialized - what each parameter stands for given nothing
+            for parameter, argument in unspecialized_bindings(alias):
+                parameters[parameter.__name__] = resolve_attribute(
+                    tuple[*argument] if isinstance(parameter, typing.TypeVarTuple) else argument,
+                    localns=_alias_scope(alias, localns),
+                    module=module,
+                    resolved_parameters=parameters,
+                    recursion_guard=recursion_guard,
+                )
+
+        case GenericAlias():
+            bindings, _ = bind_type_arguments(alias, get_args(annotation))
+            # a parameter of the class using the alias is checked as what it is given
+            check_type_arguments(
+                alias,
+                tuple(
+                    (parameter, given.base)
+                    if isinstance(argument, TypeVar)
+                    and (given := resolved_parameters.get(argument.__name__))
+                    # an alias still being resolved is not known yet, it is checked as the
+                    # parameter it is given as
+                    and not (isinstance(given, AliasAttribute) and not given.is_resolved)
+                    else (parameter, argument)
+                    for parameter, argument in bindings
+                ),
+            )
+            for parameter, argument in bindings:
+                # a parameter given one which the class using the alias binds stands for the
+                # very attribute it is bound to - a recursive alias given its own parameters
+                # within its value is given the same arguments
+                passed: str | None
+                match parameter:
+                    case typing.TypeVarTuple() if len(argument) == 1:
+                        passed = _variadic_parameter(argument[0])
+
+                    case typing.ParamSpec() if isinstance(argument, typing.ParamSpec):
+                        passed = argument.__name__
+
+                    case _:
+                        passed = None
+
+                if passed is not None and (given := resolved_parameters.get(passed)) is not None:
+                    parameters[parameter.__name__] = given
+                    continue
+
+                try:
+                    # a signature is kept as it is written, nothing within it is resolved
+                    signature: bool = isinstance(parameter, typing.ParamSpec)
+                    if signature and _nests_annotated(argument, set()):
+                        _raise_nested_annotated(
+                            annotation,
+                            "nests it in the type arguments of an alias",
+                            hint="move Annotated to the outermost annotation of the attribute",
+                        )
+
+                    parameters[parameter.__name__] = resolve_attribute(
+                        # the arguments of a variadic one as the tuple of them, the parameter
+                        # of an unspecialized class as what it stands for
+                        tuple[*argument]
+                        if isinstance(parameter, typing.TypeVarTuple)
+                        else unspecialized_type(argument)
+                        if isinstance(argument, typing.ParamSpec)
+                        else argument,
+                        localns=localns,
+                        module=module,
+                        resolved_parameters=resolved_parameters,
+                        recursion_guard=recursion_guard,
+                    )
+
+                except TypeError as exc:
+                    exc.add_note(f"in type argument '{parameter.__name__}' of {alias.__name__}")
+                    raise
+
+    return parameters
+
+
+def _resolve_generic_type_alias(
+    alias: typing.TypeAliasType,
+    annotation: typing.TypeAliasType | GenericAlias,
+    *,
     localns: Mapping[str, Any] | None,
     module: str,
     resolved_parameters: Mapping[str, AttributeAnnotation],
     recursion_guard: MutableMapping[Any, AttributeAnnotation],
 ) -> AttributeAnnotation:
+    parameters: Mapping[str, AttributeAnnotation] = _alias_parameters(
+        alias,
+        annotation,
+        localns=localns,
+        module=module,
+        resolved_parameters=resolved_parameters,
+        recursion_guard=recursion_guard,
+    )
     references: Mapping[_OwnReference, AttributeAnnotation] = _alias_references(
         recursion_guard,
-        parameters=annotation.__type_params__,
-        arguments=arguments,
+        parameters=alias.__type_params__,
+        arguments=get_args(annotation),
     )
-    use: _AliasUse | None = _AliasUse(annotation, tuple(arguments), frozenset(references))
-    try:
-        hash(use)
-
-    except TypeError:
-        use = None  # an argument which can't be told from another one is not cached
-
-    if use is not None and (guard := recursion_guard.get(use)):
+    use: _AliasUse = _AliasUse(alias, tuple(parameters.values()), frozenset(references))
+    if guard := recursion_guard.get(use):
         return guard
 
+    for key, value in recursion_guard.items():
+        if (
+            isinstance(key, _AliasUse)
+            and key.alias is alias
+            and isinstance(value, AliasAttribute)
+            and not value.is_resolved
+        ):
+            # within its own value it is given the same arguments, each resolved anew - or
+            # other ones, which would be given yet others within those, without end
+            if key.references == use.references and _equivalent(
+                key.arguments,
+                use.arguments,
+                set(),
+            ):
+                return value
+
+            raise TypeError(f"{alias.__name__} can't be given other arguments within its own value")
+
     placeholder = AliasAttribute(
-        type_alias=annotation.__name__,
-        module=annotation.__module__ or module,
+        type_alias=alias.__name__,
+        module=alias.__module__ or module,
     )
-    if use is not None:
-        recursion_guard[use] = placeholder
+    recursion_guard[use] = placeholder
 
     # within the alias its own parameters stand where the type parameters of the class
     # would, the class is referred to by them only - and by nothing else resolved on the
@@ -2477,16 +2649,15 @@ def _resolve_generic_type_alias(
     )
     scope.update(references)
     resolved_attribute: AttributeAnnotation = _resolve_alias_value(
-        annotation,
-        alias_value(annotation),
+        alias,
+        alias_value(alias),
         localns=localns,
         module=module,
-        resolved_parameters=resolved_parameters,
+        resolved_parameters=parameters,
         recursion_guard=scope,
     )
     placeholder.resolve(resolved_attribute)
-    if use is not None:
-        recursion_guard[use] = resolved_attribute
+    recursion_guard[use] = resolved_attribute
 
     _finalize_alias_resolution(
         resolved_attribute,
@@ -2500,9 +2671,9 @@ def _resolve_generic_type_alias(
 
 
 def _resolve_type_alias(
-    annotation: typing.TypeAliasType,
+    # the alias itself, not specialized, or given its arguments
+    annotation: typing.TypeAliasType | GenericAlias,
     *,
-    arguments: Sequence[Any] = (),
     localns: Mapping[str, Any] | None,
     module: str,
     resolved_parameters: Mapping[str, AttributeAnnotation],
@@ -2511,42 +2682,48 @@ def _resolve_type_alias(
     # checked before the guards are asked, which hold what was resolved as a whole annotation
     _refuse_nested_annotated(annotation)
 
-    if annotation.__type_params__:
+    alias: typing.TypeAliasType = (
+        annotation
+        if isinstance(annotation, typing.TypeAliasType)
+        # resolved here only when its origin is an alias
+        else cast(typing.TypeAliasType, get_origin(annotation))
+    )
+    if alias.__type_params__:
         return _resolve_generic_type_alias(
+            alias,
             annotation,
-            arguments=arguments,
             localns=localns,
             module=module,
             resolved_parameters=resolved_parameters,
             recursion_guard=recursion_guard,
         )
 
-    if guard := recursion_guard.get(annotation):
+    if guard := recursion_guard.get(alias):
         return guard
 
-    value: Any = alias_value(annotation)
+    value: Any = alias_value(alias)
     recursion_key: str = _recursion_key(
         origin=get_origin(value) or value,
-        alias=annotation.__name__,
-        alias_module=annotation.__module__,
+        alias=alias.__name__,
+        alias_module=alias.__module__,
     )
     if guard := recursion_guard.get(recursion_key):
         return guard
 
-    alias_name: str = annotation.__name__
+    alias_name: str = alias.__name__
     if guard := recursion_guard.get(alias_name):
         return guard
 
     placeholder = AliasAttribute(
-        type_alias=annotation.__name__,
-        module=annotation.__module__ or module,
+        type_alias=alias.__name__,
+        module=alias.__module__ or module,
     )
-    recursion_guard[annotation] = placeholder
+    recursion_guard[alias] = placeholder
     recursion_guard[recursion_key] = placeholder
     recursion_guard[alias_name] = placeholder
 
     resolved_attribute: AttributeAnnotation = _resolve_alias_value(
-        annotation,
+        alias,
         value,
         localns=localns,
         module=module,
@@ -2554,7 +2731,7 @@ def _resolve_type_alias(
         recursion_guard=recursion_guard,
     )
     placeholder.resolve(resolved_attribute)
-    recursion_guard[annotation] = resolved_attribute
+    recursion_guard[alias] = resolved_attribute
     recursion_guard[recursion_key] = resolved_attribute
     recursion_guard[alias_name] = resolved_attribute
 
@@ -2609,7 +2786,24 @@ def _specialized_callable(
     return callable_type[specialized, *arguments[1:]]
 
 
+def _given_type(
+    origin_type: Any,
+    given: AttributeAnnotation,
+    /,
+) -> Any:
+    # an alias still being resolved stands for nothing a class can be specialized with yet -
+    # it is given to the class within its own value, through another alias
+    if isinstance(given, AliasAttribute) and not given.is_resolved:
+        raise TypeError(
+            f"{origin_type.__name__} can't be specialized with type alias '{given.type_name}'"
+            " within the value of that alias"
+        )
+
+    return given.base
+
+
 def _resolved_alias_arguments(
+    origin_type: Any,
     arguments: Sequence[Any],
     resolved_parameters: Mapping[str, AttributeAnnotation],
     /,
@@ -2618,7 +2812,7 @@ def _resolved_alias_arguments(
     for argument in arguments:
         if isinstance(argument, TypeVar):
             if parameter := resolved_parameters.get(argument.__name__):
-                resolved.append(parameter.base)
+                resolved.append(_given_type(origin_type, parameter))
 
             else:
                 resolved.append(unspecialized_type(argument))
@@ -2626,14 +2820,14 @@ def _resolved_alias_arguments(
         elif isinstance(argument, typing.ParamSpec):
             # the signature it stands for, `...` while the class is not specialized
             parameter = resolved_parameters.get(argument.__name__)
-            resolved.append(parameter.base if parameter else Ellipsis)
+            resolved.append(_given_type(origin_type, parameter) if parameter else Ellipsis)
 
         elif (name := _variadic_parameter(argument)) is not None:
             parameter = resolved_parameters.get(name)
             if parameter is None:
                 return None
 
-            resolved.extend(get_args(parameter.base))
+            resolved.extend(get_args(_given_type(origin_type, parameter)))
 
         else:
             resolved.append(argument)
@@ -2679,16 +2873,6 @@ def _resolve_generic_alias(  # noqa: PLR0911
         _refuse_nested_annotated_in_callback(annotation)
         return FunctionAttribute(base=annotation)
 
-    if isinstance(origin_type, typing.TypeAliasType):
-        return _resolve_type_alias(
-            origin_type,
-            arguments=get_args(annotation),
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
-
     if not hasattr(origin_type, "__class_getitem__"):
         return resolve_attribute(
             origin_type,
@@ -2703,6 +2887,7 @@ def _resolve_generic_alias(  # noqa: PLR0911
 
     # try to resolve the alias with available types
     resolved_arguments_of_alias: Sequence[Any] | None = _resolved_alias_arguments(
+        origin_type,
         get_args(annotation),
         resolved_parameters,
     )
@@ -3484,21 +3669,26 @@ def resolve_annotation_attribute(
             recursion_guard=recursion_guard,
         )
 
-    # checked before the arguments are substituted, which would put them in the whole one
-    if isinstance(origin, typing.TypeAliasType) and _nests_annotated(get_args(annotation), set()):
-        _raise_nested_annotated(
-            annotation,
-            "nests it in the type arguments of an alias",
-            hint="move Annotated to the outermost annotation of the attribute",
+    alias: Any = annotation if isinstance(annotation, typing.TypeAliasType) else origin
+    if isinstance(alias, typing.TypeAliasType) and stands_for_wrapper(alias):
+        # its value is resolved with its own parameters, bound as for any other alias
+        parameters: Mapping[str, AttributeAnnotation] = (
+            _alias_parameters(
+                alias,
+                annotation,
+                localns=localns,
+                module=module,
+                resolved_parameters=resolved_parameters,
+                recursion_guard=recursion_guard,
+            )
+            if alias.__type_params__
+            else resolved_parameters
         )
-
-    if (peeled := peel_alias(annotation)) is not None:
-        alias, value = peeled
         with _alias_errors(alias):
             return resolve_annotation_attribute(
-                value,
+                alias_value(alias),
                 module,
-                resolved_parameters,
+                parameters,
                 recursion_guard,
                 _alias_scope(alias, localns),
             )
@@ -3523,6 +3713,16 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
     # `Annotated` is never met here - it is the whole annotation of an attribute, which is
     # resolved by `resolve_annotation_attribute`, or it is nested and refused
     origin: Any | None = get_origin(annotation)
+
+    # a generic alias given its arguments, whatever they are - its parameters are bound to them
+    if isinstance(origin, typing.TypeAliasType):
+        return _resolve_type_alias(
+            annotation,
+            localns=localns,
+            module=module,
+            resolved_parameters=resolved_parameters,
+            recursion_guard=recursion_guard,
+        )
 
     # a generic given a type parameter is specialized once the parameter is known - a
     # special form wrapping a parameter, `Union[T, ...]` among them, is resolved by its own

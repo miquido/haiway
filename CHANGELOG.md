@@ -20,6 +20,27 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   and pickling it raises `TypeError`. It is bound to the process which issued it (`issuer`): a child
   of fork refuses inherited markers with `SubprocessException`, also when entering a manager
   created with one. A manager created without a marker uses a fresh value for each start.
+- [Generic type aliases](docs/guides/state.md#generic-type-aliases) given their arguments, such as
+  `type Items[T] = Sequence[T]` used as `Items[int]`, are supported in State attributes, TypedDict
+  keys, and Function and job parameters and results. A recursive one such as
+  `type Tree[T] = T | Sequence[Tree[T]]` works with any arguments it gives itself unchanged, and one
+  State can use `Tree[int]` and `Tree[str]` together.
+
+### Changed
+
+- **Breaking:** The parameters of a generic type alias are bound to the arguments it is given, in
+  their declared order with their defaults, also when they are parameters of the class using the
+  alias. Its parameters were looked up by name among the parameters of that class, so with
+  `type Items[T] = Sequence[T]` a field `Items[V]` accepted anything, and with
+  `type Pairs[K, V] = Mapping[K, V]` a field `Pairs[str, K]` in a class `P[K]` checked its keys as
+  `K` instead of `str`; such values now validate as declared. An alias used without arguments stands for
+  its defaults, then for the bound, the constraints or anything; a variadic parameter of an alias of
+  `Annotated` now stands for any tuple instead of the empty one, as it does in an unspecialized
+  generic State.
+- **Breaking:** A generic type alias given the wrong number of arguments, an argument outside the bound or the
+  constraints of its parameter, or other arguments for itself within its own value (as
+  `type Nest[T] = T | Nest[Sequence[T]]` does) is refused with a `TypeError` naming the alias, as a
+  generic State is.
 
 ## 0.71.0
 

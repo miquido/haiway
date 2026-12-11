@@ -1005,3 +1005,49 @@ def test_equal_definitions_bound_to_other_definitions_are_kept_apart() -> None:
     assert second["$anchor"] != "Item"
     assert "$anchor" in second["properties"]["parts"]
     assert second["properties"]["parts"]["anyOf"][0] == {"$ref": f"#{second['$anchor']}"}
+
+
+type _GenericTree[T] = T | Sequence[_GenericTree[T]]
+
+
+def _generic_trees() -> Any:
+    class GenericTrees(State):
+        ints: _GenericTree[int]
+        texts: _GenericTree[str]
+
+    return GenericTrees
+
+
+_GENERIC_TREES_DOCUMENTS: Sequence[Any] = (
+    {"ints": [1, [2, [3]]], "texts": ["a", ["b"]]},
+    {"ints": 1, "texts": "a"},
+    {"ints": ["a"], "texts": "a"},
+    {"ints": 1, "texts": [1]},
+    {"ints": [1, ["a"]], "texts": "a"},
+    {"ints": 1, "texts": ["a", [None]]},
+)
+
+
+@pytest.mark.parametrize(
+    "document",
+    _GENERIC_TREES_DOCUMENTS,
+    ids=range(len(_GENERIC_TREES_DOCUMENTS)),
+)
+def test_a_recursive_generic_alias_given_two_arguments_agrees_with_the_schema(
+    document: Any,
+) -> None:
+    trees: Any = _generic_trees()
+    text: str = json.dumps(document)
+
+    assert _schema_accepts(trees, text) == _state_accepts(trees, text)
+
+
+def test_a_recursive_generic_alias_given_two_arguments_is_written_to_the_schema() -> None:
+    trees: Any = _generic_trees()
+    instance: Any = trees.from_json(json.dumps(_GENERIC_TREES_DOCUMENTS[0]))
+    text: str = instance.to_json()
+
+    Draft202012Validator(schema_of(trees), format_checker=_FORMATS).validate(strict_loads(text))
+    assert trees.from_json(text) == instance
+    assert not _schema_accepts(trees, json.dumps(_GENERIC_TREES_DOCUMENTS[2]))
+    assert not _schema_accepts(trees, json.dumps(_GENERIC_TREES_DOCUMENTS[3]))

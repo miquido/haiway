@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import (
     Annotated,
@@ -742,6 +742,9 @@ type _BareDefault[T = int] = Annotated[T, Tag("default")]
 type _BarePair[T, U = str] = Annotated[dict[T, U], Tag("pair")]
 type _BareVariadic[*Ts] = Annotated[tuple[*Ts], Tag("bare-variadic")]
 type _BareSignature[**P] = Annotated[Callable[P, int], Tag("bare-signature")]
+type _BareVariadicDefault[*Ts = *tuple[int, str]] = Annotated[
+    tuple[*Ts], Tag("bare-variadic-default")
+]
 
 
 def test_generic_alias_of_annotated_binds_arguments_by_its_own_parameters() -> None:
@@ -840,9 +843,70 @@ def test_bare_generic_alias_of_annotated_with_variadic_and_signature_parameters(
         variadic: _BareVariadic  # pyright: ignore[reportMissingTypeArgument]
         signature: _BareSignature  # pyright: ignore[reportMissingTypeArgument]
 
-    assert Holder(variadic=(), signature=lambda: 1).variadic == ()
+    # any tuple and any call, as an unspecialized generic class stands for
+    holder: Any = Holder
+    assert holder(variadic=(), signature=lambda: 1).variadic == ()
+    assert holder(variadic=(1, "a"), signature=abs).variadic == (1, "a")
     with pytest.raises(ValidationError):
-        Holder(variadic=(1,), signature=lambda: 1)  # pyright: ignore[reportArgumentType]
+        holder(variadic=1, signature=lambda: 1)
+
+
+def _bound_by_bare_variadic() -> Any:
+    class Holder[T: _BareVariadic](State):  # pyright: ignore[reportMissingTypeArgument]
+        value: T
+
+    return Holder
+
+
+def _bound_by_bare_variadic_with_default() -> Any:
+    class Holder[T: _BareVariadicDefault](State):
+        value: T
+
+    return Holder
+
+
+def _field_of_bare_variadic_with_default() -> Any:
+    class Holder(State):
+        value: _BareVariadicDefault
+
+    return Holder
+
+
+@pytest.mark.parametrize(
+    ("declare", "accepted", "refused"),
+    [
+        pytest.param(
+            _bound_by_bare_variadic,
+            [(), (1, "a")],
+            [1, "a"],
+            id="bound",
+        ),
+        pytest.param(
+            _bound_by_bare_variadic_with_default,
+            [(1, "a")],
+            [(), ("a", 1), (1, "a", 2)],
+            id="bound-with-default",
+        ),
+        pytest.param(
+            _field_of_bare_variadic_with_default,
+            [(1, "a")],
+            [(), ("a", 1), (1, "a", 2)],
+            id="field-with-default",
+        ),
+    ],
+)
+def test_bare_variadic_generic_alias_of_annotated_stands_for_the_same_tuple_everywhere(
+    declare: Callable[[], Any],
+    accepted: Sequence[Any],
+    refused: Sequence[Any],
+) -> None:
+    holder: Any = declare()
+
+    for value in accepted:
+        assert holder(value=value).value == value
+    for value in refused:
+        with pytest.raises(ValidationError):
+            holder(value=value)
 
 
 def test_generic_alias_of_annotated_as_the_return_of_a_function() -> None:

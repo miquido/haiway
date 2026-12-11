@@ -59,9 +59,9 @@ from haiway.attributes.generics import (
     VariancesCell,
     argument_variances,
     bind_type_arguments,
+    check_type_arguments,
     is_open_type_argument,
     refused_self_specialization,
-    unannotated,
     unspecialized_defaults,
 )
 from haiway.attributes.path import AttributePath
@@ -604,7 +604,7 @@ def _specialize_locked(
 
         return cached
 
-    _check_type_arguments(cls, bindings)
+    check_type_arguments(cls, bindings)
 
     parameter_names: str = ",".join(_argument_name(argument) for argument in bound_arguments)
     parametrized_type: Any = StateMeta.__new__(
@@ -893,79 +893,6 @@ def _bound_argument(
     return argument
 
 
-def _check_type_arguments(
-    cls: type[Any],
-    bindings: Sequence[tuple[Any, Any]],
-    /,
-) -> None:
-    for parameter, argument in bindings:
-        if isinstance(parameter, TypeVarTuple):
-            for element in argument:
-                if element is Ellipsis:
-                    raise TypeError(
-                        f"{cls.__name__} can't be specialized with '...' - '{parameter.__name__}'"
-                        " is a TypeVarTuple taking types, an unbounded tuple of them is"
-                        " spelled `*tuple[X, ...]`"
-                    )
-
-                _check_type_argument(cls, parameter, element)
-
-        elif isinstance(parameter, ParamSpec):
-            _check_parameter_specification(cls, parameter, argument)
-
-        else:
-            _check_type_argument(cls, parameter, argument)
-
-
-def _check_parameter_specification(
-    cls: type[Any],
-    parameter: Any,
-    argument: Any,
-    /,
-) -> None:
-    # the signature a callable is parametrized by - the types of its arguments,
-    # an ellipsis for any of them, or the parameter of another generic
-    if (
-        argument is Ellipsis
-        or isinstance(argument, tuple | ParamSpec)
-        or get_origin(argument) is typing.Concatenate
-    ):
-        return
-
-    raise TypeError(
-        f"{cls.__name__} can't be specialized with '{_type_name(argument)}' -"
-        f" '{parameter.__name__}' is a ParamSpec taking a list of types, `...` or"
-        " a ParamSpec"
-    )
-
-
-def _check_type_argument(
-    cls: type[Any],
-    parameter: Any,
-    argument: Any,
-    /,
-) -> None:
-    # a variant is distinguished by its arguments, so one which can never hold a
-    # value of the declared type is refused where it is spelled out, rather than
-    # surfacing as a validation failure of every value it is ever given
-    bound: Any = unannotated(getattr(parameter, "__bound__", None))
-    constraints: Sequence[Any] = tuple(
-        unannotated(constraint) for constraint in getattr(parameter, "__constraints__", ())
-    )
-    if bound is not None and not _satisfies(argument, bound):
-        raise TypeError(
-            f"{cls.__name__} can't be specialized with '{_type_name(argument)}' -"
-            f" '{parameter.__name__}' is bound to '{_type_name(bound)}'"
-        )
-
-    if constraints and not any(_satisfies(argument, constraint) for constraint in constraints):
-        raise TypeError(
-            f"{cls.__name__} can't be specialized with '{_type_name(argument)}' -"
-            f" '{parameter.__name__}' is constrained to"
-            f" {', '.join(repr(_type_name(constraint)) for constraint in constraints)}"
-        )
-
-
 def _argument_name(
     argument: Any,
     /,
@@ -1036,51 +963,6 @@ def _parametrized_name(
 
     parameters: str = ", ".join(_argument_name(element) for element in arguments)
     return f"{unpacking}{_argument_name(origin)}[{parameters}]"
-
-
-def _type_name(
-    annotation: Any,
-    /,
-) -> str:
-    return getattr(annotation, "__name__", None) or str(annotation)
-
-
-def _satisfies(
-    argument: Any,
-    bound: Any,
-    /,
-) -> bool:
-    if argument is Any or bound is Any or isinstance(argument, str | TypeVar):
-        return True  # nothing to decide against - a forward reference, an open parameter
-
-    argument = type(None) if argument is None else argument
-    bound = type(None) if bound is None else bound
-
-    # every member of a union has to satisfy it, a literal is checked by its values
-    match get_origin(argument):
-        case typing.Union | types.UnionType:
-            return all(_satisfies(member, bound) for member in get_args(argument))
-
-        case typing.Literal:
-            return all(_satisfies(type(member), bound) for member in get_args(argument))
-
-        case _:
-            pass
-
-    match get_origin(bound):
-        case typing.Union | types.UnionType:
-            return any(_satisfies(argument, member) for member in get_args(bound))
-
-        case _:
-            pass
-
-    target: Any = get_origin(argument) or argument
-    limit: Any = get_origin(bound) or bound
-    try:
-        return issubclass(target, limit)
-
-    except TypeError:
-        return True  # not a relation which can be decided on classes alone
 
 
 def _duplicate_attribute(
