@@ -1,5 +1,6 @@
 from asyncio import CancelledError, create_task, current_task, sleep
 from collections.abc import AsyncGenerator, Coroutine
+from inspect import CORO_CREATED, getcoroutinestate
 
 from pytest import mark, raises
 
@@ -378,8 +379,8 @@ async def test_rejects_coroutines_which_can_not_be_released():
         async def __anext__(self) -> Coroutine[None, None, int]:
             return coro()
 
-    # the source type is verified by an assert, typing rejects it ahead of runtime
-    with raises(AssertionError):
+    # iterating it rejects the source, typing rejects it ahead of runtime
+    with raises(TypeError):
         await concurrently(
             AsyncIterableSource(),  # pyright: ignore[reportArgumentType]
         )
@@ -403,3 +404,18 @@ async def test_raises_coroutine_error_while_awaiting_a_slow_source():
     # coroutine error has to surface instead of that cancellation or an exception group
     with raises(FakeException, match="coroutine failed"):
         await concurrently(slow_source(), concurrent_tasks=4)
+
+
+@mark.asyncio
+async def test_rejects_no_concurrent_tasks_before_anything_starts():
+    async def coro() -> int:
+        return 1
+
+    pending: Coroutine[None, None, int] = coro()
+    with raises(ValueError, match="concurrent_tasks has to be greater than 0, got 0") as failure:
+        await concurrently([pending], concurrent_tasks=0)
+
+    # translated from the error of the semaphore, which is kept as its cause
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert getcoroutinestate(pending) == CORO_CREATED
+    pending.close()

@@ -1080,3 +1080,106 @@ async def test_stream_concurrently_nothing_thrown() -> None:
 
     async with leaving_no_cycles():
         await raised(scenario, Failure)
+
+
+async def releasing() -> AsyncGenerator[int]:
+    try:
+        while True:
+            yield 1
+
+    finally:
+        await asyncio.sleep(0.01)  # an async cleanup the merge waits for
+
+
+@pytest.mark.asyncio
+# AsyncStream keeps the StopAsyncIteration it finished with and raises it from a frame holding
+# itself - a cycle of its own, removed separately; drop this mark together with that fix
+@pytest.mark.xfail(strict=True, reason="AsyncStream keeps itself through its finish reason")
+async def test_stream_concurrently_release_failure() -> None:
+    async def exhausting() -> AsyncGenerator[int]:
+        await asyncio.sleep(0)  # the other source starts first
+        yield 0
+
+    async def failing_to_release() -> AsyncGenerator[int]:
+        try:
+            while True:
+                yield 1
+
+        finally:
+            raise Failure()
+
+    async def scenario() -> None:
+        async with ctx.scope("streaming", isolated=True):
+            async for _ in haiway.stream_concurrently(exhausting(), failing_to_release()):
+                pass
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+# AsyncStream keeps the StopAsyncIteration it finished with and raises it from a frame holding
+# itself - a cycle of its own, removed separately; drop this mark together with that fix
+@pytest.mark.xfail(strict=True, reason="AsyncStream keeps itself through its finish reason")
+@pytest.mark.parametrize("exhaustive", [False, True])
+async def test_stream_concurrently_failure_after_releases(exhaustive: bool) -> None:
+    async def failing_source() -> AsyncGenerator[int]:
+        yield 0
+        await asyncio.sleep(0)
+        raise Failure()
+
+    async def scenario() -> None:
+        async with ctx.scope("streaming", isolated=True):
+            async for _ in haiway.stream_concurrently(
+                failing_source(),
+                releasing(),
+                exhaustive=exhaustive,
+            ):
+                await asyncio.sleep(0.005)  # busy while the source fails
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+# the merged stream running out, or being closed, when the consumer is cancelled
+@pytest.mark.parametrize(
+    "closing",
+    [
+        # AsyncStream keeps the StopAsyncIteration it finished with, as above - running out
+        # only; drop this mark together with that fix
+        pytest.param(
+            False,
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="AsyncStream keeps itself through its finish reason",
+            ),
+        ),
+        True,
+    ],
+)
+async def test_stream_concurrently_cancelled_while_releasing(closing: bool) -> None:
+    async def exhausting() -> AsyncGenerator[int]:
+        await asyncio.sleep(0)  # the other source starts first
+        yield 0
+
+    async def consume() -> None:
+        async with ctx.closing(
+            haiway.stream_concurrently(releasing(), releasing() if closing else exhausting())
+        ) as merged:
+            async for _ in merged:
+                if closing:
+                    break
+
+    async def scenario() -> None:
+        consumer: asyncio.Task[None] = asyncio.create_task(consume())
+        try:
+            await asyncio.sleep(0.005)  # the sources are releasing
+            consumer.cancel()
+            await consumer
+
+        finally:
+            del consumer
+
+    async with leaving_no_cycles():
+        await raised(scenario, asyncio.CancelledError)

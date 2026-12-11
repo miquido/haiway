@@ -1,9 +1,10 @@
+import logging
 from asyncio import CancelledError, create_task, sleep, timeout
 from collections.abc import AsyncGenerator
 from types import TracebackType
 from typing import NoReturn
 
-from pytest import mark, raises
+from pytest import LogCaptureFixture, mark, raises
 
 from haiway import ctx
 from haiway.helpers.concurrent import (
@@ -744,6 +745,7 @@ async def test_raises_first_delivered_error_when_many_sources_fail_at_once():
 @mark.asyncio
 async def test_reports_release_failure_of_a_merge_which_ended_without_an_error():
     async def exhausting() -> AsyncGenerator[int]:
+        await sleep(0)  # lets the other source start before this one runs out
         yield 1
 
     async def failing_to_release() -> AsyncGenerator[str]:
@@ -755,9 +757,8 @@ async def test_reports_release_failure_of_a_merge_which_ended_without_an_error()
             raise FakeException("release failed")
 
     # the merge ends without an error - the first source exhausted, cancelling the
-    # other - so the producer failing to release has no delivered error to surface
-    # in its place and the task group holding it raises what it collected - a single
-    # error on its own, without the group wrapper
+    # other - so the failed release is the first error, raised on its own once the
+    # merged stream is asked for its next element
     with raises(FakeException, match="release failed"):
         async for _ in stream_concurrently(exhausting(), failing_to_release()):
             pass
@@ -912,3 +913,272 @@ async def test_pulls_nothing_from_a_source_after_another_one_failed(exhaustive: 
 
     # an element pulled after the merge ended would be dropped without a trace
     assert pulled == [item for item in delivered if isinstance(item, int)]
+
+
+@mark.asyncio
+@mark.parametrize("exhaustive", [False, True])
+async def test_releases_the_other_sources_before_raising_an_error_of_one(exhaustive: bool):
+    released: list[str] = []
+
+    async def failing() -> AsyncGenerator[str]:
+        yield "a"
+        await sleep(0)
+        raise FakeException("source failed")
+
+    with raises(FakeException, match="source failed"):
+        async for _ in stream_concurrently(
+            failing(),
+            _cleaning("b", released, cleanup=0.02),
+            _cleaning("c", released, cleanup=0.03),
+            exhaustive=exhaustive,
+        ):
+            # busy while the source fails - the others start releasing meanwhile, and must
+            # not be cancelled again once the consumer asks for the next element
+            await sleep(0.01)
+
+    # each of them released before the error reached the consumer
+    assert sorted(released) == ["b released", "c released"]
+
+
+@mark.asyncio
+async def test_releases_sources_awaiting_within_them_when_left_early():
+    released: list[str] = []
+
+    def awaiting(name: str, cleanup: float) -> AsyncGenerator[str]:
+        async def generator() -> AsyncGenerator[str]:
+            try:
+                yield f"{name}0"
+                await sleep(10)  # suspended within the source when the merge ends
+                yield f"{name}1"
+
+            finally:
+                try:
+                    await sleep(cleanup)
+
+                except CancelledError:
+                    released.append(f"{name} interrupted")
+                    raise
+
+                released.append(f"{name} released")
+
+        return generator()
+
+    async with ctx.closing(
+        stream_concurrently(awaiting("a", 0.01), awaiting("b", 0.02), awaiting("c", 0.03))
+    ) as merged:
+        count: int = 0
+        async for _ in merged:
+            count += 1
+            if count == 3:
+                break
+
+        await sleep(0)  # each producer is awaiting within its source
+
+    assert sorted(released) == ["a released", "b released", "c released"]
+
+
+@mark.asyncio
+async def test_keeps_releasing_sources_when_the_consumer_is_cancelled_meanwhile():
+    released: list[str] = []
+
+    async def consume() -> None:
+        async for _ in stream_concurrently(
+            _cleaning("a", released, cleanup=0, count=1),
+            _cleaning("b", released, cleanup=0.05),
+            _cleaning("c", released, cleanup=0.05),
+        ):
+            pass
+
+    consumer = create_task(consume())
+    await sleep(0.02)  # the first source ran out, the others are releasing
+    assert not consumer.done()
+    assert released == ["a released"]
+    consumer.cancel()
+
+    # the cancellation is raised once they released, without cutting that short
+    with raises(CancelledError):
+        await consumer
+
+    assert sorted(released) == ["a released", "b released", "c released"]
+
+
+@mark.asyncio
+async def test_raises_cancellation_arriving_while_the_merged_stream_is_closed():
+    released: list[str] = []
+    closed: list[str] = []
+
+    async def consume() -> None:
+        async with ctx.closing(
+            stream_concurrently(
+                _cleaning("a", released, cleanup=0.05),
+                _cleaning("b", released, cleanup=0.05),
+            )
+        ) as merged:
+            async for _ in merged:
+                break
+
+        closed.append("closed")
+
+    consumer = create_task(consume())
+    await sleep(0.02)  # closing, the sources are releasing
+    assert not consumer.done()
+    consumer.cancel()
+
+    # not lost with the closing - raised once the sources released
+    with raises(CancelledError):
+        await consumer
+
+    assert closed == []
+    assert sorted(released) == ["a released", "b released"]
+
+
+@mark.asyncio
+async def test_releases_a_source_whose_producer_never_started():
+    released: list[str] = []
+
+    class Tracked(AsyncGenerator[int]):
+        def __aiter__(self) -> Tracked:
+            return self
+
+        async def __anext__(self) -> NoReturn:
+            raise StopAsyncIteration
+
+        async def asend(self, value: None = None, /) -> NoReturn:
+            raise StopAsyncIteration
+
+        async def athrow(
+            self,
+            typ: type[BaseException] | BaseException,
+            val: object = None,
+            tb: TracebackType | None = None,
+            /,
+        ) -> NoReturn:
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            released.append("released")
+
+    # the first source runs out before the producer of the second one starts - it pulls
+    # nothing then, but still releases its source
+    assert [element async for element in stream_concurrently(_nothing(), Tracked())] == []
+    assert released == ["released"]
+
+
+@mark.asyncio
+async def test_does_not_cancel_the_consumer_when_a_source_fails_to_release():
+    busy: list[str] = []
+
+    async def failing_to_release() -> AsyncGenerator[str]:
+        try:
+            while True:
+                yield "a"
+
+        finally:
+            raise FakeException("release failed")
+
+    async def running_out() -> AsyncGenerator[str]:
+        await sleep(0.01)
+        return
+        yield "b"  # pragma: no cover - never reached
+
+    with raises(FakeException, match="release failed"):
+        async for _ in stream_concurrently(failing_to_release(), running_out()):
+            # busy with something unrelated while the other source ends the merge, which
+            # cancels the failing one - its error is raised when the next element is asked for
+            await sleep(0.05)
+            busy.append("done")
+
+    assert busy == ["done"]
+
+
+@mark.asyncio
+async def test_logs_errors_of_sources_failing_after_the_first(caplog: LogCaptureFixture):
+    async def failing() -> AsyncGenerator[int]:
+        await sleep(0.01)  # the others are running by then
+        raise FakeException("first detail")
+        yield 0  # pragma: no cover - never reached
+
+    async def failing_when_cancelled(tag: str) -> AsyncGenerator[int]:
+        try:
+            while True:
+                await sleep(1)
+                yield 0
+
+        finally:
+            raise FakeException(f"{tag} detail")
+
+    # the first error ends the merge, cancelling the others which fail in turn
+    with caplog.at_level(logging.ERROR), raises(FakeException) as failure:
+        async for _ in stream_concurrently(
+            failing(),
+            failing_when_cancelled("second"),
+            failing_when_cancelled("third"),
+            exhaustive=True,
+        ):
+            pass
+
+    assert str(failure.value) == "first detail"
+    logged: list[logging.LogRecord] = [
+        record
+        for record in caplog.records
+        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)
+    ]
+    assert sorted(str(record.exc_info[1]) for record in logged if record.exc_info) == [
+        "second detail",
+        "third detail",
+    ]
+    # the type only, the message of an error may carry what must not be logged
+    assert all("FakeException" in record.getMessage() for record in logged)
+    assert not any("detail" in record.getMessage() for record in logged)
+
+
+@mark.asyncio
+async def test_chains_release_failure_as_cause_of_the_thrown_exception(
+    caplog: LogCaptureFixture,
+):
+    class Thrown(Exception):
+        pass
+
+    async def failing_to_release() -> AsyncGenerator[str]:
+        try:
+            while True:
+                yield "a"
+
+        finally:
+            raise FakeException("release failed")
+
+    merged: AsyncGenerator[str] = stream_concurrently(
+        failing_to_release(),
+        async_letters("bcd", delay=0.01),
+    )
+    await anext(merged)
+    # what was thrown in takes precedence, the failed release is logged and chained to it
+    with caplog.at_level(logging.ERROR), raises(Thrown) as thrown:
+        await merged.athrow(Thrown())
+
+    assert isinstance(thrown.value.__cause__, FakeException)
+    assert any(
+        record.exc_info is not None and record.exc_info[1] is thrown.value.__cause__
+        for record in caplog.records
+    )
+
+
+@mark.asyncio
+@mark.parametrize("exhaustive", [False, True])
+async def test_source_cancelling_itself_ends_like_running_out(exhaustive: bool):
+    async def cancelling() -> AsyncGenerator[str]:
+        yield "a"
+        raise CancelledError()  # raised by the source on its own, not by the merge
+
+    items: list[int | str] = []
+    async with timeout(2):
+        async for item in stream_concurrently(
+            cancelling(),
+            async_range(0, 3, delay=0.01),
+            exhaustive=exhaustive,
+        ):
+            items.append(item)
+
+    assert "a" in items
+    if exhaustive:  # the merge goes on with the other source
+        assert [item for item in items if isinstance(item, int)] == [0, 1, 2]
