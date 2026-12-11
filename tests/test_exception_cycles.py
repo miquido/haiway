@@ -42,6 +42,12 @@ from tests.test_subprocess import (
 
 HAIWAY: str = os.path.dirname(haiway.__file__)
 
+# the same platform limits as tests/test_subprocess.py and tests/test_temporary_directory.py
+posix_processes = pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX")
+directory_handles = pytest.mark.skipif(
+    sys.platform == "win32", reason="requires POSIX directory handles"
+)
+
 
 class Failure(Exception):
     pass
@@ -287,6 +293,7 @@ async def test_disposables_preparation_cleanup_cancelled_itself() -> None:
         del running
 
 
+@posix_processes
 @pytest.mark.asyncio
 async def test_subprocess_start_failure() -> None:
     async def scenario() -> None:
@@ -297,6 +304,7 @@ async def test_subprocess_start_failure() -> None:
         await raised(scenario, SubprocessException)
 
 
+@posix_processes
 @pytest.mark.asyncio
 async def test_subprocess_stop_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     unstoppable(monkeypatch)
@@ -315,6 +323,7 @@ async def test_subprocess_stop_failure(monkeypatch: pytest.MonkeyPatch) -> None:
             kill(pid)
 
 
+@posix_processes
 @inspectable
 @pytest.mark.asyncio
 async def test_subprocess_descendants_kill_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -338,6 +347,7 @@ async def test_subprocess_descendants_kill_failure(monkeypatch: pytest.MonkeyPat
             kill(pid)
 
 
+@posix_processes
 @inspectable
 @pytest.mark.asyncio
 async def test_subprocess_descendants_kill_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,6 +375,7 @@ async def test_subprocess_descendants_kill_timeout(monkeypatch: pytest.MonkeyPat
             kill(pid)
 
 
+@posix_processes
 @inspectable
 @pytest.mark.asyncio
 async def test_subprocess_discovery_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -384,6 +395,7 @@ async def test_subprocess_discovery_failure(monkeypatch: pytest.MonkeyPatch) -> 
             kill(pid)
 
 
+@posix_processes
 @pytest.mark.asyncio
 async def test_subprocess_start_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
     started = asyncio.Event()
@@ -420,6 +432,7 @@ async def test_subprocess_start_cancelled(monkeypatch: pytest.MonkeyPatch) -> No
             kill(pid)
 
 
+@posix_processes
 @pytest.mark.asyncio
 async def test_subprocess_stop_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
     terminating = signalled(monkeypatch, deliver=False)
@@ -449,6 +462,7 @@ async def test_subprocess_stop_cancelled(monkeypatch: pytest.MonkeyPatch) -> Non
             kill(pid)
 
 
+@directory_handles
 @pytest.mark.asyncio
 async def test_temporary_directory_creation_failure(tmp_path: Path) -> None:
     async def scenario() -> None:
@@ -459,6 +473,7 @@ async def test_temporary_directory_creation_failure(tmp_path: Path) -> None:
         await raised(scenario, FileException)
 
 
+@directory_handles
 @pytest.mark.asyncio
 async def test_temporary_directory_creation_cancelled(
     tmp_path: Path,
@@ -501,6 +516,7 @@ async def test_temporary_directory_creation_cancelled(
         release.set()
 
 
+@directory_handles
 @pytest.mark.asyncio
 async def test_temporary_directory_write_failure(tmp_path: Path) -> None:
     async def scenario() -> None:
@@ -512,6 +528,7 @@ async def test_temporary_directory_write_failure(tmp_path: Path) -> None:
         await raised(scenario, FileException)
 
 
+@directory_handles
 @pytest.mark.asyncio
 async def test_temporary_directory_write_cancelled(
     tmp_path: Path,
@@ -555,6 +572,7 @@ async def test_temporary_directory_write_cancelled(
         release.set()
 
 
+@directory_handles
 @pytest.mark.asyncio
 async def test_temporary_directory_executor_unavailable(tmp_path: Path) -> None:
     await asyncio.get_running_loop().shutdown_default_executor()
@@ -567,6 +585,7 @@ async def test_temporary_directory_executor_unavailable(tmp_path: Path) -> None:
         await raised(scenario, FileException)
 
 
+@directory_handles
 @pytest.mark.asyncio
 async def test_temporary_directory_removal_cancelled(
     tmp_path: Path,
@@ -775,6 +794,19 @@ async def test_context_task_group_failure(body: type[Exception] | None) -> None:
 
     async with leaving_no_cycles():
         await raised(scenario, body or Failure)
+
+
+@pytest.mark.asyncio
+async def test_gather_failure() -> None:
+    async def succeeding() -> None:
+        pass
+
+    async def scenario() -> None:
+        async with ctx.scope("gathering", isolated=True):
+            await haiway.gather(succeeding(), failing())
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
 
 
 @pytest.mark.asyncio

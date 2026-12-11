@@ -561,15 +561,22 @@ async def gather[Result](
         return ContextTaskGroup.run(coro)
 
     try:
-        async with ContextTaskGroup():
-            for coroutine in coroutines:
-                tasks.append(spawn(coroutine))
+        try:
+            async with ContextTaskGroup():
+                for coroutine in coroutines:
+                    tasks.append(spawn(coroutine))
 
-    finally:
-        # the coroutines which never got a task, because the group failed while the tasks
-        # were created, are closed to avoid warnings about coroutines never awaited
-        for coroutine in coroutines[len(tasks) :]:
-            coroutine.close()
+        finally:
+            # the coroutines which never got a task, because the group failed while the tasks
+            # were created, are closed to avoid warnings about coroutines never awaited
+            for coroutine in coroutines[len(tasks) :]:
+                coroutine.close()
+
+    except BaseException:
+        # a failed task holds what is raised through this frame - kept by a local, it would
+        # keep itself
+        tasks.clear()
+        raise
 
     # task group joins all tasks so at this point it will be all completed
     return tuple(task.result() for task in tasks)
