@@ -25,5 +25,4 @@ class Description:
         description: str,
         /,
     ) -> None:
-        self.description: str
-        self.description = description
+        self.description: str = description

@@ -26,6 +26,10 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   each read instead of one kept instance, so ending an iteration no longer leaves the source and
   the consumer's frames in a reference cycle. A queue or stream finished with an exception still
   raises that same exception.
+- A type alias given to a bounded or constrained type parameter of a generic alias or State is
+  checked by what it stands for, a recursive one included. It was accepted whatever it stood for.
+- Two TypedDicts or classes of the same qualified name, from different modules or scopes, are no
+  longer taken for one another when one is resolved within the other.
 
 ### Changed
 

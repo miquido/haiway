@@ -384,9 +384,13 @@ class UnionBounded[T: int | str](State):
     value: T
 
 
+type DogAlias = Dog
+type IntAlias = int
+
+
 @mark.parametrize(
     "argument",
-    [Animal, Dog, Puppy, Any, Dog | Cat, Dog | Puppy, "Animal"],
+    [Animal, Dog, Puppy, Any, Dog | Cat, Dog | Puppy, "Animal", DogAlias],
     ids=repr,
 )
 def test_bound_admits_matching_arguments(argument: Any) -> None:
@@ -395,7 +399,7 @@ def test_bound_admits_matching_arguments(argument: Any) -> None:
 
 @mark.parametrize(
     "argument",
-    [int, object, Animal | int, None, Literal["a"]],
+    [int, object, Animal | int, None, Literal["a"], IntAlias],
     ids=repr,
 )
 def test_bound_refuses_arguments_outside_of_it(argument: Any) -> None:

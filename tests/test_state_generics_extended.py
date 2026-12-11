@@ -637,25 +637,30 @@ def test_bound_arguments_are_split_around_a_variadic_parameter() -> None:
         bind_type_arguments(Mixed, (int,))
 
 
-def test_recursion_keys_of_specializations_are_stable(monkeypatch: pytest.MonkeyPatch) -> None:
-    keys: list[str] = []
-    original = annotations._recursion_key  # pyright: ignore[reportPrivateUsage]
-
-    def recording(**kwargs: Any) -> str:
-        key: str = original(**kwargs)
-        keys.append(key)
-        return key
-
-    monkeypatch.setattr(annotations, "_recursion_key", recording)
+def test_recursion_keys_of_specializations_are_stable() -> None:
+    type_key: Any = vars(annotations)["_TypeKey"]
 
     class Node[T](State):
         value: T
 
-    assert Node[int](value=1).value == 1
-    specialized: list[str] = [key for key in keys if key.startswith("Node[int][")]
+    def key() -> Any:
+        return type_key(
+            Node,
+            (
+                annotations.resolve_attribute(
+                    Sequence[int],
+                    module=__name__,
+                    resolved_parameters={},
+                    recursion_guard={},
+                ),
+            ),
+        )
+
     # equal records have to give equal keys - an address would differ between them
-    assert specialized
-    assert all("IntegerAttribute(" in key and "object at 0x" not in key for key in specialized)
+    assert key() == key()
+    assert hash(key()) == hash(key())
+    assert "SequenceAttribute(" in key().arguments
+    assert "object at 0x" not in key().arguments
 
 
 # metadata of an annotated type parameter
