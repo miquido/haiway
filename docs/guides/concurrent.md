@@ -100,10 +100,12 @@ Behavior:
 
 - Accepts `Iterable` and `AsyncGenerator` - not any async iterable: an async generator source is
   closed when consumption ends, which needs `aclose`. An `Iterable` is not closed.
-- Runs at most `concurrent_tasks` handlers at once.
+- Runs at most `concurrent_tasks` handlers at once; a `concurrent_tasks` below 1 raises `ValueError`
+  before anything starts.
 - Raises the handler exception by default - several handlers failing together raise their errors as
   an `ExceptionGroup`.
-- With `ignore_exceptions=True`, logs handler failures and keeps going.
+- With `ignore_exceptions=True`, logs handler failures (the type in the message, the exception
+  attached) and keeps going.
 
 ## `execute_concurrently`
 
@@ -205,13 +207,17 @@ Important semantics:
 - Default `exhaustive=False` stops the merged stream when any source finishes.
 - `exhaustive=True` keeps yielding until all sources finish.
 - Yielded order depends on arrival timing.
-- Exceptions from any source are propagated, cancelling the remaining producers regardless of
-  `exhaustive`. The first error to reach the consumer is raised on its own, even when other
-  producers failed alongside it. A producer failing after the merge already ended without an error -
-  while being released - has nothing to surface in its place, so the task group holding the
-  producers raises its error on its own, or an `ExceptionGroup` when many failed together (a
-  `BaseExceptionGroup` when any of them is not an `Exception`).
-- Cancelling the consumer cancels the producer tasks created for all sources.
+- The first error of a source, raised while reading it or while releasing it, ends the merged stream
+  regardless of `exhaustive`: the remaining producers are cancelled once, every source is released,
+  and the error is raised on its own when the merged stream is next asked for an element. Errors of
+  other sources failing alongside it or while being released are logged with their type, never
+  dropped silently. A failing source never cancels the task consuming the merged stream.
+- The merged stream raises or returns only once every source is released, however long their cleanup
+  takes - a slow cleanup delays the error or the end.
+- Cancelling the consumer cancels the producer tasks created for all sources, once. A cancellation
+  arriving while the sources are being released does not cut their release short - it is raised once
+  they all are. Closing or throwing into the merged stream raises that instead of the errors of the
+  sources, which are logged, the first one chained as its cause.
 - Delivery is flow-controlled - a source producing faster than the merged stream is consumed is
   suspended instead of buffering.
 - All sources are closed when the merged stream ends, however it ends - exhausted, failed, or
@@ -347,8 +353,9 @@ the one path which keeps the buffer.
 
 ## Cancellation and Failure Semantics
 
-The helpers are implemented with local `ContextTaskGroup`s, running their work with
-`ContextTaskGroup.run(...)` instead of `ctx.spawn(...)`.
+The helpers run their work in local tasks joined before they return - a local `ContextTaskGroup`,
+with `ContextTaskGroup.run(...)` instead of `ctx.spawn(...)`, except `stream_concurrently`, which
+joins its producers itself so it can release every source before raising.
 
 That gives them predictable behavior:
 
