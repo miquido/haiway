@@ -15,13 +15,16 @@ from typing import Any
 import pytest
 
 import haiway
-from haiway import TemporaryDirectory
+from haiway import JobException, Jobs, State, TemporaryDirectory, ctx
 from haiway.context.disposables import ContextDisposables, Disposables
+from haiway.context.jobs import InMemoryJobsStore, JobClaim, JobRequest
+from haiway.context.tasks import ContextTaskGroup
 from haiway.helpers import FileException, SubprocessException
 from haiway.helpers import files as files_module
 from haiway.helpers import processes as processes_module
 from haiway.helpers import temporary as temporary_module
 from haiway.utils.exceptions import raise_collected
+from tests.job_helpers import MemoryStore
 from tests.test_subprocess import (
     GRANDCHILD,
     SLEEPING,
@@ -658,3 +661,199 @@ async def test_file_read_failure(tmp_path: Path) -> None:
 
     async with leaving_no_cycles():
         await raised(scenario, FileException)
+
+
+class Other(Exception):
+    pass
+
+
+class Request(State):
+    pass
+
+
+class Output(State):
+    pass
+
+
+async def failing() -> None:
+    raise Failure()
+
+
+@pytest.mark.asyncio
+async def test_scope_exit_failure() -> None:
+    async def scenario() -> None:
+        async with ctx.scope("failing", disposables=(Disposal(exiting=Failure),)):
+            pass
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+async def test_scope_exit_reraised() -> None:
+    async def scenario() -> None:
+        async with ctx.scope("reraising", disposables=(Reraising(),)):
+            raise Failure()
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+async def test_scope_exit_failures() -> None:
+    async def scenario() -> None:
+        async with ctx.scope("failing", disposables=(Disposal(exiting=Other),)):
+            ctx.spawn(failing)
+
+    async with leaving_no_cycles():
+        await raised(scenario, ExceptionGroup)
+
+
+@pytest.mark.asyncio
+async def test_scope_task_failure() -> None:
+    async def scenario() -> None:
+        async with ctx.scope("spawning"):
+            ctx.spawn(failing)
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_scope_join_cancelled(isolated: bool) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def waiting() -> None:
+        started.set()
+        await release.wait()
+
+    async def scenario() -> None:
+        async with ctx.scope("joining", isolated=isolated):
+            ctx.spawn(waiting)
+
+    async with leaving_no_cycles():
+        running: asyncio.Task[None] = asyncio.create_task(scenario())
+        await started.wait()  # joining it
+        running.cancel()
+        release.set()
+        try:
+            await running
+
+        except asyncio.CancelledError:
+            pass
+
+        else:
+            pytest.fail("CancelledError not raised")
+
+        finally:
+            del running
+
+
+@pytest.mark.asyncio
+async def test_context_disposables_task_failure() -> None:
+    async def scenario() -> None:
+        async with ctx.scope("spawning"):
+            async with ctx.disposables(Disposal()):
+                ctx.spawn(failing)
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [None, Other])
+async def test_context_task_group_failure(body: type[Exception] | None) -> None:
+    # the group itself - the helpers using it keep their tasks, and so their failures, in
+    # frames of their own
+    async def scenario() -> None:
+        async with ContextTaskGroup():
+            ContextTaskGroup.run(failing)
+            if body is not None:
+                raise body()
+
+    async with leaving_no_cycles():
+        await raised(scenario, body or Failure)
+
+
+@pytest.mark.asyncio
+async def test_events_subscription_thrown() -> None:
+    async def scenario() -> None:
+        async with ctx.scope("subscribing", isolated=True):
+            await ctx.subscribe(Request).athrow(Failure())
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+async def test_job_failure() -> None:
+    @Jobs.register(name="cycles_failing")
+    async def failing_job(request: Request) -> Output:
+        raise Failure()
+
+    async def scenario() -> None:
+        async with Jobs.scope(store=InMemoryJobsStore()):
+            job = await Jobs.spawn(failing_job, Request())
+            try:
+                async with asyncio.timeout(5):
+                    await job.wait(interval=0.01)
+
+            except JobException:
+                pass  # caught here - the task which entered the scope must not keep it
+
+            else:
+                pytest.fail("JobException not raised")
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
+async def test_job_exit(signal: type[KeyboardInterrupt | SystemExit]) -> None:
+    @Jobs.register(name=f"cycles_exiting_{signal.__name__}")
+    async def exiting(request: Request) -> Output:
+        raise signal()
+
+    async def scenario() -> None:
+        # caught within the task - raised out of it, asyncio would raise it out of the loop
+        try:
+            async with Jobs.scope(store=InMemoryJobsStore()):
+                await Jobs.spawn(exiting, Request())
+                await asyncio.sleep(5)  # ended by the exit of the job
+
+        except signal:
+            pass
+
+        else:
+            pytest.fail(f"{signal.__name__} not raised")
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())
+
+
+class BreachingStore(MemoryStore):
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        request: JobRequest | None = await super().claim(claim)
+        # a name which was not requested, a breach of the contract which stops the executor
+        return None if request is None else request.updating(name="cycles_not_requested")
+
+
+@pytest.mark.asyncio
+async def test_job_claim_breach() -> None:
+    @Jobs.register(name="cycles_claimed")
+    async def claimed(request: Request) -> Output:
+        return Output()
+
+    async def scenario() -> None:
+        known: set[asyncio.Task[Any]] = asyncio.all_tasks()
+        async with Jobs.scope(store=BreachingStore()):
+            executor: set[asyncio.Task[Any]] = asyncio.all_tasks() - known
+            await Jobs.spawn(claimed, Request())
+            _, running = await asyncio.wait(executor, timeout=5)  # stopped by the breach
+            assert not running, "executor not stopped"
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())

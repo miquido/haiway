@@ -325,6 +325,10 @@ class JobsExecutor:
             claim.add_done_callback(give_back)
             raise
 
+        finally:
+            # holds what it raised through this frame - kept by a local, it would keep itself
+            del claim
+
     async def _claiming(
         self,
         runner: UUID,
@@ -582,8 +586,17 @@ class JobsExecutor:
                 expired=limit.expired(),
             )
 
+        finally:
+            # the try, and the limit holding it, hold what it raised or returned - its traceback
+            # holds this frame, kept by a local it would keep itself
+            del attempt, limit
+
         if isinstance(result, KeyboardInterrupt | SystemExit):
-            raise result  # ends the runtime, the try counts as failed
+            try:
+                raise result  # ends the runtime, the try counts as failed
+
+            finally:
+                del result  # its traceback holds this frame - kept by a local, it would keep itself
 
         # also when the runtime stopped the try, or past the time limit, when the job ignored its
         # cancellation - the store takes a late result while the job is pending, and a result
@@ -662,3 +675,8 @@ async def _attempt(
         # returned rather than raised, which asyncio would raise out of the event loop at once,
         # before the try is given back and the runtime shut down
         return signal
+
+    finally:
+        # the limit holds the task of this try, which holds what it raised or returned - its
+        # traceback holds this frame, kept by a parameter it would keep itself
+        del limit

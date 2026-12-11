@@ -131,7 +131,13 @@ class EventsSubscription[Payload: State](AsyncGenerator[Payload]):
         # ending a subscription which is still perfectly usable
         exception: BaseException = thrown_exception(typ, val, tb)
         self._finish()
-        raise exception
+        try:
+            raise exception
+
+        finally:
+            # its traceback holds this frame - kept by a local or a parameter, it would keep
+            # itself
+            del exception, typ, val
 
     async def aclose(self) -> None:
         # there is no cleanup to run within - closing only ends the iteration,

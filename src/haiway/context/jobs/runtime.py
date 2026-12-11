@@ -61,6 +61,7 @@ class _Closed:
         interruption: KeyboardInterrupt | SystemExit | None,
     ) -> None:
         # the exit raised by a job, raised by Jobs.scope once closed, None when none was raised
+        # or once Jobs.scope raised it
         self.interruption: KeyboardInterrupt | SystemExit | None = interruption
 
 
@@ -124,7 +125,14 @@ class JobsRuntime:
         match self._state:
             case _Closed(interruption=KeyboardInterrupt() | SystemExit() as interruption):
                 self._owner.uncancel()
-                raise interruption
+                # raised once and not kept - its traceback holds the frames of the try and of
+                # the scope, which hold this runtime, so kept here it would keep itself
+                self._state = _Closed(None)
+                try:
+                    raise interruption
+
+                finally:
+                    del interruption
 
             case "open" | _Stopping() | _Closed():
                 return  # no job raised an exit
