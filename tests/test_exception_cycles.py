@@ -15,7 +15,16 @@ from typing import Any
 import pytest
 
 import haiway
-from haiway import JobException, Jobs, State, TemporaryDirectory, ctx, timeout
+from haiway import (
+    AsyncQueue,
+    AsyncStream,
+    JobException,
+    Jobs,
+    State,
+    TemporaryDirectory,
+    ctx,
+    timeout,
+)
 from haiway.context.disposables import ContextDisposables, Disposables
 from haiway.context.jobs import InMemoryJobsStore, JobClaim, JobRequest
 from haiway.context.tasks import ContextTaskGroup
@@ -1042,9 +1051,6 @@ async def test_concurrently_failure(count: int, concurrent_tasks: int, failing: 
 
 
 @pytest.mark.asyncio
-# AsyncStream keeps the error it finished with and raises it from a frame holding itself - a cycle
-# of its own, removed separately; drop this mark together with that fix
-@pytest.mark.xfail(strict=True, reason="AsyncStream keeps itself through its finish reason")
 @pytest.mark.parametrize("exhaustive", [False, True])
 # the merged stream waiting for the next element when the source fails, or ended already when
 # asked for the next one
@@ -1092,9 +1098,6 @@ async def releasing() -> AsyncGenerator[int]:
 
 
 @pytest.mark.asyncio
-# AsyncStream keeps the StopAsyncIteration it finished with and raises it from a frame holding
-# itself - a cycle of its own, removed separately; drop this mark together with that fix
-@pytest.mark.xfail(strict=True, reason="AsyncStream keeps itself through its finish reason")
 async def test_stream_concurrently_release_failure() -> None:
     async def exhausting() -> AsyncGenerator[int]:
         await asyncio.sleep(0)  # the other source starts first
@@ -1118,9 +1121,6 @@ async def test_stream_concurrently_release_failure() -> None:
 
 
 @pytest.mark.asyncio
-# AsyncStream keeps the StopAsyncIteration it finished with and raises it from a frame holding
-# itself - a cycle of its own, removed separately; drop this mark together with that fix
-@pytest.mark.xfail(strict=True, reason="AsyncStream keeps itself through its finish reason")
 @pytest.mark.parametrize("exhaustive", [False, True])
 async def test_stream_concurrently_failure_after_releases(exhaustive: bool) -> None:
     async def failing_source() -> AsyncGenerator[int]:
@@ -1143,21 +1143,7 @@ async def test_stream_concurrently_failure_after_releases(exhaustive: bool) -> N
 
 @pytest.mark.asyncio
 # the merged stream running out, or being closed, when the consumer is cancelled
-@pytest.mark.parametrize(
-    "closing",
-    [
-        # AsyncStream keeps the StopAsyncIteration it finished with, as above - running out
-        # only; drop this mark together with that fix
-        pytest.param(
-            False,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="AsyncStream keeps itself through its finish reason",
-            ),
-        ),
-        True,
-    ],
-)
+@pytest.mark.parametrize("closing", [False, True])
 async def test_stream_concurrently_cancelled_while_releasing(closing: bool) -> None:
     async def exhausting() -> AsyncGenerator[int]:
         await asyncio.sleep(0)  # the other source starts first
@@ -1183,3 +1169,49 @@ async def test_stream_concurrently_cancelled_while_releasing(closing: bool) -> N
 
     async with leaving_no_cycles():
         await raised(scenario, asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True], ids=["finished", "waiting"])
+@pytest.mark.parametrize("source", [AsyncQueue[int], AsyncStream[int]], ids=["queue", "stream"])
+async def test_source_finished_iteration(
+    source: Callable[[], AsyncQueue[int] | AsyncStream[int]],
+    waiting: bool,
+) -> None:
+    async def scenario() -> None:
+        finished: AsyncQueue[int] | AsyncStream[int] = source()
+        if waiting:  # ended while the consumer waits for an element
+            asyncio.get_running_loop().call_soon(finished.finish)
+
+        else:
+            finished.finish()
+
+        async for _ in finished:
+            pass
+
+        async for _ in finished:  # every later read ends it the same way
+            pass
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())
+
+
+@pytest.mark.asyncio
+async def test_queue_finished_reads() -> None:
+    async def scenario() -> None:
+        finished: AsyncQueue[int] = AsyncQueue()
+        finished.finish()
+        try:
+            finished.pending_next()
+
+        except StopAsyncIteration:
+            pass  # dropped here, unlike pytest.raises which keeps it
+
+        try:
+            await finished.next()
+
+        except StopAsyncIteration:
+            pass
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())

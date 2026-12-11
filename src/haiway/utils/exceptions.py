@@ -4,9 +4,23 @@ from types import TracebackType
 from typing import cast
 
 __all__ = (
+    "finish_exception",
     "raise_collected",
     "thrown_exception",
 )
+
+
+def finish_exception(
+    reason: BaseException | type[StopAsyncIteration],
+    traceback: TracebackType | None,
+    /,
+) -> BaseException:
+    # a normal end is raised as a fresh exception each time - one kept and raised again
+    # would keep every frame it went through, the consumer's holding its source included
+    if isinstance(reason, BaseException):
+        return reason.with_traceback(traceback)
+
+    return reason()
 
 
 def thrown_exception(

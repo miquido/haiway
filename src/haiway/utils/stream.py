@@ -10,7 +10,7 @@ from types import TracebackType
 from typing import Any, NoReturn, final
 
 from haiway.types import assign
-from haiway.utils.exceptions import thrown_exception
+from haiway.utils.exceptions import finish_exception, thrown_exception
 from haiway.utils.loops import loop_safe
 
 __all__ = ("AsyncStream",)
@@ -71,7 +71,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             "_waiting",
             None,
         )
-        self._finish_reason: BaseException | None
+        self._finish_reason: BaseException | type[StopAsyncIteration] | None
         assign(
             self,
             "_finish_reason",
@@ -184,11 +184,13 @@ class AsyncStream[Element](AsyncGenerator[Element]):
         if self.finished:
             return  # already finished, ignore
 
-        reason: BaseException = exception if exception is not None else StopAsyncIteration()
+        reason: BaseException | type[StopAsyncIteration] = (
+            StopAsyncIteration if exception is None else exception
+        )
         assign(
             self,
             "_finish_traceback",
-            reason.__traceback__,
+            None if exception is None else exception.__traceback__,
         )
         assign(
             self,
@@ -205,7 +207,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             consumed.set_result(None)
 
         if self._waiting is not None and not self._waiting.done():
-            self._waiting.set_exception(reason.with_traceback(self._finish_traceback))
+            self._waiting.set_exception(finish_exception(reason, self._finish_traceback))
 
     def cancel(self) -> None:
         """
@@ -241,7 +243,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             raise RuntimeError("Only a single stream consumer is supported!")
 
         if self._finish_reason is not None:
-            raise self._finish_reason.with_traceback(self._finish_traceback)
+            raise finish_exception(self._finish_reason, self._finish_traceback)
 
         while self._pending:
             consumed: Future[None]
@@ -253,8 +255,8 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             consumed.set_result(None)
             return pending
 
+        waiting: Future[Element] = self._loop.create_future()
         try:
-            waiting: Future[Element] = self._loop.create_future()
             assign(
                 self,
                 "_waiting",
@@ -274,6 +276,8 @@ class AsyncStream[Element](AsyncGenerator[Element]):
                 "_waiting",
                 None,
             )
+            # holds what it raised through this frame - kept by a local, it would keep itself
+            del waiting
 
     async def asend(
         self,
