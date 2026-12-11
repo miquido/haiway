@@ -85,10 +85,11 @@ the docs at https://miquido.github.io/haiway/ rather than guessing - names chang
 
 Haiway already ships helpers agents tend to skip: `@retry`, `@timeout`, `@throttle`, `@cache`,
 `@asynchronous`, `gather`/`concurrently`/`stream_concurrently`, `AsyncQueue`, `getenv_*`/`DefaultEnv`,
-`Validator`/`Verifier`, `AttributePath`, `Files`, `Configuration`, `URITemplate`, `Paginated`, the
-event bus, and the extras (`httpx`, `postgres`, `rabbitmq`, `starlette`, `fastapi`, `opentelemetry`).
-Scan `references/overlooked.md` before writing retry loops, env parsing, caching, queues, URL
-building, file access or a client wrapper, and before adding a third-party dependency.
+`Validator`/`Verifier`, `AttributePath`, `Files`, `TemporaryDirectory`, `Subprocess`,
+`Configuration`, `URITemplate`, `Paginated`, the event bus, and the extras (`httpx`, `postgres`,
+`rabbitmq`, `starlette`, `fastapi`, `opentelemetry`). Scan `references/overlooked.md` before writing
+retry loops, env parsing, caching, queues, URL building, file access, temporary directories,
+subprocesses or a client wrapper, and before adding a third-party dependency.
 
 ## Workflow
 

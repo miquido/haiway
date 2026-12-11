@@ -532,6 +532,39 @@ sensitive wherever those are.
   by it either.
 - The scope is bound to the event loop that entered it.
 
+### Replacing the opener
+
+`TemporaryDirectory.access` does not open files itself. It calls the `TemporaryAccessing` protocol
+implementation the state was constructed with, the way `File` calls `FileReading` and `FileWriting`
+and `Files` calls `FileAccessing`. `prepared(...)` injects the implementation which opens files
+relative to the descriptor of the directory. `TemporaryAccessing` is exported from `haiway.helpers`,
+next to `TemporaryWriting` and `TemporaryCopying`, which stand the same way behind `write` and
+`copy`.
+
+```python
+class TemporaryAccessing(Protocol):
+    def __call__(
+        self,
+        *,
+        name: str,
+        create: bool,
+        exclusive: bool,
+        mode: int,
+    ) -> FileAccess: ...
+```
+
+All four arguments are keyword-only, so that an implementation of `FileAccessing` - whose path is
+positional - is not mistaken for one. The returned `FileAccess` opens the file when it is entered.
+An implementation has to keep the guarantees of `access`: the name is relative to the directory and
+never leads out of it, no symbolic link is followed, and anything it creates is limited to the owner
+bits. It raises `FileException` for an invalid name or a closed directory when called, and for the
+failures of opening when the context is entered.
+
+Implement it to test code which uses `TemporaryDirectory.access` without a disk, or to back the
+directory with something other than the local file system. Construct the state with
+`TemporaryDirectory(path, writing=..., copying=..., accessing=...)` and install it in the scope.
+Without such a need, use `TemporaryDirectory.prepared(...)`.
+
 ### Telemetry
 
 - Debug events `temporary_directory.created` and `temporary_directory.removed` with the directory

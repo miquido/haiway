@@ -196,3 +196,46 @@ an advisory lock for the block; writes are not atomic.
 Symbolic links are refused anywhere in the path - mind `/tmp` and `/var` on macOS. Passing
 `Files.access(...)` as a disposable installs `File` in the scope: `await File.read()`.
 `Files.traverse(path)` lists a directory. Errors are `FileException`.
+`File.read(start=..., length=...)` reads a byte range (`length=None` reads to the end).
+`Directory("data")` as state gives `Directory.access(name, create=..., exclusive=..., mode=...)`
+with the same behavior for names relative to it: relative only, no `..` component, symbolic links
+refused (on Windows only the final one).
+
+## Temporary directories and subprocesses - root package, POSIX only
+
+```python
+async with ctx.scope(
+    "job",
+    disposables=(TemporaryDirectory.prepared({"in/a.txt": "x"}, prefix="job-"),),
+):
+    async with TemporaryDirectory.access("out/b.bin", create=True) as file:
+        await file.write(b"...")
+    async with ctx.scope(
+        "tool",
+        disposables=(
+            Subprocess.running(
+                "ls",
+                "out",
+                environment=dict(os.environ),
+                directory=ctx.state(TemporaryDirectory).path,
+            ),
+        ),
+    ):
+        process = ctx.state(Subprocess)
+        out, err, status = await asyncio.gather(
+            process.stdout.read(), process.stderr.read(), process.wait()
+        )
+```
+
+- `TemporaryDirectory.prepared(...)` is a private directory removed with its contents when the scope
+  exits, also on error or cancellation. The default parent is the current working directory, not
+  the system temp dir. `write`, `copy` and `access` take names relative to it: absolute names, empty
+  components and `.`/`..` components are refused with `FileException`; `write` and `copy` never
+  overwrite. `access` opens relative to the held-open directory, refuses symbolic links and
+  returns a `File`, as `Files.access` does.
+- `Subprocess.running(executable, *args, environment=..., directory=...)` has no shell and no
+  inherited environment (pass `dict(os.environ)` to inherit). It yields `Subprocess` with raw
+  asyncio `stdin`, `stdout`, `stderr`, `pid`, `returncode` and `wait()`. The scope exit stops the
+  process and its descendants. Read `stdout` and `stderr` concurrently, or a full pipe stalls the
+  process. Call `await Subprocess.snapshot()` before an action which may orphan descendants.
+  Errors are `SubprocessException`.
