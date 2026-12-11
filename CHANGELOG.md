@@ -2,6 +2,28 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Fixed
+
+- A `Jobs.scope` no longer keeps its runtime, its store session and the task which entered it alive
+  in a reference cycle after it ends: they are freed without waiting for a gc pass.
+- A job past its `time_limit`, a function past its `@timeout`, and a RabbitMQ operation or publish
+  confirmation past its timeout no longer leave the `TimeoutError` (and the frames it was raised
+  through) in a cycle with the task through the `asyncio.Timeout`. A failed RabbitMQ publish no
+  longer keeps its exception alive in a cycle either.
+- `stream_concurrently` no longer cancels the remaining producers again each time another one
+  completes, which cut short the release of sources still closing. A source error ends the merge at
+  once also with `exhaustive=True`, so no other source is read further only to drop what it gave.
+- `process_concurrently`, `execute_concurrently`, `concurrently` and an empty `stream_concurrently`
+  no longer keep a failure alive in a cycle through their frames.
+
+### Changed
+
+- The `TimeoutError` raised by `@timeout` on its limit is a new one chained to the cancellation
+  which stopped the function (a `TimeoutError` the function raises itself passes unchanged), and the `RabbitMQException` raised on an operation or publish confirmation timeout
+  has no `__cause__` any more (it was the `TimeoutError` of the timeout).
+
 ## 0.72.0
 
 Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.71.x

@@ -796,3 +796,119 @@ async def test_ends_when_producer_is_cancelled_while_closing_its_source():
     merged = stream_concurrently(_nothing(), _SlowToClose())
     async with timeout(2):  # used to wait forever
         assert [element async for element in merged] == []
+
+
+def _cleaning(
+    name: str,
+    released: list[str],
+    *,
+    cleanup: float,
+    count: int | None = None,
+) -> AsyncGenerator[str]:
+    async def generator() -> AsyncGenerator[str]:
+        try:
+            index: int = 0
+            while count is None or index < count:
+                # no await between the yields - its producer waits for the merge to take
+                # each element, leaving the source suspended at the yield
+                yield f"{name}{index}"
+                index += 1
+
+        finally:
+            try:
+                await sleep(cleanup)  # an async cleanup, cut short by a cancellation
+
+            except CancelledError:
+                released.append(f"{name} interrupted")
+                raise
+
+            released.append(f"{name} released")
+
+    return generator()
+
+
+@mark.asyncio
+async def test_releases_many_sources_without_cutting_their_cleanup_when_left_early():
+    released: list[str] = []
+    async with ctx.closing(
+        stream_concurrently(
+            _cleaning("a", released, cleanup=0.01),
+            _cleaning("b", released, cleanup=0.02),
+            _cleaning("c", released, cleanup=0.03),
+        )
+    ) as merged:
+        async for _ in merged:
+            break
+
+    # each producer is cancelled once, when the merge ends - the completion of
+    # another one must not cancel it again while it releases its source
+    assert sorted(released) == ["a released", "b released", "c released"]
+
+
+@mark.asyncio
+async def test_releases_many_sources_without_cutting_their_cleanup_when_one_runs_out():
+    released: list[str] = []
+    items: list[str] = [
+        item
+        async for item in stream_concurrently(
+            _cleaning("a", released, cleanup=0.01, count=1),
+            _cleaning("b", released, cleanup=0.02),
+            _cleaning("c", released, cleanup=0.03),
+        )
+    ]
+
+    assert "a0" in items
+    assert sorted(released) == ["a released", "b released", "c released"]
+
+
+@mark.asyncio
+async def test_releases_many_sources_without_cutting_their_cleanup_when_one_fails_to_close():
+    released: list[str] = []
+
+    async def failing_to_close() -> AsyncGenerator[str]:
+        try:
+            while True:
+                yield "x"
+
+        finally:
+            raise FakeException("release failed")
+
+    # the failed release is chained as the cause of the closing, which takes precedence
+    async with ctx.closing(
+        stream_concurrently(
+            failing_to_close(),
+            _cleaning("b", released, cleanup=0.02),
+            _cleaning("c", released, cleanup=0.03),
+            exhaustive=True,
+        )
+    ) as merged:
+        async for _ in merged:
+            break
+
+    assert sorted(released) == ["b released", "c released"]
+
+
+@mark.asyncio
+@mark.parametrize("exhaustive", [False, True])
+async def test_pulls_nothing_from_a_source_after_another_one_failed(exhaustive: bool):
+    pulled: list[int] = []
+    delivered: list[int | str] = []
+
+    async def counting() -> AsyncGenerator[int]:
+        index: int = 0
+        while True:
+            pulled.append(index)
+            yield index
+            index += 1
+
+    async def failing() -> AsyncGenerator[str]:
+        yield "a"
+        await sleep(0)
+        raise FakeException("source failed")
+
+    with raises(FakeException, match="source failed"):
+        async for item in stream_concurrently(counting(), failing(), exhaustive=exhaustive):
+            delivered.append(item)
+
+    # an element pulled after the merge ended would be dropped without a trace
+    assert pulled == [item for item in delivered if isinstance(item, int)]

@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 import haiway
-from haiway import JobException, Jobs, State, TemporaryDirectory, ctx
+from haiway import JobException, Jobs, State, TemporaryDirectory, ctx, timeout
 from haiway.context.disposables import ContextDisposables, Disposables
 from haiway.context.jobs import InMemoryJobsStore, JobClaim, JobRequest
 from haiway.context.tasks import ContextTaskGroup
@@ -72,6 +72,11 @@ async def leaving_no_cycles() -> AsyncGenerator[None]:
                 garbage.f_code.co_qualname
                 for garbage in gc.garbage
                 if isinstance(garbage, FrameType) and garbage.f_code.co_filename.startswith(HAIWAY)
+            }
+            | {
+                type(garbage).__qualname__
+                for garbage in gc.garbage
+                if type(garbage).__module__.startswith("haiway.")
             }
         )
         assert not cyclic, f"left for the collector: {', '.join(cyclic)}"
@@ -840,6 +845,16 @@ async def test_gather_failure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_timeout_expired() -> None:
+    @timeout(0.01)
+    async def stalling() -> None:
+        await asyncio.sleep(5)
+
+    async with leaving_no_cycles():
+        await raised(stalling, TimeoutError)
+
+
+@pytest.mark.asyncio
 async def test_events_subscription_thrown() -> None:
     async def scenario() -> None:
         async with ctx.scope("subscribing", isolated=True):
@@ -867,6 +882,40 @@ async def test_job_failure() -> None:
 
             else:
                 pytest.fail("JobException not raised")
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())
+
+
+@pytest.mark.asyncio
+async def test_jobs_scope_exit() -> None:
+    async def scenario() -> None:
+        async with Jobs.scope(store=InMemoryJobsStore()):
+            await asyncio.sleep(0)
+
+    async with leaving_no_cycles():
+        await asyncio.create_task(scenario())
+
+
+@pytest.mark.asyncio
+async def test_job_time_limit() -> None:
+    @Jobs.register(name="cycles_stalling", time_limit=0.01)
+    async def stalling(request: Request) -> Output:
+        await asyncio.sleep(5)
+        return Output()
+
+    async def scenario() -> None:
+        async with Jobs.scope(store=InMemoryJobsStore()):
+            job = await Jobs.spawn(stalling, Request())
+            detail: str | None = None
+            try:
+                async with asyncio.timeout(5):
+                    await job.wait(interval=0.01)
+
+            except JobException as exc:
+                detail = str(exc.detail)
+
+            assert detail == "TimeoutError"
 
     async with leaving_no_cycles():
         await asyncio.create_task(scenario())
@@ -919,3 +968,115 @@ async def test_job_claim_breach() -> None:
 
     async with leaving_no_cycles():
         await asyncio.create_task(scenario())
+
+
+def failing_at(failing: int, /) -> Callable[[int], Coroutine[Any, Any, None]]:
+    async def handler(element: int) -> None:
+        # the others are still running when it fails - they are cancelled
+        if element == failing:
+            raise Failure()
+
+        await asyncio.sleep(5)
+
+    return handler
+
+
+# the limit reached, a failure of the task just spawned finds `spawn` waiting for a free slot
+FAN_OUT: pytest.MarkDecorator = pytest.mark.parametrize(
+    ("count", "concurrent_tasks", "failing"),
+    [(1, 1, 0), (3, 2, 1), (3, 8, 0)],
+)
+
+
+@pytest.mark.asyncio
+@FAN_OUT
+async def test_process_concurrently_failure(
+    count: int,
+    concurrent_tasks: int,
+    failing: int,
+) -> None:
+    async def scenario() -> None:
+        async with ctx.scope("processing", isolated=True):
+            await haiway.process_concurrently(
+                range(count),
+                failing_at(failing),
+                concurrent_tasks=concurrent_tasks,
+            )
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+@FAN_OUT
+async def test_execute_concurrently_failure(
+    count: int,
+    concurrent_tasks: int,
+    failing: int,
+) -> None:
+    async def scenario() -> None:
+        async with ctx.scope("executing", isolated=True):
+            await haiway.execute_concurrently(
+                failing_at(failing),
+                range(count),
+                concurrent_tasks=concurrent_tasks,
+            )
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+@FAN_OUT
+async def test_concurrently_failure(count: int, concurrent_tasks: int, failing: int) -> None:
+    async def scenario() -> None:
+        handler = failing_at(failing)
+        async with ctx.scope("running", isolated=True):
+            await haiway.concurrently(
+                [handler(element) for element in range(count)],
+                concurrent_tasks=concurrent_tasks,
+            )
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+# AsyncStream keeps the error it finished with and raises it from a frame holding itself - a cycle
+# of its own, removed separately; drop this mark together with that fix
+@pytest.mark.xfail(strict=True, reason="AsyncStream keeps itself through its finish reason")
+@pytest.mark.parametrize("exhaustive", [False, True])
+# the merged stream waiting for the next element when the source fails, or ended already when
+# asked for the next one
+@pytest.mark.parametrize("waiting", [True, False])
+async def test_stream_concurrently_source_failure(exhaustive: bool, waiting: bool) -> None:
+    async def failing_source() -> AsyncGenerator[int]:
+        yield 0
+        await asyncio.sleep(0.01 if waiting else 0)
+        raise Failure()
+
+    async def idle() -> AsyncGenerator[int]:
+        await asyncio.sleep(5)
+        yield 1
+
+    async def scenario() -> None:
+        async with ctx.scope("streaming", isolated=True):
+            async for _ in haiway.stream_concurrently(
+                failing_source(),
+                idle(),
+                exhaustive=exhaustive,
+            ):
+                if not waiting:
+                    await asyncio.sleep(0.01)
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+async def test_stream_concurrently_nothing_thrown() -> None:
+    async def scenario() -> None:
+        await haiway.stream_concurrently().athrow(Failure())
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
