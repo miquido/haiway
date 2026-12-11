@@ -61,13 +61,6 @@ class StreamResponse(StreamingResponse):
 
     Notes
     -----
-    A server advertising ASGI spec version 2.4 or newer is required, which is
-    the one reporting a gone consumer by failing the send. Below that version
-    the framework ends a streamed response by cancelling it, which can not close
-    a body whose cleanup awaits anything - the cancellation is delivered again
-    at the first await of that cleanup, leaving the body suspended halfway
-    through it.
-
     A generator opening a scope of its own has to keep it inside itself - a
     scope entered around building the generator is already released by the time
     the streaming starts.

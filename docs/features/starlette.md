@@ -355,12 +355,6 @@ ends - when it ran out and when the consumer went away. That is what a generator
 needs: an abandoned generator is otherwise finalized by the garbage collector, in a fresh context,
 where a scope it opened can no longer be released.
 
-Closing is what runs the cleanup of the generator, so it has to be able to await - releasing a
-connection or leaving a scope usually does. That requires a server advertising ASGI spec version 2.4
-or newer, the one reporting a gone consumer by failing the send: below that version the framework
-ends a streamed response by cancelling it, and the cancellation would be delivered again at the
-first await of the cleanup, leaving the generator suspended halfway through it.
-
 A generator opening a scope of its own has to keep it inside itself:
 
 ```python
@@ -415,13 +409,11 @@ which can fail before returning the response, and send a failure which happens l
 stream - a final event saying so - before letting it propagate.
 
 A consumer which goes away mid-stream is not a failure of the response it ended, and is recorded as
-`Response streaming ended by a disconnected consumer` at debug level rather than as an error. It
-ends the request the same way whichever shape it arrives in - as a cancelled response below ASGI
-spec version 2.4, and as a `ClientDisconnect` from the send above it - so a feed a consumer
-eventually leaves does not turn every connection into a failed request. A gone consumer is the send
-failing, which is what tells it apart from a body failing with an `OSError` of its own: the latter
-is the failure of the response it was producing and is recorded as one, even though the framework
-reports both to the server as a `ClientDisconnect`.
+`Response streaming ended by a disconnected consumer` at debug level rather than as an error, so a
+feed a consumer eventually leaves does not turn every connection into a failed request. A gone
+consumer is the send failing, which is what tells it apart from a body failing with an `OSError` of
+its own: the latter is the failure of the response it was producing and is recorded as one, even
+though the framework reports both to the server as a `ClientDisconnect`.
 
 ## Observability
 

@@ -145,8 +145,7 @@ app = application(context, routers=(router,), exception_handler=handle_500)
 - Startup and shutdown work is a disposable of the context. One `ServerContext` backs one
   application run: build a new context and application for each test.
 - Stream with `StreamResponse(generator, media_type="text/event-stream")`; it keeps the request
-  scope open until the last chunk. It takes an `AsyncGenerator` and needs a server on ASGI spec 2.4
-  or newer; a generator that needs a scope of its own keeps it inside its body.
+  scope open until the last chunk. It takes an `AsyncGenerator`; a generator that needs a scope of its own keeps it inside its body.
 - A `State` is not a pydantic type: FastAPI refuses it as a return annotation or body parameter.
   Read input with `State.from_mapping(...)`/`from_json(...)` - unknown keys are refused, pass
   `ignore_extra=True` for a third-party payload which carries more than the State declares - and

@@ -2,7 +2,10 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
-## Unreleased
+## 0.72.0
+
+Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.71.x
+have to be recreated, and generic type aliases may now refuse arguments they used to accept.
 
 ### Added
 
