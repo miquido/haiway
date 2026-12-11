@@ -586,14 +586,16 @@ class AnyAttribute(_MetadataAnnotation):
 
 class _AliasTarget:
     # what an alias stands for, bound once the target is resolved - a cell the alias
-    # holds, since the alias itself can't change after it is made
-    __slots__ = ("annotation",)
+    # holds, since the alias itself can't change after it is made. copies annotated while
+    # it is not resolved yet are resolved with it
+    __slots__ = ("annotation", "copies")
 
     def __init__(
         self,
         annotation: AttributeAnnotation | None = None,
     ) -> None:
         self.annotation: AttributeAnnotation | None = annotation
+        self.copies: list[AliasAttribute] = []
 
 
 @final
@@ -681,7 +683,7 @@ class AliasAttribute:
         self,
         annotations: Sequence[Any],
     ) -> AttributeAnnotation:
-        return self.__class__(
+        copy: AliasAttribute = self.__class__(
             type_alias=self.type_alias,
             module=self.module,
             annotations=annotations,
@@ -689,6 +691,10 @@ class AliasAttribute:
                 self._resolved.annotated(annotations) if self._resolved is not None else None
             ),
         )
+        if self._resolved is None:
+            self._target.copies.append(copy)
+
+        return copy
 
     def resolve(
         self,
@@ -700,6 +706,11 @@ class AliasAttribute:
 
         else:
             self._target.annotation = target
+
+        for copy in self._target.copies:
+            copy.resolve(target)
+
+        self._target.copies.clear()
 
     @property
     def is_resolved(self) -> bool:
@@ -2215,159 +2226,6 @@ def _resolve_literal(
     )
 
 
-def _finalize_alias_resolution(  # noqa: C901, PLR0912
-    attribute: AttributeAnnotation,
-    *,
-    alias_name: str,
-    alias_module: str,
-    alias_target: AttributeAnnotation,
-    visited: set[int],
-) -> None:
-    attribute_id = id(attribute)
-    if attribute_id in visited:
-        return
-
-    visited.add(attribute_id)
-
-    if isinstance(attribute, AliasAttribute):
-        # the declared alias, never the reported one - `alias` is overridden by an
-        # `Alias(...)` annotation, which would leave an annotated recursive use
-        # unmatched here and unresolved by the time it is validated against
-        if attribute.type_alias == alias_name and attribute.module == alias_module:
-            if not attribute.is_resolved:
-                attribute.resolve(alias_target)
-
-            if attribute.is_resolved:
-                _finalize_alias_resolution(
-                    attribute.resolved,
-                    alias_name=alias_name,
-                    alias_module=alias_module,
-                    alias_target=alias_target,
-                    visited=visited,
-                )
-
-        elif attribute.is_resolved:
-            _finalize_alias_resolution(
-                attribute.resolved,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-    elif isinstance(attribute, UnionAttribute):
-        for alternative in attribute.alternatives:
-            _finalize_alias_resolution(
-                alternative,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-    elif isinstance(attribute, TypedDictAttribute):
-        for child in attribute.attributes.values():
-            _finalize_alias_resolution(
-                child,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-        for parameter in attribute.parameters:
-            _finalize_alias_resolution(
-                parameter,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-    elif isinstance(attribute, ObjectAttribute):
-        for child in attribute.attributes.values():
-            _finalize_alias_resolution(
-                child,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-        for parameter in attribute.parameters:
-            _finalize_alias_resolution(
-                parameter,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-    elif isinstance(attribute, SequenceAttribute | SetAttribute):
-        _finalize_alias_resolution(
-            attribute.values,
-            alias_name=alias_name,
-            alias_module=alias_module,
-            alias_target=alias_target,
-            visited=visited,
-        )
-
-    elif isinstance(attribute, TupleAttribute):
-        for value in attribute.values:
-            _finalize_alias_resolution(
-                value,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-    elif isinstance(attribute, OpenTupleAttribute):
-        for value in _tuple_elements(attribute):
-            _finalize_alias_resolution(
-                value,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-    elif isinstance(attribute, MappingAttribute):
-        _finalize_alias_resolution(
-            attribute.keys,
-            alias_name=alias_name,
-            alias_module=alias_module,
-            alias_target=alias_target,
-            visited=visited,
-        )
-        _finalize_alias_resolution(
-            attribute.values,
-            alias_name=alias_name,
-            alias_module=alias_module,
-            alias_target=alias_target,
-            visited=visited,
-        )
-
-    elif isinstance(attribute, CustomAttribute):
-        for parameter in attribute.parameters:
-            _finalize_alias_resolution(
-                parameter,
-                alias_name=alias_name,
-                alias_module=alias_module,
-                alias_target=alias_target,
-                visited=visited,
-            )
-
-    elif isinstance(attribute, ValidableAttribute):
-        _finalize_alias_resolution(
-            attribute.attribute,
-            alias_name=alias_name,
-            alias_module=alias_module,
-            alias_target=alias_target,
-            visited=visited,
-        )
-
-
 def _terminates_recursion(key: Any, value: AttributeAnnotation, /) -> bool:
     # what a resolution still going on within the scope of an alias needs to be found
     # there: an alias being resolved, and a class by itself or as Self. a completed result
@@ -2674,14 +2532,6 @@ def _resolve_generic_type_alias(
     placeholder.resolve(resolved_attribute)
     recursion_guard[use] = resolved_attribute
 
-    _finalize_alias_resolution(
-        resolved_attribute,
-        alias_name=placeholder.type_alias,
-        alias_module=placeholder.module,
-        alias_target=resolved_attribute,
-        visited=set(),
-    )
-
     return resolved_attribute
 
 
@@ -2717,23 +2567,11 @@ def _resolve_type_alias(
         return guard
 
     value: Any = alias_value(alias)
-    recursion_key: str = (
-        f"{alias.__module__}.{alias.__name__}" if alias.__module__ else alias.__name__
-    )
-    if guard := recursion_guard.get(recursion_key):
-        return guard
-
-    alias_name: str = alias.__name__
-    if guard := recursion_guard.get(alias_name):
-        return guard
-
     placeholder = AliasAttribute(
         type_alias=alias.__name__,
         module=alias.__module__ or module,
     )
     recursion_guard[alias] = placeholder
-    recursion_guard[recursion_key] = placeholder
-    recursion_guard[alias_name] = placeholder
 
     resolved_attribute: AttributeAnnotation = _resolve_alias_value(
         alias,
@@ -2745,16 +2583,6 @@ def _resolve_type_alias(
     )
     placeholder.resolve(resolved_attribute)
     recursion_guard[alias] = resolved_attribute
-    recursion_guard[recursion_key] = resolved_attribute
-    recursion_guard[alias_name] = resolved_attribute
-
-    _finalize_alias_resolution(
-        resolved_attribute,
-        alias_name=placeholder.type_alias,
-        alias_module=placeholder.module,
-        alias_target=resolved_attribute,
-        visited=set(),
-    )
 
     return resolved_attribute
 
