@@ -2,6 +2,15 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Fixed
+
+- A type alias given to a bounded or constrained type parameter of a generic alias or State is
+  checked by what it stands for, a recursive one included. It was accepted whatever it stood for.
+- Two TypedDicts or classes of the same qualified name, from different modules or scopes, are no
+  longer taken for one another when one is resolved within the other.
+
 ## 0.72.0
 
 Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.71.x

@@ -1726,6 +1726,32 @@ class _OwnReference:
 
 
 @final
+class _TypeKey:
+    # what is being resolved by its identity and the arguments it is given - another one of
+    # the same name, declared in another module or scope, is another one
+    __slots__ = ("arguments", "origin")
+
+    def __init__(
+        self,
+        origin: Any,
+        arguments: Sequence[AttributeAnnotation] = (),
+    ) -> None:
+        self.origin: Any = origin
+        # by their text - an argument resolved again is another record, holding the same
+        self.arguments: str = ", ".join(str(argument) for argument in arguments)
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _TypeKey)
+            and self.origin is other.origin
+            and self.arguments == other.arguments
+        )
+
+    def __hash__(self) -> int:
+        return hash((id(self.origin), self.arguments))
+
+
+@final
 class _AliasUse:
     # a generic alias by what each of its parameters is bound to, in the order it declares
     # them, as seen from what the class being resolved is referred to by - the same alias
@@ -1882,12 +1908,7 @@ def resolve_self_attribute(
             )
         ] = self_attribute
 
-    recursion_guard[
-        _recursion_key(
-            origin=cls,
-            parameters=tuple(resolved_parameters.values()),
-        )
-    ] = self_attribute
+    recursion_guard[_TypeKey(cls, tuple(resolved_parameters.values()))] = self_attribute
 
     for key, annotation in annotations.items():
         try:
@@ -1947,41 +1968,6 @@ def _declared_self_attribute(
         return None  # inherited from a base - this class has not resolved its own
 
     return self_attribute
-
-
-def _recursion_key(
-    *,
-    origin: Any,
-    parameters: Sequence[AttributeAnnotation] | None = None,
-    alias: str | None = None,
-    alias_module: str | None = None,
-) -> str:
-    recursion_key: str
-    if alias:
-        if module := alias_module:
-            recursion_key = f"{module}.{alias}"
-
-        else:
-            return alias
-
-    else:
-        parameters_str: str
-        if parameters:
-            parameters_str = "[" + ", ".join(str(param) for param in parameters) + "]"
-
-        else:
-            parameters_str = ""
-
-        if qualname := getattr(origin, "__qualname__", None):
-            recursion_key = f"{qualname}{parameters_str}"
-
-        elif module := getattr(origin, "__module__", None):
-            recursion_key = f"{module}.{getattr(origin, '__name__', str(origin))}{parameters_str}"
-
-        else:
-            recursion_key = f"{getattr(origin, '__name__', str(origin))}{parameters_str}"
-
-    return recursion_key
 
 
 def _variadic_parameter(argument: Any, /) -> str | None:
@@ -2158,10 +2144,9 @@ def _resolve_forward_reference(
     if hashable and (guard := recursion_guard.get(resolved)):
         return guard
 
-    # a class being resolved is guarded by its name, which another class can have as
-    # well - the guard found by it is the one of this class only when it describes it
-    recursion_key: str = _recursion_key(origin=resolved)
-    if (guard := recursion_guard.get(recursion_key)) and getattr(guard, "base", None) is resolved:
+    # a class being resolved is guarded by itself, whatever refers to it
+    recursion_key: _TypeKey = _TypeKey(resolved)
+    if guard := recursion_guard.get(recursion_key):
         return guard
 
     attribute: AttributeAnnotation = resolve_attribute(
@@ -2385,12 +2370,14 @@ def _finalize_alias_resolution(  # noqa: C901, PLR0912
 
 def _terminates_recursion(key: Any, value: AttributeAnnotation, /) -> bool:
     # what a resolution still going on within the scope of an alias needs to be found
-    # there: an alias being resolved, and a class by its name or itself. a completed result
+    # there: an alias being resolved, and a class by itself or as Self. a completed result
     # was resolved for the class being what it is referred to by outside of the alias
     if isinstance(value, AliasAttribute):
         return not value.is_resolved
 
-    return isinstance(key, str | type) and isinstance(value, ObjectAttribute | TypedDictAttribute)
+    return isinstance(key, str | type | _TypeKey) and isinstance(
+        value, ObjectAttribute | TypedDictAttribute
+    )
 
 
 def _alias_references(
@@ -2521,12 +2508,9 @@ def _alias_parameters(
             check_type_arguments(
                 alias,
                 tuple(
-                    (parameter, given.base)
+                    (parameter, _checked_type(given, recursion_guard))
                     if isinstance(argument, TypeVar)
                     and (given := resolved_parameters.get(argument.__name__))
-                    # an alias still being resolved is not known yet, it is checked as the
-                    # parameter it is given as
-                    and not (isinstance(given, AliasAttribute) and not given.is_resolved)
                     else (parameter, argument)
                     for parameter, argument in bindings
                 ),
@@ -2579,6 +2563,37 @@ def _alias_parameters(
                     raise
 
     return parameters
+
+
+def _checked_type(
+    given: AttributeAnnotation,
+    recursion_guard: Mapping[Any, AttributeAnnotation],
+    /,
+) -> Any:
+    # what a bound is checked against - an alias still being resolved stands for nothing yet,
+    # it is checked as the alias it is a placeholder of, given what that one was given
+    if not isinstance(given, AliasAttribute) or given.is_resolved:
+        return given.base
+
+    for key, value in recursion_guard.items():
+        if value is not given:
+            continue
+
+        match key:
+            case typing.TypeAliasType():
+                return key
+
+            case _AliasUse() if all(
+                isinstance(parameter, TypeVar) for parameter in key.alias.__type_params__
+            ):
+                return key.alias[
+                    *(_checked_type(argument, recursion_guard) for argument in key.arguments)
+                ]
+
+            case _:
+                pass
+
+    return Any  # an alias taking a signature or variadic arguments - nothing to decide against
 
 
 def _resolve_generic_type_alias(
@@ -2702,10 +2717,8 @@ def _resolve_type_alias(
         return guard
 
     value: Any = alias_value(alias)
-    recursion_key: str = _recursion_key(
-        origin=get_origin(value) or value,
-        alias=alias.__name__,
-        alias_module=alias.__module__,
+    recursion_key: str = (
+        f"{alias.__module__}.{alias.__name__}" if alias.__module__ else alias.__name__
     )
     if guard := recursion_guard.get(recursion_key):
         return guard
@@ -2943,9 +2956,9 @@ def _resolve_generic_alias(  # noqa: PLR0911
         }
 
     resolved_module: str = getattr(resolved_origin, "__module__", module)
-    recursion_key: str = _recursion_key(
-        origin=resolved_origin.__origin__,
-        parameters=_resolve_parameters(
+    recursion_key: _TypeKey = _TypeKey(
+        resolved_origin.__origin__,
+        _resolve_parameters(
             resolved_origin.__origin__,
             localns=localns,
             module=resolved_module,
@@ -2975,7 +2988,7 @@ def _resolve_typeddict(
     localns: Mapping[str, Any] | None,
     module: str,
     resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[str, AttributeAnnotation],
+    recursion_guard: MutableMapping[Any, AttributeAnnotation],
 ) -> AttributeAnnotation:
     parameters: Sequence[AttributeAnnotation] = tuple(
         resolve_attribute(
@@ -3007,10 +3020,7 @@ def _resolve_typeddict(
         attributes=attributes,
     )
 
-    recursion_key: str = _recursion_key(
-        origin=annotation,
-        parameters=parameters,
-    )
+    recursion_key: _TypeKey = _TypeKey(annotation, parameters)
 
     if guard := recursion_guard.get(recursion_key):
         return guard
@@ -3086,6 +3096,10 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
     match get_origin(annotation) or annotation:
         case types.NoneType | None:
             return NONE_ATTRIBUTE
+
+        # what Self refers to within the class or TypedDict being resolved
+        case typing.Self if self_attribute := recursion_guard.get("Self"):  # pyright: ignore[reportUnknownMemberType]
+            return self_attribute
 
         case typeddict if any(check(typeddict) for check in _TYPEDDICT_CHECKS):
             return _resolve_typeddict(
@@ -3313,11 +3327,7 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 resolved_parameters=resolved_parameters,
                 recursion_guard=recursion_guard,
             )
-            recursion_key: str = _recursion_key(
-                origin=origin,
-                parameters=parameters,
-            )
-            if guard := recursion_guard.get(recursion_key):
+            if guard := recursion_guard.get(_TypeKey(origin, parameters)):
                 return guard
 
             return CustomAttribute(
@@ -3807,13 +3817,6 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
                 )
 
             return FunctionAttribute(base=_specialized_callable(annotation, resolved_parameters))
-
-        case typing.Self:  # pyright: ignore[reportUnknownMemberType]
-            if self_attribute := recursion_guard.get("Self"):
-                return self_attribute
-
-            else:
-                raise RuntimeError(f"Unresolved Self annotation: {annotation}")
 
         case typing.Optional:
             return UnionAttribute(
