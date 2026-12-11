@@ -681,3 +681,34 @@ def test_a_generic_class_given_an_alias_within_its_own_value_through_another_is_
 ) -> None:
     with pytest.raises(TypeError, match="_Box can't be specialized with type alias"):
         _holder(value=annotation)
+
+
+class _SelfBox[V](State):
+    value: V
+
+
+class _SelfNumberBox[V: int](State):
+    value: V
+
+
+type SelfBoxed = str | Sequence[_SelfBox[SelfBoxed]]
+type SelfNumberBoxed = int | Sequence[_SelfNumberBox[SelfNumberBoxed]]
+
+
+@pytest.mark.parametrize(
+    "declare",
+    [
+        pytest.param(lambda: _SelfBox[SelfBoxed], id="specialized"),
+        pytest.param(lambda: _holder(value=SelfBoxed), id="attribute"),
+        pytest.param(lambda: _SelfNumberBox[SelfNumberBoxed], id="bounded"),
+    ],
+)
+def test_a_state_given_an_alias_holding_that_specialization_is_refused(
+    declare: Callable[[], Any],
+) -> None:
+    with pytest.raises(TypeError, match="refers to that specialization within itself"):
+        declare()
+
+    # nothing is left cached for the variant which was not made
+    assert (SelfBoxed,) not in vars(_SelfBox)["__SPECIALIZATIONS__"]
+    assert (SelfNumberBoxed,) not in vars(_SelfNumberBox)["__SPECIALIZATIONS__"]

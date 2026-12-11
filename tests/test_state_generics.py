@@ -384,9 +384,13 @@ class UnionBounded[T: int | str](State):
     value: T
 
 
+type DogAlias = Dog
+type IntAlias = int
+
+
 @mark.parametrize(
     "argument",
-    [Animal, Dog, Puppy, Any, Dog | Cat, Dog | Puppy, "Animal"],
+    [Animal, Dog, Puppy, Any, Dog | Cat, Dog | Puppy, "Animal", DogAlias],
     ids=repr,
 )
 def test_bound_admits_matching_arguments(argument: Any) -> None:
@@ -395,7 +399,7 @@ def test_bound_admits_matching_arguments(argument: Any) -> None:
 
 @mark.parametrize(
     "argument",
-    [int, object, Animal | int, None, Literal["a"]],
+    [int, object, Animal | int, None, Literal["a"], IntAlias],
     ids=repr,
 )
 def test_bound_refuses_arguments_outside_of_it(argument: Any) -> None:
@@ -420,6 +424,14 @@ def test_union_bound_admits_members_and_refuses_others() -> None:
 
     with raises(TypeError, match="is bound to"):
         UnionBounded[float]
+
+
+def test_bound_violation_names_unions_as_written() -> None:
+    with raises(TypeError, match=r"with 'float \| None' - 'T' is bound to 'int \| str'"):
+        UnionBounded[float | None]
+
+    with raises(TypeError, match=r"with 'collections.abc.Sequence\[int\] \| None'"):
+        UnionBounded[Sequence[int] | None]
 
 
 def test_bound_of_generic_alias_argument_follows_its_origin() -> None:

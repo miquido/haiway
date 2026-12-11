@@ -539,6 +539,9 @@ def _check_keys(
 # a variant is made once - two threads asking for the same one at the same time would
 # otherwise each make their own, and the plan of a class is given once
 _SPECIALIZING: Final[threading.RLock] = threading.RLock()
+# where a variant being made is cached - met again only by the thread making it, when its
+# arguments refer to the variant itself, as a recursive alias whose value holds it does
+_IN_PROGRESS: Final[object] = object()
 
 
 def _specialize(
@@ -595,6 +598,7 @@ def _specialize_locked(
     except TypeError:
         cacheable = False  # i.e. an annotation carrying an unhashable value
 
+    _refuse_in_progress(cls, cached, bound_arguments)
     # the lookup comes first - the arguments of a variant which exists have
     # been checked when it was created
     if cached is not None:
@@ -604,26 +608,37 @@ def _specialize_locked(
 
         return cached
 
-    check_type_arguments(cls, bindings)
-
     parameter_names: str = ",".join(_argument_name(argument) for argument in bound_arguments)
-    parametrized_type: Any = StateMeta.__new__(
-        cls.__class__,
-        name=f"{cls.__name__}[{parameter_names}]",
-        bases=(cls,),
-        # the origin and the arguments the subclass checks are made of are
-        # declared within the namespace rather than assigned afterwards -
-        # the class is asked about them as soon as it exists
-        namespace={
-            "__module__": cls.__module__,
-            "__origin__": cls,
-            "__args__": bound_arguments,
-        },
-        type_parameters={
-            parameter.__name__: _bound_argument(parameter, argument)
-            for parameter, argument in bindings
-        },
-    )
+    if cacheable:
+        specializations[bound_arguments] = _IN_PROGRESS
+
+    try:
+        # an alias given is checked by what it stands for, which may be the variant itself
+        check_type_arguments(cls, bindings)
+        parametrized_type: Any = StateMeta.__new__(
+            cls.__class__,
+            name=f"{cls.__name__}[{parameter_names}]",
+            bases=(cls,),
+            # the origin and the arguments the subclass checks are made of are
+            # declared within the namespace rather than assigned afterwards -
+            # the class is asked about them as soon as it exists
+            namespace={
+                "__module__": cls.__module__,
+                "__origin__": cls,
+                "__args__": bound_arguments,
+            },
+            type_parameters={
+                parameter.__name__: _bound_argument(parameter, argument)
+                for parameter, argument in bindings
+            },
+        )
+
+    except BaseException:
+        if cacheable:
+            del specializations[bound_arguments]
+
+        raise
+
     if cacheable:
         specializations[bound_arguments] = parametrized_type
         if type_arguments != bound_arguments:
@@ -631,6 +646,20 @@ def _specialize_locked(
                 specializations[type_arguments] = parametrized_type
 
     return parametrized_type
+
+
+def _refuse_in_progress(
+    cls: Any,
+    cached: Any,
+    bound_arguments: tuple[Any, ...],
+    /,
+) -> None:
+    if cached is _IN_PROGRESS:
+        raise TypeError(
+            f"{cls.__name__} can't be specialized with"
+            f" '{','.join(_argument_name(argument) for argument in bound_arguments)}' -"
+            " an argument refers to that specialization within itself, which is not supported"
+        )
 
 
 def _known_specialization(
@@ -648,10 +677,12 @@ def _known_specialization(
             if isinstance(type_argument, tuple)
             else (type_argument,)
         )
-        return known.get(key)
+        variant: Any = known.get(key)
 
     except TypeError:
         return None  # an unhashable argument is never cached
+
+    return None if variant is _IN_PROGRESS else variant
 
 
 def _refuse_inheriting(

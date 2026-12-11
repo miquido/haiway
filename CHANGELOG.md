@@ -2,6 +2,22 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Fixed
+
+- A type alias given to a bounded or constrained type parameter of a generic alias or State is
+  checked by what it stands for, a recursive one included. It was accepted whatever it stood for.
+- Two TypedDicts, classes or type aliases of the same name, from different modules or scopes, are
+  no longer taken for one another when one is resolved within the other.
+- A generic State given a recursive alias whose value holds that same specialization, such as
+  `Box[J]` for `type J = str | Sequence[Box[J]]`, is refused with a `TypeError` instead of failing
+  with a `RecursionError`. It is still not supported.
+- A recursive alias used by an attribute which is annotated again, by `NotRequired` or a default of a
+  State field, keeps the annotations it was given first, such as its `Description`. They were lost.
+- Errors of a bound or constraints name unions as written, such as `'int | str'`, instead of
+  `'Union'`.
+
 ## 0.72.0
 
 Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.71.x

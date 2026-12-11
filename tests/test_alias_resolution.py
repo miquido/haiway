@@ -154,6 +154,79 @@ def test_generic_typed_dict_validates_type_arguments() -> None:
         _GenericBoxes(number={"value": 1}, text={"value": 1})
 
 
+# two TypedDicts of the same name in the same module, one holding the other
+_InnerPayload: Any = TypedDict("_Payload", {"text": str})
+_OuterPayload: Any = TypedDict("_Payload", {"number": int, "inner": _InnerPayload})
+
+
+def test_typed_dicts_of_the_same_name_are_not_taken_for_one_another() -> None:
+    holder: Any = _holder(_OuterPayload)
+
+    assert holder(v={"number": 1, "inner": {"text": "a"}}).v == {
+        "number": 1,
+        "inner": {"text": "a"},
+    }
+    assert _refuses(holder, {"number": 1, "inner": {"text": 1}})
+    assert _refuses(holder, {"number": 1, "inner": {"number": 2, "inner": {"text": "a"}}})
+
+
+class _Named:
+    pass
+
+
+def test_a_class_of_the_same_name_as_the_state_holding_it_is_not_taken_for_it() -> None:
+    def body(namespace: dict[str, Any]) -> None:
+        namespace["__module__"] = __name__
+        namespace["__annotations__"] = {"v": _Named}
+
+    holder: Any = new_class("_Named", (State,), {}, body)
+    value: _Named = _Named()
+
+    assert holder(v=value).v is value
+
+
+def _inner_value() -> Any:
+    type Value = str
+    return Value
+
+
+_InnerValue: Any = _inner_value()
+
+
+def _outer_value() -> Any:
+    type Value = int | Sequence[_InnerValue]
+    return Value
+
+
+def test_type_aliases_of_the_same_name_are_not_taken_for_one_another() -> None:
+    holder: Any = _holder(_outer_value())
+
+    assert holder(v=1).v == 1
+    assert holder(v=("a",)).v == ("a",)
+    assert _refuses(holder, (1,))
+
+
+class _Described(TypedDict):
+    plain: Annotated[_DescribedTree, Description("plain")]
+    optional: NotRequired[Annotated[_DescribedTree, Description("optional")]]
+
+
+type _DescribedTree = str | _Described
+
+
+def test_a_recursive_alias_annotated_again_keeps_its_first_annotations() -> None:
+    described: Any = _holder(_DescribedTree).__SELF_ATTRIBUTE__.attributes["v"]
+    typed_dict: Any = next(
+        alternative
+        for alternative in described.alternatives
+        if isinstance(alternative, TypedDictAttribute)
+    )
+
+    assert typed_dict.attributes["plain"].description == "plain"
+    assert typed_dict.attributes["optional"].description == "optional"
+    assert not typed_dict.attributes["optional"].required
+
+
 # generic type aliases given their arguments where they are used
 
 
@@ -177,6 +250,17 @@ type _SignatureDefault[**P = [int, str]] = Callable[P, int]
 type _Boxed[T] = _Box[T]
 type _Number[T: int] = Sequence[T]
 type _Choice[T: (int, str)] = Sequence[T]
+type _Text = str
+type _DescribedText = Annotated[str, Description("text")]
+# recursive aliases given to a bounded parameter, directly or through a parameter of another
+# alias - each satisfies the bound only when what is not its recursive use does
+type _Nested[T: int | tuple[Any, ...]] = tuple[T, ...]
+type _NestedOf[X] = _Nested[X]
+type _IntTree = int | _Nested[_IntTree]
+type _IntTreeOf = int | _NestedOf[_IntTreeOf]
+type _TextTree = str | _Nested[_TextTree]
+type _TextTreeOf = str | _NestedOf[_TextTreeOf]
+type _NestedTree[T] = T | _NestedOf[_NestedTree[T]]
 
 
 def _holder(annotation: Any, /) -> Any:
@@ -245,6 +329,9 @@ def _none() -> int:
         pytest.param(_Boxed[int], [{"value": 1}], [{"value": "a"}], id="state"),
         pytest.param(_Items[_Box[int]], [({"value": 1},)], [({"value": "a"},)], id="of-state"),
         pytest.param(_Number[bool], [(True,)], [("a",)], id="bound-satisfied"),
+        pytest.param(_IntTree, [(1, (2,))], [("a",)], id="bound-satisfied-recursive"),
+        pytest.param(_IntTreeOf, [(1, (2,))], [("a",)], id="bound-satisfied-recursive-passed"),
+        pytest.param(_NestedTree[int], [(1, (2,))], [("a",)], id="bound-satisfied-generic"),
         pytest.param(_Choice, [(1, "a")], [(1.5,)], id="constrained-bare"),
         pytest.param(_Choice[str], [("a",)], [(1,)], id="constrained"),
     ],
@@ -435,6 +522,27 @@ def test_a_generic_alias_given_a_parameter_of_the_class_against_its_bound() -> N
     ("annotation", "message"),
     [
         pytest.param(_Number[str], "_Number can't be specialized with 'str'", id="bound"),
+        pytest.param(_Number[_Text], "_Number can't be specialized with '_Text'", id="bound-alias"),
+        pytest.param(
+            _Number[_DescribedText],
+            "_Number can't be specialized with '_DescribedText'",
+            id="bound-annotated-alias",
+        ),
+        pytest.param(
+            _TextTree,
+            "_Nested can't be specialized with '_TextTree'",
+            id="bound-recursive-alias",
+        ),
+        pytest.param(
+            _TextTreeOf,
+            "_Nested can't be specialized with '_TextTreeOf'",
+            id="bound-recursive-alias-passed",
+        ),
+        pytest.param(
+            _NestedTree[str],
+            "_Nested can't be specialized with '_NestedTree'",
+            id="bound-recursive-generic-alias-passed",
+        ),
         pytest.param(_Choice[float], "'T' is constrained to 'int', 'str'", id="constraints"),
         pytest.param(_Pairs[str], "_Pairs takes 2 type arguments, 1 given", id="arity"),
         pytest.param(_Variadic[int, ...], "can't be specialized with '...'", id="ellipsis"),

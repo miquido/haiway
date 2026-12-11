@@ -283,15 +283,24 @@ def peel_alias(
     if not stands_for_wrapper(alias):
         return None
 
+    return alias, _given_value(alias, given)
+
+
+def _given_value(
+    alias: TypeAliasType,
+    # its arguments, nothing when it is not specialized
+    given: tuple[Any, ...] | None,
+    /,
+) -> Any:
     value: Any = alias_value(alias)
     if not alias.__type_params__:
-        return alias, value
+        return value
 
     bindings: Sequence[tuple[Any, Any]] = (
         unspecialized_bindings(alias) if given is None else bind_type_arguments(alias, given)[0]
     )
     if not (parameters := getattr(value, "__parameters__", ())):
-        return alias, value  # nothing of the value is left to be given an argument
+        return value  # nothing of the value is left to be given an argument
 
     bound: Mapping[str, Any] = {parameter.__name__: argument for parameter, argument in bindings}
     arguments: list[Any] = []
@@ -308,7 +317,7 @@ def peel_alias(
         else:
             arguments.append(argument)
 
-    return alias, value[tuple(arguments)]
+    return value[tuple(arguments)]
 
 
 def stands_for_wrapper(
@@ -956,13 +965,27 @@ def _type_name(
     annotation: Any,
     /,
 ) -> str:
+    # a union as it is written, by the names of its members
+    if get_origin(annotation) in (typing.Union, types.UnionType):
+        return " | ".join(
+            "None"
+            if member is types.NoneType
+            else str(member)
+            if get_args(member)
+            else _type_name(member)
+            for member in get_args(annotation)
+        )
+
     return getattr(annotation, "__name__", None) or str(annotation)
 
 
-def _satisfies(
+def _satisfies(  # noqa: PLR0911
     argument: Any,
     bound: Any,
     /,
+    # aliases already standing for what they are given - met again within themselves,
+    # they add nothing to what the rest of their value decides
+    expanded: frozenset[TypeAliasType] = frozenset(),
 ) -> bool:
     if argument is Any or bound is Any or isinstance(argument, str | TypeVar):
         return True  # nothing to decide against - a forward reference, an open parameter
@@ -970,20 +993,29 @@ def _satisfies(
     argument = type(None) if argument is None else argument
     bound = type(None) if bound is None else bound
 
+    # an alias is checked by what it stands for
+    alias: Any = argument if isinstance(argument, TypeAliasType) else get_origin(argument)
+    if isinstance(alias, TypeAliasType):
+        return alias in expanded or _satisfies(
+            unannotated(_given_value(alias, None if alias is argument else get_args(argument))),
+            bound,
+            expanded | {alias},
+        )
+
     # every member of a union has to satisfy it, a literal is checked by its values
     match get_origin(argument):
         case typing.Union | types.UnionType:
-            return all(_satisfies(member, bound) for member in get_args(argument))
+            return all(_satisfies(member, bound, expanded) for member in get_args(argument))
 
         case typing.Literal:
-            return all(_satisfies(type(member), bound) for member in get_args(argument))
+            return all(_satisfies(type(member), bound, expanded) for member in get_args(argument))
 
         case _:
             pass
 
     match get_origin(bound):
         case typing.Union | types.UnionType:
-            return any(_satisfies(argument, member) for member in get_args(bound))
+            return any(_satisfies(argument, member, expanded) for member in get_args(bound))
 
         case _:
             pass
