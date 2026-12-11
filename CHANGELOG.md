@@ -72,6 +72,27 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - The Postgres docs note that the `command_timeout` of the pool given to `migrate_postgres_jobs`
   bounds each migration as well.
 
+### Changed
+
+- `hash()` of a `State` calls the hash of each value directly again, bringing it back to its speed
+  before 0.66.0; values with no hash of their own and containers holding them are hashed as before.
+- `==` of two instances of a `State` takes a value both hold as the very same object as equal
+  without comparing it when it is a `str`, `int`, `bool`, `None`, `bytes`, `tuple`, `frozenset`,
+  `frozendict` or a `State`. A `float` and instances of subclasses and other classes are still
+  compared, so a NaN stays unequal to itself.
+- `to_mapping(recursive=True)` converts the mapping returned by the `to_mapping()` of a value it does
+  not know itself, as `to_json()` already did: the `State`s, dataclasses and containers within it are
+  converted instead of being returned as they are.
+
+### Fixed
+
+- Reading the signature of a callable which is not a Python function (a class, a builtin, a
+  descriptor) no longer deadlocks when the hash of its owner, run by the cache of signatures, reads
+  another signature: the cache takes no lock.
+- The conversion of values to basic values used by `Meta` walks a snapshot of the items of a mapping,
+  as the conversion of `State` already did, so code run by converting a value can no longer change
+  the mapping under the walk.
+
 ## 0.71.0
 
 Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.70.x

@@ -93,6 +93,25 @@ class Large(State):
     mapping: Mapping[str, int]
 
 
+class Wide(State):
+    text0: str
+    text1: str
+    text2: str
+    text3: str
+    text4: str
+    text5: str
+    text6: str
+    text7: str
+    number0: int
+    number1: int
+    number2: int
+    number3: int
+    number4: int
+    number5: int
+    values0: Sequence[int]
+    values1: Sequence[int]
+
+
 @dataclass(frozen=True, slots=True)
 class PlainSimple:
     number: int
@@ -152,6 +171,15 @@ LARGE_RAW: Mapping[str, Any] = {
 }
 
 
+def _wide_kwargs() -> Mapping[str, Any]:
+    # built at runtime - equal on every call, yet never the same objects
+    return {
+        **{f"text{index}": "-".join(("text", str(index))) for index in range(8)},
+        **{f"number{index}": 10**20 + index for index in range(6)},
+        **{f"values{index}": tuple(range(index, index + 4)) for index in range(2)},
+    }
+
+
 def cases() -> Mapping[str, Callable[[], object]]:
     """The calls to measure by name - the inputs are prepared once, ahead of them."""
     simple: Simple = Simple(**SIMPLE_KWARGS)
@@ -169,6 +197,17 @@ def cases() -> Mapping[str, Callable[[], object]]:
     plain: PlainSimple = PlainSimple(**SIMPLE_KWARGS)
     aliased: Aliased = Aliased(**ALIASED_KWARGS)
     stated: Stated = Stated(number=1)
+    wide_kwargs: Mapping[str, Any] = _wide_kwargs()
+    wide: Wide = Wide(**wide_kwargs)
+    wide_shared: Wide = Wide(**wide_kwargs)
+    wide_equal: Wide = Wide(**_wide_kwargs())
+    outer_shared: Outer = Outer(middle=outer.middle, items=outer.items)
+    outer_equal: Outer = Outer.validate(OUTER_RAW)
+    # the comparisons measure what they are named after only while the values are (not) shared
+    assert all(getattr(wide, name) is getattr(wide_shared, name) for name in wide_kwargs)
+    assert not any(getattr(wide, name) is getattr(wide_equal, name) for name in wide_kwargs)
+    assert outer.middle is outer_shared.middle and outer.items is outer_shared.items
+    assert outer.middle is not outer_equal.middle and outer.items is not outer_equal.items
 
     return {
         # creation
@@ -205,8 +244,14 @@ def cases() -> Mapping[str, Callable[[], object]]:
         # comparison and identity
         "equal/simple": lambda: simple == simple_equal,
         "equal/rich": lambda: rich == rich_equal,
+        "equal/wide 16 (shared values)": lambda: wide == wide_shared,
+        "equal/wide 16 (equal values)": lambda: wide == wide_equal,
+        "equal/nested (shared values)": lambda: outer == outer_shared,
+        "equal/nested (equal values)": lambda: outer == outer_equal,
         "hash/simple": lambda: hash(simple),
         "hash/rich": lambda: hash(rich),
+        "hash/wide 16": lambda: hash(wide),
+        "hash/nested": lambda: hash(outer),
         "hash/function attribute": lambda: hash(operation),
         # type checks
         "isinstance/plain class": lambda: isinstance(simple, Simple),
