@@ -112,6 +112,8 @@ if TYPE_CHECKING:
 
     class OldPair[A, B](State): ...
 
+    class OtherNode[V](State): ...
+
 
 type Kids[X, Y] = Sequence[Swapped[X, Y]]
 type Poly[X] = Sequence[PolyNode[Sequence[X]]]
@@ -459,3 +461,223 @@ def test_a_class_with_many_parameters_each_given_to_an_alias_twice() -> None:
     assert type(tree.kids[0].kids[0]) is specialized
     with pytest.raises(ValidationError, match=r"kids\[0\]\.value"):
         specialized(value=1, kids=(INVALID,))
+
+
+# recursive generic aliases given their arguments
+
+type Tree[T] = T | Sequence[Tree[T]]
+type JSONish[T] = T | Sequence[JSONish[T]] | Mapping[str, JSONish[T]]
+type Nest[T] = T | Nest[Sequence[T]]
+type Swap[A, B] = A | Sequence[Swap[B, A]]
+type Rows[*Ts] = tuple[*Ts] | Sequence[Rows[*Ts]]
+type Calls[**P] = Callable[P, int] | Sequence[Calls[P]]
+type _Inner[U] = Sequence[U]
+type _Outer[U] = _Inner[U]
+type ForwardedTree[T] = T | _Outer[ForwardedTree[T]]
+type DefaultedTree[T, U = Mapping[str, int]] = T | Sequence[DefaultedTree[T]]
+type DerivedTree[T, U = T] = T | Sequence[DerivedTree[T]]
+type ConstrainedTree[T: (int, str)] = T | Sequence[ConstrainedTree]
+type DefaultTree[T = list[int]] = T | Sequence[DefaultTree]
+type Retyped[T] = T | Sequence[Retyped[int]]
+OldT = TypeVar("OldT")
+OldTree: Any = _old_alias("OldTree", OldT | SEQUENCE["OldTree[OldT]"], OldT)
+
+
+def _holder(**annotations: Any) -> Any:
+    return types.new_class(
+        "Holder",
+        (State,),
+        {},
+        lambda namespace: namespace.update(__module__=__name__, __annotations__=annotations),
+    )
+
+
+@pytest.mark.parametrize(
+    ("annotations", "accepted", "refused"),
+    [
+        pytest.param(
+            {"ints": Tree[int], "texts": Tree[str]},
+            {"ints": (1, (2, (3,))), "texts": ("a", ("b",))},
+            [{"ints": ("a",), "texts": "a"}, {"ints": 1, "texts": (1,)}],
+            id="two-arguments",
+        ),
+        pytest.param(
+            {"tree": Tree[Tree[int]]},
+            {"tree": (1, ((2,),))},
+            [{"tree": ("a",)}],
+            id="of-itself",
+        ),
+        pytest.param(
+            {"json": JSONish[int]},
+            {"json": {"a": (1, {"b": 2})}},
+            [{"json": {"a": ("x",)}}, {"json": {1: 1}}],
+            id="json",
+        ),
+        pytest.param(
+            {"tree": OldTree[int]},
+            {"tree": (1, (2,))},
+            [{"tree": ("a",)}],
+            id="old-style",
+        ),
+        pytest.param(
+            {"swap": Swap[int, int]},
+            {"swap": (1, (2,))},
+            [{"swap": ("a",)}],
+            id="same-arguments-swapped",
+        ),
+        pytest.param(
+            {"rows": Rows[int, str]},
+            {"rows": ((1, "a"), ((2, "b"),))},
+            [{"rows": ((1, 2),)}, {"rows": (1,)}],
+            id="variadic",
+        ),
+        pytest.param(
+            {"tree": Tree},
+            {"tree": {"any": ["value"]}},
+            [],
+            id="not-specialized",
+        ),
+        pytest.param(
+            {"tree": ForwardedTree[int]},
+            {"tree": (1, (2, (3,)))},
+            [{"tree": ("a",)}, {"tree": ({"a": 1},)}],
+            id="given-to-an-alias-of-an-alias",
+        ),
+        pytest.param(
+            {"tree": DefaultedTree[str]},
+            {"tree": ("a", ("b",))},
+            [{"tree": (1,)}, {"tree": ({"a": 1},)}],
+            id="defaulted-parameter",
+        ),
+        pytest.param(
+            {"tree": DerivedTree[list[int]]},
+            {"tree": ([1, 2], [[3]])},
+            [{"tree": (["a"],)}, {"tree": ({"a": 1},)}],
+            id="default-of-the-parameter-before",
+        ),
+        pytest.param(
+            {"swap": Swap[list[int], list[int]]},
+            {"swap": ([1], [[2]])},
+            [{"swap": (["a"],)}, {"swap": ({"a": 1},)}],
+            id="equal-arguments-swapped",
+        ),
+        pytest.param(
+            {"swap": Swap[Tree[int], Tree[int]]},
+            {"swap": (1, ((2,),))},
+            [{"swap": ("a",)}, {"swap": ({"a": 1},)}],
+            id="equal-recursive-arguments-swapped",
+        ),
+        pytest.param(
+            {"swap": Swap[Tree[list[int]], Tree[list[int]]]},
+            {"swap": ([1], [[[2]]])},
+            [{"swap": (["a"],)}, {"swap": ({"a": 1},)}],
+            id="equivalent-recursive-arguments-swapped",
+        ),
+        pytest.param(
+            {"tree": ConstrainedTree},
+            {"tree": (1, ("a",))},
+            [{"tree": (None,)}, {"tree": ({"a": 1},)}],
+            id="not-specialized-constrained",
+        ),
+        pytest.param(
+            {"tree": DefaultTree},
+            {"tree": ([1], [[2]])},
+            [{"tree": (["a"],)}, {"tree": ({"a": 1},)}],
+            id="not-specialized-default",
+        ),
+    ],
+)
+def test_a_recursive_generic_alias_given_its_arguments(
+    annotations: Mapping[str, Any],
+    accepted: Mapping[str, Any],
+    refused: Sequence[Mapping[str, Any]],
+) -> None:
+    holder: Any = _holder(**annotations)
+
+    state: Any = holder(**accepted)
+
+    assert holder.from_json(state.to_json()) == state
+    for values in refused:
+        with pytest.raises(ValidationError):
+            holder(**values)
+
+
+def _call(value: int, /) -> int:
+    return value
+
+
+def test_a_recursive_alias_of_a_signature_given_its_arguments() -> None:
+    holder: Any = _holder(calls=Calls[[int]])
+
+    assert holder(calls=(_call, (_call,))).calls == (_call, (_call,))
+    with pytest.raises(ValidationError):
+        holder(calls=(lambda: 1,))
+
+
+def test_a_recursive_generic_alias_given_a_parameter_of_the_class() -> None:
+    class GenericTree[V](State):
+        tree: Tree[V]
+
+    specialized: Any = GenericTree[int]
+    unspecialized: Any = GenericTree
+
+    assert specialized(tree=(1, (2,))).tree == (1, (2,))
+    assert unspecialized(tree=("a", (1,))).tree == ("a", (1,))
+    with pytest.raises(ValidationError):
+        specialized(tree=("a",))
+
+
+@pytest.mark.parametrize(
+    ("annotation", "name"),
+    [
+        pytest.param(Nest[int], "Nest", id="nested"),
+        pytest.param(Swap[int, str], "Swap", id="swapped"),
+        pytest.param(Swap[Tree[int], Tree[str]], "Swap", id="swapped-aliases"),
+        pytest.param(Retyped[str], "Retyped", id="concrete"),
+    ],
+)
+def test_a_generic_alias_given_other_arguments_within_its_own_value_is_refused(
+    annotation: Any,
+    name: str,
+) -> None:
+    with pytest.raises(TypeError, match=f"{name} can't be given other arguments within its own"):
+        _holder(value=annotation)
+
+
+type OtherForest[V] = Sequence[OtherNode[V]]
+
+
+def _declare_other_node() -> Any:
+    class OtherNode[V](State):
+        value: V
+        children: OtherForest[int] = ()
+
+    return OtherNode
+
+
+def test_a_generic_alias_of_the_class_given_a_concrete_argument_is_refused() -> None:
+    with pytest.raises(TypeError, match="can't be specialized within its own declaration"):
+        _declare_other_node()
+
+
+class _Box[V](State):
+    value: V
+
+
+type _Boxed[V] = _Box[V]
+type BoxedJSON = int | Sequence[_Boxed[BoxedJSON]]
+type BoxedTree[T] = T | _Boxed[BoxedTree[T]]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        pytest.param(BoxedJSON, id="plain-alias"),
+        pytest.param(BoxedTree[int], id="generic-alias"),
+    ],
+)
+def test_a_generic_class_given_an_alias_within_its_own_value_through_another_is_refused(
+    annotation: Any,
+) -> None:
+    with pytest.raises(TypeError, match="_Box can't be specialized with type alias"):
+        _holder(value=annotation)

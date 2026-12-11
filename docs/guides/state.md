@@ -307,11 +307,9 @@ within `Tree[V]` is the class itself, as `Self` is, and so are `Pair[K, V]`, `Ro
 `Handler[P, R]` given theirs. Any other specialization of it within its own declaration, such as
 `Pair[B, A]` within `Pair[A, B]` or `Tree[int]` within `Tree[V]`, is refused with a `TypeError` -
 the class does not exist yet. A recursive State can also refer to itself through a `type` alias,
-either a plain one or a generic one whose type parameters stand for the own parameters of the class,
-as in the snippet below. The other parameters of a generic alias are not bound to the arguments it
-is given - one is looked up by its name among the parameters of the class using the alias, standing
-for anything where the class has none of that name - so such an alias should not be relied on to
-constrain them:
+either a plain one or a generic one whose value, once its parameters are bound, refers to the class
+by its own parameters, as `Forest[V]` does in the snippet below - one referring to any other
+specialization, such as `Forest[int]` within `Node[V]`, is refused the same way:
 
 ```python
 from collections.abc import Sequence
@@ -328,6 +326,35 @@ type Forest[V] = Sequence[Node[V]]
 class Node[V](State):
     value: V
     children: Forest[V] = ()
+```
+
+#### Generic type aliases
+
+A generic `type` alias is bound to the arguments it is given, as a generic State is: `Items[int]`
+validates its elements as integers, and a parameter of the class using the alias stands for what the
+class is given. The arguments bind to the parameters of the alias in the order they are declared,
+defaults included. An alias used without arguments stands for its defaults, then for the bound or
+the constraints of each parameter, or for anything - any tuple for a `TypeVarTuple` and any call for
+a `ParamSpec`. A wrong number of arguments, or an argument outside the bound or the constraints of
+its parameter, is refused with a `TypeError`. A recursive alias such as `Nested` below refers to
+itself with the arguments it was given and works with any of them. One giving itself other arguments
+within its own value, as `type Nest[T] = T | Nest[Sequence[T]]` does, is refused with a `TypeError`:
+
+```python
+from collections.abc import Sequence
+
+type Items[T] = Sequence[T]
+type Nested[T] = T | Sequence[Nested[T]]
+
+class Basket(State):
+    counts: Items[int]  # validated as Sequence[int]
+    labels: Nested[str]  # a string, or a sequence of nested strings
+
+class Shelf[V](State):
+    items: Items[V]
+
+Shelf[int](items=(1, 2))  # Items[V] is Items[int] here
+Shelf[int](items=("a",))  # fails validation
 ```
 
 #### Variance

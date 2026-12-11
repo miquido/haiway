@@ -152,6 +152,22 @@ async def test_direct_call_of_a_specialized_generic_argument() -> None:
     assert (await boxed(Box[int](value=3))).value == "3"
 
 
+type _BoxOf[T] = Box[T]
+
+
+@mark.asyncio
+async def test_direct_call_of_a_job_declared_with_a_generic_alias() -> None:
+    @Jobs.register(name="aliased_job")
+    async def aliased(argument: _BoxOf[int]) -> _BoxOf[str]:
+        return Box(value=str(argument.value))
+
+    calling: Any = aliased
+
+    assert (await aliased(Box[int](value=3))).value == "3"
+    with raises(ValidationError):
+        await calling(Box[str](value="3"))
+
+
 @mark.asyncio
 @mark.parametrize("argument", (B(m=1), None, '{"n":1}', 1))
 async def test_direct_call_with_wrong_argument_raises_validation_error(argument: Any) -> None:

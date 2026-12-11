@@ -1,6 +1,7 @@
 import annotationlib
 import collections.abc
 import threading
+import types
 import typing
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import (
@@ -23,13 +24,16 @@ __all__ = (
     "alias_value",
     "argument_variances",
     "bind_type_arguments",
+    "check_type_arguments",
     "is_annotated",
     "is_open_type_argument",
     "parameter_variances",
     "peel_alias",
     "refused_self_specialization",
+    "stands_for_wrapper",
     "type_parameters_of",
     "unannotated",
+    "unspecialized_bindings",
     "unspecialized_defaults",
     "unspecialized_type",
 )
@@ -131,10 +135,10 @@ def _parameter_name(
 
 
 def unspecialized_defaults(
-    cls: type[Any],
+    cls: type[Any] | TypeAliasType,
     /,
 ) -> Mapping[str, Any]:
-    """What the parameters of a generic class stand for when it is not specialized.
+    """What the parameters of a generic class or type alias stand for when not specialized.
 
     The parameters which declare a default (PEP 696) stand for it, each in terms of
     the ones before it. A parameter without one is left out, and stands for
@@ -256,7 +260,8 @@ def peel_alias(
         The alias and what it stands for - its value, with each of its parameters
         replaced by the argument bound to it, by the order the parameters were declared
         in. A generic alias which is not specialized is given what each parameter stands
-        for - its default, its bound, its constraints or anything. ``None`` when the
+        for - its default, its bound, its constraints or anything, any number of anything
+        for a variadic one, as ``unspecialized_bindings`` gives them. ``None`` when the
         annotation is not an alias of one.
 
     Raises
@@ -275,22 +280,16 @@ def peel_alias(
     else:
         return None
 
-    if not _stands_for_wrapper(alias):
+    if not stands_for_wrapper(alias):
         return None
 
     value: Any = alias_value(alias)
     if not alias.__type_params__:
         return alias, value
 
-    if given is None:
-        # each of the parameters stands for something, whatever it is not given
-        given = tuple(
-            unspecialized_type(parameter)
-            for parameter in alias.__type_params__
-            if not isinstance(parameter, TypeVarTuple) and not parameter.has_default()
-        )
-
-    bindings, _ = bind_type_arguments(alias, given)
+    bindings: Sequence[tuple[Any, Any]] = (
+        unspecialized_bindings(alias) if given is None else bind_type_arguments(alias, given)[0]
+    )
     if not (parameters := getattr(value, "__parameters__", ())):
         return alias, value  # nothing of the value is left to be given an argument
 
@@ -312,12 +311,24 @@ def peel_alias(
     return alias, value[tuple(arguments)]
 
 
-def _stands_for_wrapper(
+def stands_for_wrapper(
     alias: TypeAliasType,
     /,
 ) -> bool:
-    # an alias which ends with what only wraps the annotation - `Annotated`, or a qualifier
-    # of a TypedDict key - through any number of other aliases
+    """
+    Tell whether a type alias ends with what only wraps the annotation of an attribute.
+
+    Parameters
+    ----------
+    alias : TypeAliasType
+        Type alias to inspect, looked through any number of other aliases.
+
+    Returns
+    -------
+    bool
+        ``True`` when the alias stands for ``Annotated`` or a qualifier of a TypedDict
+        key.
+    """
     visited: set[int] = set()
     current: Any = alias
     while True:
@@ -406,6 +417,47 @@ def unspecialized_type(
         ]
 
     return Any
+
+
+def unspecialized_bindings(
+    alias: TypeAliasType,
+    /,
+) -> Sequence[tuple[Any, Any]]:
+    """
+    What each parameter of a generic type alias stands for when it is not specialized.
+
+    Parameters
+    ----------
+    alias : TypeAliasType
+        Generic type alias used without its arguments.
+
+    Returns
+    -------
+    Sequence[tuple[Any, Any]]
+        Each parameter with what it stands for, as ``bind_type_arguments`` gives them: its
+        default, or what the parameter stands for given nothing - a variadic one for any
+        number of anything, as the tuple of the arguments it stands for. Each is written in
+        terms of what the parameters before it stand for.
+    """
+    defaults: Mapping[str, Any] = unspecialized_defaults(alias)
+    bound: dict[str, Any] = {}
+    bindings: list[tuple[Any, Any]] = []
+    for parameter in alias.__type_params__:
+        argument: Any
+        if isinstance(parameter, TypeVarTuple):
+            argument = get_args(defaults.get(parameter.__name__, tuple[*tuple[Any, ...]]))
+
+        else:
+            argument = (
+                _substituted(defaults[parameter.__name__], bound)
+                if parameter.__name__ in defaults
+                else unspecialized_type(parameter)
+            )
+            bound[parameter.__name__] = argument
+
+        bindings.append((parameter, argument))
+
+    return bindings
 
 
 def is_open_type_argument(
@@ -808,3 +860,138 @@ def _collect_state_positions(
             case "inv":
                 _collect_positions(argument, name, True, seen, depth + 1)
                 _collect_positions(argument, name, False, seen, depth + 1)
+
+
+def check_type_arguments(
+    cls: type[Any] | TypeAliasType,
+    bindings: Sequence[tuple[Any, Any]],
+    /,
+) -> None:
+    """Refuse arguments which no parameter of a generic class or type alias can take.
+
+    Parameters
+    ----------
+    cls : type[Any] | TypeAliasType
+        Generic class or type alias being specialized.
+    bindings : Sequence[tuple[Any, Any]]
+        Each parameter with the argument bound to it, as ``bind_type_arguments`` gives
+        them.
+
+    Raises
+    ------
+    TypeError
+        When an argument does not satisfy the bound or the constraints of its
+        parameter, a ``TypeVarTuple`` is given ``...``, or a ``ParamSpec`` is given
+        anything but a signature.
+    """
+    for parameter, argument in bindings:
+        if isinstance(parameter, TypeVarTuple):
+            for element in argument:
+                if element is Ellipsis:
+                    raise TypeError(
+                        f"{cls.__name__} can't be specialized with '...' - '{parameter.__name__}'"
+                        " is a TypeVarTuple taking types, an unbounded tuple of them is"
+                        " spelled `*tuple[X, ...]`"
+                    )
+
+                _check_type_argument(cls, parameter, element)
+
+        elif isinstance(parameter, ParamSpec):
+            _check_parameter_specification(cls, parameter, argument)
+
+        else:
+            _check_type_argument(cls, parameter, argument)
+
+
+def _check_parameter_specification(
+    cls: type[Any] | TypeAliasType,
+    parameter: Any,
+    argument: Any,
+    /,
+) -> None:
+    # the signature a callable is parametrized by - the types of its arguments,
+    # an ellipsis for any of them, or the parameter of another generic
+    if (
+        argument is Ellipsis
+        or isinstance(argument, tuple | ParamSpec)
+        or get_origin(argument) is typing.Concatenate
+    ):
+        return
+
+    raise TypeError(
+        f"{cls.__name__} can't be specialized with '{_type_name(argument)}' -"
+        f" '{parameter.__name__}' is a ParamSpec taking a list of types, `...` or"
+        " a ParamSpec"
+    )
+
+
+def _check_type_argument(
+    cls: type[Any] | TypeAliasType,
+    parameter: Any,
+    argument: Any,
+    /,
+) -> None:
+    # a variant is distinguished by its arguments, so one which can never hold a
+    # value of the declared type is refused where it is spelled out, rather than
+    # surfacing as a validation failure of every value it is ever given
+    bound: Any = unannotated(getattr(parameter, "__bound__", None))
+    constraints: Sequence[Any] = tuple(
+        unannotated(constraint) for constraint in getattr(parameter, "__constraints__", ())
+    )
+    if bound is not None and not _satisfies(argument, bound):
+        raise TypeError(
+            f"{cls.__name__} can't be specialized with '{_type_name(argument)}' -"
+            f" '{parameter.__name__}' is bound to '{_type_name(bound)}'"
+        )
+
+    if constraints and not any(_satisfies(argument, constraint) for constraint in constraints):
+        raise TypeError(
+            f"{cls.__name__} can't be specialized with '{_type_name(argument)}' -"
+            f" '{parameter.__name__}' is constrained to"
+            f" {', '.join(repr(_type_name(constraint)) for constraint in constraints)}"
+        )
+
+
+def _type_name(
+    annotation: Any,
+    /,
+) -> str:
+    return getattr(annotation, "__name__", None) or str(annotation)
+
+
+def _satisfies(
+    argument: Any,
+    bound: Any,
+    /,
+) -> bool:
+    if argument is Any or bound is Any or isinstance(argument, str | TypeVar):
+        return True  # nothing to decide against - a forward reference, an open parameter
+
+    argument = type(None) if argument is None else argument
+    bound = type(None) if bound is None else bound
+
+    # every member of a union has to satisfy it, a literal is checked by its values
+    match get_origin(argument):
+        case typing.Union | types.UnionType:
+            return all(_satisfies(member, bound) for member in get_args(argument))
+
+        case typing.Literal:
+            return all(_satisfies(type(member), bound) for member in get_args(argument))
+
+        case _:
+            pass
+
+    match get_origin(bound):
+        case typing.Union | types.UnionType:
+            return any(_satisfies(argument, member) for member in get_args(bound))
+
+        case _:
+            pass
+
+    target: Any = get_origin(argument) or argument
+    limit: Any = get_origin(bound) or bound
+    try:
+        return issubclass(target, limit)
+
+    except TypeError:
+        return True  # not a relation which can be decided on classes alone

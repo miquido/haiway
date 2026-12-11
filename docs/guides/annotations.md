@@ -85,10 +85,8 @@ first, naming where it was found. The error itself is a plain `TypeError`. A few
   an alias. The alias is read first: given `type Checked = Annotated[int, Validator(a)]`,
   `Annotated[Checked, Validator(b)]` runs `a` and then `b`. Extras follow the same order, see
   [Extras](#extras).
-- **A generic `type` alias**, used as `x: P[int]` for `type P[T] = Annotated[T, X]`. The arguments
-  bind by the parameter order of the alias; defaults, unused parameters and `*Ts` work, and a wrong
-  number of arguments raises `TypeError` (`takes N type arguments`). A bare `x: P` stands for the
-  parameter defaults (PEP 696), then the bound or constraints, then `Any`: with
+- **A generic `type` alias**, used as `x: P[int]` for `type P[T] = Annotated[T, X]`. Its arguments
+  bind as for any generic alias, see [Generic type aliases](state.md#generic-type-aliases): with
   `type PD[T = int] = Annotated[T, X]`, `x: PD` means `int`.
 - **Qualifiers around an `Annotated`, or directly inside it** - `Required`, `NotRequired`,
   `ReadOnly` and `Final`, where the position allows them. A qualifier (directly or through an alias)
