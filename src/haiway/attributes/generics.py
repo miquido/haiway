@@ -965,6 +965,17 @@ def _type_name(
     annotation: Any,
     /,
 ) -> str:
+    # a union as it is written, by the names of its members
+    if get_origin(annotation) in (typing.Union, types.UnionType):
+        return " | ".join(
+            "None"
+            if member is types.NoneType
+            else str(member)
+            if get_args(member)
+            else _type_name(member)
+            for member in get_args(annotation)
+        )
+
     return getattr(annotation, "__name__", None) or str(annotation)
 
 

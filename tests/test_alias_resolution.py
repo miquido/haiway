@@ -185,6 +185,27 @@ def test_a_class_of_the_same_name_as_the_state_holding_it_is_not_taken_for_it() 
     assert holder(v=value).v is value
 
 
+def _inner_value() -> Any:
+    type Value = str
+    return Value
+
+
+_InnerValue: Any = _inner_value()
+
+
+def _outer_value() -> Any:
+    type Value = int | Sequence[_InnerValue]
+    return Value
+
+
+def test_type_aliases_of_the_same_name_are_not_taken_for_one_another() -> None:
+    holder: Any = _holder(_outer_value())
+
+    assert holder(v=1).v == 1
+    assert holder(v=("a",)).v == ("a",)
+    assert _refuses(holder, (1,))
+
+
 # generic type aliases given their arguments where they are used
 
 

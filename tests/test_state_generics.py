@@ -426,6 +426,14 @@ def test_union_bound_admits_members_and_refuses_others() -> None:
         UnionBounded[float]
 
 
+def test_bound_violation_names_unions_as_written() -> None:
+    with raises(TypeError, match=r"with 'float \| None' - 'T' is bound to 'int \| str'"):
+        UnionBounded[float | None]
+
+    with raises(TypeError, match=r"with 'collections.abc.Sequence\[int\] \| None'"):
+        UnionBounded[Sequence[int] | None]
+
+
 def test_bound_of_generic_alias_argument_follows_its_origin() -> None:
     class SequenceBounded[T: Sequence[Any]](State):
         value: T
