@@ -777,6 +777,36 @@ def test_hash_raises_for_a_value_which_is_not_initialized() -> None:
             hash(cls(v=value))
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (([1],), ([1],)),
+        (frozendict(a=[1]), {"a": [1]}),
+        (frozendict(a=[1]), frozendict(a=[1])),
+    ],
+    ids=repr,
+)
+def test_containers_holding_what_can_not_be_hashed_are_rebuilt(first: Any, second: Any) -> None:
+    assert first == second
+    assert hash(AnyHolder(v=first)) == hash(AnyHolder(v=second))
+    assert hash(AnyHolder(v=first)) != hash(AnyHolder(v=([2],)))
+
+
+@pytest.mark.parametrize("error", [TypeError, ValueError])
+def test_hash_failure_of_a_value_is_raised_after_hashing_it_once(error: type[Exception]) -> None:
+    calls: list[None] = []
+
+    class Failing:
+        def __hash__(self) -> int:
+            calls.append(None)
+            raise error("failing")
+
+    with pytest.raises(error, match="failing"):
+        hash(AnyHolder(v=Failing()))
+
+    assert len(calls) == 1
+
+
 # J. equality leaves the comparison to the other operand
 
 
@@ -800,6 +830,64 @@ def test_equality_of_different_states_is_false() -> None:
     assert first != Other(v=1)
     assert not first == Other(v=1)
     assert first.__eq__(Other(v=1)) is False
+
+
+class NotANumber(float):
+    pass
+
+
+class Unequal:
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    __hash__ = object.__hash__
+
+
+class UnequalText(str):
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    __hash__ = str.__hash__
+
+
+class UnequalState(State):
+    v: Any
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    __hash__ = State.__hash__
+
+
+@pytest.mark.parametrize(
+    "shared",
+    [float("nan"), NotANumber("nan"), Unequal(), UnequalText("a"), UnequalState(v=1)],
+    ids=["float", "float subclass", "class", "str subclass", "State with __eq__"],
+)
+def test_a_shared_value_unequal_to_itself_keeps_instances_unequal(shared: Any) -> None:
+    assert (shared == shared) is False  # noqa: PLR0124
+    assert AnyHolder(v=shared) != AnyHolder(v=shared)
+
+
+@pytest.mark.parametrize(
+    "shared",
+    [
+        (float("nan"),),
+        frozenset({float("nan")}),
+        frozendict(a=float("nan")),
+        AnyHolder(v=float("nan")),
+        "text",
+        10**30,
+        True,
+        None,
+        b"bytes",
+    ],
+    ids=repr,
+)
+def test_a_shared_value_equal_to_itself_keeps_instances_equal(shared: Any) -> None:
+    assert shared == shared  # noqa: PLR0124
+    assert AnyHolder(v=shared) == AnyHolder(v=shared)
+    assert not AnyHolder(v=shared) != AnyHolder(v=shared)
 
 
 # K. mutable defaults

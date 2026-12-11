@@ -14,6 +14,7 @@ import pytest
 
 from haiway import Default, Map, State, ValidationError, Validator
 from haiway._native import nstruct
+from haiway.attributes.native import parameters
 from haiway.attributes.state import StateMeta
 
 # What the native code does with values whose methods are code of the user, with what it
@@ -920,3 +921,29 @@ def test_a_set_changed_by_another_thread_is_validated_as_one_snapshot() -> None:
     finally:
         stop.set()
         changing.join()
+
+
+# --- signatures read by inspect ----------------------------------------------
+
+
+def test_reading_a_signature_from_the_hash_of_its_owner_does_not_deadlock() -> None:
+    class _Other:
+        def __init__(self, value: int) -> None: ...
+
+    class _Hashing(type):
+        def __hash__(cls) -> int:
+            # user code run while the signature cache keys the owner - reading another
+            # signature from here reaches the cache again
+            parameters(_Other)
+            return id(cls)
+
+    class _Owner(metaclass=_Hashing):
+        def __init__(self, value: str) -> None: ...
+
+    read: list[Any] = []
+    reader = threading.Thread(target=lambda: read.append(parameters(_Owner)), daemon=True)
+    reader.start()
+    reader.join(timeout=5)
+
+    assert not reader.is_alive(), "reading the signature deadlocked"
+    assert read == [parameters(_Owner)]

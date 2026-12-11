@@ -4,7 +4,6 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum
 from functools import partial
-from threading import Lock
 from types import (
     BuiltinFunctionType,
     ClassMethodDescriptorType,
@@ -477,15 +476,12 @@ def parameters(
         return _read(value)
 
     read, key = found
-    with _READ_LOCK:
-        if key in read:
-            return read[key]
+    if key in read:  # never removed once kept - only with the whole of its owner
+        return read[key]
 
-    known: SignatureParameters | None = _read(value)
-    with _READ_LOCK:
-        read[key] = known
-
-    return known
+    # reading is deterministic per key, so the first of several threads to get here decides
+    # and all of them get the same - no lock, which user code run by hashing could re-enter
+    return read.setdefault(key, _read(value))
 
 
 # parameters read by inspect, cached per owner of the signature as reading one takes
@@ -495,7 +491,6 @@ def parameters(
 # cached only when getting it from its owner gives it back - otherwise it is one of a kind
 type _Read = dict[Any, SignatureParameters | None]
 _READ: Final[WeakKeyDictionary[Any, _Read]] = WeakKeyDictionary()
-_READ_LOCK: Final[Lock] = Lock()
 _DESCRIPTORS: Final[tuple[type[Any], ...]] = (
     MethodDescriptorType,
     WrapperDescriptorType,
@@ -623,9 +618,8 @@ def _read_of(value: Any, /) -> tuple[_Read, _ReadKey] | None:
         return None
 
     owner, key = owned
-    try:
-        with _READ_LOCK:
-            return (_READ.setdefault(owner, {}), key)
+    try:  # a single setdefault of the dict of the weak keys, atomic without a lock
+        return (_READ.setdefault(owner, {}), key)
 
     except TypeError:  # an owner which can't be weakly referenced
         return None

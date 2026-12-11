@@ -3,7 +3,7 @@ import re
 from collections.abc import Generator, Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
 from haiway._native import nstruct
@@ -178,10 +178,11 @@ def basic_object(
     path: tuple[str, ...] = (),
 ) -> BasicObject:
     return Map(
-        _basic_items(
+        basic_items(
             mapping,
             strict=strict,
             path=path,
+            conversion=basic_value,
         )
     )
 
@@ -219,32 +220,39 @@ def basic_key(
     return basic
 
 
-def spelled_once(
-    spelled: set[Any],
-    key: Any,
-    /,
-) -> None:
-    nstruct.spelled_once(spelled, key)
+class _BasicConversion(Protocol):
+    def __call__(
+        self,
+        value: Any,
+        /,
+        *,
+        strict: bool,
+        path: tuple[str, ...],
+    ) -> Any: ...
 
 
-def _basic_items(
+def basic_items(
     mapping: Mapping[Any, Any],
     /,
+    *,
     strict: bool,
     path: tuple[str, ...],
+    conversion: _BasicConversion,
 ) -> Generator[Any]:
+    # a snapshot - converting a value runs code of the user, and the mapping could be
+    # changed by it, or by another thread, while it is walked
     spelled: set[Any] = set()
-    for key, value in mapping.items():
+    for key, value in tuple(mapping.items()):
         key_basic: Any = basic_key(
             key,
             strict=strict,
             path=path,
         )
-        spelled_once(spelled, key_basic)
+        nstruct.spelled_once(spelled, key_basic)
 
         yield (
             key_basic,
-            basic_value(
+            conversion(
                 value,
                 strict=strict,
                 # the converted key - in strict mode always a `str`, so the path

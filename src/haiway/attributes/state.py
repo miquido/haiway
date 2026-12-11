@@ -76,10 +76,10 @@ from haiway.types import (
     TypeSpecification,
 )
 from haiway.types.basic import (
+    basic_items,
     basic_key,
     basic_value,
     parse_duration,
-    spelled_once,
 )
 from haiway.types.guards import is_iterable, is_mapping
 from haiway.types.strict_json import refused_constant
@@ -1661,7 +1661,7 @@ def _basic_mapping(  # noqa: PLR0911
         return Map(_basic_fields(value, strict=strict, path=path))
 
     elif is_mapping(value):
-        return Map(_basic_items(value, strict=strict, path=path))
+        return Map(basic_items(value, strict=strict, path=path, conversion=_basic_mapping))
 
     elif is_iterable(value):
         return tuple(_basic_elements(value, strict=strict, path=path))
@@ -1679,10 +1679,11 @@ def _basic_mapping(  # noqa: PLR0911
                 converted: Any = to_mapping()
                 if is_mapping(converted):
                     return Map(
-                        _basic_items(
+                        basic_items(
                             converted,
                             strict=strict,
                             path=path,
+                            conversion=_basic_mapping,
                         )
                     )
 
@@ -1704,29 +1705,6 @@ def _basic_fields(
                 getattr(value, field.name),
                 strict=strict,
                 path=(*path, f'["{field.name}"]'),
-            ),
-        )
-
-
-def _basic_items(
-    mapping: Mapping[Any, Any],
-    /,
-    strict: bool,
-    path: tuple[str, ...],
-) -> Generator[Any]:
-    # a snapshot, as `_basic_elements` walks one
-    spelled: set[Any] = set()
-    for key, element in tuple(mapping.items()):
-        key_basic: Any = basic_key(key, strict=strict, path=path)
-        spelled_once(spelled, key_basic)
-        yield (
-            key_basic,
-            _basic_mapping(
-                element,
-                strict=strict,
-                # the converted key - in strict mode always a `str`, so the path
-                # can't render a key through its `repr`
-                path=(*path, f'["{key_basic}"]'),
             ),
         )
 
@@ -1795,11 +1773,14 @@ def _recursive_mapping(  # noqa: PLR0911
 
         return [_recursive_mapping(element) for element in elements]
 
-    elif hasattr(value, "to_mapping") and callable(value.to_mapping):
-        return value.to_mapping()
-
     else:
-        return deepcopy(value)
+        to_mapping: Any = getattr(value, "to_mapping", None)
+        if not callable(to_mapping):
+            return deepcopy(value)
+
+        # the mapping it returns is converted, as the non-strict basic conversion converts it
+        converted: Any = to_mapping()
+        return _recursive_mapping(converted) if is_mapping(converted) else converted
 
 
 def _validated[Instance: State](cls: type[Instance], value: Any, ignore_extra: bool) -> Instance:

@@ -45,8 +45,6 @@ struct_setattro(PyObject *self, PyObject *name, PyObject *value)
 
 static Py_hash_t struct_hash(PyObject *self);
 
-enum { HASH_ERROR = -1, HASH_LEFT_OUT = 0, HASH_DONE = 1 };
-
 static inline Py_uhash_t
 hash_mixed(Py_uhash_t acc, Py_hash_t h)
 {
@@ -85,20 +83,27 @@ form_kind(ModuleState *state, PyObject *value)
     return FORM_NONE;
 }
 
+/* whether a value is hashed as it is, until its hash fails - all but a type with no hash of
+ * its own (a list, a dictionary, a set, a bytearray) and a memoryview, which is equal to views
+ * of other formats its own hash does not agree with. Told from the type alone, so that the
+ * most of the values are done with by the slot of it */
+static inline int
+hash_is_own(PyTypeObject *type, hashfunc slot)
+{
+    return slot != PyObject_HashNotImplemented && type != &PyMemoryView_Type;
+}
+
 /* whether the hash of the language is the form of a value - which it is for all but the
- * containers which hold others, or are equal to one of another kind: a type with no hash of
- * its own (a list, a dictionary, a set, a bytearray), a tuple, a frozendict and a memoryview.
- * Told from the slot of the type alone, so that the most of the values are done with here */
+ * containers which hold others, or are equal to one of another kind: those with no hash of
+ * their own, a tuple and a frozendict */
 static inline int
 hash_is_plain(PyObject *value)
 {
     PyTypeObject *type = Py_TYPE(value);
     hashfunc slot = type->tp_hash;
-    return slot != PyObject_HashNotImplemented && slot != PyTuple_Type.tp_hash && slot != PyFrozenDict_Type.tp_hash
-        && type != &PyMemoryView_Type;
+    return hash_is_own(type, slot) && slot != PyTuple_Type.tp_hash && slot != PyFrozenDict_Type.tp_hash;
 }
 
-static int hash_form(ModuleState *state, PyObject *value, Py_hash_t *result);
 static PyObject *hashable_form(ModuleState *state, PyObject *value);
 
 /* whether a failure to hash with the error set is what a container which can be rebuilt
@@ -108,6 +113,23 @@ static int
 hash_failure_is_rebuildable(PyObject *value)
 {
     return PyErr_ExceptionMatches(PyExc_TypeError) && Py_TYPE(value)->tp_hash != struct_hash;
+}
+
+/* the kind of form a value whose hash failed, with the error set, is rebuilt as - or the error
+ * when the failure is its own: not what a container which can be rebuilt fails with, or the
+ * value is no container. Never hashed again, which would run its hash twice */
+static int
+failed_form_kind(ModuleState *state, PyObject *value)
+{
+    if (!hash_failure_is_rebuildable(value)) return -1;
+    PyObject *failure = PyErr_GetRaisedException();
+    int kind = form_kind(state, value);  /* i.e. a mapping proxy of a dictionary */
+    if (kind == FORM_NONE) {
+        PyErr_SetRaisedException(failure);  /* the failure of the value */
+        return -1;
+    }
+    Py_DECREF(failure);
+    return kind;
 }
 
 static PyObject *
@@ -201,15 +223,8 @@ hashable_form_unbounded(ModuleState *state, PyObject *value)
 {
     if (hash_is_plain(value)) {
         if (PyObject_Hash(value) != -1) return Py_NewRef(value);  /* hashed by the one hashing the container */
-        if (!hash_failure_is_rebuildable(value)) return NULL;
-        PyObject *failure = PyErr_GetRaisedException();
-        int kind = form_kind(state, value);  /* i.e. a mapping proxy of a dictionary */
-        if (kind <= 0) {
-            if (kind == 0) PyErr_SetRaisedException(failure);  /* the failure of the value */
-            else Py_DECREF(failure);
-            return NULL;
-        }
-        Py_DECREF(failure);
+        int kind = failed_form_kind(state, value);
+        if (kind < 0) return NULL;
         return rebuilt_form(state, value, kind);
     }
     int kind = form_kind(state, value);
@@ -228,58 +243,19 @@ hashable_form(ModuleState *state, PyObject *value)
 }
 
 /*
- * The hash of a value which is the same for every value equal to it - which the hash of the
- * language is not, for the containers which are equal to one of another kind: a `Map` is
- * equal to the dictionary of its items, a `UserDict` or a mapping proxy to it too, a `set` to
- * a `frozenset`, `bytes` to a `bytearray`, a list to a `UserList`, and what they hold the
- * same way. What the language hashes is hashed by it, until it fails to - a tuple holding a
- * list, a mapping proxy of a dictionary - and the rest by the hashable it is rebuilt as. What
- * has no hash of its own - `__hash__` is None - and is no container of those is left out.
- * Any other failure to hash is the failure of it: an instance which is not initialized above
- * all, wherever it is held.
+ * The hash of an instance mixes the hash of each value which is the same for every value equal
+ * to it - which the hash of the language is not, for the containers which are equal to one of
+ * another kind: a `Map` is equal to the dictionary of its items, a `UserDict` or a mapping proxy
+ * to it too, a `set` to a `frozenset`, `bytes` to a `bytearray`, a list to a `UserList`, and
+ * what they hold the same way. What the language hashes is hashed by the slot of its type, as
+ * the language does, until it fails to - a tuple holding a list, a mapping proxy of a
+ * dictionary - and the rest by the hashable it is rebuilt as. What has no hash of its own -
+ * `__hash__` is None - and is no container of those is left out. Any other failure to hash is
+ * the failure of it: an instance which is not initialized above all, wherever it is held.
+ *
+ * The values of an instance are read as they are wherever code runs on them - every one is
+ * bound once, for good, so nothing that code does can let go of it
  */
-static int
-hash_form_unbounded(ModuleState *state, PyObject *value, Py_hash_t *result)
-{
-    int kind = form_kind(state, value);
-    if (kind < 0) return HASH_ERROR;
-    if (kind == FORM_NONE) {
-        if (Py_TYPE(value)->tp_hash == PyObject_HashNotImplemented) return HASH_LEFT_OUT;
-        /* hashed again to fail the same way: a value which is no container, with the failure
-         * which is its own */
-        Py_hash_t h = PyObject_Hash(value);
-        if (h == -1) return HASH_ERROR;
-        *result = h;
-        return HASH_DONE;
-    }
-    PyObject *form = rebuilt_form(state, value, kind);
-    if (form == NULL) return HASH_ERROR;
-    *result = PyObject_Hash(form);
-    Py_DECREF(form);
-    return *result == -1 ? HASH_ERROR : HASH_DONE;
-}
-
-static int
-hash_form(ModuleState *state, PyObject *value, Py_hash_t *result)
-{
-    if (hash_is_plain(value) || PyTuple_Check(value) || PyFrozenDict_Check(value)) {
-        /* the most of the values, hashed as they are */
-        Py_hash_t h = PyObject_Hash(value);
-        if (h != -1) {
-            *result = h;
-            return HASH_DONE;
-        }
-        if (!hash_failure_is_rebuildable(value)) return HASH_ERROR;
-        PyErr_Clear();  /* what holds what can't be hashed, or is a container of another kind */
-    }
-    if (Py_EnterRecursiveCall(" while hashing a State")) return HASH_ERROR;
-    int r = hash_form_unbounded(state, value, result);
-    Py_LeaveRecursiveCall();
-    return r;
-}
-
-/* the values of an instance are read as they are wherever code runs on them - every one
- * is bound once, for good, so nothing that code does can let go of it */
 static Py_hash_t
 struct_hash_unbounded(PyObject *self)
 {
@@ -296,10 +272,28 @@ struct_hash_unbounded(PyObject *self)
             return -1;
         }
         if (value == missing) continue;  /* Missing never takes part */
-        Py_hash_t h;
-        int r = hash_form(state, value, &h);
-        if (r == HASH_ERROR) return -1;
-        if (r == HASH_LEFT_OUT) continue;  /* unhashable values are skipped */
+        PyTypeObject *type = Py_TYPE(value);
+        hashfunc slot = type->tp_hash;  /* read once - the hash run below may replace it */
+        int kind;
+        if (hash_is_own(type, slot)) {
+            /* the most of the values, a tuple and a frozendict too, hashed as they are */
+            Py_hash_t h = slot != NULL ? slot(value) : PyObject_Hash(value);
+            if (h != -1) {
+                acc = hash_mixed(acc, h);
+                continue;
+            }
+            kind = failed_form_kind(state, value);  /* what holds what can't be hashed */
+        } else {
+            kind = form_kind(state, value);
+            if (kind == FORM_NONE) continue;  /* unhashable values are skipped */
+        }
+        if (kind < 0) return -1;
+        if (Py_EnterRecursiveCall(" while hashing a State")) return -1;
+        PyObject *form = rebuilt_form(state, value, kind);
+        Py_hash_t h = form == NULL ? -1 : PyObject_Hash(form);
+        Py_XDECREF(form);
+        Py_LeaveRecursiveCall();
+        if (h == -1) return -1;
         acc = hash_mixed(acc, h);
     }
     return hash_result(acc);
@@ -312,6 +306,22 @@ struct_hash(PyObject *self)
     Py_hash_t result = struct_hash_unbounded(self);
     Py_LeaveRecursiveCall();
     return result;
+}
+
+static PyObject *struct_richcompare(PyObject *a, PyObject *b, int op);
+
+/* whether the very same value is taken for equal to itself, without comparing it - only when
+ * of exactly one of the types which are equal to themselves whatever they hold: not a float, as
+ * a NaN is not equal to itself, nor a subclass or another class, which may tell otherwise. The
+ * containers among them are, as the language takes what they hold for equal to itself by
+ * identity */
+static inline int
+equal_to_itself(PyObject *value)
+{
+    PyTypeObject *type = Py_TYPE(value);
+    return type == &PyUnicode_Type || type == &PyLong_Type || type == &PyBool_Type || Py_IsNone(value)
+        || type == &PyBytes_Type || type == &PyTuple_Type || type == &PyFrozenSet_Type || type == &PyFrozenDict_Type
+        || type->tp_richcompare == struct_richcompare;
 }
 
 static PyObject *
@@ -334,7 +344,7 @@ struct_richcompare(PyObject *a, PyObject *b, int op)
                     not_initialized(Py_TYPE(a));
                     return NULL;
                 }
-                /* not an identity shortcut - a NaN is not equal to itself */
+                if (x == y && equal_to_itself(x)) continue;
                 PyObject *r = PyObject_RichCompare(x, y, Py_EQ);
                 if (r == NULL) return NULL;
                 eq = PyObject_IsTrue(r);
