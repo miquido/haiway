@@ -298,8 +298,24 @@ async def test_files_access_traverse_requires_existing_directory(tmp_path: Path)
     files_access = Files()
 
     async with ctx.scope("files-missing", files_access):
-        with pytest.raises(FileException, match="Directory does not exist"):
+        with pytest.raises(FileException, match="Directory does not exist") as failure:
             await Files.traverse(missing)
+
+    # reported by the listing itself, not by a check made before it
+    assert isinstance(failure.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.asyncio
+async def test_files_access_traverse_requires_directory(tmp_path: Path) -> None:
+    file_path = tmp_path / "file.txt"
+    file_path.write_bytes(b"x")
+    files_access = Files()
+
+    async with ctx.scope("files-not-directory", files_access):
+        with pytest.raises(FileException, match="Path is not a directory") as failure:
+            await Files.traverse(file_path)
+
+    assert isinstance(failure.value.__cause__, NotADirectoryError)
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,14 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Fixed
+
+- `Files.traverse` and `Directory.traverse` no longer check the root before listing it: a missing
+  root or one which is not a directory is reported by the listing itself, still as `FileException`,
+  now with the `OSError` as its cause.
+
 ## 0.72.0
 
 Breaking changes are marked **Breaking:** under Changed. Job databases of Postgres created by 0.71.x
