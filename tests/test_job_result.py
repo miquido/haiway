@@ -1,4 +1,5 @@
 import asyncio
+from math import inf, nan
 from uuid import UUID, uuid4
 
 from pytest import mark, raises
@@ -218,3 +219,103 @@ async def test_spawn_only_runtime_never_claims_and_another_runtime_runs_its_jobs
             result: Output = await settled_result(job, timeout=5)
 
     assert result == Output(n=4)
+
+
+@mark.asyncio
+async def test_wait_returns_the_result_of_a_job_settled_after_a_few_reads() -> None:
+    gate: asyncio.Event = asyncio.Event()
+    gates.append(gate)
+    entries.append(asyncio.Event())
+    store: JobsStore = InMemoryJobsStore()
+    async with Jobs.scope(store=store, concurrency_limit=1):
+        # the only worker of the waiting runtime is held, the other runtime runs the job
+        await Jobs.spawn(gated, Request())
+        async with store.open() as session:
+            while not (
+                await session.query(
+                    JobQuery(statuses={"claimed"}, pagination=Pagination.of(limit=1))
+                )
+            ).items:
+                await asyncio.sleep(0.01)
+
+            identifier: UUID = await session.record(
+                JobSpawn(name="result_double", argument=Request(n=6).to_json())
+            )
+
+        handle = await Jobs.handle(identifier)
+        assert isinstance(handle, Job)
+        async with Jobs.scope(store=store):
+            result: Output = await asyncio.wait_for(
+                handle.typed(double).wait(interval=0.01),
+                5,
+            )
+            gate.set()
+
+    assert result == Output(n=12)
+
+
+@mark.asyncio
+async def test_wait_returns_at_once_for_a_settled_job() -> None:
+    async with Jobs.scope(store=InMemoryJobsStore()):
+        job: Job[Output] = await Jobs.spawn(double, Request(n=2))
+        await settled_result(job, timeout=5)
+
+        # a single read, the default interval of a second is never slept
+        result: Output = await asyncio.wait_for(job.wait(), 0.5)
+
+    assert result == Output(n=4)
+
+
+@mark.asyncio
+async def test_wait_raises_for_a_failed_job() -> None:
+    async with Jobs.scope(store=InMemoryJobsStore()):
+        job: Job[Output] = await Jobs.spawn(failing, Request())
+        with raises(JobException) as raised:
+            await asyncio.wait_for(job.wait(interval=0.01), 5)
+
+    assert raised.value.detail == "KeyError"
+
+
+@mark.asyncio
+async def test_wait_raises_for_a_job_the_store_does_not_hold() -> None:
+    async with Jobs.scope(store=InMemoryJobsStore()):
+        job: Job[Output] = await Jobs.spawn(double, Request(n=1))
+        await settled_result(job, timeout=5)
+        unknown: Job[Output] = job.updating(identifier=uuid4())
+
+        with raises(JobMissingException):
+            await unknown.wait(interval=0.01)
+
+
+@mark.asyncio
+@mark.parametrize("interval", [0, 0.0, -1.0, nan, inf, -inf, True])
+async def test_wait_refuses_an_interval_which_is_not_finite_and_above_zero(
+    interval: float,
+) -> None:
+    async with Jobs.scope(store=InMemoryJobsStore()):
+        job: Job[Output] = await Jobs.spawn(double, Request(n=1))
+        await settled_result(job, timeout=5)
+
+        with raises(ValueError, match="interval"):
+            await job.wait(interval=interval)
+
+
+@mark.asyncio
+async def test_wait_bounded_by_a_timeout_leaves_the_job_pending() -> None:
+    gate: asyncio.Event = asyncio.Event()
+    gates.append(gate)
+    entered: asyncio.Event = asyncio.Event()
+    entries.append(entered)
+    async with Jobs.scope(store=InMemoryJobsStore()):
+        job: Job[Output] = await Jobs.spawn(gated, Request(n=9))
+        await asyncio.wait_for(entered.wait(), 5)
+
+        with raises(TimeoutError):
+            async with asyncio.timeout(0.1):
+                await job.wait(interval=0.01)
+
+        assert await job.result() is Missing  # not affected by the cancelled wait
+        gate.set()
+        result: Output = await job.wait(interval=0.01)
+
+    assert result == Output(n=9)

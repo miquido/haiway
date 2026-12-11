@@ -26,7 +26,7 @@ owns. See [Concurrent Processing](concurrent.md) for the scope-bound tools.
 ```python
 import asyncio
 
-from haiway import InMemoryJobsStore, JobException, JobMissingException, Jobs, Missing, State, ctx
+from haiway import InMemoryJobsStore, JobException, JobMissingException, Jobs, State, ctx
 
 
 class ReportRequest(State):
@@ -48,8 +48,7 @@ async def main() -> None:
         job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
         try:
             async with asyncio.timeout(30):
-                while (report := await job.result()) is Missing:
-                    await asyncio.sleep(0.1)  # still pending, ask again
+                report = await job.wait(interval=0.1)  # reads the store until it is settled
 
         except TimeoutError:
             ctx.log_warning("Report not ready before the runtime closed")
@@ -197,6 +196,8 @@ never affects the job.
 - `name` - its registered name
 - `await result()` - returns the result the store holds now, `Missing` while the job is pending, or
   raises the failure
+- `await wait(interval=1.0)` - reads the store every `interval` seconds until the job is settled,
+  then returns its result or raises its failure the same way
 - `typed(job)` - the same handle, with the result type of the registered job given; it raises
   `TypeError` for a job registered under another name than the handle
 
@@ -207,8 +208,13 @@ such as `"ValueError"`, never its message. The `detail` is `Missing` when there 
 the store does not hold any more - an evicted in-memory job, a deleted row, a handle of another
 store - raises `JobMissingException`, with the `name` and `identifier` of the job.
 
-To wait for a job, poll `result()` and bound the loop with `asyncio.timeout(...)`, as the example
-below does. Cancelling the loop never affects the job.
+To wait for a job, call `wait()` and bound it with `asyncio.timeout(...)`, as the example below
+does: it has no limit of its own. It reads the job at once and then every `interval` seconds, `1.0`
+by default, each read one lookup of the job in the store, and returns what `result()` returns once
+the job is settled. An `interval` which is not finite or not above `0` raises `ValueError`, as it
+would query the store in a busy loop. Cancelling the wait never affects the job. A job body which
+waits for another job holds its slot of `concurrency_limit` meanwhile: when every slot of a runtime
+waits so, that runtime claims none of the jobs waited for until time limits cut the waiting tries.
 
 A finished job is decoded with the result class of the job registered under its name in this
 process, and `result()` raises `RuntimeError` when no job is registered under its name. A stored
@@ -231,10 +237,7 @@ async def report_of(identifier: UUID) -> State | None:
 
     try:
         async with asyncio.timeout(30):
-            while (result := await job.result()) is Missing:
-                await asyncio.sleep(0.5)  # pending - ask again
-
-            return result
+            return await job.wait(interval=0.5)  # reads the store until the job is settled
 
     except TimeoutError:
         return None  # not settled yet, the job goes on
@@ -421,9 +424,11 @@ which logs its exception like any scope and joins the tasks the job spawned when
 - **Tries.** `JobRequest.attempt` counts the tries of the job, this claim included, `1` for the
   first. A claim which passed its deadline counts as a try which timed out: a runtime which crashed,
   a release the store failed, or a claim the store made while the runtime had given up waiting for
-  its answer. A claim given back at the shutdown of a runtime does not. A job claimed once its tries
-  are used up fails with `TimeoutError` at once, without running. With the default `retry_limit=0` a
-  job whose claim was lost is therefore failed, not run again.
+  its answer. A try cut by the shutdown of a runtime which ends without a result before its deadline
+  does not, while one which ends without a result past its deadline counts as a try which timed out,
+  the same as one cancelled by its time limit. A job claimed once its tries are used up fails with
+  `TimeoutError` at once, without running. With the default `retry_limit=0` a job whose claim was
+  lost is therefore failed, not run again.
 
 ### Deadlines and Late Releases
 
@@ -461,9 +466,11 @@ Execution is therefore at-least-once. A job can run more than once when
   result to arrive finishes the job, and both tries did their side effects
 
 Each of them but the shutdown needs a try left: with the default `retry_limit=0` a lost claim fails
-the job instead. A job given back at the shutdown of a runtime before the deadline of its claim is
-not counted as a try - a return arriving after it is late and the claim stays counted. Write job
-bodies to be idempotent.
+the job instead. A try cut by the shutdown of a runtime which ends without a result before the
+deadline of its claim is given back and not counted as a try. One which ends without a result past
+that deadline is released as a failed try which timed out instead, and a return which still reaches
+the store late records nothing and the claim stays counted. A try which returns a result finishes
+the job, at the shutdown as well. Write job bodies to be idempotent.
 
 A release is made by the runner of its claim only, since every claim gets a runner identifier of its
 own: a release of another runner, or of a job the store does not hold, is ignored.
@@ -476,11 +483,16 @@ Leaving the block closes the runtime:
    `JobsMissing` in the code which entered the block. Entering a `JobsBinding` of the runtime raises
    `JobsMissing` from here on. The running jobs and the bindings entered before keep using the
    runtime until the shutdown completes, and the jobs operations refuse it after that.
-1. Claiming stops and the running tries are cancelled at once. Each is given back to the store with
-   a return, however it ends - also when its body ignores the cancellation and returns: its attempt
-   ends as returned, the claim is not counted as a try, and any runtime sharing the store can claim
-   the job at once. A return which reaches the store after the deadline of the claim is late: it
-   records nothing and the claim stays counted as a try.
+1. Claiming stops and the running tries are cancelled at once. A try which ends without a result
+   before the deadline of its claim is given back to the store with a return: its attempt ends as
+   returned, the claim is not counted as a try, and any runtime sharing the store can claim the job
+   at once. A try which ends without a result past the deadline - its body cleaned up for longer
+   than the time left, or ignored the cancellation of its time limit - is released as a failed try
+   with the `detail` `"TimeoutError"` instead, the same as a try cancelled by its time limit, and
+   retried while the job has tries left. A try whose body ignores the cancellation and returns a
+   result, before or after the deadline, finishes the job like a late result while the runtime is
+   open, so it is not run again. A return which reaches the store after the deadline of the claim is
+   late: it records nothing and the claim stays counted as a try.
 1. The shutdown waits for the running tries without a bound: a job which ignores its cancellation
    holds up the exit until it ends.
 1. Then it waits up to 5 seconds for the claims and releases in flight - a claim in flight hands out
@@ -491,10 +503,11 @@ Leaving the block closes the runtime:
    crash.
 1. The store is closed.
 
-A job cut off at shutdown is not failed: it stays pending, and another runtime - a replacement
-process of a deploy - runs it again from the start. Pending jobs which were never claimed stay in
-the store for the next runtime. A second cancellation of the task leaving the block does not cut the
-shutdown short: it runs to its end, and the cancellation is raised after it.
+A job whose try the shutdown cuts and which ends without a result before its deadline is not failed:
+it stays pending, and another runtime - a replacement process of a deploy - runs it again from the
+start. Pending jobs which were never claimed stay in the store for the next runtime. A second
+cancellation of the task leaving the block does not cut the shutdown short: it runs to its end, and
+the cancellation is raised after it.
 
 A `SystemExit` or `KeyboardInterrupt` stops the runtime when it is raised by a job body, by its
 `retry_delay` or `retry_catching`, or by anything the runtime runs for the try - decoding the
@@ -619,8 +632,8 @@ run(migrate())
 ```
 
 The pool needs connections for the processes using it. A worker needs about `concurrency_limit` plus
-a couple of connections: each running job releases through the pool, and claims and the polls of
-`result()` share it. A web process needs enough for its concurrent spawns and polls.
+a couple of connections: each running job releases through the pool, and claims and the reads of
+`result()` and `wait()` share it. A web process needs enough for its concurrent spawns and reads.
 
 Leaving `Jobs.scope(...)` on a signal cancels the running jobs at once and gives them back to the
 store, so the workers which replace the process run them again, see [Closing](#closing). The exit

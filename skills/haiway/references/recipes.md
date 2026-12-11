@@ -85,8 +85,7 @@ async with ctx.scope("app"), Jobs.scope(store=InMemoryJobsStore()):
     job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
     try:
         async with asyncio.timeout(30):  # the wait has no limit of its own
-            while (report := await job.result()) is Missing:  # never waits: poll it
-                await asyncio.sleep(0.5)
+            report = await job.wait()  # reads the store every second until settled
 
     except JobException as error: ...  # error.detail is the exception type name, never the message
 ```
@@ -96,7 +95,8 @@ retry_catching=Exception)`; `retry_limit` counts retries after the first try. A 
 copied when `Jobs.scope(...)` is entered, so enter `ctx.scope(...)` with the state it needs around
 it. The scope of each try logs the failure like any `ctx.scope`, and runs in a new trace linked to
 the spawning scope. Leaving `Jobs.scope(...)` cancels running jobs and gives them back to the store
-(not counted as a try). `Jobs.spawn` stores the job at once, even inside a transaction: spawn after
+(not counted as a try when it ends before the deadline of the claim, a failed try which timed out
+when it ends after it); a job which still returns a result is finished. `Jobs.spawn` stores the job at once, even inside a transaction: spawn after
 the commit.
 
 Write job bodies to be idempotent: a job can run again after a crash or a claim lost past its

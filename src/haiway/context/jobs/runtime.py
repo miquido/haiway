@@ -1,6 +1,7 @@
-from asyncio import Task, current_task
+from asyncio import Task, current_task, sleep
 from collections.abc import Set
 from contextvars import ContextVar, Token
+from math import isfinite
 from types import TracebackType
 from typing import Any, ClassVar, Literal, Self, final
 from uuid import UUID
@@ -332,7 +333,7 @@ class Job[Result: State = State](State, serializable=False):
         Return the result of the job as the store holds it now, without waiting.
 
         The job is looked up in the store of the runtime which created the handle, which has
-        to be open. Poll it to wait for a job running elsewhere.
+        to be open. Use ``wait`` to wait for a job running elsewhere.
 
         Returns
         -------
@@ -383,6 +384,57 @@ class Job[Result: State = State](State, serializable=False):
 
             case JobPending():
                 return Missing
+
+    async def wait(
+        self,
+        *,
+        interval: float = 1.0,
+    ) -> Result:
+        """
+        Wait until the job is settled and return its result.
+
+        The job is read from the store of the runtime which created the handle, which has to
+        be open, through ``result`` at once and then every ``interval`` seconds until it has an
+        outcome. Each read is one lookup of the job in the store. The wait has no timeout of
+        its own: bound it with ``asyncio.timeout``. Cancelling the wait never affects the job.
+
+        Parameters
+        ----------
+        interval : float, default 1.0
+            The seconds between two reads of the store, finite and above 0.
+
+        Returns
+        -------
+        Result
+            The result of the job, decoded as ``result`` decodes it.
+
+        Raises
+        ------
+        ValueError
+            When ``interval`` is not finite or not above 0, before any read.
+        JobMissingException
+            When the store does not hold the job.
+        JobException
+            When the job failed.
+        JobCancelledException
+            When the job was cancelled.
+        JobDecodeFailure
+            When the stored result does not decode as the result type.
+        RuntimeError
+            When no job is registered under its name in this process.
+        """
+        # asyncio does not enforce it: a zero or negative interval makes sleep return at once, so
+        # the wait would query the store, whose pool it shares with claims and releases, in a
+        # busy loop
+        if isinstance(interval, bool) or not isfinite(interval) or interval <= 0:
+            raise ValueError(f"Job wait interval has to be finite and above 0: {interval!r}")
+
+        while True:
+            result: Result | Missing = await self.result()
+            if result is not Missing:
+                return result
+
+            await sleep(interval)
 
     def typed[R: State](
         self,

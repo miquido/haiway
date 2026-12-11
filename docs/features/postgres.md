@@ -414,7 +414,7 @@ store = PostgresJobStore(
 
 async with ctx.scope("app"), Jobs.scope(store=store, concurrency_limit=8):
     job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
-    result = await job.result()  # Missing while pending, see the guide for polling
+    result = await job.result()  # Missing while pending, `await job.wait()` waits for it
 ```
 
 Each claim of a job is a row in `haiway_job_attempts`. Every attempt records how it was released, in
@@ -424,10 +424,13 @@ exception type name of a failure, never its message). The attempt holds no deadl
 when the job is settled. It is the creation time of a new job, then the deadline of each claim - the
 claim time plus the `time_limit` of its registration - unless a release before that deadline gives
 the job back: after a failed try which is retried the attempt ends as `retried` and `claimable` is
-the retry time, and after a try cut off by the shutdown of its runtime it ends as `returned` and
-`claimable` is the time of the release, so the job is claimable again at once and the attempt is not
-counted as a try. A release after the deadline is late and is recorded on its attempt only, except
-that a result finishes a job which is still pending and a return records nothing, see
+the retry time, and after a try cut off by the shutdown of its runtime which ends without a result
+before its deadline it ends as `returned` and `claimable` is the time of the release, so the job is
+claimable again at once and the attempt is not counted as a try. A try cut off by the shutdown which
+ends without a result past its deadline is released as a failed try which timed out, like one
+cancelled by its time limit, and one which returns a result finishes the job. A release after the
+deadline is late and is recorded on its attempt only, except that a result finishes a job which is
+still pending and a return records nothing, see
 [Deadlines and Late Releases](../guides/jobs.md#deadlines-and-late-releases). The `status` column of
 `haiway_jobs` is `pending` until a release finishes or fails the job, or `cancelled` once
 `Jobs.cancel(...)` cancelled it, and the status listed is derived from it, from `claimable` and from
@@ -440,8 +443,9 @@ detect it, as it checks only the recorded version number, and fails on the first
 touches a changed column.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
-since each running job releases through the pool, and claims and the polls of `Job.result()` share
-it. A process which only spawns and reads needs enough for its concurrent spawns and polls.
+since each running job releases through the pool, and claims and the reads of `Job.result()` and
+`Job.wait()` share it. A process which only spawns and reads needs enough for its concurrent spawns
+and reads.
 
 Every runtime opened on the store runs the jobs registered in its process, except one with
 `concurrency_limit=0`, which only spawns, see
@@ -460,6 +464,12 @@ its own transaction, and needs no `Postgres` in the context. It enters and exits
 given, which must not be entered already, nor be the pool of an open store. `timeout` is the seconds
 any statement may wait for a lock, `300` by default, `0` to disable the bound. It does not use the
 `migrations` table of `Postgres.execute_migrations`.
+
+The `command_timeout` of the pool given to `migrate_postgres_jobs` bounds each migration as well,
+sent as one script, and a later migration which builds an index over a large table can run far
+longer than any statement of the store. Give the migrating pool a generous `command_timeout`, or
+none (`0`, the default unless `POSTGRES_COMMAND_TIMEOUT` sets one), rather than the short one of the
+store's pool.
 
 A runtime opening a store whose schema is missing or older than the store's raises
 `PostgresException` naming both versions - run `migrate_postgres_jobs` first. This check sees the
@@ -516,11 +526,18 @@ raises `PostgresException` naming the value when it is read.
 
 `Jobs.query(...)` lists every row until the application deletes it, whether or not the runtime
 registers its name. Creation and attempt times are the clock of the database server. The `statuses`
-filter reads the stored status, which the `haiway_jobs_statuses` index serves, and the claimable
-time, by the clock of the database server, while the status of a listed `JobSummary` is derived by
-the local clock, so a row listed as claimed can report pending. A page with several names in the
-filter reads and sorts the matching rows past the keyset, so it costs more than a page with one
-name, which follows the index of names.
+filter reads the stored status and the claimable time, by the clock of the database server, while
+the status of a listed `JobSummary` is derived by the local clock, so a row listed as claimed can
+report pending. Without `names`, the `haiway_jobs_statuses` index serves the `statuses` filter. With
+`names` and no `identifiers`, the page reads each name and stored status on its own from the
+`haiway_jobs_name_statuses` index `(name, status, created, identifier)`, all four stored statuses
+when no `statuses` are given, and merges them: a page reads at most names × stored statuses ×
+`limit` index entries, whatever the history holds - and, when `pending` or `claimed` is asked alone,
+every pending job of those names, which only the last attempt tells apart - so a page with many
+names costs more than one with a few. The status column has a statistics target of 1000, so the
+planner sees the few pending jobs among a long settled history. The page limit is written into the
+statement, so each distinct `limit` is a statement of its own in the statement cache of the
+connection (`POSTGRES_STATEMENT_CACHE`): use a few limits.
 
 ### Retention
 
