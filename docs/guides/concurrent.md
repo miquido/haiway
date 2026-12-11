@@ -332,16 +332,16 @@ async with ctx.closing(stream_concurrently(numbers(), letters())) as merged:
             break  # both sources are closed right here
 ```
 
-This matters more than the usual "release resources promptly" argument. `stream_concurrently(...)`
-opens a context scope inside the generator, as does any generator entering a scope of its own, and
-an abandoned generator is finalized by the garbage collector in a *fresh* context - one where the
-scope it opened can no longer be released. The teardown fails there and the error is only logged, so
-an unclosed stream degrades quietly rather than raising where the mistake was made:
+An abandoned merged stream releases its sources only when the garbage collector finalizes it, at no
+predictable point, and a failure of that release is only logged. A generator entering a context
+scope of its own fares worse: the collector finalizes it in a *fresh* context - one where the scope
+it opened can no longer be released, so its teardown fails and the error is only logged. Either way
+an unclosed generator degrades quietly rather than raising where the mistake was made:
 
 ```python
 stream = stream_concurrently(numbers(), letters())
 async for element in stream:
-    break  # walking away here leaves the scope to the collector, which cannot release it
+    break  # walking away here leaves releasing both sources to the collector
 ```
 
 Closing is also what ends a pushed source: `ctx.closing(queue)` and `ctx.closing(stream)` end an

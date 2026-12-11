@@ -663,7 +663,7 @@ class _StreamMerge[Element]:
         self.stream: AsyncStream[Element] = AsyncStream()
         # the producers still pulling from their sources - each is cancelled once, when the
         # merge ends, and never again while it releases its source
-        self._draining: MutableSet[Task[Any]] = set()
+        self._draining: MutableSet[Task[None]] = set()
         self._remaining: int = sources  # the sources which did not run out yet
         self._exhaustive: bool = exhaustive
         # the first error of the sources, raised once all of them are released

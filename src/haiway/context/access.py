@@ -428,8 +428,8 @@ class ctx:
         Wraps an async generator in a context manager closing it on exit, so that
         its cleanup runs where the iteration ends instead of whenever the garbage
         collector reaches it. Leaving a generator to the collector is unreliable
-        in general - ``stream_concurrently`` releases its sources only when closed -
-        and unsound for generators entering a context scope of their own: the
+        in general - a ``stream_concurrently`` left early releases its sources only
+        when closed - and unsound for generators entering a context scope of their own: the
         collector finalizes a generator in a fresh context, where the scope it
         opened can no longer be released, so the teardown fails and the error is
         only logged.

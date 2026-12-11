@@ -1041,6 +1041,7 @@ async def test_releases_a_source_whose_producer_never_started():
             return self
 
         async def __anext__(self) -> NoReturn:
+            released.append("pulled")
             raise StopAsyncIteration
 
         async def asend(self, value: None = None, /) -> NoReturn:
