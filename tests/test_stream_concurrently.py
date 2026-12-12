@@ -1134,6 +1134,43 @@ async def test_logs_errors_of_sources_failing_after_the_first(caplog: LogCapture
 
 
 @mark.asyncio
+async def test_logs_error_of_a_source_stopped_while_cleaning_up_after_it(
+    caplog: LogCaptureFixture,
+):
+    async def failing_with_cleanup() -> AsyncGenerator[int]:
+        try:
+            yield 0
+            raise FakeException("own detail")
+
+        finally:
+            await sleep(0.05)  # still cleaning up when the merge stops it
+
+    async def running_out() -> AsyncGenerator[int]:
+        yield 1
+        await sleep(0.01)
+
+    # the other source running out ends the merge, its stop replacing the error being cleaned up
+    with caplog.at_level(logging.ERROR):
+        assert sorted(
+            [
+                element
+                async for element in stream_concurrently(
+                    failing_with_cleanup(),
+                    running_out(),
+                )
+            ]
+        ) == [0, 1]
+
+    logged: list[logging.LogRecord] = [
+        record
+        for record in caplog.records
+        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)
+    ]
+    assert [str(record.exc_info[1]) for record in logged if record.exc_info] == ["own detail"]
+    assert not any("detail" in record.getMessage() for record in logged)
+
+
+@mark.asyncio
 async def test_chains_release_failure_as_cause_of_the_thrown_exception(
     caplog: LogCaptureFixture,
 ):

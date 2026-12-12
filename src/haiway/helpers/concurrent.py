@@ -643,6 +643,17 @@ def _report(
     )
 
 
+def _report_replaced(
+    cancellation: CancelledError,
+    producer: Task[Any],
+    /,
+) -> None:
+    # stopped by the merge while its source cleaned up after an error of its own - that error
+    # is replaced by the cancellation and would be lost without a trace
+    if producer.cancelling() and not isinstance(cancellation.__context__, CancelledError | None):
+        _report(cancellation.__context__)
+
+
 @final
 class _StreamMerge[Element]:
     __slots__ = (
@@ -717,8 +728,8 @@ class _StreamMerge[Element]:
                     # it never pulls an element only to drop it
                     await self.stream.send(element)
 
-            except CancelledError:
-                pass  # cancellation of producer is not an error
+            except CancelledError as exc:
+                _report_replaced(exc, producer)  # cancellation of producer is not an error
 
             except BaseException as exc:
                 self._fail(exc)

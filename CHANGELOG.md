@@ -33,8 +33,9 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   any more (it was the `TimeoutError` of the timeout).
 - `stream_concurrently` never cancels the task consuming it when a source fails, also while
   releasing: the first error is raised when the merged stream is next read, once every source is
-  released, and further errors are logged instead of dropped silently or grouped. A slow source
-  cleanup delays the error; a cancellation arriving meanwhile is raised once all are released.
+  released, and further errors are logged instead of dropped silently or grouped - also the error
+  of a source which the merge stopped while it cleaned up after it. A slow source cleanup delays
+  the error; a cancellation arriving meanwhile is raised once all are released.
 - `process_concurrently`, `execute_concurrently` and `concurrently` raise `ValueError` naming
   `concurrent_tasks` when it is below 1, and Python's `TypeError` for a source which is not
   iterable, instead of an `AssertionError`.
