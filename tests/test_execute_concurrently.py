@@ -305,8 +305,8 @@ async def test_rejects_elements_which_can_not_be_released():
     async def handler(element: int) -> int:
         return element
 
-    # the source type is verified by an assert, typing rejects it ahead of runtime
-    with raises(AssertionError):
+    # iterating it rejects the source, typing rejects it ahead of runtime
+    with raises(TypeError):
         await execute_concurrently(
             handler,
             AsyncIterableSource(),  # pyright: ignore[reportArgumentType]
@@ -331,3 +331,25 @@ async def test_raises_handler_error_while_awaiting_a_slow_source():
     # handler error has to surface instead of that cancellation or an exception group
     with raises(FakeException, match="handler failed"):
         await execute_concurrently(handler, slow_source(), concurrent_tasks=4)
+
+
+@mark.asyncio
+async def test_rejects_no_concurrent_tasks_before_anything_starts():
+    pulled: list[int] = []
+    handled: list[int] = []
+
+    async def source() -> AsyncGenerator[int]:
+        pulled.append(0)
+        yield 0
+
+    async def handler(element: int) -> int:
+        handled.append(element)
+        return element
+
+    with raises(ValueError, match="concurrent_tasks has to be greater than 0, got 0") as failure:
+        await execute_concurrently(handler, source(), concurrent_tasks=0)
+
+    # translated from the error of the semaphore, which is kept as its cause
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert pulled == []
+    assert handled == []

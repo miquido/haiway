@@ -1,3 +1,4 @@
+import logging
 from asyncio import CancelledError, Event, Task, create_task, current_task, sleep, timeout
 from collections import deque
 from collections.abc import AsyncGenerator, Iterable
@@ -5,7 +6,7 @@ from gc import collect
 from typing import Any
 from weakref import ref
 
-from pytest import mark, raises
+from pytest import LogCaptureFixture, mark, raises
 
 from haiway import AsyncQueue, ctx
 from haiway.helpers.concurrent import process_concurrently
@@ -302,8 +303,8 @@ async def test_rejects_source_which_can_not_be_released():
     async def handler(element: int) -> None:
         pass
 
-    # the source type is verified by an assert, typing rejects it ahead of runtime
-    with raises(AssertionError):
+    # iterating it rejects the source, typing rejects it ahead of runtime
+    with raises(TypeError):
         await process_concurrently(
             AsyncIterableSource(),  # pyright: ignore[reportArgumentType]
             handler,
@@ -350,3 +351,44 @@ async def test_releases_completed_tasks_while_processing():
     await process_concurrently(source(), handler, concurrent_tasks=2)
     # completed tasks are not kept until the whole source is processed
     assert remaining_alive == [0]
+
+
+@mark.asyncio
+async def test_rejects_no_concurrent_tasks_before_anything_starts():
+    pulled: list[int] = []
+    handled: list[int] = []
+
+    async def source() -> AsyncGenerator[int]:
+        pulled.append(0)
+        yield 0
+
+    async def handler(element: int) -> None:
+        handled.append(element)
+
+    with raises(ValueError, match="concurrent_tasks has to be greater than 0, got 0") as failure:
+        await process_concurrently(source(), handler, concurrent_tasks=0)
+
+    # translated from the error of the semaphore, which is kept as its cause
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert pulled == []
+    assert handled == []
+
+
+@mark.asyncio
+async def test_logs_ignored_handler_error_without_its_message(caplog: LogCaptureFixture):
+    async def handler(element: int) -> None:
+        raise FakeException("sensitive detail")
+
+    with caplog.at_level(logging.ERROR):
+        await process_concurrently(elements_source([0]), handler, ignore_exceptions=True)
+
+    logged: list[logging.LogRecord] = [
+        record
+        for record in caplog.records
+        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)
+    ]
+    # the type only - the message of an error may carry what must not be logged, while the
+    # exception itself stays attached for the backend to handle
+    assert len(logged) == 1
+    assert "FakeException" in logged[0].getMessage()
+    assert "sensitive detail" not in logged[0].getMessage()

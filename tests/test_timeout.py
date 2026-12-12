@@ -51,7 +51,26 @@ async def test_raises_with_timeout():
         await sleep(0.03)
         raise RuntimeError("Invalid state")
 
-    with raises(TimeoutError):
+    with raises(TimeoutError) as error:
+        await long_running()
+
+    # the cancellation shows where the function was stopped
+    assert isinstance(error.value.__cause__, CancelledError)
+
+
+@mark.asyncio
+async def test_keeps_own_timeout_error_raised_past_the_limit():
+    @timeout(0.01)
+    async def long_running() -> int:
+        try:
+            await sleep(1)
+
+        except CancelledError:
+            raise TimeoutError("backend deadline") from None
+
+        return 0
+
+    with raises(TimeoutError, match="backend deadline"):
         await long_running()
 
 

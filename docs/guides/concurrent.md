@@ -88,20 +88,24 @@ async def send_notification(user_id: str) -> None:
     client = ctx.state(NotificationClient)
     await client.send(user_id, "ready")
 
-await process_concurrently(
-    ["u1", "u2", "u3", "u4"],
-    send_notification,
-    concurrent_tasks=3,
-)
+async with ctx.scope("notifications", NotificationClient()):
+    await process_concurrently(
+        ["u1", "u2", "u3", "u4"],
+        send_notification,
+        concurrent_tasks=3,
+    )
 ```
 
 Behavior:
 
-- Accepts `Iterable` and `AsyncGenerator` - not any async iterable: the source is closed when
-  consumption ends, which needs `aclose`.
-- Runs at most `concurrent_tasks` handlers at once.
-- Raises the first handler exception by default.
-- With `ignore_exceptions=True`, logs handler failures and keeps going.
+- Accepts `Iterable` and `AsyncGenerator` - not any async iterable: an async generator source is
+  closed when consumption ends, which needs `aclose`. An `Iterable` is not closed.
+- Runs at most `concurrent_tasks` handlers at once; a `concurrent_tasks` below 1 raises `ValueError`
+  before anything starts.
+- Raises the handler exception by default - several handlers failing together raise their errors as
+  an `ExceptionGroup`.
+- With `ignore_exceptions=True`, logs handler failures (the type in the message, the exception
+  attached) and keeps going.
 
 ## `execute_concurrently`
 
@@ -123,7 +127,8 @@ results = await execute_concurrently(
 Key details:
 
 - Result order matches input order, not completion order.
-- Supports both `Iterable` and `AsyncGenerator`, on the same terms as `process_concurrently`.
+- Supports both `Iterable` and `AsyncGenerator`, on the same terms as `process_concurrently` - only
+  an async generator source is closed.
 - `return_exceptions=True` returns exception objects in-place instead of raising.
 
 ## `concurrently`
@@ -178,15 +183,16 @@ source produces them.
 
 ```python
 import asyncio
+from collections.abc import AsyncGenerator
 
 from haiway import ctx, stream_concurrently
 
-async def numbers():
+async def numbers() -> AsyncGenerator[int]:
     for i in range(3):
         await asyncio.sleep(0.1)
         yield i
 
-async def letters():
+async def letters() -> AsyncGenerator[str]:
     for letter in "ab":
         await asyncio.sleep(0.15)
         yield letter
@@ -201,17 +207,24 @@ Important semantics:
 - Default `exhaustive=False` stops the merged stream when any source finishes.
 - `exhaustive=True` keeps yielding until all sources finish.
 - Yielded order depends on arrival timing.
-- Exceptions from any source are propagated, cancelling the remaining producers regardless of
-  `exhaustive`. The first error to reach the consumer is raised on its own, even when other
-  producers failed alongside it. A producer failing after the merge already ended without an error -
-  typically while being released - has nothing to surface in its place, so the task group holding
-  the producers raises its error on its own, or a `BaseExceptionGroup` when many failed together.
-- Cancelling the consumer cancels the producer tasks created for all sources.
+- The first error of a source, raised while reading it or while releasing it, ends the merged stream
+  regardless of `exhaustive`: the remaining producers are cancelled once, every source is released,
+  and the error is raised on its own when the merged stream is next asked for an element. Errors of
+  other sources failing alongside it or while being released are logged with their type, never
+  dropped silently. A failing source never cancels the task consuming the merged stream.
+- The merged stream raises or returns only once every source is released, however long their cleanup
+  takes - a slow cleanup delays the error or the end.
+- Cancelling the consumer cancels the producer tasks created for all sources, once. A cancellation
+  arriving while the sources are being released does not cut their release short - it is raised once
+  they all are. Closing or throwing into the merged stream raises that instead of the errors of the
+  sources, which are logged, the first one chained as its cause.
 - Delivery is flow-controlled - a source producing faster than the merged stream is consumed is
   suspended instead of buffering.
 - All sources are closed when the merged stream ends, however it ends - exhausted, failed, or
-  abandoned. Close the merged stream itself with `contextlib.aclosing` when leaving early, so that
-  happens at the break rather than whenever the garbage collector gets to it.
+  closed. A merged stream which was never started is the exception: closing it does not run its
+  frame, so it never reaches its sources - start it, or close the sources directly. Close the merged
+  stream itself with `ctx.closing` when leaving early, so that happens at the break rather than
+  whenever the garbage collector gets to it.
 - Merging no sources produces an empty stream, and a single source is returned as is - there is
   nothing to merge it with.
 
@@ -223,10 +236,13 @@ When merging a fixed number of differently typed sources, use `stream2_concurren
 element union:
 
 ```python
-from haiway import stream2_concurrently
+from haiway import ctx, stream2_concurrently
 
-# AsyncGenerator[int | str]
-merged = stream2_concurrently(numbers(), letters(), exhaustive=True)
+async with ctx.closing(
+    stream2_concurrently(numbers(), letters(), exhaustive=True)  # AsyncGenerator[int | str]
+) as merged:
+    async for item in merged:
+        print(item)
 ```
 
 ### Merging a Source Which Never Ends
@@ -242,19 +258,19 @@ Give the endless side an end by closing it as the finite source completes. Closi
 was not taken yet, so what is still queued behind the last read is lost:
 
 ```python
-progress = ctx.subscribe(Progress)
-
-async def work_then_close():
+async def work_then_close(progress: AsyncGenerator[Progress]) -> AsyncGenerator[Progress]:
     try:
         async for result in process():
             yield result
     finally:
         await progress.aclose()
 
-merged = stream_concurrently(progress, work_then_close(), exhaustive=True)
-async with ctx.closing(merged) as stream:
-    async for element in stream:
-        handle(element)
+async with ctx.scope("work"):
+    progress = ctx.subscribe(Progress)
+    merged = stream_concurrently(progress, work_then_close(progress), exhaustive=True)
+    async with ctx.closing(merged) as stream:
+        async for element in stream:
+            handle(element)
 ```
 
 ## Scopes Inside Generators
@@ -316,16 +332,16 @@ async with ctx.closing(stream_concurrently(numbers(), letters())) as merged:
             break  # both sources are closed right here
 ```
 
-This matters more than the usual "release resources promptly" argument. `stream_concurrently(...)`
-opens a context scope inside the generator, as does any generator entering a scope of its own, and
-an abandoned generator is finalized by the garbage collector in a *fresh* context - one where the
-scope it opened can no longer be released. The teardown fails there and the error is only logged, so
-an unclosed stream degrades quietly rather than raising where the mistake was made:
+An abandoned merged stream releases its sources only when the garbage collector finalizes it, at no
+predictable point, and a failure of that release is only logged. A generator entering a context
+scope of its own fares worse: the collector finalizes it in a *fresh* context - one where the scope
+it opened can no longer be released, so its teardown fails and the error is only logged. Either way
+an unclosed generator degrades quietly rather than raising where the mistake was made:
 
 ```python
 stream = stream_concurrently(numbers(), letters())
 async for element in stream:
-    break  # walking away here leaves the scope to the collector, which cannot release it
+    break  # walking away here leaves releasing both sources to the collector
 ```
 
 Closing is also what ends a pushed source: `ctx.closing(queue)` and `ctx.closing(stream)` end an
@@ -337,8 +353,9 @@ the one path which keeps the buffer.
 
 ## Cancellation and Failure Semantics
 
-All four helpers are implemented with local `ContextTaskGroup`s, running their handlers with
-`ContextTaskGroup.run(...)` instead of `ctx.spawn(...)`.
+The helpers run their work in local tasks joined before they return - a local `ContextTaskGroup`,
+with `ContextTaskGroup.run(...)` instead of `ctx.spawn(...)`, except `stream_concurrently`, which
+joins its producers itself so it can release every source before raising.
 
 That gives them predictable behavior:
 

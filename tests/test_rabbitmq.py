@@ -22,6 +22,7 @@ from haiway import ctx
 from haiway.rabbitmq import RabbitMQ, RabbitMQClient, RabbitMQException
 from haiway.rabbitmq import connection as connection_module
 from haiway.rabbitmq.connection import RABBITMQ_PREFETCH_DEFAULT
+from tests.test_exception_cycles import leaving_no_cycles, raised
 
 
 class _Frame:
@@ -1074,6 +1075,33 @@ async def test_channel_setup_failure_closes_the_channel(
 
 
 @mark.asyncio
+async def test_operation_timeout_leaves_no_cycles(
+    channels: MutableSequence[FakeChannel],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    def never_confirming(
+        self: FakeChannel,
+        prefetch_size: int = 0,
+        prefetch_count: int = 0,
+        global_qos: bool = False,
+        callback: Any = None,
+    ) -> None:
+        pass  # no callback, so the setup times out
+
+    monkeypatch.setattr(FakeChannel, "basic_qos", never_confirming)
+
+    async with ctx.scope("test"), _client(operation_timeout=0.01) as mq:
+        queue_access = await mq.queue("jobs", bytes, bytes, prefetch=10)
+
+        async def entering() -> None:
+            async with queue_access:
+                pass  # pragma: no cover
+
+        async with leaving_no_cycles():
+            await raised(entering, RabbitMQException)
+
+
+@mark.asyncio
 async def test_prefetch_is_applied(
     channels: MutableSequence[FakeChannel],
 ) -> None:
@@ -1864,6 +1892,20 @@ async def test_a_lifted_alarm_restores_ordinary_timeout_reporting(
 
             with raises(RabbitMQException, match="Timed out waiting for publish confirmation"):
                 await queue.publish(b"payload")
+
+
+@mark.asyncio
+async def test_publish_confirmation_timeout_leaves_no_cycles(
+    broker: FakeBroker,
+) -> None:
+    async with ctx.scope("test"), _client(publish_timeout=0.01) as mq:
+        async with await mq.queue("jobs", bytes, bytes) as queue:
+
+            async def publishing() -> None:
+                await queue.publish(b"payload")
+
+            async with leaving_no_cycles():
+                await raised(publishing, RabbitMQException)
 
 
 @mark.asyncio

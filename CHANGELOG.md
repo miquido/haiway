@@ -6,6 +6,17 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 ### Fixed
 
+- A `Jobs.scope` no longer keeps its runtime, its store session and the task which entered it alive
+  in a reference cycle after it ends: they are freed without waiting for a gc pass.
+- A job past its `time_limit`, a function past its `@timeout`, and a RabbitMQ operation or publish
+  confirmation past its timeout no longer leave the `TimeoutError` (and the frames it was raised
+  through) in a cycle with the task through the `asyncio.Timeout`. A failed RabbitMQ publish no
+  longer keeps its exception alive in a cycle either.
+- `stream_concurrently` cancels the remaining producers once and releases every source before it
+  raises or returns, so no source cleanup is cut short. A source error ends the merge at once also
+  with `exhaustive=True`, so no other source is read further only to drop what it gave.
+- `process_concurrently`, `execute_concurrently`, `concurrently` and an empty `stream_concurrently`
+  no longer keep a failure alive in a cycle through their frames.
 - `Files.traverse` and `Directory.traverse` no longer check the root before listing it: a missing
   root or one which is not a directory is reported by the listing itself, still as `FileException`,
   now with the `OSError` as its cause.
@@ -13,6 +24,23 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   each read instead of one kept instance, so ending an iteration no longer leaves the source and
   the consumer's frames in a reference cycle. A queue or stream finished with an exception still
   raises that same exception.
+
+### Changed
+
+- The `TimeoutError` raised by `@timeout` on its limit is a new one chained to the cancellation
+  which stopped the function (a `TimeoutError` the function raises itself passes unchanged), and
+  the `RabbitMQException` raised on an operation or publish confirmation timeout has no `__cause__`
+  any more (it was the `TimeoutError` of the timeout).
+- `stream_concurrently` never cancels the task consuming it when a source fails, also while
+  releasing: the first error is raised when the merged stream is next read, once every source is
+  released, and further errors are logged instead of dropped silently or grouped - also the error
+  of a source which the merge stopped while it cleaned up after it. A slow source cleanup delays
+  the error; a cancellation arriving meanwhile is raised once all are released.
+- `process_concurrently`, `execute_concurrently` and `concurrently` raise `ValueError` naming
+  `concurrent_tasks` when it is below 1, and Python's `TypeError` for a source which is not
+  iterable, instead of an `AssertionError`.
+- Handler failures logged by `process_concurrently(..., ignore_exceptions=True)` carry only the
+  exception type in the message; the exception stays attached.
 
 ## 0.72.0
 

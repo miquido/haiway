@@ -2,6 +2,8 @@ from asyncio import (
     CancelledError,
     Semaphore,
     Task,
+    current_task,
+    get_running_loop,
 )
 from collections.abc import (
     AsyncGenerator,
@@ -14,11 +16,13 @@ from collections.abc import (
     MutableSet,
     Sequence,
 )
+from contextvars import copy_context
 from types import TracebackType
-from typing import Literal, NoReturn, Self, final, overload
+from typing import Any, Literal, NoReturn, Self, final, overload
 
 from haiway.context import ctx
 from haiway.context.tasks import ContextTaskGroup
+from haiway.utils.completion import completed
 from haiway.utils.exceptions import thrown_exception
 from haiway.utils.stream import AsyncStream
 
@@ -34,7 +38,23 @@ __all__ = (
 )
 
 
-async def process_concurrently[Element](  # noqa: C901
+def _slots(
+    concurrent_tasks: int,
+    /,
+) -> Semaphore:
+    # the slot of the task being spawned is not counted, so waiting for a free one happens
+    # right after a spawn instead of ahead of it - which keeps the source from being consumed
+    # any further than the running tasks allow
+    try:
+        return Semaphore(concurrent_tasks - 1)
+
+    except ValueError as exc:
+        raise ValueError(
+            f"concurrent_tasks has to be greater than 0, got {concurrent_tasks}"
+        ) from exc
+
+
+async def process_concurrently[Element](
     source: AsyncGenerator[Element] | Iterable[Element],
     /,
     handler: Callable[[Element], Coroutine[None, None, None]],
@@ -51,13 +71,14 @@ async def process_concurrently[Element](  # noqa: C901
 
     The function continues until the source is exhausted. If the function
     is cancelled, all running tasks are also cancelled. When ignore_exceptions is
-    False, the first exception encountered will stop processing and propagate.
+    False, the first exception encountered stops processing and propagates - on its
+    own, or in an `ExceptionGroup` with the errors of handlers failing alongside it.
 
     Parameters
     ----------
     source : AsyncGenerator[Element] | Iterable[Element]
-        A generator providing elements to process. Elements are consumed
-        one at a time as processing slots become available.
+        An async generator or an iterable providing elements to process. Elements
+        are consumed one at a time as processing slots become available.
     handler : Callable[[Element], Coroutine[None, None, None]]
         A coroutine function that processes each element. The handler should
         not return a value (returns None).
@@ -67,10 +88,13 @@ async def process_concurrently[Element](  # noqa: C901
     ignore_exceptions : bool, default=False
         If True, exceptions from handler tasks will be logged but not propagated,
         allowing processing to continue. If False, the first exception stops
-        all processing.
+        all processing and is raised - on its own, or in an `ExceptionGroup` with
+        the errors of handlers failing alongside it.
 
     Raises
     ------
+    ValueError
+        If concurrent_tasks is less than 1, before anything is consumed or started.
     CancelledError
         If the function is cancelled, propagated after cancelling all running tasks.
     Exception
@@ -93,13 +117,28 @@ async def process_concurrently[Element](  # noqa: C901
     ... )
 
     """
+
+    async def ignoring_errors(
+        element: Element,
+        /,
+    ) -> None:
+        try:
+            return await handler(element)
+
+        except Exception as exc:
+            ctx.log_error(
+                "Concurrent processing error: %s",
+                exc.__class__.__qualname__,
+                exception=exc,
+            )
+
+    run: Callable[[Element], Coroutine[None, None, None]] = (
+        ignoring_errors if ignore_exceptions else handler
+    )
+
+    slots: Semaphore = _slots(concurrent_tasks)
     # local task group for more granular management
     async with ContextTaskGroup() as group:
-        assert concurrent_tasks > 0  # nosec: B101
-        # the slot of the task being spawned is not counted, so waiting for a free
-        # one happens right after a spawn instead of ahead of it - which keeps the
-        # source from being consumed any further than the running tasks allow
-        slots: Semaphore = Semaphore(concurrent_tasks - 1)
 
         def complete(
             task: Task[None],
@@ -107,41 +146,19 @@ async def process_concurrently[Element](  # noqa: C901
         ) -> None:
             slots.release()  # free the slot for the next task
 
-        async def spawn[**Arguments](
-            coro: Callable[Arguments, Coroutine[None, None, None]],
+        async def spawn(
+            element: Element,
             /,
-            *args: Arguments.args,
-            **kwargs: Arguments.kwargs,
-        ) -> Task[None]:
-            task: Task[None] = group.run(coro, *args, **kwargs)
-            task.add_done_callback(complete)
-            await slots.acquire()
-            return task
-
-        async def ignoring_errors[**Arguments](
-            coro: Callable[Arguments, Coroutine[None, None, None]],
-            /,
-            *args: Arguments.args,
-            **kwargs: Arguments.kwargs,
         ) -> None:
-            try:
-                return await coro(*args, **kwargs)
-
-            except Exception as exc:
-                ctx.log_error(
-                    f"Concurrent processing error - {type(exc)}: {exc}",
-                    exception=exc,
-                )
+            # the task is not kept by a local - failing while this waits for a slot, it
+            # would keep itself through the cancellation raised here
+            group.run(run, element).add_done_callback(complete)
+            await slots.acquire()
 
         if isinstance(source, AsyncGenerator):
             try:
-                if ignore_exceptions:
-                    async for element in source:
-                        await spawn(ignoring_errors, handler, element)
-
-                else:
-                    async for element in source:
-                        await spawn(handler, element)
+                async for element in source:
+                    await spawn(element)
 
             finally:
                 await source.aclose()
@@ -149,16 +166,9 @@ async def process_concurrently[Element](  # noqa: C901
         else:
             # an async iterable which is not a generator has no `aclose`, so the
             # source could not be released when processing ends - hence not accepted,
-            # which the type of the argument already ensures
-            assert isinstance(source, Iterable)  # nosec: B101
-
-            if ignore_exceptions:
-                for element in source:
-                    await spawn(ignoring_errors, handler, element)
-
-            else:
-                for element in source:
-                    await spawn(handler, element)
+            # which the type of the argument already ensures and iterating it rejects
+            for element in source:
+                await spawn(element)
 
 
 @overload
@@ -183,7 +193,7 @@ async def execute_concurrently[Element, Result](
 ) -> Sequence[Result | Exception]: ...
 
 
-async def execute_concurrently[Element, Result](  # noqa: C901
+async def execute_concurrently[Element, Result](
     handler: Callable[[Element], Coroutine[None, None, Result]],
     /,
     elements: AsyncGenerator[Element] | Iterable[Element],
@@ -217,7 +227,8 @@ async def execute_concurrently[Element, Result](  # noqa: C901
     return_exceptions : bool, default=False
         If True, exceptions from handler tasks are included in the results
         as Exception instances. If False, the first exception stops
-        processing and is raised.
+        processing and is raised - on its own, or in an `ExceptionGroup` with
+        the errors of tasks failing alongside it.
 
     Returns
     -------
@@ -227,6 +238,8 @@ async def execute_concurrently[Element, Result](  # noqa: C901
 
     Raises
     ------
+    ValueError
+        If concurrent_tasks is less than 1, before anything is consumed or started.
     CancelledError
         If the function is cancelled, propagated after cancelling all running tasks.
     Exception
@@ -260,70 +273,64 @@ async def execute_concurrently[Element, Result](  # noqa: C901
     ...         print(f"Got data from {url}")
 
     """
-    # local task group for more granular management
-    async with ContextTaskGroup() as group:
-        assert concurrent_tasks > 0  # nosec: B101
-        # the slot of the task being spawned is not counted, so waiting for a free
-        # one happens right after a spawn instead of ahead of it - which keeps the
-        # source from being consumed any further than the running tasks allow
-        slots: Semaphore = Semaphore(concurrent_tasks - 1)
-        results: MutableSequence[Task[Result | Exception]] = []  # ordered results collection
 
-        def complete(
-            task: Task[Result | Exception],
-            /,
-        ) -> None:
-            slots.release()  # free the slot for the next task
+    async def returning_errors(
+        element: Element,
+        /,
+    ) -> Result | Exception:
+        try:
+            return await handler(element)
 
-        async def spawn[**Arguments](
-            coro: Callable[Arguments, Coroutine[None, None, Result | Exception]],
-            /,
-            *args: Arguments.args,
-            **kwargs: Arguments.kwargs,
-        ) -> Task[Result | Exception]:
-            task: Task[Result | Exception] = group.run(coro, *args, **kwargs)
-            task.add_done_callback(complete)
-            await slots.acquire()
-            return task
+        except Exception as exc:
+            return exc
 
-        async def returning_errors[**Arguments](
-            coro: Callable[Arguments, Coroutine[None, None, Result]],
-            /,
-            *args: Arguments.args,
-            **kwargs: Arguments.kwargs,
-        ) -> Result | Exception:
-            try:
-                return await coro(*args, **kwargs)
+    run: Callable[[Element], Coroutine[None, None, Result | Exception]] = (
+        returning_errors if return_exceptions else handler
+    )
+    slots: Semaphore = _slots(concurrent_tasks)
+    results: MutableSequence[Task[Result | Exception]] = []  # ordered results collection
+    try:
+        # local task group for more granular management
+        async with ContextTaskGroup() as group:
 
-            except Exception as exc:
-                return exc
+            def complete(
+                task: Task[Result | Exception],
+                /,
+            ) -> None:
+                slots.release()  # free the slot for the next task
 
-        if isinstance(elements, AsyncGenerator):
-            try:
-                if return_exceptions:
+            async def spawn(
+                element: Element,
+                /,
+            ) -> None:
+                task: Task[Result | Exception] = group.run(run, element)
+                task.add_done_callback(complete)
+                results.append(task)
+                # failing while this waits for a slot, the task would keep itself through
+                # the cancellation raised here
+                del task
+                await slots.acquire()
+
+            if isinstance(elements, AsyncGenerator):
+                try:
                     async for element in elements:
-                        results.append(await spawn(returning_errors, handler, element))
+                        await spawn(element)
 
-                else:
-                    async for element in elements:
-                        results.append(await spawn(handler, element))
-
-            finally:
-                await elements.aclose()
-
-        else:
-            # an async iterable which is not a generator has no `aclose`, so the
-            # source could not be released when execution ends - hence not accepted,
-            # which the type of the argument already ensures
-            assert isinstance(elements, Iterable)  # nosec: B101
-
-            if return_exceptions:
-                for element in elements:
-                    results.append(await spawn(returning_errors, handler, element))
+                finally:
+                    await elements.aclose()
 
             else:
+                # an async iterable which is not a generator has no `aclose`, so the
+                # source could not be released when execution ends - hence not accepted,
+                # which the type of the argument already ensures and iterating it rejects
                 for element in elements:
-                    results.append(await spawn(handler, element))
+                    await spawn(element)
+
+    except BaseException:
+        # a failed task holds what is raised through this frame - kept by a local, it would
+        # keep itself
+        results.clear()
+        raise
 
     # task group joins all tasks so at this point it will be all completed
     return tuple(result.result() for result in results)
@@ -351,7 +358,7 @@ async def concurrently[Result](
 ) -> Sequence[Result | Exception]: ...
 
 
-async def concurrently[Result](  # noqa: C901, PLR0912
+async def concurrently[Result](  # noqa: C901
     coroutines: AsyncGenerator[Coroutine[None, None, Result]]
     | Iterable[Coroutine[None, None, Result]],
     /,
@@ -385,7 +392,8 @@ async def concurrently[Result](  # noqa: C901, PLR0912
     return_exceptions : bool, default=False
         If True, exceptions from coroutines are included in the results
         as Exception instances. If False, the first exception stops
-        processing and is raised.
+        processing and is raised - on its own, or in an `ExceptionGroup` with
+        the errors of tasks failing alongside it.
 
     Returns
     -------
@@ -395,6 +403,8 @@ async def concurrently[Result](  # noqa: C901, PLR0912
 
     Raises
     ------
+    ValueError
+        If concurrent_tasks is less than 1, before anything is consumed or started.
     CancelledError
         If the function is cancelled, propagated after cancelling all running tasks.
     Exception
@@ -441,74 +451,78 @@ async def concurrently[Result](  # noqa: C901, PLR0912
     iterator over it, otherwise its leftovers are only reclaimed by the garbage
     collector, warning about coroutines which were never awaited.
     """
-    # local task group for more granular management
-    async with ContextTaskGroup() as group:
-        assert concurrent_tasks > 0  # nosec: B101
-        # the slot of the task being spawned is not counted, so waiting for a free
-        # one happens right after a spawn instead of ahead of it - which keeps the
-        # source from being consumed any further than the running tasks allow
-        slots: Semaphore = Semaphore(concurrent_tasks - 1)
-        results: MutableSequence[Task[Result | Exception]] = []  # ordered results collection
 
-        def complete(
-            task: Task[Result | Exception],
-            /,
-        ) -> None:
-            slots.release()  # free the slot for the next task
+    async def returning_errors(
+        coro: Coroutine[None, None, Result],
+        /,
+    ) -> Result | Exception:
+        try:
+            return await coro
 
-        async def spawn(
-            coro: Callable[[], Coroutine[None, None, Result | Exception]]
-            | Coroutine[None, None, Result | Exception],
-            /,
-        ) -> Task[Result | Exception]:
-            task: Task[Result | Exception] = group.run(coro)
-            task.add_done_callback(complete)
-            await slots.acquire()
-            return task
+        except Exception as exc:
+            return exc
 
-        async def returning_errors(
-            coro: Coroutine[None, None, Result],
-            /,
-        ) -> Result | Exception:
-            try:
-                return await coro
+    slots: Semaphore = _slots(concurrent_tasks)
+    results: MutableSequence[Task[Result | Exception]] = []  # ordered results collection
+    try:
+        # local task group for more granular management
+        async with ContextTaskGroup() as group:
 
-            except Exception as exc:
-                return exc
+            def complete(
+                task: Task[Result | Exception],
+                /,
+            ) -> None:
+                slots.release()  # free the slot for the next task
 
-        if isinstance(coroutines, AsyncGenerator):
-            try:
-                if return_exceptions:
+            def run(
+                coro: Callable[[], Coroutine[None, None, Result | Exception]]
+                | Coroutine[None, None, Result | Exception],
+                /,
+            ) -> Task[Result | Exception]:
+                # typed as this union, a coroutine leaves no arguments of `run` unsolved
+                return group.run(coro)
+
+            async def spawn(
+                coro: Coroutine[None, None, Result],
+                /,
+            ) -> None:
+                task: Task[Result | Exception] = run(
+                    returning_errors(coro) if return_exceptions else coro
+                )
+                task.add_done_callback(complete)
+                results.append(task)
+                # failing while this waits for a slot, the task would keep itself through
+                # the cancellation raised here
+                del task
+                await slots.acquire()
+
+            if isinstance(coroutines, AsyncGenerator):
+                try:
                     async for coro in coroutines:
-                        results.append(await spawn(returning_errors(coro)))
+                        await spawn(coro)
 
-                else:
-                    async for coro in coroutines:
-                        results.append(await spawn(coro))
+                finally:
+                    await coroutines.aclose()
 
-            finally:
-                await coroutines.aclose()
-
-        else:
-            assert isinstance(coroutines, Iterable)  # nosec: B101
-
-            remaining: Iterator[Coroutine[None, None, Result]] = iter(coroutines)
-            try:
-                if return_exceptions:
+            else:
+                remaining: Iterator[Coroutine[None, None, Result]] = iter(coroutines)
+                try:
                     for coro in remaining:
-                        results.append(await spawn(returning_errors(coro)))
+                        await spawn(coro)
 
-                else:
-                    for coro in remaining:
-                        results.append(await spawn(coro))
+                finally:
+                    if isinstance(coroutines, Collection):
+                        # a collection holds all of its coroutines already, so the ones
+                        # left when execution ends early are released here - a lazy
+                        # source has none left over, draining it could never end
+                        for coro in remaining:
+                            coro.close()
 
-            finally:
-                if isinstance(coroutines, Collection):
-                    # a collection holds all of its coroutines already, so the ones
-                    # left when execution ends early are released here - a lazy
-                    # source has none left over, draining it could never end
-                    for coro in remaining:
-                        coro.close()
+    except BaseException:
+        # a failed task holds what is raised through this frame - kept by a local, it would
+        # keep itself
+        results.clear()
+        raise
 
     # task group joins all tasks so at this point it will be all completed
     return tuple(result.result() for result in results)
@@ -606,10 +620,153 @@ class _DummyGenerator[Element](AsyncGenerator[Element]):
         tb: TracebackType | None = None,
         /,
     ) -> NoReturn:
-        raise thrown_exception(typ, val, tb)
+        try:
+            raise thrown_exception(typ, val, tb)
+
+        finally:
+            # its traceback holds this frame - kept by a parameter, it would keep itself
+            del typ, val
 
     async def aclose(self) -> None:
         pass  # there is nothing left to release
+
+
+def _report(
+    exception: BaseException,
+    /,
+) -> None:
+    # an error of a source which is not raised would be lost without a trace
+    ctx.log_error(
+        "Concurrent stream source failed: %s",
+        exception.__class__.__qualname__,
+        exception=exception,
+    )
+
+
+def _report_replaced(
+    cancellation: CancelledError,
+    producer: Task[Any],
+    /,
+) -> None:
+    # stopped by the merge while its source cleaned up after an error of its own - that error
+    # is replaced by the cancellation and would be lost without a trace
+    if producer.cancelling() and not isinstance(cancellation.__context__, CancelledError | None):
+        _report(cancellation.__context__)
+
+
+@final
+class _StreamMerge[Element]:
+    __slots__ = (
+        "_draining",
+        "_exhaustive",
+        "_failure",
+        "_remaining",
+        "stream",
+    )
+
+    def __init__(
+        self,
+        sources: int,
+        /,
+        *,
+        exhaustive: bool,
+    ) -> None:
+        self.stream: AsyncStream[Element] = AsyncStream()
+        # the producers still pulling from their sources - each is cancelled once, when the
+        # merge ends, and never again while it releases its source
+        self._draining: MutableSet[Task[None]] = set()
+        self._remaining: int = sources  # the sources which did not run out yet
+        self._exhaustive: bool = exhaustive
+        # the first error of the sources, raised once all of them are released
+        self._failure: BaseException | None = None
+
+    def failure(self) -> BaseException | None:
+        # handed over - kept here, it would keep itself through the frames of its traceback
+        failure: BaseException | None = self._failure
+        self._failure = None
+        return failure
+
+    def end(self) -> None:
+        self.stream.finish()
+        # a producer ending the merge itself is releasing its source already
+        for producer in self._draining - {current_task()}:
+            producer.cancel()
+
+        self._draining.clear()
+
+    def _fail(
+        self,
+        exception: BaseException,
+        /,
+    ) -> None:
+        if self._failure is None:
+            self._failure = exception  # only the first error is raised
+
+        else:
+            _report(exception)
+
+        self.end()
+
+    async def drain(
+        self,
+        source: AsyncGenerator[Element],
+        /,
+    ) -> None:
+        try:
+            if self.stream.finished:
+                return  # the merge ended before this producer started - it pulls nothing
+
+            producer: Task[Any] | None = current_task()
+            assert producer is not None  # nosec: B101
+            self._draining.add(producer)
+            try:
+                async for element in source:
+                    if self.stream.finished:
+                        break  # the output ended - sending to it is rejected
+
+                    # ended while sending, the merge has cancelled this producer already -
+                    # it never pulls an element only to drop it
+                    await self.stream.send(element)
+
+            except CancelledError as exc:
+                _report_replaced(exc, producer)  # cancellation of producer is not an error
+
+            except BaseException as exc:
+                self._fail(exc)
+
+            # still draining unless the merge ended - the source ran out, or ended with a
+            # cancellation of its own, which is no error either
+            if producer in self._draining:
+                self._draining.discard(producer)
+                self._remaining -= 1
+                # the merge goes on with the remaining sources only when exhaustive
+                if not self._exhaustive or not self._remaining:
+                    self.end()
+
+        finally:
+            try:
+                await source.aclose()
+
+            except CancelledError:
+                raise  # a cancellation is not an error of the source
+
+            except BaseException as exc:
+                self._fail(exc)
+
+    async def stopped(
+        self,
+        producers: Sequence[Task[None]],
+        /,
+    ) -> CancelledError | None:
+        self.end()
+        # each source is released before the merge raises or returns - a cancellation of
+        # the consumer meanwhile is handed back to be raised then, not passed on to them
+        cancellation: CancelledError | None = None
+        for producer in producers:
+            waited: CancelledError | None = await completed(producer)
+            cancellation = cancellation or waited
+
+        return cancellation
 
 
 def stream_concurrently[Element](  # noqa: C901
@@ -635,7 +792,7 @@ def stream_concurrently[Element](  # noqa: C901
     *sources : AsyncGenerator[Element]
         Generators to consume from. Merging no sources produces an empty stream,
         while a single source is returned as is - there is nothing to merge it with.
-    exhaustive : bool = False
+    exhaustive : bool, default=False
         If False (default, recommended), streaming continues until any source becomes
         exhausted. If True, streaming ends when all sources become exhausted.
 
@@ -648,19 +805,18 @@ def stream_concurrently[Element](  # noqa: C901
     Raises
     ------
     CancelledError
-        If the merged stream is cancelled, all source producers are cancelled
-        before propagating the cancellation.
+        If the merged stream is cancelled, all source producers are cancelled once and
+        each source is released before propagating the cancellation. A cancellation
+        arriving while the sources are being released does not cut their release
+        short - it is raised once they all are.
     Exception
-        Any exception raised by any of the source generators. The first error ends
-        the merged stream, cancelling the remaining producers regardless of
-        `exhaustive`.
-        A producer failing after the merged stream already ended without an error
-        reaching the consumer - exhausted, or stopped by the first source ending -
-        typically while being released, has no delivered error to raise in its place,
-        so the task group holding the producers raises what it collected - a single
-        error on its own, or a `BaseExceptionGroup` of many failing together.
-        An error which did reach the consumer is raised on its own instead, even
-        when other producers failed alongside it.
+        Any exception raised by any of the source generators, or by releasing one of
+        them. The first error ends the merged stream, cancelling the remaining
+        producers at once regardless of `exhaustive`, and is raised on its own when
+        the merged stream is next asked for an element, once every source is
+        released. Errors of the other sources, failing alongside it or while being
+        released, are logged instead. A failing source never cancels the task
+        consuming the merged stream.
 
     Examples
     --------
@@ -684,25 +840,25 @@ def stream_concurrently[Element](  # noqa: C901
     ``stream2_concurrently``, ``stream3_concurrently`` or ``stream4_concurrently``
     to merge a fixed number of differently typed sources into their union.
 
-    Each source is drained by exactly one producer task, so the merge keeps a single
-    pending element per source at all times, ensuring efficient resource usage while
-    maximizing throughput from all sources.
+    Each source is drained by exactly one producer task, so the merge keeps at most
+    one pending element per source.
 
     Each source is closed by the producer draining it, however the merged stream
     ends - exhausted, failed, closed or thrown into - so a source failing to close
-    does not strand the others. Its error is raised by the task group holding the
-    producers only while nothing else is in flight - a source failing to release a
-    merged stream which is being closed is logged and chained as the cause of the
-    closing rather than raised, the closing taking precedence.
+    does not strand the others, and the merged stream ends only once all of them are
+    released, however long their cleanup takes. A merged stream which is being
+    closed, thrown into or cancelled raises that instead of the errors of its
+    sources - they are logged, the first one chained as the cause of the closing or
+    thrown exception.
     A merged stream which was never started is the exception: closing it does not
     run its frame, so it never reaches its sources - start it, or close the sources
     directly. This holds for an actual merge only; the single source returned as is
     has no frame of its own to start, so closing it always releases it. The merged
-    stream itself is the caller's to close: the task group
-    holding its producers lives inside the generator frame, so only closing the
-    stream releases them, while an abandoned generator leaves that to the garbage
-    collector, finalizing it outside the task which started it. Wrap it in
-    ``ctx.closing`` whenever the iteration may be left early.
+    stream itself is the caller's to close: its producers are joined within the
+    generator frame, so only closing the stream releases them, while an abandoned
+    generator leaves that to the garbage collector, finalizing it outside the task
+    which started it. Wrap it in ``ctx.closing`` whenever the iteration may be left
+    early.
     """
     match len(sources):
         case 0:
@@ -714,64 +870,57 @@ def stream_concurrently[Element](  # noqa: C901
         case _:
             pass  # continue with actual merge
 
-    async def merged() -> AsyncGenerator[Element]:  # noqa: C901
-        merged_stream: AsyncStream[Element] = AsyncStream()
+    async def merged() -> AsyncGenerator[Element]:
+        merge: _StreamMerge[Element] = _StreamMerge(
+            len(sources),
+            exhaustive=exhaustive,
+        )
+        # tasks of their own instead of a task group - its abort would cancel the producers
+        # again while they release their sources, and a failing one would cancel the consumer
+        producers: Sequence[Task[None]] = tuple(
+            get_running_loop().create_task(
+                merge.drain(source),
+                context=copy_context(),
+            )
+            for source in sources
+        )
+        try:
+            async for element in merge.stream:
+                yield element
 
-        async with ContextTaskGroup() as group:
-            running: MutableSet[Task[None]] = set()
+        except BaseException as exc:
+            # the consumer closed, threw into or cancelled the merged stream - what ended it
+            # takes precedence over the errors of the sources, which are logged instead
+            interrupted: CancelledError | None = await merge.stopped(producers)
+            if (failure := merge.failure()) is not None:
+                _report(failure)
+                # an explicit cause is never replaced, a cancellation never gets one
+                if not isinstance(exc, CancelledError) and exc.__cause__ is None:
+                    exc.__cause__ = failure
 
-            def complete_source(
-                task: Task[None],
-                /,
-            ) -> None:
-                running.remove(task)
-                # a cancelled producer has no error of its own to report - it was
-                # cancelled by the merge ending, and asking it for one raises. one is
-                # also cancelled while releasing its source, past the swallowed cancellation
-                exception: BaseException | None = None if task.cancelled() else task.exception()
-                if not running:  # finish when no more running
-                    return merged_stream.finish(exception)
+            if interrupted is not None and not isinstance(exc, CancelledError):
+                # a fresh one, this frame holds the first and would keep itself through
+                # its traceback - what ended the merged stream before is its cause
+                raise CancelledError(*interrupted.args) from exc
 
-                # cancel remaining if not exhaustive or failed
-                if not exhaustive or exception is not None:
-                    for run in running:
-                        run.cancel()
+            raise
 
-            def run_source(
-                source: AsyncGenerator[Element],
-                /,
-            ) -> Task[None]:
-                async def drain() -> None:
-                    try:
-                        try:
-                            async for element in source:
-                                if merged_stream.finished:
-                                    break  # the output ended - sending to it is rejected
+        cancellation: CancelledError | None = await merge.stopped(producers)
+        if (failure := merge.failure()) is None:
+            if cancellation is not None:
+                raise CancelledError(*cancellation.args)
 
-                                await merged_stream.send(element)
+            return  # all sources released without an error
 
-                        except CancelledError:
-                            pass  # cancellation of producer is not an error
+        try:
+            if cancellation is not None:
+                _report(failure)
+                raise CancelledError(*cancellation.args)
 
-                        except BaseException as exc:
-                            merged_stream.finish(exc)
+            raise failure
 
-                    finally:
-                        await source.aclose()
-
-                task: Task[None] = group.run(drain)
-                task.add_done_callback(complete_source)
-                return task
-
-            for source in sources:
-                running.add(run_source(source))
-
-            try:
-                async for element in merged_stream:
-                    yield element
-
-            finally:
-                await merged_stream.aclose()
+        finally:
+            del failure  # its traceback holds this frame
 
     return merged()
 
@@ -795,7 +944,7 @@ def stream2_concurrently[ElementA, ElementB](
         First generator to consume from.
     source_b : AsyncGenerator[ElementB]
         Second generator to consume from.
-    exhaustive : bool = False
+    exhaustive : bool, default=False
         If False (default, recommended), streaming continues until any source becomes
         exhausted. If True, streaming ends when all sources become exhausted.
 
@@ -803,6 +952,15 @@ def stream2_concurrently[ElementA, ElementB](
     ------
     ElementA | ElementB
         Elements from either source as they become available.
+
+    Raises
+    ------
+    CancelledError
+        If the merged stream is cancelled - see the Raises section of
+        ``stream_concurrently``.
+    Exception
+        Any exception raised by the sources - see the Raises section of
+        ``stream_concurrently``.
     """
     return stream_concurrently(
         source_a,
@@ -833,7 +991,7 @@ def stream3_concurrently[ElementA, ElementB, ElementC](
         Second generator to consume from.
     source_c : AsyncGenerator[ElementC]
         Third generator to consume from.
-    exhaustive : bool = False
+    exhaustive : bool, default=False
         If False (default, recommended), streaming continues until any source becomes
         exhausted. If True, streaming ends when all sources become exhausted.
 
@@ -841,6 +999,15 @@ def stream3_concurrently[ElementA, ElementB, ElementC](
     ------
     ElementA | ElementB | ElementC
         Elements from any of the sources as they become available.
+
+    Raises
+    ------
+    CancelledError
+        If the merged stream is cancelled - see the Raises section of
+        ``stream_concurrently``.
+    Exception
+        Any exception raised by the sources - see the Raises section of
+        ``stream_concurrently``.
     """
     return stream_concurrently(
         source_a,
@@ -875,7 +1042,7 @@ def stream4_concurrently[ElementA, ElementB, ElementC, ElementD](
         Third generator to consume from.
     source_d : AsyncGenerator[ElementD]
         Fourth generator to consume from.
-    exhaustive : bool = False
+    exhaustive : bool, default=False
         If False (default, recommended), streaming continues until any source becomes
         exhausted. If True, streaming ends when all sources become exhausted.
 
@@ -883,6 +1050,15 @@ def stream4_concurrently[ElementA, ElementB, ElementC, ElementD](
     ------
     ElementA | ElementB | ElementC | ElementD
         Elements from any of the sources as they become available.
+
+    Raises
+    ------
+    CancelledError
+        If the merged stream is cancelled - see the Raises section of
+        ``stream_concurrently``.
+    Exception
+        Any exception raised by the sources - see the Raises section of
+        ``stream_concurrently``.
     """
     return stream_concurrently(
         source_a,
