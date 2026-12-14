@@ -28,5 +28,4 @@ class Alias:
         if not name:
             raise ValueError("Alias name can't be empty")
 
-        self.name: str
-        self.name = name
+        self.name: str = name
