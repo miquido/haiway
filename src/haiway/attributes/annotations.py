@@ -2442,17 +2442,35 @@ def _checked_type(
             case typing.TypeAliasType():
                 return key
 
-            case _AliasUse() if all(
-                isinstance(parameter, TypeVar) for parameter in key.alias.__type_params__
-            ):
-                return key.alias[
-                    *(_checked_type(argument, recursion_guard) for argument in key.arguments)
-                ]
+            case _AliasUse():
+                return key.alias[_checked_arguments(key, recursion_guard)]
 
             case _:
                 pass
 
-    return Any  # an alias taking a signature or variadic arguments - nothing to decide against
+    return Any  # not a placeholder of the scope it is checked in - nothing to decide against
+
+
+def _checked_arguments(
+    use: _AliasUse,
+    recursion_guard: Mapping[Any, AttributeAnnotation],
+    /,
+) -> tuple[Any, ...]:
+    # what a variadic parameter or a signature is given decides no bound - only a type
+    # parameter can be given to a bounded one, the others stand for anything
+    arguments: list[Any] = []
+    for parameter, argument in zip(use.alias.__type_params__, use.arguments, strict=True):
+        match parameter:
+            case TypeVar():
+                arguments.append(_checked_type(argument, recursion_guard))
+
+            case typing.TypeVarTuple():
+                arguments.append(typing.Unpack[tuple[Any, ...]])
+
+            case _:
+                arguments.append(...)
+
+    return tuple(arguments)
 
 
 def _resolve_generic_type_alias(

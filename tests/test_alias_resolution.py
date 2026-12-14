@@ -261,6 +261,11 @@ type _IntTreeOf = int | _NestedOf[_IntTreeOf]
 type _TextTree = str | _Nested[_TextTree]
 type _TextTreeOf = str | _NestedOf[_TextTreeOf]
 type _NestedTree[T] = T | _NestedOf[_NestedTree[T]]
+type _IntRows[*Ts] = int | _NestedOf[_IntRows[*Ts]]
+type _TextRows[*Ts] = str | _NestedOf[_TextRows[*Ts]]
+type _IntCalls[**P] = int | _NestedOf[_IntCalls[P]]
+type _TextCalls[**P] = str | _NestedOf[_TextCalls[P]]
+type _Identity[T] = T
 
 
 def _holder(annotation: Any, /) -> Any:
@@ -332,6 +337,9 @@ def _none() -> int:
         pytest.param(_IntTree, [(1, (2,))], [("a",)], id="bound-satisfied-recursive"),
         pytest.param(_IntTreeOf, [(1, (2,))], [("a",)], id="bound-satisfied-recursive-passed"),
         pytest.param(_NestedTree[int], [(1, (2,))], [("a",)], id="bound-satisfied-generic"),
+        pytest.param(_IntRows[str], [(1, (2,))], [("a",)], id="bound-satisfied-variadic"),
+        pytest.param(_IntCalls[[str]], [(1, (2,))], [("a",)], id="bound-satisfied-signature"),
+        pytest.param(_Number[_Identity[int]], [(1,)], [("a",)], id="bound-satisfied-identity"),
         pytest.param(_Choice, [(1, "a")], [(1.5,)], id="constrained-bare"),
         pytest.param(_Choice[str], [("a",)], [(1,)], id="constrained"),
     ],
@@ -542,6 +550,21 @@ def test_a_generic_alias_given_a_parameter_of_the_class_against_its_bound() -> N
             _NestedTree[str],
             "_Nested can't be specialized with '_NestedTree'",
             id="bound-recursive-generic-alias-passed",
+        ),
+        pytest.param(
+            _TextRows[int],
+            "_Nested can't be specialized with '_TextRows'",
+            id="bound-recursive-variadic-alias-passed",
+        ),
+        pytest.param(
+            _TextCalls[[int]],
+            "_Nested can't be specialized with '_TextCalls'",
+            id="bound-recursive-signature-alias-passed",
+        ),
+        pytest.param(
+            _Number[_Identity[str]],
+            "_Number can't be specialized with '_Identity'",
+            id="bound-alias-of-its-parameter",
         ),
         pytest.param(_Choice[float], "'T' is constrained to 'int', 'str'", id="constraints"),
         pytest.param(_Pairs[str], "_Pairs takes 2 type arguments, 1 given", id="arity"),

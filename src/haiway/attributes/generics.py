@@ -299,10 +299,13 @@ def _given_value(
     bindings: Sequence[tuple[Any, Any]] = (
         unspecialized_bindings(alias) if given is None else bind_type_arguments(alias, given)[0]
     )
+    bound: Mapping[str, Any] = {parameter.__name__: argument for parameter, argument in bindings}
+    if isinstance(value, TypeVar):
+        return bound.get(value.__name__, value)  # the value is the parameter itself
+
     if not (parameters := getattr(value, "__parameters__", ())):
         return value  # nothing of the value is left to be given an argument
 
-    bound: Mapping[str, Any] = {parameter.__name__: argument for parameter, argument in bindings}
     arguments: list[Any] = []
     # the value takes its arguments in the order its parameters first appear, which is not
     # the order they were declared in, and does not list the ones it does not use
