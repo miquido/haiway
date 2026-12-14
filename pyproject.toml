@@ -31,17 +31,17 @@ Repository = "https://github.com/miquido/haiway.git"
 
 [project.optional-dependencies]
 opentelemetry = [
-  "opentelemetry-api~=1.45",
-  "opentelemetry-sdk~=1.45",
-  "opentelemetry-exporter-otlp-proto-grpc~=1.45",
+  "opentelemetry-api~=1.46",
+  "opentelemetry-sdk~=1.46",
+  "opentelemetry-exporter-otlp-proto-grpc~=1.46",
 ]
-httpx = ["httpx2~=2.16"]
+httpx = ["httpx2~=2.18"]
 postgres = ["asyncpg~=0.32.0"]
-rabbitmq = ["pika~=1.4"]
+rabbitmq = ["pika~=1.5"]
 starlette = ["starlette~=1.10"]
 # starlette is constrained explicitly - the FastAPI requirement has no upper bound
 # and `haiway.fastapi` builds on top of `haiway.starlette`
-fastapi = ["fastapi~=0.162", "starlette~=1.10"]
+fastapi = ["fastapi~=0.168", "starlette~=1.10"]
 
 [dependency-groups]
 # development tooling lives in dependency groups (synced by default, never published)
@@ -52,7 +52,7 @@ dev = [
   "jsonschema~=4.26",
   "pyright~=1.1",
   "pytest~=9.2",
-  "pytest-asyncio~=1.4",
+  "pytest-asyncio~=1.5",
   "pytest-cov~=7.1",
   "ruff~=0.17",
   # optional at runtime - its TypedDicts are recognized when it is installed

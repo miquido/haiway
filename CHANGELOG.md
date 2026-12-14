@@ -55,6 +55,9 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   iterable, instead of an `AssertionError`.
 - Handler failures logged by `process_concurrently(..., ignore_exceptions=True)` carry only the
   exception type in the message; the exception stays attached.
+- Dependencies updated: the `opentelemetry` extra requires OpenTelemetry 1.46 (its log modules are
+  imported from their new public names), `httpx` requires httpx2 2.18, `rabbitmq` pika 1.5 and
+  `fastapi` FastAPI 0.168; development uses uv 0.13.15 and cibuildwheel 4.4.0.
 
 ## 0.72.0
 

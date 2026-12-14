@@ -26,9 +26,9 @@ from time import perf_counter_ns
 from typing import Any
 
 from opentelemetry import metrics, trace
-from opentelemetry._logs import set_logger_provider
-from opentelemetry.sdk._logs import LoggerProvider, ReadableLogRecord
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.logs import set_logger_provider
+from opentelemetry.sdk.logs import LoggerProvider, ReadableLogRecord
+from opentelemetry.sdk.logs.export import (
     BatchLogRecordProcessor,
     LogRecordExporter,
     LogRecordExportResult,

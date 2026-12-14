@@ -4,11 +4,11 @@ from typing import Any
 from uuid import UUID
 
 from opentelemetry import metrics, trace
-from opentelemetry._logs import NoOpLoggerProvider, SeverityNumber
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+from opentelemetry.logs import NoOpLoggerProvider, SeverityNumber
 from opentelemetry.metrics import NoOpMeterProvider
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import (
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )

@@ -8,8 +8,8 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 pytest.importorskip("opentelemetry")
 
 from asyncpg.exceptions import InvalidTextRepresentationError
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from pytest import MonkeyPatch, fixture, mark, raises
 
 from haiway import ctx
