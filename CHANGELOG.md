@@ -2,7 +2,7 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
-## Unreleased
+## 0.72.1
 
 ### Fixed
 
