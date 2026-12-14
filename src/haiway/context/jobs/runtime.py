@@ -16,6 +16,7 @@ from haiway.context.jobs.types import (
     JobError,
     JobFetch,
     JobFetchOutcome,
+    JobObservabilityPreparing,
     JobPending,
     JobQuery,
     JobResult,
@@ -80,6 +81,7 @@ class JobsRuntime:
         *,
         store: JobsStoreSession,
         concurrency_limit: int,
+        observability: JobObservabilityPreparing | None,
     ) -> None:
         self._store_session: JobsStoreSession = store
         self._state: _RuntimeState = "open"
@@ -90,6 +92,7 @@ class JobsRuntime:
         self._executor: JobsExecutor = JobsExecutor(
             store=store,
             concurrency_limit=concurrency_limit,
+            observability=observability,
         )
 
     @property

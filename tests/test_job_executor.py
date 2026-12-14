@@ -514,6 +514,120 @@ async def test_try_of_a_job_runs_in_a_new_trace_linked_to_the_spawning_scope() -
 
 
 @mark.asyncio
+async def test_try_of_a_job_records_through_the_prepared_observability() -> None:
+    entered: list[tuple[str, ScopeKind, Sequence[ObservabilityLink]]] = []
+    traces: dict[str, str] = {}
+
+    @Jobs.register(name="executor_prepared")
+    async def prepared(request: Request) -> Output:
+        traces["job"] = ctx.trace_id()
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(
+        store=JobsStore(opening=store.open),
+        observability=lambda: linked_scopes(entered),
+    ):
+        async with ctx.scope("request"):
+            traces["request"] = ctx.trace_id()
+            spawner: ContextIdentifier = ContextIdentifier.current()
+            spawned = await Jobs.spawn(prepared, Request())
+
+        outcome = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert [name for name, _, _ in entered] == ["executor_prepared"]
+    (_, kind, links) = entered[0]
+    assert kind == "consumer"
+    (link,) = links
+    assert link.scope_id == spawner.scope_id
+    assert link.trace_id.hex == traces["request"]
+
+
+@mark.asyncio
+async def test_observability_is_prepared_for_each_try_including_retries() -> None:
+    prepared: list[None] = []
+    runs: list[None] = []
+
+    def preparing() -> Observability:
+        prepared.append(None)
+        return linked_scopes([])
+
+    @Jobs.register(name="executor_prepared_retries", retry_limit=2, retry_delay=0)
+    async def flaky(request: Request) -> Output:
+        runs.append(None)
+        if len(runs) < 3:
+            raise ValueError("flaky")
+
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=JobsStore(opening=store.open), observability=preparing):
+        spawned = await Jobs.spawn(flaky, Request())
+        outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert len(runs) == 3
+    assert len(prepared) == 3
+
+
+@mark.asyncio
+async def test_prepared_observability_wins_over_the_one_of_the_jobs_scope() -> None:
+    outer: list[tuple[str, ScopeKind, Sequence[ObservabilityLink]]] = []
+    inner: list[tuple[str, ScopeKind, Sequence[ObservabilityLink]]] = []
+
+    @Jobs.register(name="executor_prepared_wins")
+    async def winning(request: Request) -> Output:
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with ctx.scope("app", observability=linked_scopes(outer)):
+        async with Jobs.scope(
+            store=JobsStore(opening=store.open),
+            observability=lambda: linked_scopes(inner),
+        ):
+            spawned = await Jobs.spawn(winning, Request())
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert [name for name, _, _ in inner] == ["executor_prepared_wins"]
+    assert "executor_prepared_wins" not in [name for name, _, _ in outer]
+
+
+@mark.asyncio
+async def test_failing_observability_preparation_is_logged_and_fails_the_try_by_its_policy(
+    caplog: LogCaptureFixture,
+) -> None:
+    prepared: list[None] = []
+    runs: list[None] = []
+
+    def preparing() -> Observability:
+        prepared.append(None)
+        raise KeyError("preparing")
+
+    @Jobs.register(name="executor_prepared_failing", retry_limit=1, retry_delay=0)
+    async def never(request: Request) -> Output:
+        runs.append(None)
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    with caplog.at_level(logging.ERROR):
+        async with Jobs.scope(store=JobsStore(opening=store.open), observability=preparing):
+            spawned = await Jobs.spawn(never, Request())
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobError)
+    assert outcome.detail == "KeyError"
+    assert runs == []
+    assert len(prepared) == 2  # the try and its retry
+    assert (
+        caplog.text.count(f"Preparing observability of job {spawned.identifier} failed: KeyError")
+        == 2
+    )
+    assert "'preparing'" not in caplog.text  # the type only, never the message
+
+
+@mark.asyncio
 async def test_job_recorded_without_origin_runs_its_try_without_links() -> None:
     entered: list[tuple[str, ScopeKind, Sequence[ObservabilityLink]]] = []
 
@@ -633,6 +747,7 @@ async def test_worker_cancelled_twice_during_a_claim_still_gives_the_request_bac
         executor: JobsExecutor = JobsRuntime(
             store=session,
             concurrency_limit=1,
+            observability=None,
         )._executor  # pyright: ignore[reportPrivateUsage]
         worker: asyncio.Task[Any] = asyncio.create_task(
             executor._claim(uuid4())  # pyright: ignore[reportPrivateUsage]
@@ -984,6 +1099,7 @@ async def test_claiming_lets_an_interrupt_through(signal: type[BaseException]) -
         executor: JobsExecutor = JobsRuntime(
             store=session,
             concurrency_limit=1,
+            observability=None,
         )._executor  # pyright: ignore[reportPrivateUsage]
         with raises(signal):
             await executor._claiming(  # pyright: ignore[reportPrivateUsage]
@@ -1001,6 +1117,7 @@ async def test_releasing_lets_an_interrupt_through(signal: type[BaseException]) 
         executor: JobsExecutor = JobsRuntime(
             store=session,
             concurrency_limit=1,
+            observability=None,
         )._executor  # pyright: ignore[reportPrivateUsage]
         with raises(signal):
             await executor._releasing(  # pyright: ignore[reportPrivateUsage]
@@ -1030,6 +1147,7 @@ async def test_shutdown_cancelled_meanwhile_raises_the_cancellation() -> None:
         runtime: JobsRuntime = JobsRuntime(
             store=session,
             concurrency_limit=1,
+            observability=None,
         )
         await runtime._startup()  # pyright: ignore[reportPrivateUsage]
         spawned: Job[Output] = await runtime.spawn(lingering, Request())

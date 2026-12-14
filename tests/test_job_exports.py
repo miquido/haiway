@@ -22,6 +22,7 @@ INTERFACE_NAMES = (
     "JobException",
     "JobFunction",
     "JobMissingException",
+    "JobObservabilityPreparing",
     "JobStatus",
     "JobSummary",
     "Jobs",

@@ -1,10 +1,10 @@
 from collections.abc import Mapping, Sequence, Set
 from datetime import UTC, datetime
-from typing import Literal, final
+from typing import Literal, Protocol, final
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.context.observability import ObservabilityLink
+from haiway.context.observability import Observability, ObservabilityLink
 from haiway.types import Missing, missing
 from haiway.utils.pagination import Pagination
 
@@ -26,6 +26,7 @@ __all__ = (
     "JobFetch",
     "JobFetchOutcome",
     "JobFinish",
+    "JobObservabilityPreparing",
     "JobPending",
     "JobQuery",
     "JobRelease",
@@ -41,6 +42,19 @@ __all__ = (
 
 
 type JobStatus = Literal["pending", "claimed", "failed", "finished", "cancelled"]
+
+
+class JobObservabilityPreparing(Protocol):
+    """
+    Prepare the observability backend recording a single try of a job.
+
+    Called by the jobs runtime once for each try, retries included, right before the scope of
+    the try is entered. Preparing it per try lets a backend be configured, and released, for
+    each try rather than shared by every try the runtime runs - ``ServerContext`` resolves its
+    own ``observability`` through it, as it does for each request.
+    """
+
+    def __call__(self) -> Observability: ...
 
 
 @final

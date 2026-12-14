@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Iterable, MutableSequence
 from contextlib import asynccontextmanager
+from logging import Logger, getLogger
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -14,18 +15,20 @@ from starlette.requests import Request as HTTPRequest
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
-from haiway import ContextPresets, JobsMissing, State, ctx
+from haiway import ContextPresets, JobsMissing, LoggerObservability, Observability, State, ctx
+from haiway.context import ContextIdentifier
 from haiway.context.jobs import (
     Job,
     JobError,
+    JobFunction,
     JobResult,
     Jobs,
     JobsStore,
     JobsStoreSession,
 )
-from haiway.starlette import ServerContext, application
+from haiway.starlette import ObservabilityPreparing, ServerContext, application
 from haiway.utils.pagination import Pagination
-from tests.asgi import Result, running, send_request
+from tests.asgi import LogCapture, Result, running, send_request
 from tests.job_helpers import MemoryStore, Output, Request, settled, settled_result, wait_for
 
 
@@ -341,3 +344,136 @@ async def test_a_spawn_only_server_context_never_runs_jobs() -> None:
         await asyncio.sleep(0.1)
 
     assert store.jobs[job.identifier].claims == []
+
+
+# the job spawned by a request, with the trace and the scope it was spawned in
+type Spawned = tuple[Job[Output], str, ContextIdentifier]
+
+
+def observed_job(name: str) -> JobFunction[Request, Output]:
+    tries: list[None] = []
+
+    # fails its first `request.n` tries
+    async def observed(request: Request) -> Output:
+        ctx.log_info("observed job ran")
+        tries.append(None)
+        if len(tries) <= request.n:
+            raise ValueError("flaky")
+
+        return Output()
+
+    return Jobs.register(name=name, retry_limit=2, retry_delay=0)(observed)
+
+
+def observed_application(
+    context: ServerContext,
+    job: JobFunction[Request, Output],
+    spawned: list[Spawned],
+) -> Starlette:
+    async def spawning(request: HTTPRequest) -> Response:
+        argument: Request = Request(n=int(request.query_params.get("n", "0")))
+        spawned.append(
+            (
+                await Jobs.spawn(job, argument),
+                ctx.trace_id(),
+                ContextIdentifier.current(),
+            )
+        )
+        return PlainTextResponse("spawned")
+
+    return application(context, routes=[Route("/example", spawning)])
+
+
+@mark.asyncio
+@mark.parametrize("form", ["instance", "logger", "preparing"])
+async def test_a_try_is_recorded_through_the_observability_of_the_server(form: str) -> None:
+    logger: Logger = getLogger(f"tests.starlette_jobs.{form}")
+    store: MemoryStore = MemoryStore()
+    spawned: list[Spawned] = []
+
+    def preparing(*, traceparent: str | None, tracestate: str | None) -> Observability:
+        return LoggerObservability(logger)
+
+    observability: Observability | Logger | ObservabilityPreparing = {
+        "instance": LoggerObservability(logger),
+        "logger": logger,
+        "preparing": preparing,
+    }[form]
+    app: Starlette = observed_application(
+        ServerContext(
+            observability=observability,
+            jobs_store=JobsStore(opening=store.open),
+        ),
+        observed_job(f"sl_observed_{form}"),
+        spawned,
+    )
+
+    with LogCapture(logger) as records:
+        async with running(app):
+            assert (await send_request(app)).status == 200
+            ((job, trace, scope),) = spawned
+            outcome: JobResult | JobError = await settled(store, job.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert any("observed job ran" in record for record in records)
+    assert any(f"Entering scope: sl_observed_{form}" in record for record in records)
+    assert any(
+        f"Linked to: trace {trace} scope {scope.scope_id.hex}" in record for record in records
+    )
+
+
+@mark.asyncio
+async def test_the_preparing_observability_is_called_for_the_try_without_trace_context() -> None:
+    prepared: list[tuple[str | None, str | None]] = []
+
+    def preparing(*, traceparent: str | None, tracestate: str | None) -> Observability:
+        prepared.append((traceparent, tracestate))
+        return LoggerObservability(getLogger("tests.starlette_jobs.context"))
+
+    store: MemoryStore = MemoryStore()
+    spawned: list[Spawned] = []
+    app: Starlette = observed_application(
+        ServerContext(observability=preparing, jobs_store=JobsStore(opening=store.open)),
+        observed_job("sl_observed_context"),
+        spawned,
+    )
+
+    traceparent: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    async with running(app):
+        await send_request(
+            app,
+            headers=(
+                (b"traceparent", traceparent.encode()),
+                (b"tracestate", b"vendor=value"),
+            ),
+        )
+        ((job, _, _),) = spawned
+        await settled(store, job.identifier)
+
+    assert prepared == [(traceparent, "vendor=value"), (None, None)]
+
+
+@mark.asyncio
+async def test_the_preparing_observability_is_called_for_each_try_of_a_retried_job() -> None:
+    prepared: list[tuple[str | None, str | None]] = []
+
+    def preparing(*, traceparent: str | None, tracestate: str | None) -> Observability:
+        prepared.append((traceparent, tracestate))
+        return LoggerObservability(getLogger("tests.starlette_jobs.retried"))
+
+    store: MemoryStore = MemoryStore()
+    spawned: list[Spawned] = []
+    app: Starlette = observed_application(
+        ServerContext(observability=preparing, jobs_store=JobsStore(opening=store.open)),
+        observed_job("sl_observed_retried"),
+        spawned,
+    )
+
+    async with running(app):
+        await send_request(app, query="n=2")
+        ((job, _, _),) = spawned
+        outcome: JobResult | JobError = await settled(store, job.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert len(store.jobs[job.identifier].claims) == 3
+    assert prepared == [(None, None)] * 4  # the request and the three tries

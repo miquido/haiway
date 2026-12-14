@@ -10,7 +10,7 @@ from haiway.context.jobs.executor import JobsExecutor
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.runtime import Job, JobsBinding, JobsRuntime
 from haiway.context.jobs.store import JobsStore
-from haiway.context.jobs.types import JobStatus, JobSummary
+from haiway.context.jobs.types import JobObservabilityPreparing, JobStatus, JobSummary
 from haiway.context.types import JobsMissing
 from haiway.types import Missing
 from haiway.utils.completion import completed
@@ -32,6 +32,7 @@ class Jobs:
         *,
         store: JobsStore,
         concurrency_limit: int = 2,
+        observability: JobObservabilityPreparing | None = None,
     ) -> AsyncGenerator[None]:
         """
         Open the store and run the registered jobs for the duration of the scope.
@@ -97,6 +98,14 @@ class Jobs:
             Maximum number of jobs run at once. ``0`` makes the runtime spawn only: it never
             claims, so the jobs it spawns run in other runtimes sharing the store - a web
             process spawning for worker processes.
+        observability : JobObservabilityPreparing | None, default=None
+            Prepares the observability backend recording a try, called once for each try,
+            retries included, right before its ``ctx.scope`` is entered, in the context of the
+            try. The scope of the try records through the backend it returns, still linked to
+            the scope which spawned the job. An exception it raises is logged with its type
+            and fails the try like one the job raises, retried by the same policy. When
+            ``None``, the scope of a try records through the backend of the context the scope
+            was entered in, or through logging named after the job when there is none.
 
         Yields
         ------
@@ -119,6 +128,7 @@ class Jobs:
             runtime: JobsRuntime = JobsRuntime(
                 store=store_session,
                 concurrency_limit=concurrency_limit,
+                observability=observability,
             )
             # keeping separate token for root
             token: Token[JobsRuntime] = JobsRuntime._context.set(runtime)  # pyright: ignore[reportPrivateUsage]
