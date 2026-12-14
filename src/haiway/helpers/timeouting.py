@@ -1,4 +1,4 @@
-from asyncio import CancelledError, Timeout
+from asyncio import Timeout
 from asyncio import timeout as async_timeout
 from collections.abc import Callable, Coroutine
 from functools import wraps
@@ -63,17 +63,25 @@ def timeout[**Args, Result](
             # and takes care of distinguishing it from cancellation coming from outside
             limit: Timeout = async_timeout(timeout)
             # the cancellation of the limit, its traceback shows where the function was stopped
-            cancellation: CancelledError | None = None
+            cancellation: BaseException | None = None
+            # a TimeoutError of the function itself is raised as it is, also past the limit -
+            # only the one the limit raises is replaced
+            raised_by_function: bool = False
             try:
                 async with limit:
-                    return await function(
-                        *args,
-                        **kwargs,
-                    )
+                    try:
+                        return await function(
+                            *args,
+                            **kwargs,
+                        )
+
+                    except TimeoutError:
+                        raised_by_function = True
+                        raise
 
             except TimeoutError as exc:
-                if not limit.expired() or not isinstance(exc.__cause__, CancelledError):
-                    raise  # raised by the function itself
+                if raised_by_function:
+                    raise
 
                 cancellation = exc.__cause__
 

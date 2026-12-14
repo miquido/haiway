@@ -212,12 +212,16 @@ Important semantics:
   and the error is raised on its own when the merged stream is next asked for an element. Errors of
   other sources failing alongside it or while being released are logged with their type, never
   dropped silently. A failing source never cancels the task consuming the merged stream.
-- The merged stream raises or returns only once every source is released, however long their cleanup
-  takes - a slow cleanup delays the error or the end.
+- The merged stream raises or returns only once every source is released, however long their release
+  takes - a slow release delays the error or the end. A cleanup a source runs on its own while it is
+  being read - after running out or failing, before the merge took its end - is an ordinary await of
+  that read, which the one cancellation stopping the merge ends like any other; an error it was
+  cleaning up after is logged.
 - Cancelling the consumer cancels the producer tasks created for all sources, once. A cancellation
   arriving while the sources are being released does not cut their release short - it is raised once
   they all are. Closing or throwing into the merged stream raises that instead of the errors of the
-  sources, which are logged, the first one chained as its cause.
+  sources, which are logged, the first one chained as its cause unless that exception has a cause of
+  its own.
 - Delivery is flow-controlled - a source producing faster than the merged stream is consumed is
   suspended instead of buffering.
 - All sources are closed when the merged stream ends, however it ends - exhausted, failed, or

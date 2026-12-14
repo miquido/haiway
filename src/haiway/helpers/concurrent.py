@@ -846,10 +846,13 @@ def stream_concurrently[Element](  # noqa: C901
     Each source is closed by the producer draining it, however the merged stream
     ends - exhausted, failed, closed or thrown into - so a source failing to close
     does not strand the others, and the merged stream ends only once all of them are
-    released, however long their cleanup takes. A merged stream which is being
-    closed, thrown into or cancelled raises that instead of the errors of its
-    sources - they are logged, the first one chained as the cause of the closing or
-    thrown exception.
+    released, however long their release takes. A cleanup a source runs on its own
+    while it is being read - after running out or failing, before the merge took its
+    end - is an ordinary await of that read, which the one cancellation stopping the
+    merge ends like any other; an error it was cleaning up after is logged.
+    A merged stream which is being closed, thrown into or cancelled raises that
+    instead of the errors of its sources - they are logged, the first one chained as
+    the cause of the closing or thrown exception unless it has a cause of its own.
     A merged stream which was never started is the exception: closing it does not
     run its frame, so it never reaches its sources - start it, or close the sources
     directly. This holds for an actual merge only; the single source returned as is

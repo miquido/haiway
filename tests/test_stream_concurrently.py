@@ -1,5 +1,5 @@
 import logging
-from asyncio import CancelledError, create_task, sleep, timeout
+from asyncio import CancelledError, Event, create_task, sleep, timeout
 from collections.abc import AsyncGenerator
 from types import TracebackType
 from typing import NoReturn
@@ -828,6 +828,35 @@ def _cleaning(
     return generator()
 
 
+def _gated_cleaning(
+    name: str,
+    released: list[str],
+    *,
+    cleaning: Event,
+    gate: Event,
+    count: int | None = None,
+) -> AsyncGenerator[str]:
+    async def generator() -> AsyncGenerator[str]:
+        try:
+            index: int = 0
+            while count is None or index < count:
+                yield f"{name}{index}"
+                index += 1
+
+        finally:
+            cleaning.set()
+            try:
+                await gate.wait()  # an async cleanup, ended by the test
+
+            except CancelledError:
+                released.append(f"{name} interrupted")
+                raise
+
+            released.append(f"{name} released")
+
+    return generator()
+
+
 @mark.asyncio
 async def test_releases_many_sources_without_cutting_their_cleanup_when_left_early():
     released: list[str] = []
@@ -892,27 +921,35 @@ async def test_releases_many_sources_without_cutting_their_cleanup_when_one_fail
 @mark.asyncio
 @mark.parametrize("exhaustive", [False, True])
 async def test_pulls_nothing_from_a_source_after_another_one_failed(exhaustive: bool):
-    pulled: list[int] = []
-    delivered: list[int | str] = []
+    failed = Event()
+    pulled_twice = Event()
+    pulled_after_failure: list[int] = []
 
     async def counting() -> AsyncGenerator[int]:
         index: int = 0
         while True:
-            pulled.append(index)
+            if failed.is_set():
+                pulled_after_failure.append(index)
+
+            if index == 1:
+                pulled_twice.set()
+
             yield index
             index += 1
 
     async def failing() -> AsyncGenerator[str]:
-        yield "a"
-        await sleep(0)
+        await pulled_twice.wait()
+        failed.set()
         raise FakeException("source failed")
+        yield "a"  # pragma: no cover - never reached
 
     with raises(FakeException, match="source failed"):
-        async for item in stream_concurrently(counting(), failing(), exhaustive=exhaustive):
-            delivered.append(item)
+        async for _ in stream_concurrently(counting(), failing(), exhaustive=exhaustive):
+            # busy until the failure - elements pulled before it wait to be sent meanwhile
+            await failed.wait()
 
     # an element pulled after the merge ended would be dropped without a trace
-    assert pulled == [item for item in delivered if isinstance(item, int)]
+    assert pulled_after_failure == []
 
 
 @mark.asyncio
@@ -980,20 +1017,28 @@ async def test_releases_sources_awaiting_within_them_when_left_early():
 @mark.asyncio
 async def test_keeps_releasing_sources_when_the_consumer_is_cancelled_meanwhile():
     released: list[str] = []
+    cleaning_b = Event()
+    cleaning_c = Event()
+    gate = Event()
 
     async def consume() -> None:
         async for _ in stream_concurrently(
             _cleaning("a", released, cleanup=0, count=1),
-            _cleaning("b", released, cleanup=0.05),
-            _cleaning("c", released, cleanup=0.05),
+            _gated_cleaning("b", released, cleaning=cleaning_b, gate=gate),
+            _gated_cleaning("c", released, cleaning=cleaning_c, gate=gate),
         ):
             pass
 
     consumer = create_task(consume())
-    await sleep(0.02)  # the first source ran out, the others are releasing
+    # the first source ran out, the others are releasing
+    await cleaning_b.wait()
+    await cleaning_c.wait()
     assert not consumer.done()
     assert released == ["a released"]
     consumer.cancel()
+    await sleep(0)  # the cancellation reaches the consumer while they are still releasing
+    assert not consumer.done()
+    gate.set()
 
     # the cancellation is raised once they released, without cutting that short
     with raises(CancelledError):
@@ -1006,12 +1051,15 @@ async def test_keeps_releasing_sources_when_the_consumer_is_cancelled_meanwhile(
 async def test_raises_cancellation_arriving_while_the_merged_stream_is_closed():
     released: list[str] = []
     closed: list[str] = []
+    cleaning_a = Event()
+    cleaning_b = Event()
+    gate = Event()
 
     async def consume() -> None:
         async with ctx.closing(
             stream_concurrently(
-                _cleaning("a", released, cleanup=0.05),
-                _cleaning("b", released, cleanup=0.05),
+                _gated_cleaning("a", released, cleaning=cleaning_a, gate=gate),
+                _gated_cleaning("b", released, cleaning=cleaning_b, gate=gate),
             )
         ) as merged:
             async for _ in merged:
@@ -1020,9 +1068,14 @@ async def test_raises_cancellation_arriving_while_the_merged_stream_is_closed():
         closed.append("closed")
 
     consumer = create_task(consume())
-    await sleep(0.02)  # closing, the sources are releasing
+    # closing, the sources are releasing
+    await cleaning_a.wait()
+    await cleaning_b.wait()
     assert not consumer.done()
     consumer.cancel()
+    await sleep(0)  # the cancellation reaches the consumer while they are still releasing
+    assert not consumer.done()
+    gate.set()
 
     # not lost with the closing - raised once the sources released
     with raises(CancelledError):
@@ -1137,17 +1190,20 @@ async def test_logs_errors_of_sources_failing_after_the_first(caplog: LogCapture
 async def test_logs_error_of_a_source_stopped_while_cleaning_up_after_it(
     caplog: LogCaptureFixture,
 ):
+    cleaning = Event()
+
     async def failing_with_cleanup() -> AsyncGenerator[int]:
         try:
             yield 0
             raise FakeException("own detail")
 
         finally:
-            await sleep(0.05)  # still cleaning up when the merge stops it
+            cleaning.set()
+            await Event().wait()  # still cleaning up until the merge stops it
 
     async def running_out() -> AsyncGenerator[int]:
         yield 1
-        await sleep(0.01)
+        await cleaning.wait()
 
     # the other source running out ends the merge, its stop replacing the error being cleaned up
     with caplog.at_level(logging.ERROR):

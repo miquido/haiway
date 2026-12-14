@@ -74,6 +74,28 @@ async def test_keeps_own_timeout_error_raised_past_the_limit():
         await long_running()
 
 
+class BackendTimeout(TimeoutError):
+    pass
+
+
+@mark.asyncio
+async def test_keeps_own_timeout_error_chained_to_the_cancellation():
+    @timeout(0.01)
+    async def long_running() -> int:
+        try:
+            await sleep(1)
+
+        except CancelledError as exc:
+            raise BackendTimeout("backend deadline") from exc
+
+        return 0
+
+    with raises(BackendTimeout, match="backend deadline") as error:
+        await long_running()
+
+    assert isinstance(error.value.__cause__, CancelledError)
+
+
 @mark.asyncio
 async def test_awaits_unwinding_before_raising_timeout():
     # the value of a timeout is knowing that the resources are released once it is

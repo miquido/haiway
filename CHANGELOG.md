@@ -13,7 +13,9 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   through) in a cycle with the task through the `asyncio.Timeout`. A failed RabbitMQ publish no
   longer keeps its exception alive in a cycle either.
 - `stream_concurrently` cancels the remaining producers once and releases every source before it
-  raises or returns, so no source cleanup is cut short. A source error ends the merge at once also
+  raises or returns, so no release of a source is cut short (a cleanup a source runs on its own
+  while being read, as when it runs out or fails, ends with the merge's one cancellation like any
+  other await). A source error ends the merge at once also
   with `exhaustive=True`, so no other source is read further only to drop what it gave.
 - `process_concurrently`, `execute_concurrently`, `concurrently` and an empty `stream_concurrently`
   no longer keep a failure alive in a cycle through their frames.
@@ -28,7 +30,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 ### Changed
 
 - The `TimeoutError` raised by `@timeout` on its limit is a new one chained to the cancellation
-  which stopped the function (a `TimeoutError` the function raises itself passes unchanged), and
+  which stopped the function (a `TimeoutError` the function raises itself passes unchanged, also when chained to the
+  cancellation), and
   the `RabbitMQException` raised on an operation or publish confirmation timeout has no `__cause__`
   any more (it was the `TimeoutError` of the timeout).
 - `stream_concurrently` never cancels the task consuming it when a source fails, also while
