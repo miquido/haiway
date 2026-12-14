@@ -13,6 +13,7 @@ from asyncio import (
 )
 from collections.abc import Mapping
 from contextvars import Context, ContextVar, copy_context
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final, final
 from uuid import UUID, uuid7
 
@@ -79,14 +80,12 @@ class JobsExecutor:
 
     def __init__(
         self,
-        runtime: JobsRuntime,
-        /,
         *,
         store: JobsStoreSession,
         concurrency_limit: int,
     ) -> None:
-        # the runtime of the jobs, which tells whether it stops
-        self._runtime: JobsRuntime = runtime
+        # the runtime is given to the run rather than kept - it holds this executor, and a
+        # reference back would keep both alive in a cycle, with the task which entered the scope
         self._store_session: JobsStoreSession = store
         self._concurrency_limit: int = concurrency_limit
         self._executor: Task[None] | None = None
@@ -99,31 +98,20 @@ class JobsExecutor:
         # then on, the store may be closed by the time a claim completes
         self._abandoning: bool = False
 
-    async def startup(self) -> None:
+    async def startup(
+        self,
+        runtime: JobsRuntime,
+        /,
+    ) -> None:
         assert self._executor is None  # nosec: B101
         if self._concurrency_limit == 0:
             return  # spawning only, nothing is claimed
 
         self._executor = get_running_loop().create_task(
-            self._start_execution(),
+            self._start_execution(runtime),
             context=copy_context(),
         )
-        self._executor.add_done_callback(self._stopped)
-
-    def _stopped(
-        self,
-        executor: Task[None],
-        /,
-    ) -> None:
-        # it ends only by the cancellation of the shutdown
-        if not executor.cancelled():
-            ctx.log_error(
-                "Jobs executor stopped unexpectedly, no more jobs are claimed",
-                exception=executor.exception(),
-            )
-
-        elif self._runtime.open:
-            ctx.log_error("Jobs executor was cancelled unexpectedly, no more jobs are claimed")
+        self._executor.add_done_callback(partial(_stopped, runtime))
 
     def stop(self) -> None:
         # stops claiming and cancels the running tries, which give their jobs back - the
@@ -178,7 +166,11 @@ class JobsExecutor:
             # executor - dropping it lets the state of the context go without a collection
             self._executor = None
 
-    async def _start_execution(self) -> None:
+    async def _start_execution(
+        self,
+        runtime: JobsRuntime,
+        /,
+    ) -> None:
         assert self._concurrency_limit > 0  # nosec: B101
         slots: Semaphore = Semaphore(self._concurrency_limit)
         delay: float = _RETRY_DELAY_MIN
@@ -209,6 +201,7 @@ class JobsExecutor:
                 # traceback of its cancellation, which would keep the task and its context
                 group.create_task(
                     self._execute_job(
+                        runtime,
                         runner,
                         claimed.request,
                         deadline=claimed.deadline,
@@ -219,6 +212,7 @@ class JobsExecutor:
 
     async def _execute_job(
         self,
+        runtime: JobsRuntime,
         runner: UUID,
         request: JobRequest,
         /,
@@ -228,6 +222,7 @@ class JobsExecutor:
         outcome: JobReleaseOutcome
         try:
             outcome = await self._run(
+                runtime,
                 request,
                 deadline=deadline,
             )
@@ -242,7 +237,7 @@ class JobsExecutor:
                 request.identifier,
                 signal.__class__.__qualname__,
             )
-            self._runtime.interrupt(signal)
+            runtime.interrupt(signal)
             detail: str = signal.__class__.__qualname__
             outcome = (
                 JobRetry(delay=0.0, detail=detail)
@@ -265,7 +260,7 @@ class JobsExecutor:
             outcome,
             deadline=deadline,
         )
-        if self._runtime.open:
+        if runtime.open:
             # the slot is held until the outcome is stored, claiming no more meanwhile - while
             # stopping, the shutdown waits for it instead
             await shield(release)
@@ -507,6 +502,7 @@ class JobsExecutor:
 
     async def _run(
         self,
+        runtime: JobsRuntime,
         request: JobRequest,
         /,
         *,
@@ -538,7 +534,7 @@ class JobsExecutor:
 
         limit: Timeout = timeout_at(deadline)
         context: Context = copy_context()
-        context.run(JobsExecutor._current.set, (request.identifier, self._runtime))
+        context.run(JobsExecutor._current.set, (request.identifier, runtime))
         # a task of its own for each try, so a cancellation the job requests of its own task
         # ends the try and never reaches the worker
         attempt: Task[State | KeyboardInterrupt | SystemExit] = get_running_loop().create_task(
@@ -565,7 +561,7 @@ class JobsExecutor:
             result = attempt.result()
 
         except BaseException as exc:
-            if stopped or not self._runtime.open:
+            if stopped or not runtime.open:
                 if get_running_loop().time() < deadline:
                     return JobReturn()  # stopped by the runtime in time, not counted
 
@@ -652,6 +648,22 @@ class JobsExecutor:
         return JobFail(detail=failure.__class__.__qualname__)
 
 
+def _stopped(
+    runtime: JobsRuntime,
+    executor: Task[None],
+    /,
+) -> None:
+    # it ends only by the cancellation of the shutdown
+    if not executor.cancelled():
+        ctx.log_error(
+            "Jobs executor stopped unexpectedly, no more jobs are claimed",
+            exception=executor.exception(),
+        )
+
+    elif runtime.open:
+        ctx.log_error("Jobs executor was cancelled unexpectedly, no more jobs are claimed")
+
+
 async def _attempt(
     job: JobFunction[Any, Any],
     request: JobRequest,
@@ -676,7 +688,15 @@ async def _attempt(
         # before the try is given back and the runtime shut down
         return signal
 
+    except TimeoutError:
+        if not limit.expired():
+            raise  # raised by the job itself
+
     finally:
         # the limit holds the task of this try, which holds what it raised or returned - its
         # traceback holds this frame, kept by a parameter it would keep itself
         del limit
+
+    # a fresh one, raised outside of the handler - the one of the limit holds the limit through
+    # the traceback of its exit, and the limit holds the task of this try, which would hold it
+    raise TimeoutError()

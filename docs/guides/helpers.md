@@ -62,8 +62,10 @@ These decorators do not install state by themselves; they wrap the target callab
 
 ## Concurrency Helpers
 
-The helpers in `haiway.helpers.concurrent` all integrate with Haiway task management via local
-`ContextTaskGroup`s.
+The helpers in `haiway.helpers.concurrent` integrate with Haiway task management via local
+`ContextTaskGroup`s, except `stream_concurrently` and its typed variants `stream2_concurrently`,
+`stream3_concurrently` and `stream4_concurrently`, which join their producer tasks themselves (see
+[Concurrent](concurrent.md#cancellation-and-failure-semantics)).
 
 - `process_concurrently` is for side effects only.
 - `execute_concurrently` applies one async handler to elements and returns results in input order.

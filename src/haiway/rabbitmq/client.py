@@ -52,8 +52,8 @@ class RabbitMQClient(RabbitMQConnection):
     RabbitMQException
         If ``mandatory`` is requested without ``publisher_confirms``, if the
         recovery settings are out of range, or if the broker connection cannot
-        be opened, including on timeout. The originating ``pika`` error is
-        preserved as ``__cause__``.
+        be opened, including on timeout. The originating ``pika`` error, where
+        there is one, is preserved as ``__cause__`` - a timeout has none.
 
     Notes
     -----

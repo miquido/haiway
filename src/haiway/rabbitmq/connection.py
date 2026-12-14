@@ -608,16 +608,21 @@ async def _completion[Value](
         async with timeout(limit):
             return await future
 
-    except TimeoutError as exc:
-        raise RabbitMQException(
-            message,
-            operation=operation,
-            queue=queue,
-            # a silent broker is the definition of a transient failure - the
-            # request may well have reached it, so the caller retries knowing
-            # the operation is not guaranteed to have been skipped
-            retryable=retryable,
-        ) from exc
+    except TimeoutError:
+        # raised below, outside of the handler and without a cause - the error of the timeout
+        # holds this task through the timeout, so the task ending with an error chained to it
+        # would keep itself
+        pass
+
+    raise RabbitMQException(
+        message,
+        operation=operation,
+        queue=queue,
+        # a silent broker is the definition of a transient failure - the
+        # request may well have reached it, so the caller retries knowing
+        # the operation is not guaranteed to have been skipped
+        retryable=retryable,
+    )
 
 
 async def _closure(
@@ -1494,7 +1499,9 @@ class _QueueAccess[Content]:
                 }
             )
             started: float = monotonic()
-            failure: BaseException | None = None
+            # the type only - the failure itself, kept by a local of the frame it is raised
+            # through, would keep itself and this frame alive in a cycle through its traceback
+            failure: str | None = None
             try:
                 await self._published(
                     body,
@@ -1506,7 +1513,7 @@ class _QueueAccess[Content]:
             except BaseException as exc:
                 # cancellation included - an attempt which did not complete is not
                 # a success, whatever ended it. the exception propagates unchanged
-                failure = exc
+                failure = type(exc).__qualname__
                 raise
 
             finally:
@@ -1515,7 +1522,7 @@ class _QueueAccess[Content]:
                 outcome: Mapping[str, str] = (
                     metric_attributes
                     if failure is None
-                    else {**metric_attributes, "error.type": type(failure).__qualname__}
+                    else {**metric_attributes, "error.type": failure}
                 )
                 ctx.record_info(
                     metric=OPERATION_DURATION_METRIC,
@@ -1599,23 +1606,30 @@ class _QueueAccess[Content]:
             async with timeout(self._publish_timeout):
                 await confirmation
 
-        except TimeoutError as exc:
-            # under a resource alarm the broker stops reading from the socket
-            # entirely, so the confirmation is not late - it cannot arrive until
-            # the alarm clears, and reporting a timeout would hide why
-            blocked: str | None = self._blocked()
-            raise RabbitMQException(
-                f"RabbitMQ broker applied flow control: {blocked}"
-                if blocked is not None
-                else "Timed out waiting for publish confirmation",
-                operation="publish",
-                queue=self._queue,
-                retryable=True,
-            ) from exc
+            return
+
+        except TimeoutError:
+            # raised below, outside of the handler and without a cause - the error of the timeout
+            # holds this task through the timeout, so the task ending with an error chained to it
+            # would keep itself
+            pass
 
         finally:
             if publish_id is not None:
                 channel.confirms.pop(publish_id, None)
+
+        # under a resource alarm the broker stops reading from the socket
+        # entirely, so the confirmation is not late - it cannot arrive until
+        # the alarm clears, and reporting a timeout would hide why
+        blocked: str | None = self._blocked()
+        raise RabbitMQException(
+            f"RabbitMQ broker applied flow control: {blocked}"
+            if blocked is not None
+            else "Timed out waiting for publish confirmation",
+            operation="publish",
+            queue=self._queue,
+            retryable=True,
+        )
 
     async def _consume(
         self,

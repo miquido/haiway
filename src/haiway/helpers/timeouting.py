@@ -1,3 +1,4 @@
+from asyncio import Timeout
 from asyncio import timeout as async_timeout
 from collections.abc import Callable, Coroutine
 from functools import wraps
@@ -60,11 +61,43 @@ def timeout[**Args, Result](
         ) -> Result:
             # asyncio.timeout awaits the cancellation it triggers before raising,
             # and takes care of distinguishing it from cancellation coming from outside
-            async with async_timeout(timeout):
-                return await function(
-                    *args,
-                    **kwargs,
-                )
+            limit: Timeout = async_timeout(timeout)
+            # the cancellation of the limit, its traceback shows where the function was stopped
+            cancellation: BaseException | None = None
+            # a TimeoutError of the function itself is raised as it is, also past the limit -
+            # only the one the limit raises is replaced
+            raised_by_function: bool = False
+            try:
+                async with limit:
+                    try:
+                        return await function(
+                            *args,
+                            **kwargs,
+                        )
+
+                    except TimeoutError:
+                        raised_by_function = True
+                        raise
+
+            except TimeoutError as exc:
+                if raised_by_function:
+                    raise
+
+                cancellation = exc.__cause__
+
+            finally:
+                # holds this task, which holds what it raises - its traceback holds this frame,
+                # kept by a local it would keep itself
+                del limit
+
+            # a fresh one, raised outside of the handler - the one of the limit holds the limit
+            # through the traceback of its exit, and the limit holds this task, which would
+            # hold it once ending with it
+            try:
+                raise TimeoutError() from cancellation
+
+            finally:
+                del cancellation  # its traceback holds this frame
 
         return timed
 

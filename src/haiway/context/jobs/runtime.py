@@ -88,7 +88,6 @@ class JobsRuntime:
         assert owner is not None  # nosec: B101
         self._owner: Task[Any] = owner
         self._executor: JobsExecutor = JobsExecutor(
-            self,
             store=store,
             concurrency_limit=concurrency_limit,
         )
@@ -240,7 +239,7 @@ class JobsRuntime:
         )
 
     async def _startup(self) -> None:
-        await self._executor.startup()
+        await self._executor.startup(self)
 
     async def _shutdown(self) -> None:
         if self._state == "open":  # or stopping already for the exit a job raised
