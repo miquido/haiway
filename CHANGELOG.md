@@ -2,7 +2,10 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
-## 0.72.1
+## 0.72.2
+
+The tag 0.72.1 was created before the version was bumped and was never published to PyPI;
+0.72.2 carries its changes.
 
 ### Fixed
 
