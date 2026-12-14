@@ -880,6 +880,11 @@ async with ctx.scope("app"), Jobs.scope(
     await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
 ```
 
+`OpenTelemetry.observability` raises until `OpenTelemetry.configure` or
+`OpenTelemetry.autoconfigure` has been called (see
+[OpenTelemetry Integration](../features/opentelemetry.md#2-configuration)) - a try reaching the
+preparer before that fails like any other.
+
 ### Linked Scopes
 
 `ctx.scope(..., links=...)` takes a sequence of `ObservabilityLink` values, from `haiway`: a scope
