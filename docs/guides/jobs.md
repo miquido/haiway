@@ -143,6 +143,7 @@ Jobs.scope(
     *,
     store,                 # where jobs are recorded and claimed from
     concurrency_limit=2,   # how many jobs run at once, 0 to only spawn
+    observability=None,    # prepares the backend recording each try, see Logging and Tracing
 )
 ```
 
@@ -854,6 +855,35 @@ linked to the spawning scope, see [Linked Scopes](#linked-scopes). No argument o
 link or a log record. The records of the runtime itself - a failed claim or release, a failed
 settling of a job - carry the type of the exception only, never an argument, a result or an
 exception message.
+
+A try records through the backend of the context `Jobs.scope(...)` was entered in, or through
+logging named after the job when there is none. `observability=` takes a `JobObservabilityPreparing`
+from `haiway`, a callable without arguments which answers with an `Observability`. The runtime calls
+it once for each try, retries included, in the context of the try and right before its scope is
+entered, and the scope records through the backend it returns - the backend of the application
+rather than a logger named after the job. An exception it raises is logged with its type and fails
+the try like one the job raises, retried by the same policy:
+
+```python
+from haiway import InMemoryJobsStore, Jobs, Observability, ctx
+from haiway.opentelemetry import OpenTelemetry
+
+
+def prepare_observability() -> Observability:
+    return OpenTelemetry.observability(traceparent=None, tracestate=None)
+
+
+async with ctx.scope("app"), Jobs.scope(
+    store=InMemoryJobsStore(),
+    observability=prepare_observability,
+):
+    await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
+```
+
+`OpenTelemetry.observability` raises until `OpenTelemetry.configure` or
+`OpenTelemetry.autoconfigure` has been called (see
+[OpenTelemetry Integration](../features/opentelemetry.md#2-configuration)) - a try reaching the
+preparer before that fails like any other.
 
 ### Linked Scopes
 

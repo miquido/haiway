@@ -433,6 +433,12 @@ every request which never completed - an abandoned generator among them - for as
 answer with a backend, which `LoggerObservability` builds out of a logger - which is what continuing
 an incoming trace requires.
 
+The tries of the [jobs](#jobs) the lifespan runs record through the same setting, resolved for each
+try as it is for each request: an `Observability` instance is used as provided, a `Logger` becomes a
+`LoggerObservability` of its own, and a callable is invoked with `traceparent=None` and
+`tracestate=None`, as a try has no trace to continue. Each try starts a trace of its own, linked to
+the scope which spawned the job.
+
 ### Distributed Traces
 
 The W3C trace context of every request is read from its headers and handed to that callable, as
@@ -556,12 +562,13 @@ disposable is reported where the logging of the application goes. Startup work w
 traced belongs in a scope of its own, entered within a lifespan of the application - see
 [Startup Work](#startup-work).
 
-When no observability is provided at all, request scopes are recorded through the root logger, so
-they land wherever the logging of the application is configured to go. Providing one is still
-preferable - `getLogger("api")`, or the OpenTelemetry factory - and gives the records a name to
-filter by. Two things the default deliberately avoids: a logger named after the scope, which is what
-`ctx.scope` would request and which allocates one per distinct request path, and a logger of our own
-created on import, which `setup_logging` disables along with every other logger predating it.
+When no observability is provided at all, request scopes and the tries of the jobs are recorded
+through the root logger, so they land wherever the logging of the application is configured to go.
+Providing one is still preferable - `getLogger("api")`, or the OpenTelemetry factory - and gives the
+records a name to filter by. Two things the default deliberately avoids: a logger named after the
+scope, which is what `ctx.scope` would request and which allocates one per distinct request path,
+and a logger of our own created on import, which `setup_logging` disables along with every other
+logger predating it.
 
 ## Jobs
 
@@ -657,6 +664,8 @@ expose it, so routes use `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)
 - **Presets.** The lifespan applies the presets of the context around the runtime, as it does around
   requests. A preset named after a job prepares the scope of each try of that job, which runs in
   `ctx.scope(...)` named after the job.
+- **Observability.** The runtime records its tries through the `observability` of the context,
+  prepared once for each try, retries included, see [Observability](#observability).
 - **Durability and several processes.** The in-memory store is private to its process, and keeps
   every pending job but only the 256 which settled last. Pass `jobs_store=PostgresJobStore(...)` for
   jobs which have to survive a restart or run in other processes, see

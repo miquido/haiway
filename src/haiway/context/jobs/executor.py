@@ -27,12 +27,14 @@ from haiway.context.jobs.types import (
     JobContentRejected,
     JobFail,
     JobFinish,
+    JobObservabilityPreparing,
     JobRelease,
     JobReleaseOutcome,
     JobRequest,
     JobRetry,
     JobReturn,
 )
+from haiway.context.observability import Observability
 from haiway.types import Missing
 
 if TYPE_CHECKING:
@@ -83,11 +85,13 @@ class JobsExecutor:
         *,
         store: JobsStoreSession,
         concurrency_limit: int,
+        observability: JobObservabilityPreparing | None,
     ) -> None:
         # the runtime is given to the run rather than kept - it holds this executor, and a
         # reference back would keep both alive in a cycle, with the task which entered the scope
         self._store_session: JobsStoreSession = store
         self._concurrency_limit: int = concurrency_limit
+        self._observability: JobObservabilityPreparing | None = observability
         self._executor: Task[None] | None = None
         # releases and claims in flight, awaited by the shutdown before the session closes
         self._releases: set[Task[None]] = set()
@@ -543,6 +547,7 @@ class JobsExecutor:
                 request,
                 argument,
                 limit=limit,
+                observability=self._observability,
             ),
             context=context,
         )
@@ -671,13 +676,27 @@ async def _attempt(
     /,
     *,
     limit: Timeout,
+    observability: JobObservabilityPreparing | None,
 ) -> State | KeyboardInterrupt | SystemExit:
     try:
         async with limit:
+            prepared: Observability | None
+            try:
+                prepared = None if observability is None else observability()
+
+            except Exception as exc:  # fails the try, with no scope of its own to log it
+                ctx.log_error(
+                    "Preparing observability of job %s failed: %s",
+                    request.identifier,
+                    exc.__class__.__qualname__,
+                )
+                raise
+
             # a scope of its own for each try, which logs its failure and holds the tasks the
             # job spawns, linked to the scope which spawned the job, in a trace of its own
             async with ctx.scope(
                 request.name,
+                observability=prepared,
                 kind="consumer",
                 links=() if request.origin is Missing else (request.origin,),
             ):

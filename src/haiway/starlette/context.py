@@ -75,17 +75,21 @@ class ServerContext:
         handler to enter a nested scope by preset name, and to the jobs: a preset named
         after a job prepares the scope of each of its tries.
     observability : Observability | Logger | ObservabilityPreparing
-        Observability backend recording request scopes. A callable is invoked
-        per request with the W3C trace context the request carries, which is
-        what continues the trace of the caller instead of starting a new one -
-        ``OpenTelemetry.observability`` implements it as it is. A single backend
+        Observability backend recording request scopes and the tries of the jobs
+        the runtime of the lifespan runs. A callable is invoked per request with
+        the W3C trace context the request carries, which is what continues the
+        trace of the caller instead of starting a new one -
+        ``OpenTelemetry.observability`` implements it as it is. It is invoked per
+        try as well, with no trace context, so each try starts a trace of its own
+        linked to the scope which spawned the job. A single backend
         instance is used as provided, which records requests as their own traces.
         A ``Logger`` is turned into a logging backend of its own for each
-        request, so what one recorded is released along with it - a backend
+        request and each try, so what one recorded is released along with it - a backend
         shared by every request retains the scopes of those which never
         completed, an abandoned generator among them, for as long as the
         application runs.
-        Defaults to logging through the root logger, which is where a logging
+        Defaults to logging through the root logger - for the tries as well,
+        which without it log through a logger named after the job - which is where a logging
         setup always applies - a named one of ours would be silenced by a
         ``setup_logging`` call made after this module was imported.
     jobs_store : JobsStore | None
@@ -210,6 +214,7 @@ class ServerContext:
                         async with Jobs.scope(
                             store=self._jobs_store,
                             concurrency_limit=self._jobs_concurrency_limit,
+                            observability=self._job_observability,
                         ):
                             self._jobs_binding = Jobs.binding()
                             try:
@@ -300,6 +305,24 @@ class ServerContext:
         # the trace context of every request is resolved here, so a backend which
         # continues the trace of its caller needs no wiring of its own
         trace_context: Mapping[str, str] = request_trace_context(request_scope)
+        return self._prepared_observability(
+            traceparent=trace_context.get("traceparent"),
+            tracestate=trace_context.get("tracestate"),
+        )
+
+    def _job_observability(self) -> Observability:
+        # a try is linked to the scope which spawned its job, it has no trace to continue
+        return self._prepared_observability(
+            traceparent=None,
+            tracestate=None,
+        )
+
+    def _prepared_observability(
+        self,
+        *,
+        traceparent: str | None,
+        tracestate: str | None,
+    ) -> Observability:
         if isinstance(self._observability, Observability):
             return self._observability
 
@@ -309,6 +332,6 @@ class ServerContext:
         else:
             assert callable(self._observability)  # nosec: B101
             return self._observability(
-                traceparent=trace_context.get("traceparent"),
-                tracestate=trace_context.get("tracestate"),
+                traceparent=traceparent,
+                tracestate=tracestate,
             )
