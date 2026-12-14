@@ -8,9 +8,9 @@ pytest.importorskip("pika")
 pytest.importorskip("opentelemetry")
 
 from opentelemetry import metrics, trace
-from opentelemetry._logs import SeverityNumber
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+from opentelemetry.logs import SeverityNumber
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
