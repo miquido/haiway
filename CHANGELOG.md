@@ -2,6 +2,24 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.73.0
+
+### Added
+
+- `Jobs.scope(..., observability=...)` takes a `JobObservabilityPreparing`, a callable without
+  arguments the runtime calls once for each try, retries included, right before the try's scope is
+  entered; the scope records through the backend it returns. The try keeps its link to the scope
+  which spawned the job. An exception the preparer raises is logged with its type and fails the try
+  like one the job raises.
+
+### Changed
+
+- The tries of the jobs run by `ServerContext` record through the application's `observability`,
+  as its requests do: a backend instance as given, a `Logger` as a logging backend of its own per
+  try, and an `ObservabilityPreparing` called per try with no trace context, so each try starts a
+  trace of its own linked to the spawning scope. They logged through a logger named after the job
+  before; by default they now log through the root logger.
+
 ## 0.72.2
 
 The tag 0.72.1 was created before the version was bumped and was never published to PyPI;
