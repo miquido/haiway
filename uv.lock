@@ -356,7 +356,7 @@ wheels = [
 
 [[package]]
 name = "haiway"
-version = "0.73.0"
+version = "0.73.1"
 source = { editable = "." }
 default-groups = "all"
 
