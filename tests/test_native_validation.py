@@ -1,5 +1,6 @@
 import inspect
 import operator
+import os
 import random
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from datetime import date, datetime, time, timedelta
@@ -705,6 +706,10 @@ def _validating_document(source: str, depth: int) -> Callable[[], Any]:
     return lambda: _Document(params=value)
 
 
+@pytest.mark.skipif(
+    "ASAN_OPTIONS" in os.environ,
+    reason="the sanitizer runtime does not keep the time per allocation constant",
+)
 @pytest.mark.parametrize("source", ["value", "json"])
 def test_nested_values_validate_in_time_linear_in_their_depth(source: str) -> None:
     shallow = _best_time(_validating_document(source, 2000))
