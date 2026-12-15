@@ -1207,11 +1207,12 @@ gather_error(PyObject **errors)
  * union nested in it.
  *
  * Made is only what validating runs no code of the user for: a spec with a validator or a
- * verifier, a class (a State among them), a function, a set, a TypedDict, and a container which
- * is no list, tuple, dict, frozendict or Map, are checked only, as `spec_check` does - and the
- * rest of the walk checks only too, the value being validated once it is told accepted, as it
- * always was. So nothing of the user runs while the walk makes anything, and what does runs
- * as often, and in the same order, as when every value was checked first.
+ * verifier, a class (a State among them), a function, a set, a TypedDict, a container which is
+ * no list, tuple, dict, frozendict or Map, and a mapping with a key which is no str or int, are
+ * checked only, as `spec_check` does - and the rest of the walk checks only too, the value being
+ * validated once it is told accepted, as it always was. So nothing of the user runs while the
+ * walk makes anything, and what does runs as often, and in the same order, as when every value
+ * was checked first.
  */
 typedef enum {  /* told apart the way the result of `spec_check` is: below zero, zero, above it */
     AS_IS_FAILED = -1,  /* an error set - what the check fails with */
@@ -1257,8 +1258,11 @@ elements_as_is(ModuleState *state, Spec *spec, int layout, PyObject *value, PyOb
     return outcome;
 }
 
-/* the entries of a dict, a frozendict or a Map, see `validate_mapping` - one whose key would
- * change is validated there, which tells what it changes to */
+/* the entries of a dict, a frozendict or a Map, see `validate_mapping` - made only when every
+ * key is a str or an int: setting an entry, or making the Map, hashes and compares keys, which
+ * runs code of the user for any other, and would run it again when what is made here is left
+ * for the validation after. A str or an int accepted as it is validates to itself, so a key is
+ * only checked */
 static AsIs
 mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
@@ -1270,16 +1274,18 @@ mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
     PyObject *key;
     PyObject *item;
     Py_ssize_t position = 0;
+    while (PyDict_Next(source, &position, &key, NULL)) {
+        if (!PyUnicode_CheckExact(key) && !PyLong_CheckExact(key)) {
+            outcome = AS_IS_CHECKED;
+            break;
+        }
+    }
+    position = 0;
     while (outcome > AS_IS_REFUSED && PyDict_Next(source, &position, &key, &item)) {
-        if (outcome == AS_IS_CHECKED) {
-            outcome = as_checked(spec_check(state, spec->children[0], key));
-        } else {
-            PyObject *checked_key;
-            outcome = validate_as_is(state, spec->children[0], key, &checked_key);
-            if (outcome == AS_IS_BUILT) {
-                if (checked_key != key) outcome = AS_IS_CHECKED;
-                Py_DECREF(checked_key);
-            }
+        int accepted = spec_check(state, spec->children[0], key);
+        if (accepted <= 0) {
+            outcome = (AsIs)accepted;
+            continue;
         }
         if (outcome == AS_IS_CHECKED) {
             outcome = as_checked(spec_check(state, spec->children[1], item));

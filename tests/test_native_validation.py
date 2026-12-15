@@ -720,7 +720,7 @@ def test_nested_values_validate_in_time_linear_in_their_depth(source: str) -> No
 
 def test_deeply_nested_values_are_validated_into_immutable_shapes() -> None:
     depth = 3000
-    value = _holder(BasicValue)(value=_nested_mixed(depth, "leaf")).value  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    value: Any = Holder[BasicValue](value=_nested_mixed(depth, "leaf")).value
     for level in reversed(range(depth)):
         if level % 2:
             assert type(value) is Map
@@ -750,42 +750,58 @@ def _assert_same_shape(validated: Any, expected: Any) -> None:
         assert validated == expected
 
 
-NESTED_CHOICES: list[tuple[Any, Any, Any]] = [
-    (Mapping[str, Sequence[int] | Sequence[str]] | None, {"a": ["x"]}, Map({"a": ("x",)})),
-    (Mapping[str, Sequence[int] | Sequence[str]] | None, {"a": [1.0, 2]}, Map({"a": (1, 2)})),
+NESTED_CHOICES: list[tuple[type[Holder[Any]], Any, Any]] = [
+    (Holder[Mapping[str, Sequence[int] | Sequence[str]] | None], {"a": ["x"]}, Map({"a": ("x",)})),
     (
-        Mapping[str, str | float | int] | None,
+        Holder[Mapping[str, Sequence[int] | Sequence[str]] | None],
+        {"a": [1.0, 2]},
+        Map({"a": (1, 2)}),
+    ),
+    (
+        Holder[Mapping[str, str | float | int] | None],
         {"i": 1, "f": 1.0, "s": "1"},
         Map({"i": 1, "f": 1.0, "s": "1"}),
     ),
-    (Mapping[str, bool | int] | None, {"a": 1.0, "b": True}, Map({"a": 1, "b": True})),
-    (Mapping[str, Inner | Mapping[str, int]] | None, {"a": {"x": 1}}, Map({"a": Map({"x": 1})})),
-    # equal unions are one to the generic holder - this one differs from the one above by `int`
-    (Mapping[str, Mapping[str, int] | Inner] | int, {"a": {"x": 1.0}}, Map({"a": Map({"x": 1})})),
-    (Mapping[str, Inner | Mapping[str, str]] | None, {"a": {"x": 1.0}}, Map({"a": Inner(x=1)})),
-    (Mapping[int, BasicValue] | str, {1: {"a": [1]}}, Map({1: Map({"a": (1,)})})),
+    (Holder[Mapping[str, bool | int] | None], {"a": 1.0, "b": True}, Map({"a": 1, "b": True})),
     (
-        Mapping[int | str, BasicValue] | None,
+        Holder[Mapping[str, Inner | Mapping[str, int]] | None],
+        {"a": {"x": 1}},
+        Map({"a": Map({"x": 1})}),
+    ),
+    # equal unions are one to the generic holder - this one differs from the one above by `int`
+    (
+        Holder[Mapping[str, Mapping[str, int] | Inner] | int],
+        {"a": {"x": 1.0}},
+        Map({"a": Map({"x": 1})}),
+    ),
+    (
+        Holder[Mapping[str, Inner | Mapping[str, str]] | None],
+        {"a": {"x": 1.0}},
+        Map({"a": Inner(x=1)}),
+    ),
+    (Holder[Mapping[int, BasicValue] | str], {1: {"a": [1]}}, Map({1: Map({"a": (1,)})})),
+    (
+        Holder[Mapping[int | str, BasicValue] | None],
         {1: [1], "x": {"y": 1.5}},
         Map({1: (1,), "x": Map({"y": 1.5})}),
     ),
-    (Sequence[int] | int, 3.0, 3),
-    (Tree, [1, [2.0, [3]]], (1, (2, (3,)))),
+    (Holder[Sequence[int] | int], 3.0, 3),
+    (Holder[Tree], [1, [2.0, [3]]], (1, (2, (3,)))),
     (
-        BasicValue,
+        Holder[BasicValue],
         [{"a": [1, 2.5, "x", None, True]}, []],
         (Map({"a": (1, 2.5, "x", None, True)}), ()),
     ),
 ]
 
 
-@pytest.mark.parametrize(("annotation", "value", "expected"), NESTED_CHOICES)
+@pytest.mark.parametrize(("holder", "value", "expected"), NESTED_CHOICES)
 def test_nested_unions_choose_the_same_alternative(
-    annotation: Any,
+    holder: type[Holder[Any]],
     value: Any,
     expected: Any,
 ) -> None:
-    validated = _holder(annotation)(value=value).value  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    validated = holder(value=value).value
     _assert_same_shape(validated, expected)
 
 
@@ -798,7 +814,7 @@ def test_nested_unions_choose_the_same_alternative(
     ids=["map", "tuple"],
 )
 def test_nested_values_accepted_as_they_are_are_kept(given: Any) -> None:
-    assert _holder(BasicValue)(value=given).value is given  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    assert Holder[BasicValue](value=given).value is given
 
 
 def test_code_of_the_user_runs_once_for_values_nested_in_unions() -> None:
@@ -821,18 +837,20 @@ def test_code_of_the_user_runs_once_for_values_nested_in_unions() -> None:
 
     type Recording = Mapping[str, Recording] | Sequence[Recording] | Recorded | str
 
-    holder = _holder(Recording)
-    given = {"x": [{"q": ["s", {"a": 1}]}, {"a": 2.0}, Recorded(a=3), "z"]}
+    holder = Holder[Recording]
+    # what validating converts - `2.0` to an int, a mapping to a Recorded - is not a Recording
+    given: Any = {"x": [{"q": ["s", {"a": 1}]}, {"a": 2.0}, Recorded(a=3), "z"]}
     validated.clear()
     verified.clear()
-    holder(value=given)  # pyright: ignore[reportCallIssue]
+    holder(value=given)
     assert validated == [1, 2.0]
     assert verified == [1, 2]
 
     validated.clear()
     verified.clear()
+    given = {"x": [{"a": -1}]}
     with pytest.raises(ValidationError):
-        holder(value={"x": [{"a": -1}]})  # pyright: ignore[reportCallIssue]
+        holder(value=given)
 
     assert validated == [-1]
     assert verified == [-1]
@@ -856,7 +874,8 @@ type _ConvertedTree = Mapping[str, _ConvertedTree] | Sequence[_ConvertedTree] | 
 def test_classes_of_the_user_validate_once_for_values_nested_in_unions() -> None:
     _Converted.seen = []
     first = _Converted(1)
-    validated = _holder(_ConvertedTree)(value={"x": {"y": [first, 5, "s", [first]]}}).value  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    given: Any = {"x": {"y": [first, 5, "s", [first]]}}  # `5` is converted to a _Converted
+    validated: Any = Holder[_ConvertedTree](value=given).value
     assert _Converted.seen == [first, 5, first]
     assert validated["x"]["y"][0] is first
 
@@ -882,9 +901,69 @@ def test_sequences_of_the_user_are_read_as_often_as_before() -> None:
     # what it runs to be read is never left out, nor run more often
     reads: list[str] = []
     value = {"a": _Iterated([1, _Iterated(["x", {"b": 1}], reads)], reads)}
-    validated = _holder(BasicValue)(value=value).value  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    validated = Holder[BasicValue](value=value).value
     _assert_same_shape(validated, Map({"a": (1, ("x", Map({"b": 1})))}))
     assert len(reads) == 7
+
+
+class _Keyed(str):
+    calls: list[str]
+    hashed_as: int  # the hash of an int does not change with the seed of str hashes
+
+    def __hash__(self) -> int:
+        self.calls.append("hash")
+        return self.hashed_as
+
+    def __eq__(self, other: object) -> bool:
+        self.calls.append("eq")
+        return str.__eq__(self, other)
+
+
+class _Entries(State):
+    value: Mapping[str | int, Sequence[int] | Inner] | None
+
+
+@pytest.mark.parametrize(
+    ("hashed_as", "entries", "outcome", "expected"),
+    [
+        # a value which changes, then one which is checked only, or refused
+        param(100, {"k": [1], 2: Inner(x=1)}, {"k": (1,), 2: Inner(x=1)}, ["hash"], id="checked"),
+        param(100, {"k": [1], 2: "x"}, ValidationError, ["hash"], id="refused"),
+        # a key of the user which an int key whose value changes collides with
+        param(
+            1,
+            {"k": (0,), 1: [1], 2: Inner(x=1)},
+            {"k": (0,), 1: (1,), 2: Inner(x=1)},
+            ["eq"],
+            id="colliding",
+        ),
+    ],
+)
+def test_keys_of_the_user_are_hashed_and_compared_as_often_as_before(
+    hashed_as: int,
+    entries: dict[str | int, Any],
+    outcome: dict[str | int, Any] | type[ValidationError],
+    expected: list[str],
+) -> None:
+    # the first pass of the union leaves such a mapping to be validated after it - setting
+    # its entries there would hash and compare its keys once more
+    calls: list[str] = []
+    key = _Keyed("k")
+    key.calls = calls
+    key.hashed_as = hashed_as
+    given = {key if name == "k" else name: element for name, element in entries.items()}
+    calls.clear()  # what making the dictionary ran
+    if isinstance(outcome, dict):
+        validated = _Entries(value=given).value
+        assert calls == expected
+        assert validated is not None
+        assert list(validated.items()) == list(outcome.items())
+
+    else:
+        with pytest.raises(outcome):
+            _Entries(value=given)
+
+        assert calls == expected
 
 
 def _failure_path(error: BaseException) -> list[str]:
@@ -894,21 +973,30 @@ def _failure_path(error: BaseException) -> list[str]:
     current: BaseException | None = error
     while current is not None:
         path.append(str(current))
-        if isinstance(current, ValidationError):
-            current = current.cause
+        match current:
+            case ValidationError(cause=cause):
+                current = cause
 
-        elif isinstance(current, ExceptionGroup):
-            nested = [
-                exception
-                for exception in current.exceptions  # pyright: ignore[reportUnknownVariableType]
-                if isinstance(exception, ValidationError)
-            ]
-            current = nested[0] if nested else None
+            case ExceptionGroup(exceptions=exceptions):
+                nested = [
+                    exception for exception in exceptions if isinstance(exception, ValidationError)
+                ]
+                current = nested[0] if nested else None
 
-        else:
-            current = None
+            case _:
+                current = None
 
     return path
+
+
+def _alternatives(error: ValidationError) -> Sequence[Exception]:
+    # the failures of the alternatives of the union which refused a value
+    match error.cause:
+        case ExceptionGroup(exceptions=exceptions):
+            return exceptions
+
+        case cause:
+            raise AssertionError(f"not refused by a union: {cause!r}")
 
 
 def test_a_value_refused_deep_in_a_document_is_reported_at_its_path() -> None:
@@ -931,17 +1019,13 @@ def test_a_value_refused_deep_in_a_document_is_reported_at_its_path() -> None:
     ]
     innermost = exc.value
     for _ in range(3):
-        cause = innermost.cause
-        assert isinstance(cause, ExceptionGroup)
         innermost = next(
             exception
-            for exception in cause.exceptions  # pyright: ignore[reportUnknownVariableType]
+            for exception in _alternatives(innermost)
             if isinstance(exception, ValidationError)
         )
 
-    cause = innermost.cause
-    assert isinstance(cause, ExceptionGroup)
-    assert [str(exception) for exception in cause.exceptions] == [  # pyright: ignore[reportUnknownVariableType]
+    assert [str(exception) for exception in _alternatives(innermost)] == [
         "'bytes' is not matching expected type of 'Mapping'",
         "'bytes' is not matching expected type of 'Sequence'",
         "'bytes' is not matching any of the allowed alternatives:"

@@ -307,6 +307,7 @@ class ConvertedKeys(State):
 def test_mapping_accepted_as_it_is_with_a_key_which_changes() -> None:
     # the key a frozendict is in becomes the one a Map is in - which validating tells
     validated = ConvertedKeys(value={(frozendict({"a": 1}),): 1}).value
+    assert validated is not None
     assert validated == {(Map({"a": 1}),): 1}
-    ((key,),) = validated  # pyright: ignore[reportOptionalIterable]
+    ((key,),) = validated
     assert type(key) is Map
