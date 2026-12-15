@@ -2,6 +2,18 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.73.1
+
+### Fixed
+
+- Validating deeply nested values against unions such as `BasicValue`, `Mapping[str, BasicValue]`
+  or `Sequence[BasicValue]` took time growing with the square of the nesting depth: each enclosing
+  union checked the whole subtree again. Values accepted as they are (dicts, lists, tuples, `Map`
+  and scalars, as `json.loads` produces) are now checked and built in one walk, linear in their
+  size, in `State` construction and `from_json` alike. Values with fewer frames per level also nest
+  deeper before reaching the stack limit, and the equality and instance checks of the values run
+  once instead of once per enclosing union.
+
 ## 0.73.0
 
 ### Added

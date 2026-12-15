@@ -273,3 +273,41 @@ def test_key_spelling_covers_the_keys_without_a_text_of_their_own(
     expected: str | None,
 ) -> None:
     assert nstruct.key_spelling(key) == expected
+
+
+# the first pass of a union validates what it accepts as it is in the same walk - a
+# frozendict or a Map is read as it is, and an entry checked only is validated after it
+class Entries(State):
+    value: Mapping[str, Sequence[int] | Point] | None
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    (
+        (Map({"a": [1, 2]}), Map({"a": (1, 2)})),  # a Map whose value changes
+        (frozendict({"a": [1]}), Map({"a": (1,)})),  # a frozendict whose value changes
+        (frozendict({"a": (1,)}), Map({"a": (1,)})),  # a frozendict with nothing to change
+        # a frozendict converted, which no alternative accepts as it is
+        (frozendict({"a": [1.0], "b": (2,)}), Map({"a": (1,), "b": (2,)})),
+        # an entry which is checked only, then the ones after it
+        ({"a": Point(x=1, y=2), "b": [3]}, Map({"a": Point(x=1, y=2), "b": (3,)})),
+    ),
+)
+def test_mapping_accepted_as_it_is_in_a_union(given: Any, expected: Any) -> None:
+    validated = Entries(value=given).value
+    assert type(validated) is Map
+    assert validated == expected
+    assert type(validated["a"]) is type(expected["a"])
+
+
+class ConvertedKeys(State):
+    value: Mapping[tuple[Mapping[str, int]], int] | None
+
+
+def test_mapping_accepted_as_it_is_with_a_key_which_changes() -> None:
+    # the key a frozendict is in becomes the one a Map is in - which validating tells
+    validated = ConvertedKeys(value={(frozendict({"a": 1}),): 1}).value
+    assert validated is not None
+    assert validated == {(Map({"a": 1}),): 1}
+    ((key,),) = validated
+    assert type(key) is Map
