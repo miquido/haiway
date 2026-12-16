@@ -62,7 +62,8 @@ from haiway.context.jobs.types import (
 from haiway.types import Missing
 from tests.job_helpers import settled_result
 
-type Kind = Literal["memory", "postgres"]
+# the Postgres store runs in both of its waking modes
+type Kind = Literal["memory", "postgres", "postgres-polling"]
 
 DSN: str | None = os.environ.get("HAIWAY_TEST_POSTGRES_DSN")
 
@@ -76,7 +77,9 @@ EXPIRED = 0.35
 
 
 @asynccontextmanager
-async def postgres_session() -> AsyncGenerator[tuple[JobsStoreSession, Any]]:
+async def postgres_session(
+    waking: Literal["notifications", "polling"],
+) -> AsyncGenerator[tuple[JobsStoreSession, Any]]:
     # the session, and an admin connection to the schema of the test for direct SQL
     # imported here so the suite runs without the postgres extra
     import asyncpg  # noqa: PLC0415
@@ -98,9 +101,10 @@ async def postgres_session() -> AsyncGenerator[tuple[JobsStoreSession, Any]]:
             parts._replace(query=urlencode([*parse_qsl(parts.query), ("search_path", schema)]))
         )
         await migrate_postgres_jobs(PostgresConnectionPool.of(dsn, connection_limit=4))
-        async with PostgresJobStore(PostgresConnectionPool.of(dsn, connection_limit=8)).open() as (
-            opened
-        ):
+        async with PostgresJobStore(
+            PostgresConnectionPool.of(dsn, connection_limit=8),
+            waking=waking,
+        ).open() as opened:
             yield opened, admin
 
     finally:
@@ -111,16 +115,24 @@ async def postgres_session() -> AsyncGenerator[tuple[JobsStoreSession, Any]]:
             await admin.close()
 
 
-@pytest.fixture(params=("memory", "postgres"))
+@pytest.fixture(params=("memory", "postgres", "postgres-polling"))
 def kind(request: pytest.FixtureRequest) -> Kind:
-    if request.param == "postgres":
-        if DSN is None:
-            pytest.skip("HAIWAY_TEST_POSTGRES_DSN is not set, no PostgreSQL server to test against")
+    match request.param:
+        case "postgres" | "postgres-polling" as postgres:
+            if DSN is None:
+                pytest.skip(
+                    "HAIWAY_TEST_POSTGRES_DSN is not set, no PostgreSQL server to test against"
+                )
 
-        pytest.importorskip("asyncpg", reason="requires the postgres extra")
-        return "postgres"
+            pytest.importorskip("asyncpg", reason="requires the postgres extra")
+            return postgres
 
-    return "memory"
+        case _:
+            return "memory"
+
+
+def waking(kind: Kind) -> Literal["notifications", "polling"]:
+    return "polling" if kind == "postgres-polling" else "notifications"
 
 
 @pytest_asyncio.fixture
@@ -130,7 +142,7 @@ async def session(kind: Kind) -> AsyncGenerator[JobsStoreSession]:
             yield opened
 
     else:
-        async with postgres_session() as (opened, _):
+        async with postgres_session(waking(kind)) as (opened, _):
             yield opened
 
 
@@ -163,7 +175,7 @@ async def unchained(kind: Kind) -> AsyncGenerator[tuple[JobsStoreSession, Unchai
             yield opened, settle_in_memory
 
     else:
-        async with postgres_session() as (opened, admin):
+        async with postgres_session(waking(kind)) as (opened, admin):
 
             async def settle_in_postgres(
                 identifier: UUID,
@@ -1608,7 +1620,7 @@ async def test_postgres_store_normalizes_the_json_text(
     kind: Kind,
     session: JobsStoreSession,
 ) -> None:
-    if kind != "postgres":
+    if kind == "memory":
         pytest.skip("only JSONB normalizes the text")
 
     identifier: UUID = await record(session, argument='{"b":   [1,2], "a": null,"a": 2}')
@@ -1636,7 +1648,7 @@ async def test_postgres_store_keeps_every_settled_job(
     kind: Kind,
     session: JobsStoreSession,
 ) -> None:
-    if kind != "postgres":
+    if kind == "memory":
         pytest.skip("only the in-memory store removes settled jobs, see test_job_prune")
 
     identifiers: list[UUID] = []
@@ -1793,7 +1805,7 @@ async def test_record_of_an_argument_the_store_cannot_hold_is_rejected(
     session: JobsStoreSession,
     content: str,
 ) -> None:
-    if kind != "postgres":
+    if kind == "memory":
         pytest.skip("the in-memory store holds any content")
 
     with pytest.raises(JobContentRejected) as caught:
@@ -1812,7 +1824,7 @@ async def test_release_of_a_result_the_store_cannot_hold_is_rejected_and_changes
     session: JobsStoreSession,
     content: str,
 ) -> None:
-    if kind != "postgres":
+    if kind == "memory":
         pytest.skip("the in-memory store holds any content")
 
     runner: UUID = uuid4()
@@ -1858,7 +1870,7 @@ async def test_a_result_the_store_cannot_hold_fails_the_job_once_through_the_run
     kind: Kind,
     session: JobsStoreSession,
 ) -> None:
-    if kind != "postgres":
+    if kind == "memory":
         pytest.skip("the in-memory store holds any content")
 
     @asynccontextmanager
@@ -2867,7 +2879,7 @@ async def test_schedule_of_an_argument_the_store_cannot_hold_is_rejected(
     session: JobsStoreSession,
     content: str,
 ) -> None:
-    if kind != "postgres":
+    if kind == "memory":
         pytest.skip("the in-memory store holds any content")
 
     with pytest.raises(JobContentRejected) as caught:
@@ -3131,3 +3143,30 @@ async def test_await_outcome_waits_through_a_retry_and_a_return(
     assert await session.fetch(JobFetch(identifier=request.identifier)) == JobPending(
         name=NAME, identifier=request.identifier
     )
+
+
+@pytest.mark.asyncio
+async def test_closing_the_session_ends_its_waits_at_once(kind: Kind) -> None:
+    @asynccontextmanager
+    async def opened() -> AsyncGenerator[JobsStoreSession]:
+        if kind == "memory":
+            async with InMemoryJobsStore().open() as session:
+                yield session
+
+        else:
+            async with postgres_session(waking(kind)) as (session, _):
+                yield session
+
+    async with opened() as session:
+        # claimable again at its deadline only
+        request: JobRequest = await claimed(session, uuid4())
+        waits: list[asyncio.Task[Any]] = [
+            await waiting_for_claimable(session),
+            await waiting_for_claimable(session, frozenset()),
+            await waiting_for_outcome(session, request.identifier),
+        ]
+
+    done, _ = await asyncio.wait(waits, timeout=1)
+    assert done == set(waits)
+    for wait in waits:
+        assert isinstance(wait.exception(), Exception)

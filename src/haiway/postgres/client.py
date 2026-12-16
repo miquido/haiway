@@ -1,5 +1,6 @@
 from asyncio import CancelledError, timeout
 from collections.abc import Callable, Coroutine, Mapping, Sequence
+from functools import partial
 from ssl import SSLContext
 from time import monotonic
 from types import TracebackType
@@ -10,6 +11,7 @@ from asyncpg import (
     InterfaceError,
     Pool,
     PostgresError,
+    connect,  # pyright: ignore[reportUnknownVariableType]
     create_pool,  # pyright: ignore[reportUnknownVariableType]
 )
 from asyncpg.pool import (
@@ -128,9 +130,10 @@ class PostgresConnectionPool:
     apply regardless of import order.
 
     The resolved configuration is captured by the closures creating, acquiring
-    from and closing the pool, so the instance itself carries no connection
-    parameter - nothing to read back, and no credential reachable through
-    ``repr`` or an observability payload rendering it.
+    from and closing the pool, and connecting outside of it, so the instance
+    itself carries no connection parameter - nothing to read back, and no
+    credential reachable through ``repr`` or an observability payload rendering
+    it.
 
     The connection target comes from exactly one source, never a mix of the two.
     Constructing the pool directly connects through the ``host``, ``port``,
@@ -161,6 +164,7 @@ class PostgresConnectionPool:
         "_close_pool",
         "_connection_limit",
         "_pool",
+        "_prepare_connection",
         "_prepare_connection_context",
         "_prepare_pool",
     )
@@ -170,6 +174,7 @@ class PostgresConnectionPool:
     # the rest of the configuration lives in these closures, the connection limit is the
     # attribute above - see the note above
     _prepare_pool: Callable[[], Pool]
+    _prepare_connection: Callable[[], Coroutine[None, None, Connection]]
     _prepare_connection_context: Callable[[Pool, _CancelledFetch], PostgresConnectionContext]
     _close_pool: Callable[[Pool], Coroutine[None, None, None]]
 
@@ -380,6 +385,9 @@ class PostgresConnectionPool:
         assign(self, "_connection_limit", resolved_connection_limit)
         assign(self, "_pool", None)
         assign(self, "_prepare_pool", prepare_pool)
+        # the connection arguments of the pool and nothing else: no pool setting applies to a
+        # connection kept outside of it
+        assign(self, "_prepare_connection", partial(connect, **connection_arguments))
         assign(self, "_prepare_connection_context", prepare_connection_context)
         assign(self, "_close_pool", close_pool)
 
@@ -507,6 +515,19 @@ class PostgresConnectionPool:
             )
 
         return self._prepare_connection_context(pool, cancelled_fetch)
+
+    async def _connect(self) -> Connection:
+        # a connection of its own, outside of the pool and owned by the caller, connected as the
+        # pool connects: for what a pooled connection cannot keep, as the listening of the job
+        # store - a pool clears listeners on release
+        try:
+            return await self._prepare_connection()
+
+        except Exception as exc:
+            raise PostgresException(
+                "Failed to connect to Postgres",
+                sqlstate=_sqlstate(exc),
+            ) from exc
 
 
 # how a transaction ended, recorded with its duration

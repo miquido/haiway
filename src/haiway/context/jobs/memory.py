@@ -2,6 +2,7 @@ from asyncio import Future, TimerHandle, get_running_loop
 from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from heapq import heappop, heappush
 from typing import Final, Literal, final
 from uuid import UUID, uuid7
@@ -215,19 +216,24 @@ class _InMemoryJobs:
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
-        yield JobsStoreSession(
-            recording=self._record,
-            claiming=self._claim,
-            claim_awaiting=self._await_claimable,
-            releasing=self._release,
-            fetching=self._fetch,
-            outcome_awaiting=self._await_outcome,
-            cancelling=self._cancel,
-            querying=self._query,
-            scheduling=self._schedule,
-            unscheduling=self._unschedule,
-            schedules_querying=self._schedules_query,
-        )
+        waits: _SessionWaits = _SessionWaits()
+        try:
+            yield JobsStoreSession(
+                recording=self._record,
+                claiming=self._claim,
+                claim_awaiting=partial(self._await_claimable, waits),
+                releasing=self._release,
+                fetching=self._fetch,
+                outcome_awaiting=partial(self._await_outcome, waits),
+                cancelling=self._cancel,
+                querying=self._query,
+                scheduling=self._schedule,
+                unscheduling=self._unschedule,
+                schedules_querying=self._schedules_query,
+            )
+
+        finally:
+            waits.close()
 
     async def _record(
         self,
@@ -368,6 +374,7 @@ class _InMemoryJobs:
 
     async def _await_claimable(
         self,
+        waits: _SessionWaits,
         wait: JobClaimWait,
     ) -> None:
         names: Collection[str] = wait.names
@@ -380,6 +387,7 @@ class _InMemoryJobs:
             await _woken(
                 self._claim_waiters,
                 names,
+                waits,
                 after=None if head is None else (head[0] - now).total_seconds(),
             )
 
@@ -448,15 +456,16 @@ class _InMemoryJobs:
 
     async def _await_outcome(
         self,
+        waits: _SessionWaits,
         wait: JobOutcomeWait,
     ) -> JobSettledOutcome:
         identifier: UUID = wait.identifier
-        while True:  # woken once the job settles
+        while True:  # woken once the job settles, or the session closes
             outcome: JobFetchOutcome = self._outcome(identifier)
             if not isinstance(outcome, JobPending):
                 return outcome
 
-            await _woken(self._outcome_waiters, (identifier,))
+            await _woken(self._outcome_waiters, (identifier,), waits)
 
     def _outcome(
         self,
@@ -643,17 +652,53 @@ def _wake(
         waiter.set_result(None)
 
 
+@final
+class _SessionWaits:
+    # the waits of a session in progress, woken when it closes - a wait raises once it closed
+    __slots__ = ("_waiters",)
+
+    def __init__(self) -> None:
+        self._waiters: set[Future[None]] | None = set()  # None once the session closed
+
+    def add(
+        self,
+        waiter: Future[None],
+        /,
+    ) -> None:
+        if self._waiters is None:
+            raise RuntimeError("Job store session is closed")
+
+        self._waiters.add(waiter)
+
+    def discard(
+        self,
+        waiter: Future[None],
+        /,
+    ) -> None:
+        if self._waiters is not None:
+            self._waiters.discard(waiter)
+
+    def close(self) -> None:
+        waiters: set[Future[None]] | None = self._waiters
+        self._waiters = None
+        for waiter in waiters or ():
+            _wake(waiter)
+
+
 async def _woken[Key](
     waiters: dict[Key, set[Future[None]]],
     keys: Collection[Key],
+    waits: _SessionWaits,
     /,
     *,
     after: float | None = None,
 ) -> None:
-    # until a change wakes the wait under any of the keys, or `after` seconds pass when given -
-    # a future made for this wait on the running loop, registered only while it waits
+    # until a change wakes the wait under any of the keys, the session closes, or `after` seconds
+    # pass when given - a future made for this wait on the running loop, registered only while
+    # it waits
     loop = get_running_loop()
     waiter: Future[None] = loop.create_future()
+    waits.add(waiter)
     timer: TimerHandle | None = None if after is None else loop.call_later(after, _wake, waiter)
     for key in keys:
         waiters.setdefault(key, set()).add(waiter)
@@ -665,6 +710,7 @@ async def _woken[Key](
         if timer is not None:
             timer.cancel()
 
+        waits.discard(waiter)
         for key in keys:
             registered: set[Future[None]] = waiters[key]
             registered.discard(waiter)

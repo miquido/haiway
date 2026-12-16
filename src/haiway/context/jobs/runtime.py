@@ -252,8 +252,10 @@ class JobsRuntime:
                         JobOutcomeWait(identifier=identifier)
                     )
 
-            except TimeoutError:
-                if not limit.expired():
+            except Exception as exc:
+                if not (isinstance(exc, TimeoutError) and limit.expired()):
+                    # the store closing with Jobs.scope ends its waits
+                    self._ensure_store_open()
                     raise  # raised by the store
 
             finally:

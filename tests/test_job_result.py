@@ -9,6 +9,7 @@ from haiway import (
     JobException,
     JobMissingException,
     Jobs,
+    JobsMissing,
     JobsStore,
     State,
 )
@@ -360,3 +361,15 @@ async def test_wait_bounded_by_a_timeout_leaves_the_job_pending() -> None:
         result: Output = await asyncio.wait_for(job.wait(), 5)
 
     assert result == Output(n=9)
+
+
+@mark.asyncio
+async def test_wait_outliving_its_scope_raises_jobs_missing_at_once() -> None:
+    async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=0):
+        job: Job[Output] = await Jobs.spawn(double, Request(n=1))  # never claimed
+        waiting: asyncio.Task[Output] = asyncio.create_task(job.wait())
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+
+    with raises(JobsMissing):
+        await asyncio.wait_for(waiting, 1)

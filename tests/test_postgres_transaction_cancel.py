@@ -338,7 +338,7 @@ async def test_failed_termination_does_not_replace_the_cancellation() -> None:
 
 # the schema check of the store finds the schema, and the claim finds one candidate
 _STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
-    jobs_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"present": True},),
+    jobs_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"missing": None, "blank": False},),
     jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
         {
             "identifier": UUID(int=2),
@@ -391,7 +391,11 @@ async def test_cancelled_claimable_wait_terminates_its_read(
     )
 
     async def waiting() -> None:
-        async with PostgresJobStore(_connection_pool(monkeypatch, connection)).open() as session:
+        # polling: the fake pool makes no connection of its own to listen through
+        async with PostgresJobStore(
+            _connection_pool(monkeypatch, connection),
+            waking="polling",
+        ).open() as session:
             await session.await_claimable(JobClaimWait(names={"job"}))
 
     async with ctx.scope("test"):
