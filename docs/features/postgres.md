@@ -474,11 +474,12 @@ application is entered: opening the store checks the schema and fails otherwise,
 [Starlette](starlette.md#jobs).
 
 `await migrate_postgres_jobs(pool, timeout=300.0)` installs the schema: the `haiway_jobs`,
-`haiway_job_attempts` and `haiway_job_schedules` tables, their indexes and the notification function
-and triggers of [Waiting and Notifications](#waiting-and-notifications), created in one transaction
-under an advisory lock on a database holding none of the tables. When every part exists it changes
-nothing, so running it again, or from several processes at once, and at each deploy, takes no lock
-on the tables of running stores. When only some parts exist it creates nothing and raises
+`haiway_job_attempts` and `haiway_job_schedules` tables, and their indexes, created in one
+transaction under an advisory lock on a database holding none of the tables. The schema has no
+trigger: the stores send the notifications of
+[Waiting and Notifications](#waiting-and-notifications) themselves. When every table exists it
+changes nothing, so running it again, or from several processes at once, and at each deploy, takes
+no lock on the tables of running stores. When only some tables exist it creates nothing and raises
 `PostgresException` naming the missing ones, as opening the store does. It needs no `Postgres` in
 the context. It enters and exits the pool it is given, which must not be entered already, nor be the
 pool of an open store. `timeout` is the seconds any statement may wait for a lock, `300` by default,
@@ -489,10 +490,8 @@ sent as one statement. Give that pool a generous `command_timeout`, or none (`0`
 `POSTGRES_COMMAND_TIMEOUT` sets one), rather than the short one of the store's pool.
 
 A runtime opening a store on a database whose schema was never set up raises `PostgresException` -
-run `migrate_postgres_jobs` first. The check sees that the three tables, the `haiway_jobs_notify`
-function and the `haiway_jobs_recorded` and `haiway_jobs_changed` triggers exist, the triggers
-enabled and executing that function, and fails with a message naming what is missing, as the waits
-of a schema without its triggers would never be woken.
+run `migrate_postgres_jobs` first. The check sees that the three tables exist and fails with a
+message naming what is missing.
 
 ### The Pool
 
@@ -542,14 +541,23 @@ raises `PostgresException` naming the value when it is read.
 ### Waiting and Notifications
 
 A worker with nothing to claim, and a `Job.wait()`, wait on the store instead of polling it.
-`PostgresJobStore(pool, waking="notifications")` is the default: triggers of the schema notify the
-channels the waits listen to when a change of a job commits, whichever session made it.
+`PostgresJobStore(pool, waking="notifications")` is the default. Every store, with either `waking`,
+notifies the channels the waits listen to: each write sends its notifications itself, in a statement
+of its own after the write committed. Because of that, polling and listening stores can share a
+database.
 
 - `haiway_jobs_claimable` - a pending job became claimable or claimable sooner. The payload holds
   the OID of the `haiway_jobs` table, the milliseconds until the job is claimable and the first 1000
   characters of its name. A claim never notifies, as it makes a job claimable later.
 - `haiway_jobs_settled` - a job settled. The payload holds the OID of the `haiway_jobs` table and
   the job identifier.
+
+A notification sent inside the writing transaction would serialize every notifying commit of the
+cluster on one lock held through the flush of the log, which caps the write throughput; sent after
+the commit, it does not. A crash or a lost connection between the commit and the notification, and a
+write made to the tables with SQL outside of a store, notify nobody, and the waits notice such a
+change at their read of at least every 60 seconds. A notification which fails is logged, by the type
+of its error only, and not raised, as the write committed already.
 
 The channels are shared by every schema of the database, so each session drops the notifications of
 a table other than its own: stores in separate schemas of one database never wake each other.
@@ -571,9 +579,9 @@ to 2 seconds, and still start due jobs on time. After it listens again every wai
 
 `waking="polling"` keeps no connection and uses only the polling. Use it behind a pooler which does
 not support `LISTEN`, see [Connection pooling proxies](#connection-pooling-proxies), where the
-notifications fail silently, and for a very high rate of jobs with many worker processes: the
-committing statements which notify serialize on a lock of the whole cluster, and on PostgreSQL 17
-and earlier every listening connection adds work to the writers.
+notifications fail silently, and for a very high rate of jobs with many worker processes: on
+PostgreSQL 17 and earlier every listening connection adds work to the writers. The store still sends
+its notifications, for the stores which listen.
 
 Any database role able to `LISTEN` can see the names and the identifiers of jobs on the channels,
 never their arguments or results. A forged notification only causes an extra read of the store: the

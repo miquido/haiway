@@ -22,11 +22,16 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   deadline-expired jobs start at their due time and a spawned job within milliseconds with the
   notifications; idle workers read the store again at least every 60 seconds. `Job.wait()` waits
   through the store and returns once the job settles, instead of reading it every `interval`.
-- `PostgresJobStore(pool, waking="notifications" | "polling")`: by default triggers of the job
-  store schema notify the channels `haiway_jobs_claimable` and `haiway_jobs_settled`, which each
-  open store session that waits listens to through one dedicated connection outside of the pool,
-  kept alive by a probe and made again when lost. Behind a pooler which does not support `LISTEN`,
-  such as PgBouncer in transaction mode, pass `waking="polling"`.
+- `PostgresJobStore(pool, waking="notifications" | "polling")`: by default each open store
+  session listens to the channels `haiway_jobs_claimable` and `haiway_jobs_settled`, which every
+  store notifies itself, with either `waking`, in a statement of its own after each of its writes
+  committed (never inside the writing transaction, which would serialize every notifying commit of
+  the cluster). A crash or a lost connection between the commit and the notification, and a write
+  made to the tables with SQL outside of a store, notify nobody and are noticed by waits at their
+  60 second read; a failed notification is logged and not raised. A session that waits listens
+  through one dedicated connection outside of the pool, kept alive by a probe and made again when
+  lost. Behind a pooler which does not support `LISTEN`, such as PgBouncer in transaction mode,
+  pass `waking="polling"`.
 - `JobClaimWait`, `JobOutcomeWait`, `JobSettledOutcome`, `JobClaimAwaiting` and
   `JobOutcomeAwaiting` in `haiway.context.jobs`.
 
@@ -44,8 +49,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   flat schema, with the new `haiway_job_schedules` table and the `schedule` column of `haiway_jobs`,
   which `migrate_postgres_jobs` creates in one transaction, idempotently (the
   `haiway_jobs_migrations` table is gone). Opening the store checks that the schema was set up. A
-  database set up by an earlier release has to be recreated. The schema includes the notification
-  function and triggers, and opening the store checks that they exist as well as the tables.
+  database set up by an earlier release has to be recreated. The schema has no trigger or function,
+  and opening the store checks the three tables only.
 - `JobSummary` has a `schedule` field, the key of the schedule which created the job, `Missing`
   for a job spawned directly.
 
