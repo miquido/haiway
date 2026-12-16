@@ -384,6 +384,30 @@ def _rejecting(name: str) -> Generator[None]:
         raise JobContentRejected(f"Job store {name} cannot hold the content given") from None
 
 
+async def _notify(
+    connection: PostgresConnection,
+    changed: Sequence[PostgresRow],
+) -> None:
+    # after the commit of the write which returned the jobs changed, on its connection. The write
+    # stands whatever happens here: a failure is logged, by its type only as the statement carries
+    # names, and the waits notice the change by their bound. A cancellation is raised as from any
+    # statement of the operation, and the change is noticed the same way
+    if not changed:
+        return  # nothing the waits are told of
+
+    identifiers: list[UUID] = [row.get_uuid("identifier", required=True) for row in changed]
+    names: list[str] = [row.get_str("name", required=True) for row in changed]
+    claimable: list[datetime | None] = [row.get_datetime("claimable") for row in changed]
+    try:
+        await connection.execute(JOBS_NOTIFY_STATEMENT, identifiers, names, claimable)
+
+    except PostgresException as exc:
+        ctx.log_error(
+            "Job store failed to notify the waits of a change, they notice it by their bound: %s",
+            exc.__class__.__qualname__,
+        )
+
+
 # what woke a wait since it last looked: the store has to be read again at once - the listening
 # changed, nothing is replayed - a job of its names is claimable now, a notification asks for a
 # read - the settling of its job, or one which does not parse, which anyone can send, so it is
@@ -660,7 +684,7 @@ class _Wakes:
         context: Context,
     ) -> None:
         self._pool: PostgresConnectionPool = pool
-        # the oid of the jobs table of the session, which the notifications of its triggers
+        # the oid of the jobs table of the session, which the notifications of its changes
         # carry: the channels are shared by every table of the store in the database
         self._relation: int = relation
         # the context of the opening of the session, where the supervisor runs and logs
@@ -892,10 +916,10 @@ class _Wakes:
         payload: str,
         /,
     ) -> None:
-        # anyone may notify on the channels, and the triggers of every table of the store in the
-        # database do: a payload of another table is dropped, and one which does not parse wakes
-        # every wait of the channel to read the store - which costs a read, paced as every read
-        # a wake makes, and never misses a change
+        # anyone may notify on the channels, and the stores of every table in the database do: a
+        # payload of another table is dropped, and one which does not parse wakes every wait of
+        # the channel to read the store - which costs a read, paced as every read a wake makes,
+        # and never misses a change
         head, _, notified = payload.partition(" ")
         relation: int | None = None
         try:
@@ -1034,13 +1058,17 @@ async def migrate_postgres_jobs(
     """
     Install the schema of the Postgres job store.
 
-    Enters ``pool``, creates the tables, indexes, notification function and triggers of the
-    store in one transaction under an advisory lock when none of the tables exists, and exits
-    the pool. When every part exists it changes nothing and takes no lock on the tables, so
-    running it again, or from several processes at once, is safe. When only some parts exist it
-    creates nothing and raises ``PostgresException`` naming the missing ones. It needs no
-    ``Postgres`` in the context and does not use the ``migrations`` table of
-    ``execute_migrations``.
+    Enters ``pool``, creates the tables and indexes of the store in one transaction under an
+    advisory lock when none of the tables exists, and exits the pool. When every table exists it
+    changes nothing and takes no lock on the tables, so running it again, or from several
+    processes at once, is safe. When only some tables exist it creates nothing and raises
+    ``PostgresException`` naming the missing ones. It needs no ``Postgres`` in the context and
+    does not use the ``migrations`` table of ``execute_migrations``.
+
+    The schema holds no trigger: the stores send the notifications their waits listen to
+    themselves, after the commit of each write, so a write made to the tables by SQL outside of a
+    store notifies nobody, and the waits of the runtime notice it only when they read again at
+    their bound of 60 seconds.
 
     Parameters
     ----------
@@ -1182,7 +1210,7 @@ class _PostgresJobs:
                 )
 
             case _SchemaMissing() as missing:
-                # the waits of a schema without its triggers would never be woken
+                # nothing tells how it came to differ from the schema
                 error = _incomplete(missing)
 
         ctx.log_error(str(error))
@@ -1204,13 +1232,17 @@ class _PostgresJobs:
     ) -> UUID:
         identifier: UUID = uuid7()
         with _rejecting("record"), _operation("record"):
-            await self._run(
-                JOB_INSERT_STATEMENT,
-                identifier,
-                spawn.name,
-                spawn.argument,
-                None if spawn.origin is Missing else spawn.origin.to_json(),
-            )
+            connection: PostgresConnection
+            async with self._pool.acquire_connection() as connection:
+                # outside of a transaction block: committed once it returns
+                recorded: Sequence[PostgresRow] = await connection.fetch(
+                    JOB_INSERT_STATEMENT,
+                    identifier,
+                    spawn.name,
+                    spawn.argument,
+                    None if spawn.origin is Missing else spawn.origin.to_json(),
+                )
+                await _notify(connection, recorded)
 
         return identifier
 
@@ -1419,7 +1451,7 @@ class _PostgresJobs:
                     if not locked:
                         return
 
-                    await connection.execute(
+                    changed: Sequence[PostgresRow] = await connection.fetch(
                         JOB_RELEASE_STATEMENT,
                         release.runner,
                         release.identifier,
@@ -1430,11 +1462,16 @@ class _PostgresJobs:
                     if locked[0].get_str("schedule") is not None and isinstance(
                         release.outcome, JobFinish | JobFail
                     ):
-                        await connection.execute(
-                            JOB_SCHEDULE_CHAIN_STATEMENT,
-                            release.identifier,
-                            uuid7(),
+                        changed = (
+                            *changed,
+                            *await connection.fetch(
+                                JOB_SCHEDULE_CHAIN_STATEMENT,
+                                release.identifier,
+                                uuid7(),
+                            ),
                         )
+
+                await _notify(connection, changed)
 
     async def _cancel(
         self,
@@ -1445,16 +1482,21 @@ class _PostgresJobs:
             connection: PostgresConnection
             async with self._pool.acquire_connection() as connection:
                 async with connection.transaction(isolation="read_committed"):
-                    cancelled: Sequence[PostgresRow] = await connection.fetch(
+                    changed: Sequence[PostgresRow] = await connection.fetch(
                         JOB_CANCEL_STATEMENT, identifier
                     )
                     # cancelled now, by this statement, and recorded by a schedule
-                    if cancelled and cancelled[0].get_str("schedule") is not None:
-                        await connection.execute(
-                            JOB_SCHEDULE_CHAIN_STATEMENT,
-                            identifier,
-                            uuid7(),
+                    if changed and changed[0].get_str("schedule") is not None:
+                        changed = (
+                            *changed,
+                            *await connection.fetch(
+                                JOB_SCHEDULE_CHAIN_STATEMENT,
+                                identifier,
+                                uuid7(),
+                            ),
                         )
+
+                await _notify(connection, changed)
 
         # a job is settled by now, whichever statement settled it, and no operation unsettles it
         page: Paginated[JobSummary] = await self._query(
@@ -1520,6 +1562,8 @@ class _PostgresJobs:
         with _rejecting("schedule"), _operation("schedule"):
             connection: PostgresConnection
             async with self._pool.acquire_connection() as connection:
+                # the jobs the step which ends the loop changed, committed once it ends
+                changed: Sequence[PostgresRow] = ()
                 while True:  # until a step finds the schedule as it read it
                     read: Sequence[PostgresRow] = await connection.fetch(
                         JOB_SCHEDULE_READ_STATEMENT, *definition
@@ -1529,7 +1573,7 @@ class _PostgresJobs:
                         occurrence = uuid7()
                         try:
                             # one statement: the job is not kept when the key is taken
-                            await connection.execute(
+                            changed = await connection.fetch(
                                 JOB_SCHEDULE_CREATE_STATEMENT,
                                 *definition,
                                 occurrence,
@@ -1566,7 +1610,7 @@ class _PostgresJobs:
 
                         # not started, or settled by a store which records no successor
                         replaced: UUID = uuid7()
-                        await connection.execute(
+                        changed = await connection.fetch(
                             JOB_SCHEDULE_REPLACE_STATEMENT,
                             *definition,
                             occurrence,
@@ -1574,6 +1618,8 @@ class _PostgresJobs:
                         )
                         occurrence = replaced
                         break
+
+                await _notify(connection, changed)
 
         return JobSchedule(
             key=key,
@@ -1613,8 +1659,12 @@ class _PostgresJobs:
 
                         # a new statement after the lock: it reads the attempts committed while
                         # it waited
-                        await connection.execute(JOB_SCHEDULE_DROP_STATEMENT, key)
-                        return _schedule_of(locked[0])
+                        changed: Sequence[PostgresRow] = await connection.fetch(
+                            JOB_SCHEDULE_DROP_STATEMENT, key
+                        )
+
+                    await _notify(connection, changed)
+                    return _schedule_of(locked[0])
 
     async def _schedules(
         self,
@@ -1719,20 +1769,26 @@ def PostgresJobStore(
     not fail, a failure or a retry is recorded on the attempt as failed, and a return is ignored. A
     release of an attempt which ended is ignored. A wait for claimable jobs reads the time until the
     earliest pending job of its names is claimable, by the clock of the database, and returns at
-    that time. With ``waking="notifications"`` triggers of the schema notify the channel
-    ``haiway_jobs_claimable`` when a pending job is recorded or becomes claimable sooner, and
-    ``haiway_jobs_settled`` when a job settles; each session listens on one connection of its own
-    outside the pool, probed for liveness and reconnected when lost, and every wait reads again
-    after a reconnect. While that connection is down, and with ``waking="polling"``, a wait reads
-    again after 0.05 seconds, doubling up to 2 seconds, or at the claimable time when it comes
-    sooner, so a job recorded or given back meanwhile is noticed up to 2 seconds late. A wait for an
-    outcome reads the job once, then again on its notification, or as often as a wait for claimable
-    jobs while polling. The status listed is derived from the stored status, the claimable time and
-    the last attempt, ``"claimed"`` and ``"pending"`` after a deadline included by the clock of the
-    database. A cancellation sets the stored status of a pending job to ``'cancelled'``, clears its
-    claimable time and records the time of the cancellation, in one transaction with the next
-    occurrence when the job is the occurrence of a schedule. PostgreSQL 16 is the minimum verified
-    version.
+    that time. Every store, with either ``waking``, notifies the channel ``haiway_jobs_claimable``
+    when it records a pending job or makes one claimable sooner, and ``haiway_jobs_settled`` when
+    it settles a job, in a statement of its own on the connection of the write once the write
+    committed - a notification sent inside the writing transaction would serialize the commits of
+    every notifying transaction of the database. A crash or a lost connection between the commit
+    and the notification, and a write made to the tables by SQL outside of a store, notify nobody:
+    the waits of the runtime notice such a change only when they read again at their bound of 60
+    seconds. A notification which fails is logged, by the type of its error only, and not raised,
+    as the write committed already. With ``waking="notifications"`` each session listens on one
+    connection of its own outside the pool, probed for liveness and reconnected when lost, and
+    every wait reads again after a reconnect. While that connection is down, and with
+    ``waking="polling"``, a wait reads again after 0.05 seconds, doubling up to 2 seconds, or at
+    the claimable time when it comes sooner, so a job recorded or given back meanwhile is noticed
+    up to 2 seconds late. A wait for an outcome reads the job once, then again on its notification,
+    or as often as a wait for claimable jobs while polling. The status listed is derived from the
+    stored status, the claimable time and the last attempt, ``"claimed"`` and ``"pending"`` after a
+    deadline included by the clock of the database. A cancellation sets the stored status of a
+    pending job to ``'cancelled'``, clears its claimable time and records the time of the
+    cancellation, in one transaction with the next occurrence when the job is the occurrence of a
+    schedule. PostgreSQL 16 is the minimum verified version.
 
     A row holding a status or an attempt outcome which the store does not know raises
     ``PostgresException`` naming the value when it is read.
@@ -1783,8 +1839,7 @@ JOBS_NOTIFIED_NAME_LENGTH: Final[int] = 1000
 
 # the whole schema, see JOB_SCHEDULE_CHAIN_STATEMENT for the schedules, created by a setup on a
 # database holding none of its tables
-JOBS_SCHEMA: Final[str] = (
-    """\
+JOBS_SCHEMA: Final[str] = """\
 CREATE TABLE IF NOT EXISTS haiway_jobs (
     identifier UUID PRIMARY KEY,
     name TEXT NOT NULL CHECK (name <> ''),
@@ -1851,69 +1906,18 @@ CREATE TABLE IF NOT EXISTS haiway_job_schedules (
     -- the job which is the next or running run, never settled: a schedule always has one, and
     -- the job is not deleted while it is the occurrence
     occurrence UUID NOT NULL UNIQUE REFERENCES haiway_jobs (identifier)
-);
-
--- the notifications the waits of the stores listen to, sent by the triggers below on the commit
--- of every change of a job, whichever statement or session made it. Each starts with the oid of
--- the table, as the channels are shared by the tables of every schema of the database: on the
--- claimable channel the milliseconds until a pending job is claimable, by the clock of the server,
--- and the first characters of its name follow, on the settled channel the identifier of a job
--- which settled
-CREATE OR REPLACE FUNCTION haiway_jobs_notify() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF NEW.status = 'pending' THEN
-        PERFORM pg_notify(
-            '"""
-    + JOBS_CLAIMABLE_CHANNEL
-    + """',
-            TG_RELID::TEXT
-                || ' ' || ceil(
-                    extract(epoch FROM NEW.claimable - statement_timestamp()) * 1000
-                )::BIGINT::TEXT
-                || ' ' || left(NEW.name, """
-    + str(JOBS_NOTIFIED_NAME_LENGTH)
-    + """)
-        );
-    ELSE
-        PERFORM pg_notify('"""
-    + JOBS_SETTLED_CHANNEL
-    + """', TG_RELID::TEXT || ' ' || NEW.identifier::TEXT);
-    END IF;
-    RETURN NULL;
-END;
-$$;
-
--- a job recorded pending
-CREATE OR REPLACE TRIGGER haiway_jobs_recorded
-    AFTER INSERT ON haiway_jobs
-    FOR EACH ROW
-    WHEN (NEW.status = 'pending')
-    EXECUTE FUNCTION haiway_jobs_notify();
-
--- a pending job claimable sooner - never a claim, which makes it claimable later - or which
--- became pending, and a job which settled
-CREATE OR REPLACE TRIGGER haiway_jobs_changed
-    AFTER UPDATE OF claimable, status ON haiway_jobs
-    FOR EACH ROW
-    WHEN (
-        (NEW.status = 'pending' AND (OLD.status <> 'pending' OR NEW.claimable < OLD.claimable))
-        OR (OLD.status = 'pending' AND NEW.status <> 'pending')
-    )
-    EXECUTE FUNCTION haiway_jobs_notify();\
+);\
 """
-)
 
-# the parts of the schema it lacks, in the order of the schema, NULL for none, whether it lacks
-# every table - which a setup creates - and the oid of the jobs table. A trigger counts only enabled
-# and bound to the function of the schema. Found through the search path as every statement finds
-# them
+# the tables of the schema it lacks, in the order of the schema, NULL for none, whether it lacks
+# every table - which a setup creates - and the oid of the jobs table. Found through the search
+# path as every statement finds them
 JOBS_SCHEMA_CHECK_STATEMENT: Final[str] = """\
 WITH f AS (
     SELECT
         to_regclass('haiway_jobs') AS jobs,
         to_regclass('haiway_job_attempts') AS attempts,
-        to_regclass('haiway_job_schedules') AS schedules,
-        to_regprocedure('haiway_jobs_notify()') AS notify
+        to_regclass('haiway_job_schedules') AS schedules
 )
 SELECT
     f.jobs::OID AS relation,
@@ -1924,22 +1928,41 @@ SELECT
             VALUES
                 (1, 'table haiway_jobs', f.jobs IS NOT NULL),
                 (2, 'table haiway_job_attempts', f.attempts IS NOT NULL),
-                (3, 'table haiway_job_schedules', f.schedules IS NOT NULL),
-                (4, 'function haiway_jobs_notify', f.notify IS NOT NULL),
-                (5, 'trigger haiway_jobs_recorded', EXISTS (
-                    SELECT FROM pg_trigger
-                    WHERE tgrelid = f.jobs AND tgname = 'haiway_jobs_recorded'
-                      AND tgfoid = f.notify AND tgenabled IN ('O', 'A')
-                )),
-                (6, 'trigger haiway_jobs_changed', EXISTS (
-                    SELECT FROM pg_trigger
-                    WHERE tgrelid = f.jobs AND tgname = 'haiway_jobs_changed'
-                      AND tgfoid = f.notify AND tgenabled IN ('O', 'A')
-                ))
+                (3, 'table haiway_job_schedules', f.schedules IS NOT NULL)
         ) AS p (position, part, present)
     ) AS missing
 FROM f;\
 """
+
+# the notifications the waits of the stores listen to, sent by every store after the commit of
+# each write which changed a job the waits are told of, in a statement of its own: a NOTIFY in the
+# writing transaction holds a lock of the database through the flush of its commit, which
+# serializes the commits of every notifying transaction. Each write statement returns the jobs it
+# recorded pending, made claimable sooner or settled, as $1 identifiers, $2 names and $3 claimable
+# times, NULL for a job which settled. Each payload starts with the oid of the table, as the
+# channels are shared by the tables of every schema of the database: on the claimable channel the
+# milliseconds until a pending job is claimable, by the clock of the server at this statement, and
+# the first characters of its name follow, on the settled channel the identifier of the job
+JOBS_NOTIFY_STATEMENT: Final[str] = "\n".join(
+    (
+        "SELECT pg_notify(",
+        "    CASE WHEN n.claimable IS NULL THEN '"
+        + JOBS_SETTLED_CHANNEL
+        + "' ELSE '"
+        + JOBS_CLAIMABLE_CHANNEL
+        + "' END,",
+        """\
+    'haiway_jobs'::REGCLASS::OID::TEXT || ' ' || CASE
+        WHEN n.claimable IS NULL THEN n.identifier::TEXT
+        ELSE ceil(extract(epoch FROM n.claimable - statement_timestamp()) * 1000)::BIGINT::TEXT""",
+        "            || ' ' || left(n.name, " + str(JOBS_NOTIFIED_NAME_LENGTH) + ")",
+        """\
+    END
+)
+FROM unnest($1::UUID[], $2::TEXT[], $3::TIMESTAMPTZ[]) AS n (identifier, name, claimable);\
+""",
+    )
+)
 
 # the database clock is the only clock: every time is a statement time of the server
 # $1 identifier, $2 name, $3 argument, $4 origin, NULL for none. Claimable from its creation
@@ -1953,7 +1976,8 @@ VALUES (
     'pending',
     statement_timestamp(),
     statement_timestamp()
-);\
+)
+RETURNING identifier, name, claimable;\
 """
 
 # the tries of a job: its attempts which were not returned
@@ -2060,10 +2084,11 @@ FOR UPDATE;\
 # result as finished, a failure or a retry as failed, and nothing for a return. A late result
 # finishes a pending job and is not recorded for a failed one, so a failed job has no finished
 # attempt. The decision and the end read one statement time, and the attempt is updated whether
-# or not the job is, as PostgreSQL runs a data-modifying WITH to completion
+# or not the job is, as PostgreSQL runs a data-modifying WITH to completion. Returns the job when
+# it settled or became claimable sooner than the deadline of the attempt, for JOBS_NOTIFY_STATEMENT
 JOB_RELEASE_STATEMENT: Final[str] = """\
 WITH target AS (
-    SELECT a.job, a.number, a.ended, j.status,
+    SELECT a.job, a.number, a.ended, j.status, j.claimable,
         COALESCE(
             j.status = 'pending'
                 AND j.claimable > statement_timestamp()
@@ -2096,19 +2121,24 @@ attempt AS (
           OR $3::TEXT IN ('failed', 'retried')
           OR ($3::TEXT = 'finished' AND target.status <> 'failed')
       )
-    RETURNING target.on_time
+    RETURNING target.on_time, target.claimable
+),
+released AS (
+    UPDATE haiway_jobs AS j
+    SET status = CASE WHEN $3::TEXT IN ('retried', 'returned') THEN 'pending' ELSE $3::TEXT END,
+        result = $6::JSONB,
+        claimable = CASE $3::TEXT
+            WHEN 'retried' THEN statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
+            WHEN 'returned' THEN statement_timestamp()
+        END
+    FROM attempt
+    WHERE j.identifier = $2::UUID
+      AND j.status = 'pending'
+      AND (attempt.on_time OR $3::TEXT = 'finished')
+    RETURNING j.identifier, j.name, j.claimable, attempt.claimable AS deadline
 )
-UPDATE haiway_jobs AS j
-SET status = CASE WHEN $3::TEXT IN ('retried', 'returned') THEN 'pending' ELSE $3::TEXT END,
-    result = $6::JSONB,
-    claimable = CASE $3::TEXT
-        WHEN 'retried' THEN statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
-        WHEN 'returned' THEN statement_timestamp()
-    END
-FROM attempt
-WHERE j.identifier = $2::UUID
-  AND j.status = 'pending'
-  AND (attempt.on_time OR $3::TEXT = 'finished');\
+SELECT identifier, name, claimable FROM released
+WHERE claimable IS NULL OR claimable < deadline;\
 """
 
 # what a cancellation sets on a pending job, in the SET clause of an update of haiway_jobs
@@ -2117,7 +2147,8 @@ status = 'cancelled', cancelled = statement_timestamp(), claimable = NULL\
 """
 
 # $1 identifier. Cancels the job unless it is settled or cancelled already, the status is the fence
-# of every claim and release which follow
+# of every claim and release which follow. Returns the job it cancelled, for JOBS_NOTIFY_STATEMENT
+# as well
 JOB_CANCEL_STATEMENT: Final[str] = "\n".join(
     (
         "UPDATE haiway_jobs",
@@ -2125,7 +2156,7 @@ JOB_CANCEL_STATEMENT: Final[str] = "\n".join(
         """\
 WHERE identifier = $1::UUID
   AND status = 'pending'
-RETURNING schedule;\
+RETURNING schedule, identifier, name, claimable;\
 """,
     )
 )
@@ -2151,7 +2182,8 @@ END\
 # is settled and the occurrence of a schedule, by the definition the schedule holds: claimable
 # from the first grid point after the time of the statement, and the point after it becomes the
 # following one. Anything else changes nothing, so it can follow every release and cancellation
-# of a job a schedule recorded, and the lock of the schedule is taken after the one of the job
+# of a job a schedule recorded, and the lock of the schedule is taken after the one of the job.
+# Returns the successor recorded, for JOBS_NOTIFY_STATEMENT
 JOB_SCHEDULE_CHAIN_STATEMENT: Final[str] = "\n".join(
     (
         """\
@@ -2169,13 +2201,14 @@ next AS (
     INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
     SELECT $2::UUID, s.name, s.argument, 'pending', statement_timestamp(), s.due, s.key
     FROM s
-    RETURNING identifier, claimable
+    RETURNING identifier, name, claimable
 )
 UPDATE haiway_job_schedules AS t
 SET occurrence = next.identifier,
     following = next.claimable + make_interval(secs => s.period)
 FROM s, next
-WHERE t.key = s.key;\
+WHERE t.key = s.key
+RETURNING next.identifier, next.name, next.claimable;\
 """,
     )
 )
@@ -2215,18 +2248,22 @@ WHERE s.key = $1::TEXT;\
 
 # $1 key, $2 name, $3 argument, $4 period, $5 delay, $6 identifier of the occurrence. Records the
 # schedule with its first occurrence, claimable after the delay; a key taken already fails the
-# whole statement with a unique violation, so no job is kept
+# whole statement with a unique violation, so no job is kept. Returns the occurrence, for
+# JOBS_NOTIFY_STATEMENT
 JOB_SCHEDULE_CREATE_STATEMENT: Final[str] = """\
 WITH first AS (
     INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
     VALUES ($6::UUID, $2::TEXT, $3::JSONB, 'pending', statement_timestamp(),
         statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION), $1::TEXT)
-    RETURNING identifier, claimable
+    RETURNING identifier, name, claimable
+),
+created AS (
+    INSERT INTO haiway_job_schedules (key, name, argument, period, delay, following, occurrence)
+    SELECT $1::TEXT, $2::TEXT, $3::JSONB, $4::DOUBLE PRECISION, $5::DOUBLE PRECISION,
+        first.claimable + make_interval(secs => $4::DOUBLE PRECISION), first.identifier
+    FROM first
 )
-INSERT INTO haiway_job_schedules (key, name, argument, period, delay, following, occurrence)
-SELECT $1::TEXT, $2::TEXT, $3::JSONB, $4::DOUBLE PRECISION, $5::DOUBLE PRECISION,
-    first.claimable + make_interval(secs => $4::DOUBLE PRECISION), first.identifier
-FROM first;\
+SELECT identifier, name, claimable FROM first;\
 """
 
 # $1 key, $2 name, $3 argument, $4 period, $5 delay. Locks the schedule after its occurrence, and
@@ -2254,7 +2291,7 @@ FOR UPDATE OF s;\
 # grid point after the time of the statement, as the chain does. The old one is cancelled while it
 # is pending, which is no occurrence any more to chain, and a settled one is left as it is. Every
 # part reads the jobs as they were before the statement, so the time of the new one follows the
-# status the lock found
+# status the lock found. Returns the job cancelled and the new one, for JOBS_NOTIFY_STATEMENT
 JOB_SCHEDULE_REPLACE_STATEMENT: Final[str] = "\n".join(
     (
         """\
@@ -2263,6 +2300,7 @@ WITH cancelled AS (
         "    SET " + JOB_CANCEL_ASSIGNMENT,
         """\
     WHERE identifier = $6::UUID AND status = 'pending'
+    RETURNING identifier, name, claimable
 ),
 next AS (
     INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
@@ -2280,14 +2318,19 @@ next AS (
     FROM haiway_job_schedules AS s
     JOIN haiway_jobs AS j ON j.identifier = s.occurrence
     WHERE s.key = $1::TEXT
-    RETURNING identifier, claimable
+    RETURNING identifier, name, claimable
+),
+replaced AS (
+    UPDATE haiway_job_schedules AS t
+    SET name = $2::TEXT, argument = $3::JSONB, period = $4::DOUBLE PRECISION,
+        delay = $5::DOUBLE PRECISION, occurrence = next.identifier,
+        following = next.claimable + make_interval(secs => $4::DOUBLE PRECISION)
+    FROM next
+    WHERE t.key = $1::TEXT
 )
-UPDATE haiway_job_schedules AS t
-SET name = $2::TEXT, argument = $3::JSONB, period = $4::DOUBLE PRECISION,
-    delay = $5::DOUBLE PRECISION, occurrence = next.identifier,
-    following = next.claimable + make_interval(secs => $4::DOUBLE PRECISION)
-FROM next
-WHERE t.key = $1::TEXT;\
+SELECT identifier, name, claimable FROM cancelled
+UNION ALL
+SELECT identifier, name, claimable FROM next;\
 """,
     )
 )
@@ -2325,7 +2368,8 @@ FOR UPDATE;\
 
 # $1 key. Removes the locked schedule and cancels its occurrence unless it started, as a new
 # statement after the lock of the occurrence: a claim committed while it was awaited is seen. The
-# schedule is gone, so the cancellation does not chain and a started occurrence has no successor
+# schedule is gone, so the cancellation does not chain and a started occurrence has no successor.
+# Returns the occurrence cancelled, for JOBS_NOTIFY_STATEMENT
 JOB_SCHEDULE_DROP_STATEMENT: Final[str] = "\n".join(
     (
         """\
@@ -2338,7 +2382,8 @@ UPDATE haiway_jobs AS j""",
 FROM s
 WHERE j.identifier = s.occurrence
   AND j.status = 'pending'""",
-        "  AND NOT " + JOB_SCHEDULE_ATTEMPTED_EXPRESSION + ";",
+        "  AND NOT " + JOB_SCHEDULE_ATTEMPTED_EXPRESSION,
+        "RETURNING j.identifier, j.name, j.claimable;",
     )
 )
 

@@ -104,9 +104,6 @@ SCHEMA_PARTS = (
     "table haiway_jobs",
     "table haiway_job_attempts",
     "table haiway_job_schedules",
-    "function haiway_jobs_notify",
-    "trigger haiway_jobs_recorded",
-    "trigger haiway_jobs_changed",
 )
 
 
@@ -132,6 +129,8 @@ class _Connection:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.rows: list[Mapping[str, Any]] = []
+        # the rows of the statements answered otherwise than with the rows above
+        self.answers: dict[str, list[Mapping[str, Any]]] = {}
         self.schema_rows: list[Mapping[str, Any]] = []
         self.errors: dict[str, BaseException] = {}
         # when set, the statements of the tables of jobs wait for it
@@ -154,7 +153,7 @@ class _Connection:
         if self.hold is not None:
             await self.hold.wait()
 
-        return [_Record(row) for row in self.rows]
+        return [_Record(row) for row in self.answers.get(statement, self.rows)]
 
     async def execute(self, statement: str, *args: Any) -> str:
         self._answer(statement, args)
@@ -921,7 +920,7 @@ async def test_release_locks_the_job_whatever_its_status_and_ends_the_attempt_in
     store, pool = _store(monkeypatch)
     # a settled job is locked as well: a late release still ends its attempt
     assert "status" not in jobs_module.JOB_RELEASE_LOCK_STATEMENT
-    pool.connection.rows = [{"identifier": IDENTIFIER}]
+    pool.connection.rows = [{"identifier": IDENTIFIER, "name": "job", "claimable": None}]
     async with store.open() as session:
         before = len(pool.connection.calls)
         await session.release(JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=outcome))
@@ -944,6 +943,7 @@ async def test_release_locks_the_job_whatever_its_status_and_ends_the_attempt_in
         (jobs_module.JOB_RELEASE_LOCK_STATEMENT, (IDENTIFIER,)),
         (jobs_module.JOB_RELEASE_STATEMENT, (RUNNER, IDENTIFIER, *arguments)),
         ("COMMIT", ()),
+        (jobs_module.JOBS_NOTIFY_STATEMENT, ([IDENTIFIER], ["job"], [None])),
     ]
 
 
@@ -1287,12 +1287,11 @@ async def test_open_refuses_a_missing_schema_and_exits_pool(monkeypatch: MonkeyP
 async def test_open_refuses_an_incomplete_schema_naming_what_it_lacks(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    # the waits of a schema without its triggers would never be woken
     store, pool = _store(monkeypatch)
-    pool.connection.schema_rows = [{"missing": "trigger haiway_jobs_changed", "blank": False}]
+    pool.connection.schema_rows = [{"missing": "table haiway_job_schedules", "blank": False}]
     with raises(
         PostgresException,
-        match=r"^Job store schema is incomplete, missing trigger haiway_jobs_changed$",
+        match=r"^Job store schema is incomplete, missing table haiway_job_schedules$",
     ):
         async with store.open():
             pass
@@ -1305,14 +1304,10 @@ def test_schema_check_looks_for_every_part_through_the_search_path() -> None:
     for table in ("haiway_jobs", "haiway_job_attempts", "haiway_job_schedules"):
         assert f"to_regclass('{table}')" in check
         assert f"CREATE TABLE IF NOT EXISTS {table} (" in jobs_module.JOBS_SCHEMA
-    assert "to_regprocedure('haiway_jobs_notify()')" in check
-    assert "CREATE OR REPLACE FUNCTION haiway_jobs_notify()" in jobs_module.JOBS_SCHEMA
-    for trigger in ("haiway_jobs_recorded", "haiway_jobs_changed"):
-        assert f"tgname = '{trigger}'" in check
-        assert f"CREATE OR REPLACE TRIGGER {trigger}\n" in jobs_module.JOBS_SCHEMA
-        assert "EXECUTE FUNCTION haiway_jobs_notify();" in jobs_module.JOBS_SCHEMA
-    # enabled, and bound to the function of the schema
-    assert check.count("AND tgfoid = f.notify AND tgenabled IN ('O', 'A')") == 2
+    # the stores notify after their commits: the schema holds no trigger
+    for part in ("TRIGGER", "FUNCTION", "NOTIFY", "notify"):
+        assert part not in jobs_module.JOBS_SCHEMA
+        assert part not in check
     for part in SCHEMA_PARTS:
         assert f"'{part}'" in check
 
@@ -1323,13 +1318,13 @@ async def test_migrate_of_an_incomplete_schema_raises_naming_what_it_lacks_and_c
 ) -> None:
     connection_pool, pool = _pool(monkeypatch)
     pool.connection.schema_rows = [
-        {"missing": "function haiway_jobs_notify, trigger haiway_jobs_recorded", "blank": False}
+        {"missing": "table haiway_job_attempts, table haiway_job_schedules", "blank": False}
     ]
     with raises(
         PostgresException,
         match=(
-            r"^Job store schema is incomplete, missing function haiway_jobs_notify,"
-            r" trigger haiway_jobs_recorded$"
+            r"^Job store schema is incomplete, missing table haiway_job_attempts,"
+            r" table haiway_job_schedules$"
         ),
     ):
         await migrate_postgres_jobs(connection_pool)
@@ -1532,6 +1527,122 @@ async def test_content_the_database_cannot_hold_is_rejected_without_the_content(
     assert caught.value.__cause__ is None
 
 
+# notifications
+
+# a row every statement of a write may read, answering as the job changed
+_CHANGED: Mapping[str, Any] = {
+    "identifier": IDENTIFIER,
+    "name": "job",
+    "claimable": None,
+    "created": NOW,
+    "schedule": None,
+    "key": "k",
+    "period": 60.0,
+    "delay": 0.0,
+    "occurrence": IDENTIFIER,
+    "kept": False,
+    "running": False,
+}
+
+
+async def _write(store: JobsStore, operation: str) -> None:
+    async with store.open() as session:
+        match operation:
+            case "record":
+                await session.record(JobSpawn(name="job", argument="{}"))
+
+            case "release":
+                await session.release(
+                    JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=JobFinish(content="1"))
+                )
+
+            case "cancel":
+                await session.cancel(JobCancel(identifier=IDENTIFIER))
+
+            case "create" | "replace":
+                await session.schedule(
+                    JobSchedulePut(key="k", name="job", argument="{}", period=60.0)
+                )
+
+            case "unschedule":
+                await session.unschedule(JobScheduleDrop(key="k"))
+
+            case _:
+                raise AssertionError(operation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "written"),
+    (
+        ("record", jobs_module.JOB_INSERT_STATEMENT),
+        ("release", "COMMIT"),
+        ("cancel", "COMMIT"),
+        ("create", jobs_module.JOB_SCHEDULE_CREATE_STATEMENT),
+        ("replace", "COMMIT"),
+        ("unschedule", "COMMIT"),
+    ),
+)
+async def test_writes_notify_their_changes_after_the_commit_in_a_statement_of_their_own(
+    monkeypatch: MonkeyPatch,
+    operation: str,
+    written: str,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [_CHANGED]
+    if operation == "create":
+        pool.connection.answers = {jobs_module.JOB_SCHEDULE_READ_STATEMENT: []}
+
+    await _write(store, operation)
+    statements = [statement for statement, _ in pool.connection.calls]
+    assert statements.count(jobs_module.JOBS_NOTIFY_STATEMENT) == 1
+    notified: int = statements.index(jobs_module.JOBS_NOTIFY_STATEMENT)
+    # a write outside of a transaction block is committed once it returns
+    assert statements[notified - 1] == written
+    assert pool.connection.calls[notified][1] == ([IDENTIFIER], ["job"], [None])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "answers"),
+    (
+        ("cancel", {jobs_module.JOB_CANCEL_STATEMENT: []}),
+        ("release", {jobs_module.JOB_RELEASE_STATEMENT: []}),
+        ("unschedule", {jobs_module.JOB_SCHEDULE_DROP_STATEMENT: []}),
+    ),
+    ids=("cancelled-already", "claimable-later", "started"),
+)
+async def test_write_which_changes_nothing_waited_for_sends_no_notification(
+    monkeypatch: MonkeyPatch,
+    operation: str,
+    answers: dict[str, list[Mapping[str, Any]]],
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [_CHANGED]
+    pool.connection.answers = answers
+    await _write(store, operation)
+    assert jobs_module.JOBS_NOTIFY_STATEMENT not in [
+        statement for statement, _ in pool.connection.calls
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_the_notification_is_raised_after_the_write(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [_CHANGED]
+    pool.connection.errors = {"pg_notify": asyncio.CancelledError()}
+    with raises(asyncio.CancelledError):
+        await _write(store, "release")
+
+    assert [statement for statement, _ in pool.connection.calls][-3:] == [
+        jobs_module.JOB_RELEASE_STATEMENT,
+        "COMMIT",
+        jobs_module.JOBS_NOTIFY_STATEMENT,
+    ]
+
+
 # schedules
 
 
@@ -1552,7 +1663,9 @@ async def test_release_of_a_job_of_a_schedule_chains_in_its_transaction_when_it_
     chained: bool,
 ) -> None:
     store, pool = _store(monkeypatch)
-    pool.connection.rows = [{"identifier": IDENTIFIER, "schedule": "nightly"}]
+    pool.connection.rows = [
+        {"identifier": IDENTIFIER, "name": "job", "claimable": None, "schedule": "nightly"}
+    ]
     async with store.open() as session:
         before = len(pool.connection.calls)
         await session.release(JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=outcome))
@@ -1564,6 +1677,7 @@ async def test_release_of_a_job_of_a_schedule_chains_in_its_transaction_when_it_
         jobs_module.JOB_RELEASE_STATEMENT,
         *((jobs_module.JOB_SCHEDULE_CHAIN_STATEMENT,) if chained else ()),
         "COMMIT",
+        jobs_module.JOBS_NOTIFY_STATEMENT,
     ]
     if chained:
         identifier, successor = calls[3][1]

@@ -259,15 +259,15 @@ async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None
         "haiway_jobs_statuses",
     } <= indexes
     assert "haiway_jobs_names" not in indexes
-    triggers = {
-        row["tgname"]
-        for row in await blank.admin.fetch(
-            "SELECT tgname FROM pg_trigger WHERE tgrelid = 'haiway_jobs'::regclass"
+    # the stores send the notifications themselves, after their commits
+    assert (
+        await blank.admin.fetchval(
+            "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'haiway_jobs'::regclass"
             " AND NOT tgisinternal"
         )
-    }
-    assert triggers == {"haiway_jobs_recorded", "haiway_jobs_changed"}
-    assert await blank.admin.fetchval("SELECT to_regprocedure('haiway_jobs_notify()')") is not None
+        == 0
+    )
+    assert await blank.admin.fetchval("SELECT to_regprocedure('haiway_jobs_notify()')") is None
     # pending jobs are rare in the sample of the planner, which a coarse one misses
     assert (
         await blank.admin.fetchval(
@@ -350,36 +350,19 @@ async def test_open_checks_the_schema_exists(blank: Database) -> None:
 @pytest.mark.parametrize(
     ("dropped", "missing"),
     (
-        ("DROP TRIGGER haiway_jobs_recorded ON haiway_jobs", "trigger haiway_jobs_recorded"),
-        ("DROP TRIGGER haiway_jobs_changed ON haiway_jobs", "trigger haiway_jobs_changed"),
+        ("DROP TABLE haiway_jobs CASCADE", "table haiway_jobs"),
+        ("DROP TABLE haiway_job_attempts", "table haiway_job_attempts"),
         (
-            "DROP FUNCTION haiway_jobs_notify() CASCADE",
-            "function haiway_jobs_notify, trigger haiway_jobs_recorded,"
-            " trigger haiway_jobs_changed",
-        ),
-        (
-            "ALTER TABLE haiway_jobs DISABLE TRIGGER haiway_jobs_recorded",
-            "trigger haiway_jobs_recorded",
-        ),
-        (
-            "ALTER TABLE haiway_jobs ENABLE REPLICA TRIGGER haiway_jobs_changed",
-            "trigger haiway_jobs_changed",
-        ),
-        (
-            "CREATE FUNCTION other_notify() RETURNS TRIGGER LANGUAGE plpgsql"
-            " AS $$ BEGIN RETURN NULL; END; $$;"
-            " CREATE OR REPLACE TRIGGER haiway_jobs_changed AFTER UPDATE ON haiway_jobs"
-            " FOR EACH ROW EXECUTE FUNCTION other_notify()",
-            "trigger haiway_jobs_changed",
+            "DROP TABLE haiway_job_attempts, haiway_job_schedules",
+            "table haiway_job_attempts, table haiway_job_schedules",
         ),
     ),
 )
-async def test_schema_without_its_notifications_fails_to_open_and_is_not_repaired(
+async def test_schema_missing_some_of_its_tables_fails_to_open_and_is_not_repaired(
     database: Database,
     dropped: str,
     missing: str,
 ) -> None:
-    # its waits would never be woken
     await database.admin.execute(dropped)
     with pytest.raises(PostgresException) as opening:
         async with database.store().open():
@@ -2201,9 +2184,14 @@ def delay_of(payload: str, name: str) -> int:
     return int(milliseconds)
 
 
+def due_now(payload: str, name: str) -> bool:
+    # claimable since the write, by the clock of the server as the notification was sent
+    return -1000 < delay_of(payload, name) <= 0
+
+
 class Notifications:
     """
-    What the triggers of the table of the test notify, without its oid, taken step by step
+    What the stores notify of the table of the test, without its oid, taken step by step
     through a listening connection of its own.
     """
 
@@ -2233,7 +2221,9 @@ class Notifications:
 
     async def spawned(self, name: str = "job") -> UUID:
         identifier: UUID = await self.session.record(JobSpawn(name=name, argument=ARGUMENT))
-        assert await self.of() == [(CLAIMABLE, f"0 {name}")]
+        ((channel, payload),) = await self.of()
+        assert channel == CLAIMABLE
+        assert due_now(payload, name)
         return identifier
 
     async def claimed(self, identifier: UUID, runner: UUID, **limits: float) -> None:
@@ -2271,7 +2261,7 @@ async def notifications(
 
 
 @pytest.mark.asyncio
-async def test_triggers_notify_a_recorded_job_and_its_settling_and_never_a_claim(
+async def test_store_notifies_a_recorded_job_and_its_settling_and_never_a_claim(
     notifications: Notifications,
 ) -> None:
     finished = await notifications.spawned()
@@ -2293,7 +2283,7 @@ async def test_triggers_notify_a_recorded_job_and_its_settling_and_never_a_claim
 
 
 @pytest.mark.asyncio
-async def test_triggers_notify_a_job_claimable_sooner_and_never_later(
+async def test_store_notifies_a_job_claimable_sooner_and_never_later(
     database: Database,
     notifications: Notifications,
 ) -> None:
@@ -2301,21 +2291,21 @@ async def test_triggers_notify_a_job_claimable_sooner_and_never_later(
     await notifications.claimed(sooner, RUNNER)
     ((channel, payload),) = await notifications.released(sooner, RUNNER, JobRetry(delay=0.5))
     assert channel == CLAIMABLE
-    assert delay_of(payload, "job") == 500
+    assert 0 < delay_of(payload, "job") <= 500
     later = await notifications.spawned("later")
     await notifications.claimed(later, OTHER, later=1.0)
     assert await notifications.released(later, OTHER, JobRetry(delay=30.0)) == []
     returned = await notifications.spawned("returned")
     await notifications.claimed(returned, RUNNER, returned=60.0)
-    assert await notifications.released(returned, RUNNER, JobReturn()) == [
-        (CLAIMABLE, "0 returned")
-    ]
+    ((channel, payload),) = await notifications.released(returned, RUNNER, JobReturn())
+    assert channel == CLAIMABLE
+    assert due_now(payload, "returned")
 
-    # a claim past its deadline - made earlier by hand - claimed again and finished late
+    # a claim past its deadline - made earlier by SQL, which notifies nobody: only a store sends
+    # notifications - claimed again and finished late
     late = await notifications.spawned("late")
     await notifications.claimed(late, RUNNER, late=60.0)
-    ((channel, payload),) = await notifications.of(database.expire(late))
-    assert delay_of(payload, "late") <= -1000
+    assert await notifications.of(database.expire(late)) == []
     await notifications.claimed(late, OTHER, late=60.0)
     assert await notifications.released(late, RUNNER, JobFinish(content="1")) == [
         (SETTLED, str(late))
@@ -2323,14 +2313,14 @@ async def test_triggers_notify_a_job_claimable_sooner_and_never_later(
 
 
 @pytest.mark.asyncio
-async def test_triggers_notify_the_occurrences_of_schedules(
+async def test_store_notifies_the_occurrences_of_schedules(
     notifications: Notifications,
 ) -> None:
     session: JobsStoreSession = notifications.session
     created = await session.schedule(put("k", name="timed", delay=5.0))
     ((channel, payload),) = await notifications.of()
     assert channel == CLAIMABLE
-    assert delay_of(payload, "timed") == 5000
+    assert 4000 < delay_of(payload, "timed") <= 5000
     assert await notifications.of(session.schedule(put("k", name="timed", delay=5.0))) == []
 
     replaced = await session.schedule(put("k", name="timed", argument='{"a": 2}', delay=5.0))
@@ -2341,7 +2331,9 @@ async def test_triggers_notify_the_occurrences_of_schedules(
     assert 4000 < delay_of(payload, "timed") <= 5000
 
     chained = await session.schedule(put("c", name="chained", period=60.0))
-    assert await notifications.of() == [(CLAIMABLE, "0 chained")]
+    ((channel, payload),) = await notifications.of()
+    assert channel == CLAIMABLE
+    assert due_now(payload, "chained")
     await notifications.claimed(chained.occurrence, RUNNER, chained=60.0)
     ((channel, payload), settled) = await notifications.released(
         chained.occurrence, RUNNER, JobFinish(content="1")
@@ -2350,9 +2342,89 @@ async def test_triggers_notify_the_occurrences_of_schedules(
     assert channel == CLAIMABLE
     assert 50_000 < delay_of(payload, "chained") <= 60_000
 
+    # a cancellation of the occurrence records its successor as well, at the grid point after
+    (successor,) = await session.schedules(
+        JobSchedulesQuery(keys={"c"}, pagination=Pagination.of(limit=1))
+    )
+    ((channel, payload), settled) = await notifications.of(
+        session.cancel(JobCancel(identifier=successor.occurrence))
+    )
+    assert settled == (SETTLED, str(successor.occurrence))
+    assert channel == CLAIMABLE
+    assert 60_000 < delay_of(payload, "chained") <= 120_000
+    assert await notifications.of(session.cancel(JobCancel(identifier=successor.occurrence))) == []
+
     assert await notifications.of(session.unschedule(JobScheduleDrop(key="k"))) == [
         (SETTLED, str(replaced.occurrence))
     ]
+    assert await notifications.of(session.unschedule(JobScheduleDrop(key="k"))) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_notification_keeps_the_write_and_logs_the_error_type_only(
+    database: Database,
+    notifications: Notifications,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # fails with an error whose message quotes the name it was given
+    monkeypatch.setattr(
+        jobs_module,
+        "JOBS_NOTIFY_STATEMENT",
+        "SELECT n.name::INTEGER FROM unnest($1::UUID[], $2::TEXT[], $3::TIMESTAMPTZ[])"
+        " AS n (identifier, name, claimable)",
+    )
+    session: JobsStoreSession = notifications.session
+    identifier = await session.record(JobSpawn(name="secret-name", argument=ARGUMENT))
+    assert (await database.job(identifier))["status"] == "pending"
+    await session.cancel(JobCancel(identifier=identifier))
+    assert (await database.job(identifier))["status"] == "cancelled"
+    assert await notifications.of() == []
+
+    failures = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Job store failed to notify")
+    ]
+    assert (
+        failures
+        == [
+            "Job store failed to notify the waits of a change, they notice it by their bound:"
+            " PostgresException"
+        ]
+        * 2
+    )
+    assert not any("secret" in record.getMessage() for record in caplog.records)
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_writes_of_a_polling_store_wake_the_waits_of_a_listening_one(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # stores of either waking share the database: each one notifies whatever it listens to
+    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
+    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
+    async with (
+        database.store().open() as session,
+        database.store(waking="polling").open() as polling,
+    ):
+        identifier = await polling.record(JobSpawn(name="other", argument=ARGUMENT))
+        claiming = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
+        waiting = asyncio.create_task(session.await_outcome(JobOutcomeWait(identifier=identifier)))
+        await listening_turns(session, True)
+        await listening_turns(session, True, channel=SETTLED)
+        await asyncio.sleep(0.1)  # the reads once listening
+        assert not claiming.done()
+        assert not waiting.done()
+
+        await polling.cancel(JobCancel(identifier=identifier))
+        assert await asyncio.wait_for(waiting, 2) == JobCancelled(
+            name="other", identifier=identifier
+        )
+        await polling.record(JobSpawn(name="job", argument=ARGUMENT))
+        await asyncio.wait_for(claiming, 2)
 
 
 @pytest.mark.asyncio
@@ -2493,11 +2565,7 @@ async def test_listening_connection_dropped_silently_is_replaced_once_a_probe_ti
             assert len(proxy.listening) == 2
             assert not waiting.done()
 
-            await database.admin.execute(
-                "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
-                " VALUES ($1, 'job', '{}', 'pending', now(), now())",
-                uuid4(),
-            )
+            await session.record(JobSpawn(name="job", argument=ARGUMENT))
             await asyncio.wait_for(waiting, 2)  # notified through the new connection
 
     finally:
@@ -2555,14 +2623,12 @@ async def test_notification_which_does_not_parse_wakes_a_wait_to_read(
     # listening: the store is read again only once a notification asks for it
     waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
     await listening_turns(session, True)
-    async with database.admin.transaction():
-        # recorded without the triggers, which only a forged notification tells of
-        await database.admin.execute("SET LOCAL session_replication_role = replica")
-        await database.admin.execute(
-            "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
-            " VALUES ($1, 'job', '{}', 'pending', now(), now())",
-            uuid4(),
-        )
+    # recorded by SQL outside of a store, which notifies nobody: only a forged notification tells
+    await database.admin.execute(
+        "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
+        " VALUES ($1, 'job', '{}', 'pending', now(), now())",
+        uuid4(),
+    )
 
     await asyncio.sleep(0.2)
     assert not waiting.done()
