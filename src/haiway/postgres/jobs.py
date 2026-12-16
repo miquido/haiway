@@ -1,4 +1,4 @@
-from asyncio import CancelledError
+from asyncio import CancelledError, Event, sleep
 from base64 import b64decode, urlsafe_b64encode
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence, Set
 from contextlib import asynccontextmanager, contextmanager
@@ -29,12 +29,14 @@ from haiway.context.jobs.types import (
     JobCancel,
     JobCancelled,
     JobClaim,
+    JobClaimWait,
     JobContentRejected,
     JobError,
     JobFail,
     JobFetch,
     JobFetchOutcome,
     JobFinish,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -46,6 +48,7 @@ from haiway.context.jobs.types import (
     JobScheduleDrop,
     JobSchedulePut,
     JobSchedulesQuery,
+    JobSettledOutcome,
     JobSpawn,
     JobStatus,
     JobSummary,
@@ -77,6 +80,11 @@ __all__ = (
 type _StoredStatus = Literal["pending", "failed", "finished", "cancelled"]
 type _SettledStatus = Literal["failed", "finished", "cancelled"]
 _STORED_STATUSES: Final[tuple[_StoredStatus, ...]] = get_args(_StoredStatus.__value__)
+
+# seconds before a wait reads the store again while it has nothing to return, doubled after
+# every read
+_POLL_DELAY_MIN: Final[float] = 0.05
+_POLL_DELAY_MAX: Final[float] = 2.0
 
 # the sqlstates of JSON text JSONB cannot hold: characters it refuses, text which is not JSON, and
 # values over its size limits
@@ -445,9 +453,11 @@ class _PostgresJobs:
             yield JobsStoreSession(
                 recording=self._record,
                 claiming=self._claim,
+                claim_awaiting=self._await_claimable,
                 releasing=self._release,
                 querying=self._query,
                 fetching=self._fetch,
+                outcome_awaiting=self._await_outcome,
                 cancelling=self._cancel,
                 scheduling=self._schedule,
                 unscheduling=self._unschedule,
@@ -554,6 +564,51 @@ class _PostgresJobs:
                             attempt=state.get_int("tries", required=True) + 1,
                             origin=_origin(identifier, state.get_str("origin")),
                         )
+
+    async def _await_claimable(
+        self,
+        wait: JobClaimWait,
+    ) -> None:
+        if not wait.names:
+            await Event().wait()  # matches nothing, no statement needed: until cancelled
+
+        names: Sequence[str] = sorted(wait.names)
+        delay: float = _POLL_DELAY_MIN
+        while True:
+            with _operation("claimable wait"):
+                connection: PostgresConnection
+                # outside of a transaction block, as the candidate query of a claim: nothing else
+                # bounds the cancellation of a wait - by the runtime and the shutdown - on a
+                # connection the server no longer answers
+                async with self._pool._acquire_connection("terminate") as connection:  # pyright: ignore[reportPrivateUsage]
+                    rows: Sequence[PostgresRow] = await connection.fetch(
+                        JOB_CLAIMABLE_DELAY_STATEMENT,
+                        names,
+                    )
+
+                # seconds by the clock of the server, None when no job of the names is pending
+                due: float | None = rows[0].get_float("due")
+
+            if due is not None and due <= 0:
+                return
+
+            # read again after the backoff, or once the earliest job is due when sooner
+            await sleep(delay if due is None else min(due, delay))
+            delay = min(delay * 2, _POLL_DELAY_MAX)
+
+    async def _await_outcome(
+        self,
+        wait: JobOutcomeWait,
+    ) -> JobSettledOutcome:
+        fetch: JobFetch = JobFetch(identifier=wait.identifier)
+        delay: float = _POLL_DELAY_MIN
+        while True:
+            outcome: JobFetchOutcome = await self._fetch(fetch)
+            if not isinstance(outcome, JobPending):
+                return outcome
+
+            await sleep(delay)  # read again after the backoff
+            delay = min(delay * 2, _POLL_DELAY_MAX)
 
     async def _release(
         self,
@@ -868,7 +923,11 @@ def PostgresJobStore(
     attempt which is not the last, is late: a result finishes the job while it is pending and
     is recorded on the attempt of any job which did not fail, a failure or a retry is recorded
     on the attempt as failed, and a return is ignored. A release of an attempt which ended is
-    ignored. The status listed is derived from the stored status, the claimable time and the
+    ignored. A wait for claimable jobs reads the time until the earliest pending job of its
+    names is claimable, by the clock of the database, and reads it again after 0.05 seconds,
+    doubling up to 2 seconds, or at that time when it comes sooner, so a job recorded or given
+    back meanwhile is noticed up to 2 seconds late. A wait for an outcome reads the job as
+    often. The status listed is derived from the stored status, the claimable time and the
     last attempt, ``"claimed"`` and ``"pending"`` after a deadline included by the clock of the
     database. A cancellation sets the stored status of a pending job to ``'cancelled'``, clears
     its claimable time and records the time of the cancellation, in one transaction with the
@@ -1036,6 +1095,21 @@ CROSS JOIN LATERAL (
 ) AS c
 ORDER BY c.claimable, c.identifier
 LIMIT 1;\
+"""
+
+# seconds until the pending job of any of the names claimable the soonest is claimable, by the
+# clock of the server: not above 0 when one is claimable now, NULL when none is pending. The first
+# of each name is looked up on its own, by an ordered scan of the claim index. $1 names
+JOB_CLAIMABLE_DELAY_STATEMENT: Final[str] = """\
+SELECT extract(epoch FROM min(c.claimable) - statement_timestamp())::DOUBLE PRECISION AS due
+FROM unnest($1::TEXT[]) AS n (name)
+CROSS JOIN LATERAL (
+    SELECT j.claimable
+    FROM haiway_jobs AS j
+    WHERE j.status = 'pending' AND j.name = n.name
+    ORDER BY j.claimable
+    LIMIT 1
+) AS c;\
 """
 
 # locks a candidate unless another claim or release holds it. $1 identifier

@@ -6,8 +6,10 @@ from haiway.attributes import State
 from haiway.context.jobs.types import (
     JobCancel,
     JobClaim,
+    JobClaimWait,
     JobFetch,
     JobFetchOutcome,
+    JobOutcomeWait,
     JobQuery,
     JobRelease,
     JobRequest,
@@ -15,6 +17,7 @@ from haiway.context.jobs.types import (
     JobScheduleDrop,
     JobSchedulePut,
     JobSchedulesQuery,
+    JobSettledOutcome,
     JobSpawn,
     JobSummary,
 )
@@ -24,8 +27,10 @@ from haiway.utils.pagination import Paginated
 
 __all__ = (
     "JobCancelling",
+    "JobClaimAwaiting",
     "JobClaiming",
     "JobFetching",
+    "JobOutcomeAwaiting",
     "JobQuerying",
     "JobRecording",
     "JobReleasing",
@@ -56,6 +61,16 @@ class JobClaiming(Protocol):
         claim: JobClaim,
         /,
     ) -> JobRequest | None: ...
+
+
+class JobClaimAwaiting(Protocol):
+    """Returns once a job of any of the names may be claimable, at once when one is now."""
+
+    async def __call__(
+        self,
+        wait: JobClaimWait,
+        /,
+    ) -> None: ...
 
 
 class JobReleasing(Protocol):
@@ -96,6 +111,16 @@ class JobFetching(Protocol):
         fetch: JobFetch,
         /,
     ) -> JobFetchOutcome: ...
+
+
+class JobOutcomeAwaiting(Protocol):
+    """Returns the outcome of a job once it is settled, ``Missing`` if unknown."""
+
+    async def __call__(
+        self,
+        wait: JobOutcomeWait,
+        /,
+    ) -> JobSettledOutcome: ...
 
 
 class JobScheduling(Protocol):
@@ -179,6 +204,15 @@ class JobsStoreSession(State):
         again. The request carries the number of tries of the job, this claim included: claims
         which ended returned are not counted. It raises ``ValueError`` for a time limit which is
         not finite, above 0 and at most ``MAXIMUM_TIME_LIMIT``.
+    claim_awaiting : JobClaimAwaiting
+        Returns once a pending job of any of the names given may be claimable: at once when
+        one is claimable now, otherwise once the earliest claimable time among the pending
+        jobs of the names passes, also when a change made meanwhile - a recording, a retry, a
+        return, a schedule - moves it earlier. It may return earlier, and a claim after it may
+        find nothing. A store may notice a change made through another session late, by a
+        bound it documents. An empty set matches nothing. It hands out nothing and changes
+        nothing, so it can be cancelled at any point. The runtime bounds each wait by a time
+        of its own and claims after it.
     releasing : JobReleasing
         Ends the last claim of the job made by the runner, and is ignored when that claim has
         an end already, the runner made none, or the store does not hold the job. Released
@@ -201,6 +235,13 @@ class JobsStoreSession(State):
         Returns the outcome of a job: a ``JobResult`` when it finished, a ``JobError`` when it
         failed, a ``JobCancelled`` when it was cancelled, and a ``JobPending`` while the store
         holds it and it is not settled. ``Missing`` when the store does not hold it.
+    outcome_awaiting : JobOutcomeAwaiting
+        Returns the outcome of a job once it is settled, as ``fetching`` does, at once when it
+        is settled already, and ``Missing`` when the store does not hold it. The store
+        subscribes to the settling of the job before it reads it, so a job settled between the
+        read and the wait is not missed. It changes nothing and can be cancelled at any point,
+        which never affects the job. The runtime bounds each wait by a time of its own and
+        waits again, so a store may miss a job removed while pending for as long.
     cancelling : JobCancelling
         Cancels a job which is not settled: it records the time of the cancellation, by the
         clock of the store, atomically with the check that the job is not settled yet, and
@@ -254,8 +295,10 @@ class JobsStoreSession(State):
 
     recording: JobRecording
     claiming: JobClaiming
+    claim_awaiting: JobClaimAwaiting
     releasing: JobReleasing
     fetching: JobFetching
+    outcome_awaiting: JobOutcomeAwaiting
     cancelling: JobCancelling
     querying: JobQuerying
     scheduling: JobScheduling
@@ -281,6 +324,15 @@ class JobsStoreSession(State):
         return await self.claiming(claim)
 
     @statemethod
+    async def await_claimable(
+        self,
+        wait: JobClaimWait,
+        /,
+    ) -> None:
+        """Return once a job of any of the names may be claimable, at once when one is now."""
+        return await self.claim_awaiting(wait)
+
+    @statemethod
     async def release(
         self,
         release: JobRelease,
@@ -297,6 +349,15 @@ class JobsStoreSession(State):
     ) -> JobFetchOutcome:
         """Return the outcome of the job, ``JobPending`` while not settled, ``Missing`` if none."""
         return await self.fetching(fetch)
+
+    @statemethod
+    async def await_outcome(
+        self,
+        wait: JobOutcomeWait,
+        /,
+    ) -> JobSettledOutcome:
+        """Return the outcome of the job once it is settled, ``Missing`` if unknown."""
+        return await self.outcome_awaiting(wait)
 
     @statemethod
     async def cancel(

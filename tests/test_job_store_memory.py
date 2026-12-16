@@ -21,10 +21,12 @@ from haiway.context.jobs.types import (
     JobCancel,
     JobCancelled,
     JobClaim,
+    JobClaimWait,
     JobError,
     JobFail,
     JobFetch,
     JobFinish,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -822,3 +824,126 @@ async def test_occurrences_chain_across_evictions_on_their_grid(
 
 async def test_unschedule_does_not_check_the_key(session: JobsStoreSession) -> None:
     assert await session.unschedule(JobScheduleDrop(key="")) is Missing
+
+
+# waits: woken by the changes and timers, without reading the store periodically
+
+
+@pytest_asyncio.fixture
+async def jobs() -> memory_module._InMemoryJobs:
+    return memory_module._InMemoryJobs()
+
+
+def no_waiters(jobs: memory_module._InMemoryJobs) -> bool:
+    return not jobs._claim_waiters and not jobs._outcome_waiters
+
+
+async def started(awaitable: Any) -> asyncio.Task[Any]:
+    waiting: asyncio.Task[Any] = asyncio.create_task(awaitable)
+    await asyncio.sleep(0.01)
+    assert not waiting.done()
+    return waiting
+
+
+async def test_await_claimable_returns_as_soon_as_a_job_is_recorded(
+    jobs: memory_module._InMemoryJobs,
+) -> None:
+    async with jobs.open() as session:
+        waiting = await started(session.await_claimable(JobClaimWait(names={"a", "b"})))
+        assert set(jobs._claim_waiters) == {"a", "b"}
+        await session.record(JobSpawn(name="c", argument="{}"))
+        await asyncio.sleep(0.01)
+        assert not waiting.done()
+
+        await session.record(JobSpawn(name="b", argument="{}"))
+        await asyncio.wait_for(waiting, 0.01)
+        assert no_waiters(jobs)
+
+
+async def test_await_claimable_returns_at_the_time_a_retry_is_due_not_before(
+    jobs: memory_module._InMemoryJobs,
+) -> None:
+    async with jobs.open() as session:
+        await session.record(JobSpawn(name="a", argument="{}"))
+        request: JobRequest = await claimed(session)
+        waiting = await started(session.await_claimable(JobClaimWait(names={"a"})))
+        loop = asyncio.get_running_loop()
+        released: float = loop.time()
+        await session.release(
+            JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobRetry(delay=0.1))
+        )
+        await asyncio.wait_for(waiting, 1)
+        assert 0.1 <= loop.time() - released < 0.15
+        assert await session.claim(JobClaim(runner=OTHER, limits=LIMITS)) is not None
+        assert no_waiters(jobs)
+
+
+async def test_await_claimable_keeps_waiting_through_a_claim_made_meanwhile(
+    jobs: memory_module._InMemoryJobs,
+) -> None:
+    async with jobs.open() as session:
+        waiting = await started(session.await_claimable(JobClaimWait(names={"a"})))
+        # recorded and claimed before the wait reads the store again, which then waits for the
+        # deadline of the claim
+        await session.record(JobSpawn(name="a", argument="{}"))
+        await claimed(session, limits={"a": 0.1})
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+
+        await asyncio.wait_for(waiting, 1)
+
+
+async def test_await_claimable_cancelled_leaves_no_waiter_and_no_timer(
+    jobs: memory_module._InMemoryJobs,
+) -> None:
+    async with jobs.open() as session:
+        await session.record(JobSpawn(name="a", argument="{}"))
+        await claimed(session)  # claimable again at its deadline, a timer waits for it
+        waiting = await started(session.await_claimable(JobClaimWait(names={"a", "b"})))
+        timers: list[Any] = [
+            timer for timer in asyncio.get_running_loop()._scheduled if not timer.cancelled()
+        ]
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        assert no_waiters(jobs)
+        assert any(timer.cancelled() for timer in timers)  # the one to the deadline
+
+
+async def test_await_outcome_returns_as_soon_as_the_job_settles(
+    jobs: memory_module._InMemoryJobs,
+) -> None:
+    async with jobs.open() as session:
+        await session.record(JobSpawn(name="a", argument="{}"))
+        request: JobRequest = await claimed(session)
+        waiting = await started(
+            session.await_outcome(JobOutcomeWait(identifier=request.identifier))
+        )
+        assert set(jobs._outcome_waiters) == {request.identifier}
+        await session.release(
+            JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobFail(detail="E"))
+        )
+
+        # the detail recorded on the attempt after the state changed is read by the wait
+        assert await asyncio.wait_for(waiting, 0.01) == error(request.identifier).updating(
+            detail="E"
+        )
+        assert no_waiters(jobs)
+
+
+async def test_await_outcome_cancelled_leaves_no_waiter(
+    jobs: memory_module._InMemoryJobs,
+) -> None:
+    async with jobs.open() as session:
+        identifier: UUID = await session.record(JobSpawn(name="a", argument="{}"))
+        first = await started(session.await_outcome(JobOutcomeWait(identifier=identifier)))
+        second = await started(session.await_outcome(JobOutcomeWait(identifier=identifier)))
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        assert jobs._outcome_waiters[identifier]  # the other one still waits
+        await session.cancel(JobCancel(identifier=identifier))
+        assert await asyncio.wait_for(second, 0.01) == JobCancelled(name="a", identifier=identifier)
+        assert no_waiters(jobs)

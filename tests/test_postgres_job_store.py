@@ -28,12 +28,15 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobCancel,
+    JobCancelled,
     JobClaim,
+    JobClaimWait,
     JobContentRejected,
     JobError,
     JobFail,
     JobFetch,
     JobFinish,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -990,6 +993,116 @@ async def test_fetch_refuses_values_it_does_not_know(
 
     if named is not None:
         assert named in str(caught.value)
+
+
+def recording_sleep(
+    monkeypatch: MonkeyPatch,
+    pool: _Pool,
+    *,
+    answered: Mapping[str, Any],
+    after: int,
+) -> list[float]:
+    # the delays of a wait as it asks for them, without waiting - the store answers `answered`
+    # once `after` delays passed
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == after:
+            pool.connection.rows = [answered]
+
+    monkeypatch.setattr(jobs_module, "sleep", sleep)
+    return delays
+
+
+@pytest.mark.asyncio
+async def test_claimable_wait_reads_the_delay_of_the_names_sorted_and_returns_once_due(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"due": 0.0}]
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        await session.await_claimable(JobClaimWait(names={"b", "a"}))
+
+    assert pool.connection.calls[before:] == [
+        (jobs_module.JOB_CLAIMABLE_DELAY_STATEMENT, (["a", "b"],))
+    ]
+
+
+@pytest.mark.asyncio
+async def test_claimable_wait_reads_again_backing_off_and_never_past_the_due_time(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"due": 0.3}]
+    delays = recording_sleep(monkeypatch, pool, answered={"due": -0.001}, after=6)
+    async with store.open() as session:
+        await session.await_claimable(JobClaimWait(names={"job"}))
+
+    assert delays == [0.05, 0.1, 0.2, 0.3, 0.3, 0.3]
+
+
+@pytest.mark.asyncio
+async def test_claimable_wait_without_a_pending_job_backs_off_up_to_two_seconds(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"due": None}]
+    delays = recording_sleep(monkeypatch, pool, answered={"due": 0.0}, after=8)
+    async with store.open() as session:
+        await session.await_claimable(JobClaimWait(names={"job"}))
+
+    assert delays == [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_claimable_wait_of_no_names_waits_without_a_statement(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        with raises(TimeoutError):
+            await asyncio.wait_for(session.await_claimable(JobClaimWait(names=set())), 0.05)
+
+        assert len(pool.connection.calls) == before
+
+
+@pytest.mark.asyncio
+async def test_outcome_wait_reads_the_job_again_backing_off_until_it_is_settled(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"name": "job", "status": "pending"}]
+    delays = recording_sleep(
+        monkeypatch,
+        pool,
+        answered={"name": "job", "status": "cancelled"},
+        after=3,
+    )
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        outcome = await session.await_outcome(JobOutcomeWait(identifier=IDENTIFIER))
+
+    assert outcome == JobCancelled(name="job", identifier=IDENTIFIER)
+    assert delays == [0.05, 0.1, 0.2]
+    assert (
+        pool.connection.calls[before:]
+        == [
+            (jobs_module.JOB_RESULT_STATEMENT, (IDENTIFIER,)),
+        ]
+        * 4
+    )
+
+
+@pytest.mark.asyncio
+async def test_outcome_wait_of_an_unknown_job_is_missing_at_once(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, _ = _store(monkeypatch)
+    async with store.open() as session:
+        assert await session.await_outcome(JobOutcomeWait(identifier=IDENTIFIER)) is Missing
 
 
 @pytest.mark.asyncio

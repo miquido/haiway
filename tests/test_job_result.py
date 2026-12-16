@@ -1,10 +1,10 @@
 import asyncio
-from math import inf, nan
 from uuid import UUID, uuid4
 
-from pytest import mark, raises
+from pytest import MonkeyPatch, mark, raises
 
 from haiway import (
+    JobCancelledException,
     JobDecodeFailure,
     JobException,
     JobMissingException,
@@ -13,6 +13,8 @@ from haiway import (
     State,
 )
 from haiway.context.jobs import InMemoryJobsStore, Job
+from haiway.context.jobs import memory as memory_module
+from haiway.context.jobs import runtime as runtime_module
 from haiway.context.jobs.registration import JobsRegistry
 from haiway.context.jobs.types import (
     JobQuery,
@@ -222,7 +224,7 @@ async def test_spawn_only_runtime_never_claims_and_another_runtime_runs_its_jobs
 
 
 @mark.asyncio
-async def test_wait_returns_the_result_of_a_job_settled_after_a_few_reads() -> None:
+async def test_wait_returns_the_result_of_a_job_settled_by_another_runtime() -> None:
     gate: asyncio.Event = asyncio.Event()
     gates.append(gate)
     entries.append(asyncio.Event())
@@ -245,10 +247,7 @@ async def test_wait_returns_the_result_of_a_job_settled_after_a_few_reads() -> N
         handle = await Jobs.handle(identifier)
         assert isinstance(handle, Job)
         async with Jobs.scope(store=store):
-            result: Output = await asyncio.wait_for(
-                handle.typed(double).wait(interval=0.01),
-                5,
-            )
+            result: Output = await asyncio.wait_for(handle.typed(double).wait(), 5)
             gate.set()
 
     assert result == Output(n=12)
@@ -260,10 +259,29 @@ async def test_wait_returns_at_once_for_a_settled_job() -> None:
         job: Job[Output] = await Jobs.spawn(double, Request(n=2))
         await settled_result(job, timeout=5)
 
-        # a single read, the default interval of a second is never slept
         result: Output = await asyncio.wait_for(job.wait(), 0.5)
 
     assert result == Output(n=4)
+
+
+@mark.asyncio
+async def test_wait_returns_as_soon_as_the_job_settles() -> None:
+    gate: asyncio.Event = asyncio.Event()
+    gates.append(gate)
+    entered: asyncio.Event = asyncio.Event()
+    entries.append(entered)
+    async with Jobs.scope(store=InMemoryJobsStore()):
+        job: Job[Output] = await Jobs.spawn(gated, Request(n=7))
+        await asyncio.wait_for(entered.wait(), 5)
+        waiting: asyncio.Task[Output] = asyncio.create_task(job.wait())
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+
+        gate.set()
+        # woken by the settling, not by a read made after a while
+        result: Output = await asyncio.wait_for(waiting, 0.1)
+
+    assert result == Output(n=7)
 
 
 @mark.asyncio
@@ -271,9 +289,28 @@ async def test_wait_raises_for_a_failed_job() -> None:
     async with Jobs.scope(store=InMemoryJobsStore()):
         job: Job[Output] = await Jobs.spawn(failing, Request())
         with raises(JobException) as raised:
-            await asyncio.wait_for(job.wait(interval=0.01), 5)
+            await asyncio.wait_for(job.wait(), 5)
 
     assert raised.value.detail == "KeyError"
+
+
+@mark.asyncio
+async def test_wait_raises_for_a_job_cancelled_while_it_waits() -> None:
+    gate: asyncio.Event = asyncio.Event()
+    gates.append(gate)
+    entered: asyncio.Event = asyncio.Event()
+    entries.append(entered)
+    async with Jobs.scope(store=InMemoryJobsStore()):
+        job: Job[Output] = await Jobs.spawn(gated, Request(n=1))
+        await asyncio.wait_for(entered.wait(), 5)
+        waiting: asyncio.Task[Output] = asyncio.create_task(job.wait())
+        await asyncio.sleep(0.01)
+        await Jobs.cancel(job.identifier)
+
+        with raises(JobCancelledException):
+            await asyncio.wait_for(waiting, 0.1)
+
+        gate.set()
 
 
 @mark.asyncio
@@ -284,20 +321,24 @@ async def test_wait_raises_for_a_job_the_store_does_not_hold() -> None:
         unknown: Job[Output] = job.updating(identifier=uuid4())
 
         with raises(JobMissingException):
-            await unknown.wait(interval=0.01)
+            await asyncio.wait_for(unknown.wait(), 0.5)
 
 
 @mark.asyncio
-@mark.parametrize("interval", [0, 0.0, -1.0, nan, inf, -inf, True])
-async def test_wait_refuses_an_interval_which_is_not_finite_and_above_zero(
-    interval: float,
+async def test_wait_reads_again_after_a_while_and_raises_for_a_job_removed_meanwhile(
+    monkeypatch: MonkeyPatch,
 ) -> None:
-    async with Jobs.scope(store=InMemoryJobsStore()):
+    monkeypatch.setattr(runtime_module, "STORE_WAIT_MAX", 0.05)
+    jobs = memory_module._InMemoryJobs()
+    async with Jobs.scope(store=JobsStore(opening=jobs.open), concurrency_limit=0):
         job: Job[Output] = await Jobs.spawn(double, Request(n=1))
-        await settled_result(job, timeout=5)
+        waiting: asyncio.Task[Output] = asyncio.create_task(job.wait())
+        await asyncio.sleep(0.01)
+        # removed while pending, which the in-memory store never does and never wakes a wait on
+        del jobs._jobs[job.identifier]
 
-        with raises(ValueError, match="interval"):
-            await job.wait(interval=interval)
+        with raises(JobMissingException):
+            await asyncio.wait_for(waiting, 1)
 
 
 @mark.asyncio
@@ -312,10 +353,10 @@ async def test_wait_bounded_by_a_timeout_leaves_the_job_pending() -> None:
 
         with raises(TimeoutError):
             async with asyncio.timeout(0.1):
-                await job.wait(interval=0.01)
+                await job.wait()
 
         assert await job.result() is Missing  # not affected by the cancelled wait
         gate.set()
-        result: Output = await job.wait(interval=0.01)
+        result: Output = await asyncio.wait_for(job.wait(), 5)
 
     assert result == Output(n=9)

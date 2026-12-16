@@ -498,8 +498,8 @@ class PostgresConnectionPool:
         cancelled_fetch: _CancelledFetch,
         /,
     ) -> PostgresConnectionContext:
-        # "terminate" only for the candidate query of the job store, which runs outside of a
-        # transaction block
+        # "terminate" only for the candidate query of a claim and the read of a wait of the job
+        # store, which run outside of a transaction block
         pool: Pool | None = self._pool
         if pool is None:
             raise PostgresException(

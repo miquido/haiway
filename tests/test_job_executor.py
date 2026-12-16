@@ -13,6 +13,7 @@ from haiway import LoggerObservability, Observability, ObservabilityLink, State,
 from haiway.context import ContextIdentifier, ScopeKind
 from haiway.context.jobs import (
     MAXIMUM_TIME_LIMIT,
+    InMemoryJobsStore,
     Job,
     JobError,
     JobRequest,
@@ -27,6 +28,7 @@ from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.runtime import JobsRuntime
 from haiway.context.jobs.types import (
     JobClaim,
+    JobClaimWait,
     JobContentRejected,
     JobFinish,
     JobRelease,
@@ -1187,19 +1189,37 @@ def recording_sleep(
     monkeypatch.setattr(executor_module, "sleep", sleep)
 
 
+class ReturningAtOnce(MemoryStore):
+    """A store whose wait never waits, as for a job another claim holds."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.claims: int = 0
+        self.waits: int = 0
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        self.claims += 1
+        return await super().claim(claim)
+
+    async def await_claimable(self, wait: JobClaimWait) -> None:
+        self.waits += 1
+
+
 @mark.asyncio
-async def test_claimer_backs_off_doubling_and_resets_once_it_gets_a_job(
+async def test_claimer_backs_off_after_waits_returning_at_once_and_resets_once_it_gets_a_job(
     monkeypatch: MonkeyPatch,
 ) -> None:
     @Jobs.register(name="executor_backoff_reset")
     async def finishes(request: Request) -> Output:
         return Output(n=request.n)
 
-    store: MemoryStore = MemoryStore()
+    store: ReturningAtOnce = ReturningAtOnce()
     delays: list[float] = []
+    claims: list[int] = []
     spawned: list[UUID] = []
 
     async def on_delay(count: int) -> None:
+        claims.append(store.claims)
         if count == 7:  # the next claim gets a job
             spawned.append(
                 await store.record(JobSpawn(name=finishes.name, argument=Request(n=1).to_json()))
@@ -1211,8 +1231,178 @@ async def test_claimer_backs_off_doubling_and_resets_once_it_gets_a_job(
             while len(delays) < 9:
                 await asyncio.sleep(0.001)
 
+    # the first wait follows the first empty claim at once, every later one the backoff: never
+    # more than one claim and one wait in each delay
     assert delays == [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 0.05, 0.1]
+    assert claims == [2, 3, 4, 5, 6, 7, 8, 11, 12]
+    assert store.waits == 10
     assert isinstance(store.jobs[spawned[0]].outcome, JobResult)
+
+
+class CountingClaims:
+    """The in-memory store, counting the claims made through it."""
+
+    def __init__(self) -> None:
+        self.store: JobsStore = InMemoryJobsStore()
+        self.claims: int = 0
+
+    @asynccontextmanager
+    async def open(self) -> AsyncGenerator[JobsStoreSession]:
+        async with self.store.open() as session:
+
+            async def claiming(claim: JobClaim) -> JobRequest | None:
+                self.claims += 1
+                return await session.claim(claim)
+
+            yield session.updating(claiming=claiming)
+
+
+@mark.asyncio
+async def test_idle_runtime_claims_nothing_until_a_job_is_spawned() -> None:
+    started: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name="executor_idle")
+    async def finishes(request: Request) -> Output:
+        started.set()
+        return Output(n=request.n)
+
+    store: CountingClaims = CountingClaims()
+    async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+        await asyncio.sleep(0.5)  # polling would claim 4 times by now
+        assert store.claims == 1
+
+        await Jobs.spawn(finishes, Request())
+        await asyncio.wait_for(started.wait(), 0.05)  # woken by the spawn, no backoff
+        await asyncio.sleep(0.5)
+        assert store.claims == 3  # the one which found the job, and the one after it
+
+
+@mark.asyncio
+async def test_retried_job_starts_again_at_the_time_of_its_retry() -> None:
+    starts: list[float] = []
+
+    @Jobs.register(name="executor_retried_on_time", retry_limit=1, retry_delay=0.5)
+    async def retried(request: Request) -> Output:
+        starts.append(asyncio.get_running_loop().time())
+        if len(starts) == 1:
+            raise ValueError("first try")
+
+        return Output(n=request.n)
+
+    async with Jobs.scope(store=InMemoryJobsStore()):
+        job: Job[Output] = await Jobs.spawn(retried, Request(n=3))
+        assert await asyncio.wait_for(job.wait(), 5) == Output(n=3)
+
+    # polling would start it on its next claim after the retry: 0.75 seconds after the first try
+    assert 0.5 <= starts[1] - starts[0] < 0.55
+
+
+class NeverReturning(MemoryStore):
+    """A store whose wait never notices a job: only the bound of the runtime ends it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting: asyncio.Event = asyncio.Event()
+
+    async def await_claimable(self, wait: JobClaimWait) -> None:
+        self.waiting.set()
+        await asyncio.Event().wait()
+
+
+@mark.asyncio
+async def test_wait_of_the_claimer_is_bounded_and_claims_after_it(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    @Jobs.register(name="executor_wait_bounded")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    monkeypatch.setattr(executor_module, "STORE_WAIT_MAX", 0.1)
+    store: NeverReturning = NeverReturning()
+    async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+        await asyncio.wait_for(store.waiting.wait(), 5)
+        spawned = await Jobs.spawn(finishes, Request(n=4))
+        outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+
+
+class FailingWait(MemoryStore):
+    def __init__(self, failures: int, failure: BaseException) -> None:
+        super().__init__()
+        self.failures: int = failures
+        self.failure: BaseException = failure
+        self.calls: int = 0
+
+    async def await_claimable(self, wait: JobClaimWait) -> None:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise self.failure
+
+        await super().await_claimable(wait)
+
+
+@mark.asyncio
+async def test_wait_failures_are_backed_off_and_logged_first_and_once_waiting_recovers(
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    @Jobs.register(name="executor_wait_failures_logged")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: FailingWait = FailingWait(3, ConnectionError("store unavailable"))
+    delays: list[float] = []
+    recording_sleep(monkeypatch, delays, blocking_after=1_000)
+    with caplog.at_level(logging.DEBUG):
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            async with asyncio.timeout(5):
+                while store.calls < 4:
+                    await asyncio.sleep(0.001)
+
+            spawned = await Jobs.spawn(finishes, Request(n=2))
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert delays[:3] == [0.05, 0.1, 0.2]
+    assert [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.getMessage().startswith("Waiting for claimable jobs")
+    ] == [
+        (logging.ERROR, "Waiting for claimable jobs failed: ConnectionError"),
+        (logging.DEBUG, "Waiting for claimable jobs failed again: ConnectionError"),
+        (logging.DEBUG, "Waiting for claimable jobs failed again: ConnectionError"),
+        (logging.INFO, "Waiting for claimable jobs succeeded again after 3 failures"),
+    ]
+    assert "store unavailable" not in caplog.text
+
+
+@mark.asyncio
+async def test_store_raising_a_cancellation_from_a_wait_is_backed_off_like_a_failure(
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    @Jobs.register(name="executor_wait_cancelled_by_store")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: FailingWait = FailingWait(2, asyncio.CancelledError())
+    delays: list[float] = []
+    recording_sleep(monkeypatch, delays, blocking_after=1_000)
+    with caplog.at_level(logging.ERROR):
+        async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+            async with asyncio.timeout(5):
+                while store.calls < 3:
+                    await asyncio.sleep(0.001)
+
+            spawned = await Jobs.spawn(finishes, Request(n=2))
+            outcome: JobResult | JobError = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert delays[:2] == [0.05, 0.1]
+    assert caplog.text.count("Store raised a cancellation waiting for claimable jobs") == 2
+    assert "Jobs executor" not in caplog.text  # still running
 
 
 class CancellingClaim(MemoryStore):

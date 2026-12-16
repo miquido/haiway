@@ -37,11 +37,13 @@ from haiway.context.jobs.types import (
     JobCancel,
     JobCancelled,
     JobClaim,
+    JobClaimWait,
     JobContentRejected,
     JobError,
     JobFail,
     JobFetch,
     JobFinish,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -1905,7 +1907,9 @@ async def test_try_stopped_by_the_shutdown_past_its_deadline_fails_with_timeout(
         await asyncio.sleep(LONG)  # stopped by the shutdown
         return Text()
 
-    async with Jobs.scope(store=stopping_by(session)):
+    # the try holds the only slot: the job, claimable again from its deadline, is not claimed
+    # again before the shutdown
+    async with Jobs.scope(store=stopping_by(session), concurrency_limit=1):
         job: Job[Text] = await Jobs.spawn(ignoring_the_time_limit, Text())
         await asyncio.wait_for(expired.wait(), 5)
 
@@ -1940,7 +1944,9 @@ async def test_result_returned_after_the_shutdown_past_the_deadline_finishes_the
 
         return Text(text="late")
 
-    async with Jobs.scope(store=stopping_by(session)):
+    # the try holds the only slot: the job, claimable again from its deadline, is not claimed
+    # again before the shutdown
+    async with Jobs.scope(store=stopping_by(session), concurrency_limit=1):
         job: Job[Text] = await Jobs.spawn(returning_late, Text())
         await asyncio.wait_for(expired.wait(), 5)
 
@@ -2011,7 +2017,9 @@ async def test_try_stopped_by_the_shutdown_past_its_deadline_is_counted_and_retr
         await asyncio.sleep(LONG)  # stopped by the shutdown
         return Text()
 
-    async with Jobs.scope(store=stopping_by(session)):
+    # the try holds the only slot: the job, claimable again from its deadline, is not claimed
+    # again before the shutdown
+    async with Jobs.scope(store=stopping_by(session), concurrency_limit=1):
         job: Job[Text] = await Jobs.spawn(ignoring_the_time_limit, Text())
         await asyncio.wait_for(expired.wait(), 5)
 
@@ -2874,3 +2882,252 @@ async def test_schedule_of_an_argument_the_store_cannot_hold_is_rejected(
 
     assert await held(session) == stored
     assert await listed(session) == [stored.occurrence]
+
+
+# waits
+
+# seconds a wait may take to notice a change: the Postgres store reads again at least every 2
+WOKEN = 2.5
+
+
+async def waiting_for_claimable(
+    session: JobsStoreSession,
+    names: frozenset[str] = frozenset((NAME,)),
+) -> asyncio.Task[None]:
+    # a wait which read the store already and waits
+    waiting: asyncio.Task[None] = asyncio.create_task(
+        session.await_claimable(JobClaimWait(names=names))
+    )
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+    return waiting
+
+
+async def waiting_for_outcome(
+    session: JobsStoreSession,
+    identifier: UUID,
+) -> asyncio.Task[Any]:
+    waiting: asyncio.Task[Any] = asyncio.create_task(
+        session.await_outcome(JobOutcomeWait(identifier=identifier))
+    )
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+    return waiting
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_returns_at_once_for_a_claimable_job(
+    session: JobsStoreSession,
+) -> None:
+    await record(session, "other")
+    await record(session)
+
+    await asyncio.wait_for(
+        session.await_claimable(JobClaimWait(names={"absent", NAME})),
+        1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_waits_while_no_job_of_the_names_is_claimable(
+    session: JobsStoreSession,
+) -> None:
+    await record(session, "other")
+    await claimed(session, uuid4())  # claimable again at its deadline only
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(session.await_claimable(JobClaimWait(names={NAME})), 0.3)
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_of_no_names_matches_nothing(session: JobsStoreSession) -> None:
+    await record(session)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(session.await_claimable(JobClaimWait(names=set())), 0.3)
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_returns_once_a_job_is_recorded(session: JobsStoreSession) -> None:
+    waiting: asyncio.Task[None] = await waiting_for_claimable(session, frozenset(("a", NAME)))
+    await record(session)
+
+    await asyncio.wait_for(waiting, WOKEN)
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_returns_once_a_job_is_given_back(
+    session: JobsStoreSession,
+) -> None:
+    runner: UUID = uuid4()
+    request: JobRequest = await claimed(session, runner)
+    waiting: asyncio.Task[None] = await waiting_for_claimable(session)
+    await session.release(
+        JobRelease(runner=runner, identifier=request.identifier, outcome=JobReturn())
+    )
+
+    await asyncio.wait_for(waiting, WOKEN)
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_returns_once_a_retry_is_due(session: JobsStoreSession) -> None:
+    runner: UUID = uuid4()
+    request: JobRequest = await claimed(session, runner)
+    waiting: asyncio.Task[None] = await waiting_for_claimable(session)
+    await session.release(
+        JobRelease(runner=runner, identifier=request.identifier, outcome=JobRetry(delay=SHORT))
+    )
+
+    await asyncio.wait_for(waiting, SHORT + WOKEN)
+    assert await claim(session) is not None
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_returns_once_a_claim_passes_its_deadline(
+    session: JobsStoreSession,
+) -> None:
+    await claimed(session, uuid4(), limit=SHORT)
+    waiting: asyncio.Task[None] = await waiting_for_claimable(session)
+
+    await asyncio.wait_for(waiting, SHORT + WOKEN)
+    assert await claim(session) is not None
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_returns_once_a_delayed_schedule_is_due(
+    session: JobsStoreSession,
+) -> None:
+    await schedule(session, delay=SHORT)
+    waiting: asyncio.Task[None] = await waiting_for_claimable(session)
+
+    await asyncio.wait_for(waiting, SHORT + WOKEN)
+    assert await claim(session) is not None
+
+
+@pytest.mark.asyncio
+async def test_await_claimable_cancelled_leaves_the_store_as_it_was(
+    session: JobsStoreSession,
+) -> None:
+    waiting: asyncio.Task[None] = await waiting_for_claimable(session)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    identifier: UUID = await record(session)
+    await asyncio.wait_for(session.await_claimable(JobClaimWait(names={NAME})), 1)
+    request: JobRequest | None = await claim(session)
+    assert request is not None
+    assert request.identifier == identifier
+
+
+@pytest.mark.asyncio
+async def test_await_outcome_returns_at_once_for_a_settled_job(session: JobsStoreSession) -> None:
+    runner: UUID = uuid4()
+    request: JobRequest = await claimed(session, runner)
+    await session.release(
+        JobRelease(runner=runner, identifier=request.identifier, outcome=JobFinish(content=CONTENT))
+    )
+
+    outcome = await asyncio.wait_for(
+        session.await_outcome(JobOutcomeWait(identifier=request.identifier)),
+        1,
+    )
+    assert isinstance(outcome, JobResult)
+    assert same_json(json.loads(outcome.content), json.loads(CONTENT))
+
+
+@pytest.mark.asyncio
+async def test_await_outcome_is_missing_for_an_unknown_job(session: JobsStoreSession) -> None:
+    outcome = await asyncio.wait_for(
+        session.await_outcome(JobOutcomeWait(identifier=uuid4())),
+        1,
+    )
+    assert outcome is Missing
+
+
+@pytest.mark.asyncio
+async def test_await_outcome_returns_once_the_job_finishes(session: JobsStoreSession) -> None:
+    runner: UUID = uuid4()
+    request: JobRequest = await claimed(session, runner)
+    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, request.identifier)
+    await session.release(
+        JobRelease(runner=runner, identifier=request.identifier, outcome=JobFinish(content=CONTENT))
+    )
+
+    outcome = await asyncio.wait_for(waiting, WOKEN)
+    assert isinstance(outcome, JobResult)
+    assert outcome.identifier == request.identifier
+    assert same_json(json.loads(outcome.content), json.loads(CONTENT))
+
+
+@pytest.mark.asyncio
+async def test_await_outcome_returns_once_the_job_fails(session: JobsStoreSession) -> None:
+    runner: UUID = uuid4()
+    request: JobRequest = await claimed(session, runner)
+    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, request.identifier)
+    await session.release(
+        JobRelease(
+            runner=runner,
+            identifier=request.identifier,
+            outcome=JobFail(detail="ValueError"),
+        )
+    )
+
+    assert await asyncio.wait_for(waiting, WOKEN) == JobError(
+        name=NAME,
+        identifier=request.identifier,
+        detail="ValueError",
+    )
+
+
+@pytest.mark.asyncio
+async def test_await_outcome_returns_once_the_job_is_cancelled(
+    session: JobsStoreSession,
+) -> None:
+    identifier: UUID = await record(session)
+    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, identifier)
+    await session.cancel(JobCancel(identifier=identifier))
+
+    assert await asyncio.wait_for(waiting, WOKEN) == JobCancelled(name=NAME, identifier=identifier)
+
+
+@pytest.mark.asyncio
+async def test_await_outcome_returns_once_a_late_result_finishes_the_job(
+    session: JobsStoreSession,
+) -> None:
+    runner: UUID = uuid4()
+    request: JobRequest = await expired(session, runner)
+    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, request.identifier)
+    await session.release(
+        JobRelease(runner=runner, identifier=request.identifier, outcome=JobFinish(content=CONTENT))
+    )
+
+    outcome = await asyncio.wait_for(waiting, WOKEN)
+    assert isinstance(outcome, JobResult)
+
+
+@pytest.mark.asyncio
+async def test_await_outcome_waits_through_a_retry_and_a_return(
+    session: JobsStoreSession,
+) -> None:
+    runner: UUID = uuid4()
+    request: JobRequest = await claimed(session, runner)
+    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, request.identifier)
+    await session.release(
+        JobRelease(runner=runner, identifier=request.identifier, outcome=JobRetry(delay=0.0))
+    )
+    again: UUID = uuid4()
+    assert await claim(session, again) is not None
+    await session.release(
+        JobRelease(runner=again, identifier=request.identifier, outcome=JobReturn())
+    )
+    await asyncio.sleep(0.3)  # read again meanwhile by a store which polls
+    assert not waiting.done()
+
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    assert await session.fetch(JobFetch(identifier=request.identifier)) == JobPending(
+        name=NAME, identifier=request.identifier
+    )

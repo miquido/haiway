@@ -13,7 +13,7 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 from asyncpg.exceptions import InterfaceError
 
 from haiway import ctx
-from haiway.context.jobs.types import JobClaim
+from haiway.context.jobs.types import JobClaim, JobClaimWait
 from haiway.postgres import (
     PostgresConnection,
     PostgresConnectionPool,
@@ -373,6 +373,29 @@ async def test_cancelled_claim_terminates_the_candidate_query(
             _claim(_connection_pool(monkeypatch, connection)),
             cancel_when=connection.hanging_entered,
         )
+
+    assert task.cancelled()
+    assert connection.events == ["fetch", "release", "fetch", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_cancelled_claimable_wait_terminates_its_read(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # the read of a wait runs outside of a transaction block, as the candidate query does, and
+    # a wait is cancelled often - by the bound of the runtime and by the shutdown
+    connection = _DriverConnection(
+        stalled=True,
+        hanging=jobs_module.JOB_CLAIMABLE_DELAY_STATEMENT,
+        rows=_STORE_ROWS,
+    )
+
+    async def waiting() -> None:
+        async with PostgresJobStore(_connection_pool(monkeypatch, connection)).open() as session:
+            await session.await_claimable(JobClaimWait(names={"job"}))
+
+    async with ctx.scope("test"):
+        task = await _finished(waiting(), cancel_when=connection.hanging_entered)
 
     assert task.cancelled()
     assert connection.events == ["fetch", "release", "fetch", "terminate", "release"]

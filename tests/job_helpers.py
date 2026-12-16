@@ -9,10 +9,12 @@ from haiway.context.jobs import (
     Job,
     JobCancel,
     JobClaim,
+    JobClaimWait,
     JobError,
     JobFail,
     JobFetch,
     JobFinish,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -24,6 +26,7 @@ from haiway.context.jobs import (
     JobScheduleDrop,
     JobSchedulePut,
     JobSchedulesQuery,
+    JobSettledOutcome,
     JobSpawn,
     JobsStoreSession,
     JobSummary,
@@ -156,6 +159,25 @@ class MemoryStore:
 
         return job.outcome
 
+    async def await_claimable(
+        self,
+        wait: JobClaimWait,
+    ) -> None:
+        await asyncio.sleep(0.01)  # a store which polls: claimed after every read
+
+    async def await_outcome(
+        self,
+        wait: JobOutcomeWait,
+    ) -> JobSettledOutcome:
+        while True:
+            outcome: JobResult | JobError | JobPending | Missing = await self.fetch(
+                JobFetch(identifier=wait.identifier)
+            )
+            if not isinstance(outcome, JobPending):
+                return outcome
+
+            await asyncio.sleep(0.01)
+
     async def query(
         self,
         query: JobQuery,
@@ -191,8 +213,10 @@ class MemoryStore:
         yield JobsStoreSession(
             recording=self.record,
             claiming=self.claim,
+            claim_awaiting=self.await_claimable,
             releasing=self.release,
             fetching=self.fetch,
+            outcome_awaiting=self.await_outcome,
             cancelling=self.cancel,
             querying=self.query,
             scheduling=self.schedule,

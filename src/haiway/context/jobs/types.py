@@ -19,6 +19,7 @@ __all__ = (
     "JobCancelled",
     "JobCancelledException",
     "JobClaim",
+    "JobClaimWait",
     "JobContentRejected",
     "JobError",
     "JobException",
@@ -27,6 +28,7 @@ __all__ = (
     "JobFetchOutcome",
     "JobFinish",
     "JobObservabilityPreparing",
+    "JobOutcomeWait",
     "JobPending",
     "JobQuery",
     "JobRelease",
@@ -39,6 +41,7 @@ __all__ = (
     "JobScheduleDrop",
     "JobSchedulePut",
     "JobSchedulesQuery",
+    "JobSettledOutcome",
     "JobSpawn",
     "JobStatus",
     "JobSummary",
@@ -300,6 +303,20 @@ class JobClaim(State):
 
 
 @final
+class JobClaimWait(State):
+    """
+    A wait until a job of any of the names may be claimable.
+
+    Attributes
+    ----------
+    names : Set[str]
+        The names of the jobs waited for, an empty set matches nothing.
+    """
+
+    names: Set[str]
+
+
+@final
 class JobFinish(State):
     """
     The release of a claim which finished the job.
@@ -426,6 +443,24 @@ class JobFetch(State):
 
 
 type JobFetchOutcome = JobResult | JobError | JobCancelled | JobPending | Missing
+
+
+@final
+class JobOutcomeWait(State):
+    """
+    A wait until a job is settled.
+
+    Attributes
+    ----------
+    identifier : UUID
+        The identifier of the job.
+    """
+
+    identifier: UUID
+
+
+# the outcome of a settled job, or Missing when the store does not hold it
+type JobSettledOutcome = JobResult | JobError | JobCancelled | Missing
 
 
 @final
