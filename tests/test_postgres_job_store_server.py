@@ -150,13 +150,14 @@ class Database:
             identifier,
         )
 
-    async def versions(self) -> list[int]:
-        return [
-            row["version"]
+    async def tables(self) -> set[str]:
+        return {
+            row["tablename"]
             for row in await self.admin.fetch(
-                "SELECT version FROM haiway_jobs_migrations ORDER BY version"
+                "SELECT tablename FROM pg_tables WHERE schemaname = $1",
+                self.schema,
             )
-        ]
+        }
 
 
 @pytest_asyncio.fixture
@@ -222,20 +223,7 @@ def summarize(page: Sequence[object]) -> list[object]:
 async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None:
     await blank.migrate()
     await blank.migrate()
-    assert await blank.versions() == [1, 2]
-    tables = {
-        row["tablename"]
-        for row in await blank.admin.fetch(
-            "SELECT tablename FROM pg_tables WHERE schemaname = $1",
-            blank.schema,
-        )
-    }
-    assert tables == {
-        "haiway_jobs",
-        "haiway_job_attempts",
-        "haiway_job_schedules",
-        "haiway_jobs_migrations",
-    }
+    assert await blank.tables() == {"haiway_jobs", "haiway_job_attempts", "haiway_job_schedules"}
     indexes = {
         row["indexname"]
         for row in await blank.admin.fetch(
@@ -264,9 +252,24 @@ async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None
 
 
 @pytest.mark.asyncio
-async def test_concurrent_migrations_record_each_version_once(blank: Database) -> None:
-    await gather(blank.migrate(), blank.migrate())
-    assert await blank.versions() == [1, 2]
+async def test_setup_of_a_schema_in_use_waits_for_no_writes(blank: Database) -> None:
+    await blank.migrate()
+    async with blank.admin.transaction():
+        # an uncommitted write of a store holds its lock on the table until the end
+        await blank.admin.execute(
+            "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
+            " VALUES ($1, 'held', '{}', 'pending', now(), now())",
+            uuid4(),
+        )
+        await migrate_postgres_jobs(blank.pool(), timeout=0.3)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_setups_create_the_schema_once(blank: Database) -> None:
+    await gather(*(blank.migrate() for _ in range(4)))
+    assert await blank.tables() == {"haiway_jobs", "haiway_job_attempts", "haiway_job_schedules"}
+    async with blank.store().open():
+        pass
 
 
 @pytest.mark.asyncio
@@ -276,13 +279,20 @@ async def test_migrate_on_an_open_store_raises_and_changes_nothing(database: Dat
         with pytest.raises(PostgresException):
             await migrate_postgres_jobs(pool)
 
-    assert await database.versions() == [1, 2]
+    assert await database.tables() == {
+        "haiway_jobs",
+        "haiway_job_attempts",
+        "haiway_job_schedules",
+    }
 
 
 @pytest.mark.asyncio
-async def test_open_checks_the_schema_version(blank: Database) -> None:
+async def test_open_checks_the_schema_exists(blank: Database) -> None:
     store = blank.store()
-    with pytest.raises(PostgresException):
+    with pytest.raises(
+        PostgresException,
+        match=r"^Job store schema is missing - run migrate_postgres_jobs\(\)$",
+    ):
         async with store.open():
             pass
 
@@ -290,7 +300,13 @@ async def test_open_checks_the_schema_version(blank: Database) -> None:
     async with store.open():
         pass
 
-    await blank.admin.execute("INSERT INTO haiway_jobs_migrations (version) VALUES (3)")
+    # a schema missing one of its tables was not set up either
+    await blank.admin.execute("DROP TABLE haiway_job_schedules")
+    with pytest.raises(PostgresException, match="schema is missing"):
+        async with store.open():
+            pass
+
+    await blank.migrate()
     async with store.open():
         pass
 
@@ -1921,36 +1937,6 @@ async def test_occurrence_settled_after_many_grid_points_has_one_successor_on_th
     assert await database.admin.fetchval(
         "SELECT following FROM haiway_job_schedules WHERE key = 'k'"
     ) == claimable + timedelta(seconds=60)
-
-
-@pytest.mark.asyncio
-async def test_open_refuses_the_first_version_and_migrate_upgrades_it(blank: Database) -> None:
-    await blank.admin.execute(jobs_module.JOBS_MIGRATIONS_TABLE_CREATE_STATEMENT)
-    await blank.admin.execute(jobs_module.JOBS_SCHEMA_VERSION_1)
-    await blank.admin.execute("INSERT INTO haiway_jobs_migrations (version) VALUES (1)")
-    kept: UUID = uuid4()
-    await blank.admin.execute(
-        "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
-        " VALUES ($1, 'job', '{}', 'pending', statement_timestamp(), statement_timestamp())",
-        kept,
-    )
-    store: JobsStore = blank.store()
-    with pytest.raises(PostgresException, match="version is 1, the store needs 2"):
-        async with store.open():
-            pass
-
-    await blank.migrate()
-
-    assert await blank.versions() == [1, 2]
-    async with store.open() as session:
-        page = await session.query(JobQuery(pagination=Pagination.of(limit=10)))
-        assert [(item.identifier, item.schedule) for item in page.items] == [(kept, Missing)]
-        stored: JobSchedule = await session.schedule(put())
-        assert (await database_job_schedule(blank, stored.occurrence)) == "k"
-
-
-async def database_job_schedule(database: Database, identifier: UUID) -> str | None:
-    return (await database.job(identifier))["schedule"]
 
 
 @pytest.mark.asyncio

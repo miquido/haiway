@@ -223,8 +223,8 @@ class JobsStoreSession(State):
         and ``following`` is a period after that time. For a key the store holds with an equal
         definition - the same name, argument, period and delay, the argument compared as the
         store compares JSON - and an occurrence which is not settled, it changes nothing.
-        Otherwise it stores the new definition. An occurrence settled already, by a store which
-        records no successor such as an earlier version sharing the database, is left as it is
+        Otherwise it stores the new definition. An occurrence settled already without a successor,
+        such as by a change made directly in the database, is left as it is
         and a pending job of the new name and argument becomes the occurrence, recorded in the
         same step: claimable from the first grid point after the time of the operation, by the
         rule of a successor above, when the period and the delay are unchanged, otherwise from

@@ -336,9 +336,9 @@ async def test_failed_termination_does_not_replace_the_cancellation() -> None:
     assert connection.events == ["begin", "release"]
 
 
-# the schema check of the store reads the latest version, and the claim finds one candidate
+# the schema check of the store finds the schema, and the claim finds one candidate
 _STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
-    jobs_module.JOBS_MIGRATIONS_LATEST_STATEMENT: ({"version": jobs_module.JOBS_LATEST_VERSION},),
+    jobs_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"present": True},),
     jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
         {
             "identifier": UUID(int=2),

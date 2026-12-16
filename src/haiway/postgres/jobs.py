@@ -344,17 +344,19 @@ async def migrate_postgres_jobs(
     timeout: float = 300.0,
 ) -> None:
     """
-    Install or upgrade the schema of the Postgres job store.
+    Install the schema of the Postgres job store.
 
-    Enters ``pool``, runs every migration not recorded yet under an advisory lock, each in its
-    own transaction, and exits the pool. It needs no ``Postgres`` in the context and records
-    nothing in the ``migrations`` table of ``execute_migrations``.
+    Enters ``pool``, creates every table and index of the store which does not exist yet, in one
+    transaction under an advisory lock, and exits the pool. Running it again, or from several
+    processes at once, changes nothing, and a schema whose tables all exist is not touched, so
+    it takes no lock on them. It needs no ``Postgres`` in the context and does not use
+    the ``migrations`` table of ``execute_migrations``.
 
     Parameters
     ----------
     pool : PostgresConnectionPool
-        The pool to migrate through. It must not be entered, nor be the pool of an open
-        store.
+        The pool to set the schema up through. It must not be entered, nor be the pool of an
+        open store.
     timeout : float, default=300.0
         Seconds any statement may wait for a lock, as PostgreSQL ``lock_timeout``.
         ``0`` disables the bound, a positive value is rounded up to whole milliseconds.
@@ -365,55 +367,38 @@ async def migrate_postgres_jobs(
         When ``timeout`` is not finite, is negative or is a ``bool``.
     PostgresException
         When a statement fails, the lock is not acquired within ``timeout``, or the pool is
-        entered already. A failed migration is rolled back.
+        entered already. A failed setup is rolled back.
     """
     if isinstance(timeout, bool) or not isfinite(timeout) or timeout < 0:
-        raise ValueError(f"Migration timeout has to be finite and not below 0: {timeout!r}")
+        raise ValueError(f"Schema setup timeout has to be finite and not below 0: {timeout!r}")
 
     # whole milliseconds, a bound under one never becomes the 0 which disables it
     lock_timeout: str = f"{ceil(timeout * 1000)}ms"
     async with pool, pool.acquire_connection() as connection:
-        ctx.log_info("Preparing job store migrations...")
+        ctx.log_info("Setting up the job store schema...")
         cancelled: bool = False
         try:
-            with _operation("migrate"):
+            with _operation("schema setup"):
                 await connection.execute(MIGRATIONS_LOCK_TIMEOUT_STATEMENT, lock_timeout)
                 await connection.execute(
                     MIGRATIONS_ADVISORY_LOCK_STATEMENT,
-                    JOBS_MIGRATIONS_ADVISORY_LOCK_KEY,
+                    JOBS_SCHEMA_ADVISORY_LOCK_KEY,
                 )
-                await connection.execute(JOBS_MIGRATIONS_TABLE_CREATE_STATEMENT)
-                recorded: Set[int] = {
-                    row.get_int("version", required=True)
-                    for row in await connection.fetch(JOBS_MIGRATIONS_VERSIONS_STATEMENT)
-                }
-                pending: Sequence[int] = [
-                    version for version in sorted(JOBS_MIGRATIONS) if version not in recorded
-                ]
-                ctx.log_info(
-                    f"...current schema version: {max(recorded, default=0)},"
-                    f" migrations to apply: {len(pending)}..."
-                )
-                for version in pending:
-                    ctx.log_info(f"...executing job store migration {version}...")
-                    try:
-                        async with connection.transaction():
-                            await connection.execute(JOBS_MIGRATIONS[version])
-                            await connection.execute(
-                                JOBS_MIGRATION_COMPLETION_STATEMENT,
-                                version,
-                            )
-
-                    except Exception as exc:
-                        ctx.log_error(
-                            f"...job store migration {version} failed...",
-                            exception=exc,
+                try:
+                    async with connection.transaction():
+                        # a schema set up already is left alone: creating an index which exists
+                        # still takes a SHARE lock on its table, holding up the writes of stores
+                        rows: Sequence[PostgresRow] = await connection.fetch(
+                            JOBS_SCHEMA_CHECK_STATEMENT
                         )
-                        raise
+                        if not rows[0].get_bool("present", required=True):
+                            await connection.execute(JOBS_SCHEMA)
 
-                    ctx.log_info(f"...job store migration {version} completed...")
+                except Exception as exc:
+                    ctx.log_error("...job store schema setup failed...", exception=exc)
+                    raise
 
-                ctx.log_info("...job store migrations completed successfully!")
+                ctx.log_info("...job store schema set up successfully!")
 
         except CancelledError:
             # a transaction cancelled meanwhile terminated the connection, and closing the
@@ -422,18 +407,17 @@ async def migrate_postgres_jobs(
             raise
 
         finally:
-            # best effort: the pool is closed at the end of the migration, which ends the
-            # session holding both, and a failure here must not replace the failure of the
-            # migration
+            # best effort: the pool is closed at the end of the setup, which ends the session
+            # holding both, and a failure here must not replace the failure of the setup
             if not cancelled:
                 try:
                     await connection.execute(
                         MIGRATIONS_ADVISORY_UNLOCK_STATEMENT,
-                        JOBS_MIGRATIONS_ADVISORY_LOCK_KEY,
+                        JOBS_SCHEMA_ADVISORY_LOCK_KEY,
                     )
 
                 except Exception as exc:
-                    ctx.log_error("Failed to release job store migration lock", exception=exc)
+                    ctx.log_error("Failed to release job store schema lock", exception=exc)
 
                 try:
                     await connection.execute(MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT)
@@ -470,24 +454,12 @@ class _PostgresJobs:
             )
 
     async def _check_schema(self) -> None:
-        recorded: int | None
         with _operation("schema check"):
-            try:
-                rows: Sequence[PostgresRow] = await self._run(JOBS_MIGRATIONS_LATEST_STATEMENT)
-                recorded = rows[0].get_int("version") if rows else None
+            rows: Sequence[PostgresRow] = await self._run(JOBS_SCHEMA_CHECK_STATEMENT)
+            present: bool = rows[0].get_bool("present", required=True)
 
-            except PostgresException as exc:
-                if exc.sqlstate != PostgresErrorCode.undefined_table:
-                    raise
-
-                recorded = None
-
-        if recorded is None or recorded < JOBS_LATEST_VERSION:
-            message: str = (
-                "Job store schema version is "
-                f"{'missing' if recorded is None else recorded}, the store needs"
-                f" {JOBS_LATEST_VERSION} - run migrate_postgres_jobs()"
-            )
+        if not present:
+            message: str = "Job store schema is missing - run migrate_postgres_jobs()"
             ctx.log_error(message)
             raise PostgresException(message)
 
@@ -876,8 +848,8 @@ def PostgresJobStore(
     store never uses a connection found in the context. Create the pool with
     ``connection_reset="minimal"``: no operation of the store leaves session state, so the reset
     query of each release is a round trip spent for nothing. Use one store for each runtime.
-    Install the schema first with ``migrate_postgres_jobs``; opening the store checks its
-    version.
+    Install the schema first with ``migrate_postgres_jobs``; opening the store checks that it
+    exists.
 
     The ``statuses`` filter of ``query`` is evaluated by the clock of the database server,
     while ``JobSummary.status`` is derived by the local clock, so a row listed as claimed can
@@ -899,12 +871,11 @@ def PostgresJobStore(
     last attempt, ``"claimed"`` and ``"pending"`` after a deadline included by the clock of the
     database. A cancellation sets the stored status of a pending job to ``'cancelled'``, clears
     its claimable time and records the time of the cancellation, in one transaction with the
-    next occurrence when the job is the occurrence of a schedule. Later schema
-    versions are additive and compatible with stores of earlier versions: a store opens a
-    schema of a higher version than its own. PostgreSQL 16 is the minimum verified version.
+    next occurrence when the job is the occurrence of a schedule. PostgreSQL 16 is the minimum
+    verified version.
 
-    A row holding a status or an attempt outcome which a newer version wrote and this one does
-    not know raises ``PostgresException`` naming the value when it is read.
+    A row holding a status or an attempt outcome which the store does not know raises
+    ``PostgresException`` naming the value when it is read.
 
     Parameters
     ----------
@@ -914,7 +885,7 @@ def PostgresJobStore(
     Returns
     -------
     JobsStore
-        A store whose opening enters the pool and checks the schema version.
+        A store whose opening enters the pool and checks that the schema exists.
 
     Raises
     ------
@@ -930,34 +901,18 @@ def PostgresJobStore(
         JSON, or a value over the size limits of ``JSONB``. Its message never holds the content.
     PostgresException
         From opening when the pool cannot be created, is entered already, or the schema is
-        missing or older than the store's, from every operation when a statement fails or no
-        connection is acquired in time, and from a value of a column this version does not
-        know.
+        missing, from every operation when a statement fails or no connection is acquired in
+        time, and from a value of a column the store does not know.
     """
     return JobsStore(opening=_PostgresJobs(pool).open)
 
 
-JOBS_MIGRATIONS_ADVISORY_LOCK_KEY: Final[int] = 1264456024
+JOBS_SCHEMA_ADVISORY_LOCK_KEY: Final[int] = 1264456024
 
-JOBS_MIGRATIONS_TABLE_CREATE_STATEMENT: Final[str] = """\
-CREATE TABLE IF NOT EXISTS haiway_jobs_migrations (
-    version INTEGER PRIMARY KEY CHECK (version >= 0),
-    executed_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
-);\
-"""
-JOBS_MIGRATIONS_VERSIONS_STATEMENT: Final[str] = """\
-SELECT version FROM haiway_jobs_migrations ORDER BY version;\
-"""
-JOBS_MIGRATIONS_LATEST_STATEMENT: Final[str] = """\
-SELECT max(version) AS version FROM haiway_jobs_migrations;\
-"""
-JOBS_MIGRATION_COMPLETION_STATEMENT: Final[str] = """\
-INSERT INTO haiway_jobs_migrations (version) VALUES ($1::INTEGER);\
-"""
-
-# the version table is created by `migrate` itself, before any of these run
-JOBS_SCHEMA_VERSION_1: Final[str] = """\
-CREATE TABLE haiway_jobs (
+# the whole schema, see JOB_SCHEDULE_CHAIN_STATEMENT for the schedules. Every part is created only
+# when it does not exist yet, so the setup can run again
+JOBS_SCHEMA: Final[str] = """\
+CREATE TABLE IF NOT EXISTS haiway_jobs (
     identifier UUID PRIMARY KEY,
     name TEXT NOT NULL CHECK (name <> ''),
     argument JSONB NOT NULL,
@@ -974,26 +929,29 @@ CREATE TABLE haiway_jobs (
     claimable TIMESTAMPTZ,
     -- when the job was cancelled, set exactly for the status 'cancelled'
     cancelled TIMESTAMPTZ,
+    -- the key of the schedule which recorded the job, kept when the schedule is gone
+    schedule TEXT,
     CHECK ((status = 'finished') = (result IS NOT NULL)),
     CONSTRAINT haiway_jobs_cancelled_check CHECK ((status = 'cancelled') = (cancelled IS NOT NULL)),
     CONSTRAINT haiway_jobs_claimable_check CHECK ((status = 'pending') = (claimable IS NOT NULL))
 );
 
-CREATE INDEX haiway_jobs_claim ON haiway_jobs (name, claimable, identifier)
+CREATE INDEX IF NOT EXISTS haiway_jobs_claim ON haiway_jobs (name, claimable, identifier)
     WHERE status = 'pending';
 
-CREATE INDEX haiway_jobs_created ON haiway_jobs (created, identifier);
+CREATE INDEX IF NOT EXISTS haiway_jobs_created ON haiway_jobs (created, identifier);
 
 -- a query by names reads each name and stored status on its own, in the order of the page
-CREATE INDEX haiway_jobs_name_statuses ON haiway_jobs (name, status, created, identifier);
+CREATE INDEX IF NOT EXISTS haiway_jobs_name_statuses
+    ON haiway_jobs (name, status, created, identifier);
 
-CREATE INDEX haiway_jobs_statuses ON haiway_jobs (status, created, identifier);
+CREATE INDEX IF NOT EXISTS haiway_jobs_statuses ON haiway_jobs (status, created, identifier);
 
 -- the pending jobs are few against the settled history: a sample of the default size can miss
 -- them all, and the claim would leave its index for the status index
 ALTER TABLE haiway_jobs ALTER COLUMN status SET STATISTICS 1000;
 
-CREATE TABLE haiway_job_attempts (
+CREATE TABLE IF NOT EXISTS haiway_job_attempts (
     job UUID NOT NULL REFERENCES haiway_jobs (identifier) ON DELETE CASCADE,
     number INTEGER NOT NULL CHECK (number >= 1),
     runner UUID NOT NULL,
@@ -1006,15 +964,9 @@ CREATE TABLE haiway_job_attempts (
     PRIMARY KEY (job, number),
     CHECK ((ended IS NULL) = (outcome IS NULL)),
     CHECK (detail IS NULL OR COALESCE(outcome IN ('failed', 'retried'), FALSE))
-);\
-"""
+);
 
-# schedules, see JOB_SCHEDULE_CHAIN_STATEMENT
-JOBS_SCHEMA_VERSION_2: Final[str] = """\
--- the key of the schedule which recorded the job, kept when the schedule is gone
-ALTER TABLE haiway_jobs ADD COLUMN schedule TEXT;
-
-CREATE TABLE haiway_job_schedules (
+CREATE TABLE IF NOT EXISTS haiway_job_schedules (
     key TEXT PRIMARY KEY CHECK (key <> ''),
     name TEXT NOT NULL CHECK (name <> ''),
     argument JSONB NOT NULL,
@@ -1029,10 +981,14 @@ CREATE TABLE haiway_job_schedules (
 );\
 """
 
-# every schema version by number, the latest one is the highest
-JOBS_MIGRATIONS: Final[Mapping[int, str]] = {1: JOBS_SCHEMA_VERSION_1, 2: JOBS_SCHEMA_VERSION_2}
-
-JOBS_LATEST_VERSION: Final[int] = max(JOBS_MIGRATIONS)
+# whether the schema was set up: its tables, found through the search path as every statement
+# finds them
+JOBS_SCHEMA_CHECK_STATEMENT: Final[str] = """\
+SELECT
+    to_regclass('haiway_jobs') IS NOT NULL
+    AND to_regclass('haiway_job_attempts') IS NOT NULL
+    AND to_regclass('haiway_job_schedules') IS NOT NULL AS present;\
+"""
 
 # the database clock is the only clock: every time is a statement time of the server
 # $1 identifier, $2 name, $3 argument, $4 origin, NULL for none. Claimable from its creation
@@ -1328,11 +1284,11 @@ FOR UPDATE OF s;\
 # $1 key, $2 name, $3 argument, $4 period, $5 delay, $6 the locked occurrence, without attempts
 # or settled, $7 identifier of the new occurrence. Replaces the occurrence by a job of the new
 # definition, claimable after the delay when the timing changed. Otherwise a pending occurrence
-# is replaced from its own time, and one settled by a store of an earlier version, which records
-# no successor, is followed from the first grid point after the time of the statement, as the
-# chain does. The old one is cancelled while it is pending, which is no occurrence any more to
-# chain, and a settled one is left as it is. Every part reads the jobs as they were before the
-# statement, so the time of the new one follows the status the lock found
+# is replaced from its own time, and one settled without its successor is followed from the first
+# grid point after the time of the statement, as the chain does. The old one is cancelled while it
+# is pending, which is no occurrence any more to chain, and a settled one is left as it is. Every
+# part reads the jobs as they were before the statement, so the time of the new one follows the
+# status the lock found
 JOB_SCHEDULE_REPLACE_STATEMENT: Final[str] = "\n".join(
     (
         """\

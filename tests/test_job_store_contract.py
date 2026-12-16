@@ -132,8 +132,8 @@ async def session(kind: Kind) -> AsyncGenerator[JobsStoreSession]:
             yield opened
 
 
-# settles a job the way a store which records no successor does - a release of an earlier version
-# sharing the database: finished ends its running attempt, cancelled is for a job never claimed
+# settles a job without recording a successor, as a change made directly in the database does:
+# finished ends its running attempt, cancelled is for a job never claimed
 type Unchaining = Callable[[UUID, Literal["finished", "cancelled"]], Awaitable[None]]
 
 

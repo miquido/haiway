@@ -421,16 +421,14 @@ With a database store any process can schedule, whether or not it runs jobs: a w
 
 A schedule does not cover cron expressions or time zones: it is a fixed interval and a first delay.
 
-A schedule is kept by a chain of jobs, each settled run recording the next, and a release which
-predates this feature does not record it. When processes of an older release run jobs on a database
-which holds schedules - during a rolling deploy which is not finished, or after a rollback of the
-application - the older code settles the occurrences without creating the next one, and the
-schedules stop. The next call of `Jobs.schedule(...)` for such a key repairs it, whether the
-definition is the same or changed: the store records the next run in the same step, on the grid as
-if the run had settled at the time of the call (at the time of the call plus the delay when the
-period or the delay changed), and the settled run is left as it is. Scheduling at the start-up of
-each replica therefore repairs the schedules once the newer release runs. Until then the schedule
-does not run, and its settled run is still referenced by it, so its row cannot be deleted, see
+A schedule is kept by a chain of jobs, each settled run recording the next. A run settled without
+recording the next one - only possible by changing the database directly - stops the schedule until
+the next call of `Jobs.schedule(...)` for its key, which repairs it whether the definition is the
+same or changed: the store records the next run in the same step, on the grid as if the run had
+settled at the time of the call (at the time of the call plus the delay when the period or the delay
+changed), and the settled run is left as it is. Scheduling at the start-up of each replica therefore
+repairs such a schedule at the next start. Until then the schedule does not run, and its settled run
+is still referenced by it, so its row cannot be deleted, see
 [Postgres](../features/postgres.md#retention).
 
 ## Binding the Runtime

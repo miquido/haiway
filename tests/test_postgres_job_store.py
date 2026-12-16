@@ -16,7 +16,6 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 from asyncpg.exceptions import (
     InvalidTextRepresentationError,
     ProgramLimitExceededError,
-    UndefinedTableError,
     UniqueViolationError,
     UntranslatableCharacterError,
 )
@@ -130,12 +129,17 @@ class _Connection:
                 raise error
 
     async def fetch(self, statement: str, *args: Any) -> list[_Record]:
+        # the schema check of opening names every table: neither scripted errors nor the hold
+        # are meant for it
+        if statement == jobs_module.JOBS_SCHEMA_CHECK_STATEMENT:
+            self.calls.append((statement, args))
+            return [_Record(row) for row in self.schema_rows]
+
         self._answer(statement, args)
-        if self.hold is not None and "haiway_jobs_migrations" not in statement:
+        if self.hold is not None:
             await self.hold.wait()
 
-        rows = self.schema_rows if "max(version)" in statement else self.rows
-        return [_Record(row) for row in rows]
+        return [_Record(row) for row in self.rows]
 
     async def execute(self, statement: str, *args: Any) -> str:
         self._answer(statement, args)
@@ -191,7 +195,7 @@ class _Pool:
 def _pool(
     monkeypatch: MonkeyPatch,
     *,
-    version: int | None = jobs_module.JOBS_LATEST_VERSION,
+    schema_present: bool = True,
 ) -> tuple[PostgresConnectionPool, _Pool]:
     pool = _Pool()
 
@@ -199,8 +203,7 @@ def _pool(
         return pool
 
     monkeypatch.setattr(client_module, "create_pool", create_pool)
-    if version is not None:
-        pool.connection.schema_rows = [{"version": version}]
+    pool.connection.schema_rows = [{"present": schema_present}]
 
     return PostgresConnectionPool(connection_limit=2), pool
 
@@ -208,9 +211,9 @@ def _pool(
 def _store(
     monkeypatch: MonkeyPatch,
     *,
-    version: int | None = jobs_module.JOBS_LATEST_VERSION,
+    schema_present: bool = True,
 ) -> tuple[JobsStore, _Pool]:
-    connection_pool, pool = _pool(monkeypatch, version=version)
+    connection_pool, pool = _pool(monkeypatch, schema_present=schema_present)
     return PostgresJobStore(connection_pool), pool
 
 
@@ -944,16 +947,16 @@ async def test_release_of_a_job_the_store_does_not_hold_ends_after_the_lock(
 
 def test_schema_indexes_jobs_by_stored_status_in_creation_order() -> None:
     assert (
-        "CREATE INDEX haiway_jobs_statuses ON haiway_jobs (status, created, identifier);"
-        in jobs_module.JOBS_SCHEMA_VERSION_1
+        "CREATE INDEX IF NOT EXISTS haiway_jobs_statuses ON haiway_jobs"
+        " (status, created, identifier);" in jobs_module.JOBS_SCHEMA
     )
 
 
 def test_schema_indexes_jobs_by_name_and_stored_status_in_creation_order() -> None:
-    schema: str = jobs_module.JOBS_SCHEMA_VERSION_1
+    schema: str = jobs_module.JOBS_SCHEMA
     assert (
-        "CREATE INDEX haiway_jobs_name_statuses ON haiway_jobs (name, status, created, identifier);"
-        in schema
+        "CREATE INDEX IF NOT EXISTS haiway_jobs_name_statuses\n"
+        "    ON haiway_jobs (name, status, created, identifier);" in schema
     )
     # every query by names reads the index above, which leads by the name as well
     assert "haiway_jobs_names" not in schema
@@ -962,7 +965,7 @@ def test_schema_indexes_jobs_by_name_and_stored_status_in_creation_order() -> No
 def test_schema_samples_the_stored_status_finely_enough_to_see_pending_jobs() -> None:
     assert (
         "ALTER TABLE haiway_jobs ALTER COLUMN status SET STATISTICS 1000;"
-        in jobs_module.JOBS_SCHEMA_VERSION_1
+        in jobs_module.JOBS_SCHEMA
     )
 
 
@@ -1135,53 +1138,50 @@ async def test_open_enters_pool_and_exit_closes_it_and_reopens(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", [None, 0])
-async def test_open_refuses_missing_or_old_schema_and_exits_pool(
+async def test_open_refuses_a_missing_schema_and_exits_pool(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch, schema_present=False)
+    with raises(
+        PostgresException,
+        match=r"^Job store schema is missing - run migrate_postgres_jobs\(\)$",
+    ):
+        async with store.open():
+            pass
+
+    assert pool.closed == 1
+
+
+def test_schema_check_looks_for_every_table_through_the_search_path() -> None:
+    check: str = jobs_module.JOBS_SCHEMA_CHECK_STATEMENT
+    for table in ("haiway_jobs", "haiway_job_attempts", "haiway_job_schedules"):
+        assert f"to_regclass('{table}') IS NOT NULL" in check
+        assert f"CREATE TABLE IF NOT EXISTS {table} (" in jobs_module.JOBS_SCHEMA
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema_present", (False, True))
+async def test_migrate_runs_the_schema_in_one_transaction_under_a_lock(
     monkeypatch: MonkeyPatch,
-    version: int | None,
+    schema_present: bool,
 ) -> None:
-    store, pool = _store(monkeypatch, version=version)
-    with raises(PostgresException, match="needs"):
-        async with store.open():
-            pass
-
-    assert pool.closed == 1
-
-
-@pytest.mark.asyncio
-async def test_open_maps_absent_table_to_schema_error(monkeypatch: MonkeyPatch) -> None:
-    store, pool = _store(monkeypatch)
-    pool.connection.errors = {"haiway_jobs_migrations": UndefinedTableError("x")}
-    with raises(PostgresException, match="missing"):
-        async with store.open():
-            pass
-
-    assert pool.closed == 1
-
-
-@pytest.mark.asyncio
-async def test_open_accepts_a_newer_schema(monkeypatch: MonkeyPatch) -> None:
-    store, _ = _store(monkeypatch, version=jobs_module.JOBS_LATEST_VERSION + 1)
-    async with store.open():
-        pass
-
-
-@pytest.mark.asyncio
-async def test_migrate_runs_unrecorded_versions_under_a_lock(monkeypatch: MonkeyPatch) -> None:
-    connection_pool, pool = _pool(monkeypatch, version=None)
+    connection_pool, pool = _pool(monkeypatch, schema_present=schema_present)
     await migrate_postgres_jobs(connection_pool, timeout=7)
-    calls = pool.connection.calls
-    statements = [statement.strip() for statement, _ in calls]
-    assert calls[0][1] == ("7000ms",)
-    assert calls[1][1] == (jobs_module.JOBS_MIGRATIONS_ADVISORY_LOCK_KEY,)
-    assert jobs_module.JOBS_MIGRATIONS_TABLE_CREATE_STATEMENT.strip() in statements
-    assert jobs_module.JOBS_SCHEMA_VERSION_1.strip() in statements
-    assert (jobs_module.JOBS_MIGRATION_COMPLETION_STATEMENT.strip(), (1,)) in [
-        (statement.strip(), args) for statement, args in calls
+    assert [(statement.strip(), args) for statement, args in pool.connection.calls] == [
+        (jobs_module.MIGRATIONS_LOCK_TIMEOUT_STATEMENT.strip(), ("7000ms",)),
+        (
+            jobs_module.MIGRATIONS_ADVISORY_LOCK_STATEMENT.strip(),
+            (jobs_module.JOBS_SCHEMA_ADVISORY_LOCK_KEY,),
+        ),
+        ("BEGIN", ()),
+        (jobs_module.JOBS_SCHEMA_CHECK_STATEMENT.strip(), ()),
+        # a schema set up already is not run again
+        *(() if schema_present else ((jobs_module.JOBS_SCHEMA.strip(), ()),)),
+        ("COMMIT", ()),
+        (
+            jobs_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip(),
+            (jobs_module.JOBS_SCHEMA_ADVISORY_LOCK_KEY,),
+        ),
+        (jobs_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip(), ()),
     ]
-    assert "BEGIN" in statements
-    assert statements[-3] == "COMMIT"
-    assert calls[-2][1] == (jobs_module.JOBS_MIGRATIONS_ADVISORY_LOCK_KEY,)
     assert pool.closed == 1
 
 
@@ -1214,20 +1214,13 @@ async def test_migrate_refuses_an_invalid_timeout(
 
 
 @pytest.mark.asyncio
-async def test_migrate_skips_recorded_versions(monkeypatch: MonkeyPatch) -> None:
-    connection_pool, pool = _pool(monkeypatch)
-    pool.connection.rows = [{"version": 1}]
-    await migrate_postgres_jobs(connection_pool)
-    statements = [statement.strip() for statement, _ in pool.connection.calls]
-    assert jobs_module.JOBS_SCHEMA_VERSION_1.strip() not in statements
-
-
-@pytest.mark.asyncio
-async def test_migrate_releases_lock_and_pool_when_a_migration_fails(
+async def test_migrate_releases_lock_and_pool_when_the_schema_fails(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    connection_pool, pool = _pool(monkeypatch, version=None)
-    pool.connection.errors = {"CREATE TABLE haiway_jobs (": UniqueViolationError("x")}
+    connection_pool, pool = _pool(monkeypatch, schema_present=False)
+    pool.connection.errors = {
+        "CREATE TABLE IF NOT EXISTS haiway_jobs (": UniqueViolationError("x"),
+    }
     with raises(PostgresException):
         await migrate_postgres_jobs(connection_pool)
 
@@ -1238,11 +1231,11 @@ async def test_migrate_releases_lock_and_pool_when_a_migration_fails(
 
 
 @pytest.mark.asyncio
-async def test_migrate_awaits_nothing_more_when_cancelled_in_a_migration(
+async def test_migrate_awaits_nothing_more_when_cancelled_in_the_schema(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    connection_pool, pool = _pool(monkeypatch, version=None)
-    pool.connection.errors = {"CREATE TABLE haiway_jobs (": asyncio.CancelledError()}
+    connection_pool, pool = _pool(monkeypatch, schema_present=False)
+    pool.connection.errors = {"CREATE TABLE IF NOT EXISTS haiway_jobs (": asyncio.CancelledError()}
     with raises(asyncio.CancelledError):
         await migrate_postgres_jobs(connection_pool)
 
@@ -1252,24 +1245,24 @@ async def test_migrate_awaits_nothing_more_when_cancelled_in_a_migration(
     assert pool.closed == 1
 
 
-def test_schema_keeps_version_table_out_of_the_first_migration() -> None:
-    assert "haiway_jobs_migrations" not in jobs_module.JOBS_SCHEMA_VERSION_1
+def test_schema_holds_the_columns_and_indexes_of_jobs_and_attempts() -> None:
     for index in ("haiway_jobs_claim", "haiway_jobs_created", "haiway_jobs_name_statuses"):
-        assert index in jobs_module.JOBS_SCHEMA_VERSION_1
-    assert "failure_reason" not in jobs_module.JOBS_SCHEMA_VERSION_1
+        assert index in jobs_module.JOBS_SCHEMA
+    assert "failure_reason" not in jobs_module.JOBS_SCHEMA
     for dropped in ("failure_detail", "updated"):
-        assert dropped not in jobs_module.JOBS_SCHEMA_VERSION_1
+        assert dropped not in jobs_module.JOBS_SCHEMA
     for column in ("ended TIMESTAMPTZ", "outcome TEXT", "detail TEXT", "claimable TIMESTAMPTZ"):
-        assert column in jobs_module.JOBS_SCHEMA_VERSION_1
+        assert column in jobs_module.JOBS_SCHEMA
     # the deadline of a claim and the time of a retry are the claimable time of the job only
     for dropped in ("deadline TIMESTAMPTZ", "retry TIMESTAMPTZ"):
-        assert dropped not in jobs_module.JOBS_SCHEMA_VERSION_1
+        assert dropped not in jobs_module.JOBS_SCHEMA
 
 
 def test_schema_claims_by_the_claimable_time_and_clears_it_exactly_when_settled() -> None:
-    schema: str = jobs_module.JOBS_SCHEMA_VERSION_1
+    schema: str = jobs_module.JOBS_SCHEMA
     assert (
-        "CREATE INDEX haiway_jobs_claim ON haiway_jobs (name, claimable, identifier)\n"
+        "CREATE INDEX IF NOT EXISTS haiway_jobs_claim"
+        " ON haiway_jobs (name, claimable, identifier)\n"
         "    WHERE status = 'pending';" in schema
     )
     assert (
@@ -1296,10 +1289,9 @@ async def test_record_generates_a_uuid7_identifier(monkeypatch: MonkeyPatch) -> 
 
 
 def test_schema_holds_the_cancelled_status_and_time() -> None:
-    assert jobs_module.JOBS_LATEST_VERSION == 2
-    assert "cancelled TIMESTAMPTZ" in jobs_module.JOBS_SCHEMA_VERSION_1
-    assert "'cancelled'" in jobs_module.JOBS_SCHEMA_VERSION_1
-    assert "haiway_jobs_cancelled_check" in jobs_module.JOBS_SCHEMA_VERSION_1
+    assert "cancelled TIMESTAMPTZ" in jobs_module.JOBS_SCHEMA
+    assert "'cancelled'" in jobs_module.JOBS_SCHEMA
+    assert "haiway_jobs_cancelled_check" in jobs_module.JOBS_SCHEMA
 
 
 @pytest.mark.asyncio
@@ -1532,40 +1524,21 @@ async def test_schedules_bind_the_int_a_subclass_holds_as_its_limit(
     assert page.token is None
 
 
-def test_schema_version_2_keeps_a_schedule_and_its_occurrence() -> None:
-    schema: str = jobs_module.JOBS_SCHEMA_VERSION_2
-    assert jobs_module.JOBS_MIGRATIONS == {
-        1: jobs_module.JOBS_SCHEMA_VERSION_1,
-        2: jobs_module.JOBS_SCHEMA_VERSION_2,
-    }
-    assert "ALTER TABLE haiway_jobs ADD COLUMN schedule TEXT;" in schema
-    assert "CHECK (make_interval(secs => period) > INTERVAL '0')" in schema
-    assert "occurrence UUID NOT NULL UNIQUE REFERENCES haiway_jobs (identifier)" in schema
-    assert "ON DELETE" not in schema
-    assert "haiway_jobs_migrations" not in schema
+def test_schema_keeps_a_schedule_and_its_occurrence() -> None:
+    schema: str = jobs_module.JOBS_SCHEMA
+    schedules: str = schema[schema.index("CREATE TABLE IF NOT EXISTS haiway_job_schedules (") :]
+    assert "    schedule TEXT,\n" in schema
+    assert "CHECK (make_interval(secs => period) > INTERVAL '0')" in schedules
+    assert "occurrence UUID NOT NULL UNIQUE REFERENCES haiway_jobs (identifier)" in schedules
+    assert "ON DELETE" not in schedules
 
 
-@pytest.mark.asyncio
-async def test_migrate_upgrades_the_first_version(monkeypatch: MonkeyPatch) -> None:
-    connection_pool, pool = _pool(monkeypatch)
-    pool.connection.rows = [{"version": 1}]
-    await migrate_postgres_jobs(connection_pool)
-
-    calls = [(statement.strip(), args) for statement, args in pool.connection.calls]
-    statements = [statement for statement, _ in calls]
-    assert jobs_module.JOBS_SCHEMA_VERSION_1.strip() not in statements
-    assert jobs_module.JOBS_SCHEMA_VERSION_2.strip() in statements
-    assert (jobs_module.JOBS_MIGRATION_COMPLETION_STATEMENT.strip(), (2,)) in calls
-
-
-@pytest.mark.asyncio
-async def test_open_refuses_the_first_version(monkeypatch: MonkeyPatch) -> None:
-    store, pool = _store(monkeypatch, version=1)
-    with raises(PostgresException, match="version is 1, the store needs 2"):
-        async with store.open():
-            pass
-
-    assert pool.closed == 1
+def test_schema_creates_only_what_does_not_exist() -> None:
+    schema: str = jobs_module.JOBS_SCHEMA
+    assert "CREATE TABLE IF NOT EXISTS" in schema
+    assert "CREATE INDEX IF NOT EXISTS" in schema
+    assert "CREATE TABLE haiway" not in schema
+    assert "CREATE INDEX haiway" not in schema
 
 
 @pytest.mark.asyncio
