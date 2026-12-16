@@ -48,7 +48,7 @@ async def main() -> None:
         job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
         try:
             async with asyncio.timeout(30):
-                report = await job.wait(interval=0.1)  # reads the store until it is settled
+                report = await job.wait()  # returns once the job is settled
 
         except TimeoutError:
             ctx.log_warning("Report not ready before the runtime closed")
@@ -156,11 +156,14 @@ first, see [Custom Stores](#custom-stores). A single claimer asks the store for 
 whenever fewer than `concurrency_limit` slots are taken, and starts the try at once. A slot is held
 from the claim until the outcome of the try is stored, not only while the try runs: a release the
 store fails is retried until the claim deadline and at least 5 seconds, and no claim is made
-meanwhile. While the store has no job for it, or fails, it asks again after 50 milliseconds,
-doubling the pause up to 2 seconds, whatever process spawned the job: a job spawned while the
-runtime is idle can wait up to about 2 seconds before it starts. A claim which the store does not
-answer within the shortest time limit of the registered jobs, and at most 30 seconds, is given up,
-logged and asked again after a pause.
+meanwhile. After an empty claim the claimer waits on the store until a job of the registered names
+may be claimable, instead of polling it, whatever process spawned the job. A scheduled, delayed,
+retried or deadline-expired job starts at its due time. A job spawned starts within milliseconds
+with the notifications of the Postgres store, and as soon as the store notices it otherwise, see
+[Custom Stores](#custom-stores). An idle worker reads the store again at least every 60 seconds as a
+safety net, and when the store fails it asks again after 50 milliseconds, doubling the pause up to 2
+seconds until it answers. A claim which the store does not answer within the shortest time limit of
+the registered jobs, and at most 30 seconds, is given up, logged and asked again after a pause.
 
 Jobs run in a context copied when the block is entered, and from nothing else. Enter
 `ctx.scope(...)` with the state and disposables the jobs need around `Jobs.scope(...)`: state merged
@@ -197,8 +200,8 @@ never affects the job.
 - `name` - its registered name
 - `await result()` - returns the result the store holds now, `Missing` while the job is pending, or
   raises the failure
-- `await wait(interval=1.0)` - reads the store every `interval` seconds until the job is settled,
-  then returns its result or raises its failure the same way
+- `await wait()` - waits through the store until the job is settled, then returns its result or
+  raises its failure the same way
 - `typed(job)` - the same handle, with the result type of the registered job given; it raises
   `TypeError` for a job registered under another name than the handle
 
@@ -210,12 +213,15 @@ the store does not hold any more - an evicted in-memory job, a deleted row, a ha
 store - raises `JobMissingException`, with the `name` and `identifier` of the job.
 
 To wait for a job, call `wait()` and bound it with `asyncio.timeout(...)`, as the example below
-does: it has no limit of its own. It reads the job at once and then every `interval` seconds, `1.0`
-by default, each read one lookup of the job in the store, and returns what `result()` returns once
-the job is settled. An `interval` which is not finite or not above `0` raises `ValueError`, as it
-would query the store in a busy loop. Cancelling the wait never affects the job. A job body which
-waits for another job holds its slot of `concurrency_limit` meanwhile: when every slot of a runtime
-waits so, that runtime claims none of the jobs waited for until time limits cut the waiting tries.
+does: it has no limit of its own. It takes no arguments. It returns at once when the job is settled
+already, and otherwise once the store sees it settled - how soon depends on the store, the Postgres
+store wakes the wait within milliseconds with its notifications - and returns what `result()`
+returns. Cancelling the wait never affects the job. `Jobs.cancel` makes the waiters raise
+`JobCancelledException`. A job removed from the store while pending raises `JobMissingException`
+within the 60 seconds after which the runtime reads the store again, and closing the `Jobs.scope`
+ends the waits with `JobsMissing`. A job body which waits for another job holds its slot of
+`concurrency_limit` meanwhile: when every slot of a runtime waits so, that runtime claims none of
+the jobs waited for until time limits cut the waiting tries.
 
 A finished job is decoded with the result class of the job registered under its name in this
 process, and `result()` raises `RuntimeError` when no job is registered under its name. A stored
@@ -238,7 +244,7 @@ async def report_of(identifier: UUID) -> State | None:
 
     try:
         async with asyncio.timeout(30):
-            return await job.wait(interval=0.5)  # reads the store until the job is settled
+            return await job.wait()  # returns once the job is settled
 
     except TimeoutError:
         return None  # not settled yet, the job goes on
@@ -826,17 +832,18 @@ A custom store is a `JobsStore(opening=...)`, typed by `JobsStoreOpening`: `open
 async context manager yielding a `JobsStoreSession`, opened by `Jobs.scope(...)` for as long as the
 scope lasts. The types of this interface are for store authors and are imported from
 `haiway.context.jobs`: `JobsStore`, `JobsStoreOpening`, `JobsStoreSession`, the protocols
-`JobRecording`, `JobClaiming`, `JobReleasing`, `JobFetching`, `JobCancelling`, `JobQuerying`,
-`JobScheduling`, `JobUnscheduling` and `JobSchedulesQuerying`, the records `JobSpawn`, `JobClaim`,
-`JobRelease`, `JobFetch`, `JobCancel`, `JobQuery`, `JobSchedulePut`, `JobScheduleDrop` and
+`JobRecording`, `JobClaiming`, `JobClaimAwaiting`, `JobReleasing`, `JobFetching`,
+`JobOutcomeAwaiting`, `JobCancelling`, `JobQuerying`, `JobScheduling`, `JobUnscheduling` and
+`JobSchedulesQuerying`, the records `JobSpawn`, `JobClaim`, `JobClaimWait`, `JobRelease`,
+`JobFetch`, `JobOutcomeWait`, `JobCancel`, `JobQuery`, `JobSchedulePut`, `JobScheduleDrop` and
 `JobSchedulesQuery`, the release outcomes `JobFinish`, `JobFail`, `JobRetry` and `JobReturn`
 (`JobReleaseOutcome` is their union), the answers `JobRequest`, `JobResult`, `JobError`,
-`JobCancelled`, `JobPending`, `JobSummary` and `JobSchedule`, and `JobStatus`. `haiway` exports
-`JobAttempt`, `JobAttemptEnd`, `JobAttemptFinished`, `JobAttemptFailed`, `JobAttemptRetried`,
-`JobAttemptReturned`, `JobCancelledException`, `JobContentRejected`, `JobMissingException`,
-`JobsBinding`, `JobSchedule`, `JobStatus` and `JobSummary`.
+`JobCancelled`, `JobPending`, `JobSettledOutcome`, `JobSummary` and `JobSchedule`, and `JobStatus`.
+`haiway` exports `JobAttempt`, `JobAttemptEnd`, `JobAttemptFinished`, `JobAttemptFailed`,
+`JobAttemptRetried`, `JobAttemptReturned`, `JobCancelledException`, `JobContentRejected`,
+`JobMissingException`, `JobsBinding`, `JobSchedule`, `JobStatus` and `JobSummary`.
 
-An author constructs the session from nine functions, each typed by a protocol and taking one
+An author constructs the session from eleven functions, each typed by a protocol and taking one
 record. Records can gain fields with defaults in later versions, so a store reads the fields it
 knows and accepts the ones it does not. Every time a store records or compares is its own clock:
 
@@ -857,6 +864,13 @@ knows and accepts the ones it does not. Every time a store records or compares i
   ended returned before their deadline are not counted. A claim past its deadline counts as a try
   which timed out. It raises `ValueError` for a limit which is not finite, above 0 and at most
   `MAXIMUM_TIME_LIMIT`.
+- `claim_awaiting=` (`JobClaimAwaiting`) takes a `JobClaimWait` with the `names` and returns once a
+  pending job of any of them may be claimable: at once when one is claimable now, otherwise once the
+  earliest claimable time among those jobs passes, also when a change made meanwhile - a recording,
+  a retry, a return, a schedule - moves it earlier. It may return early, and a claim after it may
+  find nothing. A store may notice a change made through another session late, by a bound it
+  documents. An empty set matches nothing. It hands out nothing and changes nothing, so it can be
+  cancelled at any point. The runtime bounds each wait by 60 seconds and claims after it.
 - `releasing=` (`JobReleasing`) takes a `JobRelease` - the `runner`, the `identifier` and the
   `outcome` - and ends the claim of the job made by the runner. It is ignored when that claim ended
   already, the runner made none, or the store does not hold the job. Released before its deadline,
@@ -876,6 +890,13 @@ knows and accepts the ones it does not. Every time a store records or compares i
   of a finished job, the `JobError` of a failed one, the `JobCancelled` of a cancelled one, a
   `JobPending` while the job is held and not settled, and `Missing` only when the store does not
   hold it.
+- `outcome_awaiting=` (`JobOutcomeAwaiting`) takes a `JobOutcomeWait` with the `identifier` and
+  returns the outcome of the job once it is settled, as `fetching` does but never `JobPending`: at
+  once when it is settled already, `Missing` when the store does not hold it. The store subscribes
+  to the settling of the job before it reads it, so a job settled between the read and the wait is
+  not missed. It changes nothing and can be cancelled at any point, which never affects the job. The
+  runtime bounds each wait by 60 seconds and waits again, so a store may miss a job removed while
+  pending for as long.
 - `cancelling=` (`JobCancelling`) takes a `JobCancel` with the `identifier`, cancels a job which is
   not settled - recording the time by its own clock, in one atomic step with that check - and
   returns the `JobSummary` of the job after the operation, `Missing` when it does not hold the job.
@@ -940,8 +961,8 @@ failed. A release for a settled or cancelled job ends its attempt only. `claimin
 claimable the longest first, by `claimable` and then by identifier.
 
 The runtime calls them through the methods of `JobsStoreSession`: `record(spawn)`, `claim(claim)`,
-`release(release)`, `fetch(fetch)`, `cancel(cancel)`, `query(query)`, `schedule(put)`,
-`unschedule(drop)` and `schedules(query)`.
+`await_claimable(wait)`, `release(release)`, `fetch(fetch)`, `await_outcome(wait)`,
+`cancel(cancel)`, `query(query)`, `schedule(put)`, `unschedule(drop)` and `schedules(query)`.
 
 ```python
 from collections.abc import AsyncGenerator
@@ -953,8 +974,10 @@ from haiway.context.jobs import (
     JobCancel,
     JobCancelled,
     JobClaim,
+    JobClaimWait,
     JobError,
     JobFetch,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -964,6 +987,7 @@ from haiway.context.jobs import (
     JobScheduleDrop,
     JobSchedulePut,
     JobSchedulesQuery,
+    JobSettledOutcome,
     JobsStore,
     JobsStoreSession,
     JobSpawn,
@@ -977,12 +1001,18 @@ async def record(spawn: JobSpawn) -> UUID: ...
 async def claim(claim: JobClaim) -> JobRequest | None: ...
 
 
+async def await_claimable(wait: JobClaimWait) -> None: ...
+
+
 async def release(release: JobRelease) -> None: ...
 
 
 async def fetch(
     fetch: JobFetch,
 ) -> JobResult | JobError | JobCancelled | JobPending | Missing: ...
+
+
+async def await_outcome(wait: JobOutcomeWait) -> JobSettledOutcome: ...
 
 
 async def cancel(cancel: JobCancel) -> JobSummary | Missing: ...
@@ -1006,8 +1036,10 @@ async def opening() -> AsyncGenerator[JobsStoreSession]:
     yield JobsStoreSession(
         recording=record,
         claiming=claim,
+        claim_awaiting=await_claimable,
         releasing=release,
         fetching=fetch,
+        outcome_awaiting=await_outcome,
         cancelling=cancel,
         querying=query,
         scheduling=schedule,
@@ -1024,6 +1056,12 @@ required operations, `scheduling`, `unscheduling` and `schedules_querying`, so a
 without them fails validation, and `JobSummary` has a new field, `schedule`, with a default, the key
 of the schedule which recorded the job. `JobSpawn` and `JobRecording` are unchanged: only a schedule
 records a job with a `schedule`.
+
+Store authors upgrading from a release before store waits: `JobsStoreSession` has two new required
+operations, `claim_awaiting` and `outcome_awaiting`, so a session built without them fails
+validation. A store can implement both by sleeping and re-reading: `claim_awaiting` sleeps until the
+earliest claimable time it reads, bounded by a delay it chooses, and `outcome_awaiting` re-reads the
+job until it is settled.
 
 A `JobError` holds the `name` and `identifier` of the job and the `detail` of the failure, the
 qualified name of the exception type, never its message, or `Missing`. A `JobRetry` holds the

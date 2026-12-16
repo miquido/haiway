@@ -17,17 +17,35 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   grid which pass meanwhile are skipped. Periods are 1 second to 365 days. Scheduling at server
   start is done from a lifespan wrapping the one of `ServerContext`, see the Starlette and FastAPI
   guides.
+- Store-owned waits replace the polling of Jobs. After an empty claim a worker waits on the store
+  until a job of its registered names may be claimable, so scheduled, delayed, retried and
+  deadline-expired jobs start at their due time and a spawned job within milliseconds with the
+  notifications; idle workers read the store again at least every 60 seconds. `Job.wait()` waits
+  through the store and returns once the job settles, instead of reading it every `interval`.
+- `PostgresJobStore(pool, waking="notifications" | "polling")`: by default triggers of the job
+  store schema notify the channels `haiway_jobs_claimable` and `haiway_jobs_settled`, which each
+  open store session that waits listens to through one dedicated connection outside of the pool,
+  kept alive by a probe and made again when lost. Behind a pooler which does not support `LISTEN`,
+  such as PgBouncer in transaction mode, pass `waking="polling"`.
+- `JobClaimWait`, `JobOutcomeWait`, `JobSettledOutcome`, `JobClaimAwaiting` and
+  `JobOutcomeAwaiting` in `haiway.context.jobs`.
 
 ### Changed
 
 - Breaking: `JobsStoreSession` requires three more functions, `scheduling`, `unscheduling` and
   `schedules_querying`, and settling the current run of a schedule (finish, fail, a late finish,
   cancel) has to record its next run atomically.
+- Breaking: `JobsStoreSession` requires two more functions, `claim_awaiting` (`await_claimable`)
+  and `outcome_awaiting` (`await_outcome`), see Custom Stores in the Jobs guide. A store can
+  implement them by sleeping and re-reading.
+- Breaking: `Job.wait()` takes no `interval` parameter any more: remove it from the calls. Bound
+  the wait with `asyncio.timeout`.
 - Breaking: the PostgreSQL job store schema has no versions and no migrations any more: it is one
   flat schema, with the new `haiway_job_schedules` table and the `schedule` column of `haiway_jobs`,
   which `migrate_postgres_jobs` creates in one transaction, idempotently (the
   `haiway_jobs_migrations` table is gone). Opening the store checks that the schema was set up. A
-  database set up by an earlier release has to be recreated.
+  database set up by an earlier release has to be recreated. The schema includes the notification
+  function and triggers, and opening the store checks that they exist as well as the tables.
 - `JobSummary` has a `schedule` field, the key of the schedule which created the job, `Missing`
   for a job spawned directly.
 

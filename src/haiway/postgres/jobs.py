@@ -862,11 +862,13 @@ async def migrate_postgres_jobs(
     """
     Install the schema of the Postgres job store.
 
-    Enters ``pool``, creates every table and index of the store which does not exist yet, in one
-    transaction under an advisory lock, and exits the pool. Running it again, or from several
-    processes at once, changes nothing, and a schema whose tables all exist is not touched, so
-    it takes no lock on them. It needs no ``Postgres`` in the context and does not use
-    the ``migrations`` table of ``execute_migrations``.
+    Enters ``pool``, creates the tables, indexes, notification function and triggers of the
+    store in one transaction under an advisory lock when none of the tables exists, and exits
+    the pool. When every part exists it changes nothing and takes no lock on the tables, so
+    running it again, or from several processes at once, is safe. When only some parts exist it
+    creates nothing and raises ``PostgresException`` naming the missing ones. It needs no
+    ``Postgres`` in the context and does not use the ``migrations`` table of
+    ``execute_migrations``.
 
     Parameters
     ----------
@@ -1499,27 +1501,32 @@ def PostgresJobStore(
     report pending.
 
     Each job row holds the time it is claimable from, ``NULL`` exactly when it is settled: its
-    creation, the deadline of its last claim, the time of its retry or of its return. A claim
-    looks up the job of each name claimable the longest and locks the first of them with
-    ``FOR UPDATE SKIP LOCKED``, so concurrent claims, of one runtime or of many, never hand out
-    one job twice. A claim sets the claimable time to its deadline, the time limit of its name
-    added to the claim. A release before that deadline ends the last attempt as finished,
-    failed, retried or returned, with the failure detail of the middle two: a retried attempt
-    sets the claimable time to its retry, a returned one to the time of the release and is not
-    counted in the ``attempt`` of the next request. A release past the deadline, or of an
-    attempt which is not the last, is late: a result finishes the job while it is pending and
-    is recorded on the attempt of any job which did not fail, a failure or a retry is recorded
-    on the attempt as failed, and a return is ignored. A release of an attempt which ended is
-    ignored. A wait for claimable jobs reads the time until the earliest pending job of its
-    names is claimable, by the clock of the database, and reads it again after 0.05 seconds,
-    doubling up to 2 seconds, or at that time when it comes sooner, so a job recorded or given
-    back meanwhile is noticed up to 2 seconds late. A wait for an outcome reads the job as
-    often. The status listed is derived from the stored status, the claimable time and the
-    last attempt, ``"claimed"`` and ``"pending"`` after a deadline included by the clock of the
-    database. A cancellation sets the stored status of a pending job to ``'cancelled'``, clears
-    its claimable time and records the time of the cancellation, in one transaction with the
-    next occurrence when the job is the occurrence of a schedule. PostgreSQL 16 is the minimum
-    verified version.
+    creation, the deadline of its last claim, the time of its retry or of its return. A claim looks
+    up the job of each name claimable the longest and locks the first of them with ``FOR UPDATE SKIP
+    LOCKED``, so concurrent claims, of one runtime or of many, never hand out one job twice. A claim
+    sets the claimable time to its deadline, the time limit of its name added to the claim. A
+    release before that deadline ends the last attempt as finished, failed, retried or returned,
+    with the failure detail of the middle two: a retried attempt sets the claimable time to its
+    retry, a returned one to the time of the release and is not counted in the ``attempt`` of the
+    next request. A release past the deadline, or of an attempt which is not the last, is late: a
+    result finishes the job while it is pending and is recorded on the attempt of any job which did
+    not fail, a failure or a retry is recorded on the attempt as failed, and a return is ignored. A
+    release of an attempt which ended is ignored. A wait for claimable jobs reads the time until the
+    earliest pending job of its names is claimable, by the clock of the database, and returns at
+    that time. With ``waking="notifications"`` triggers of the schema notify the channel
+    ``haiway_jobs_claimable`` when a pending job is recorded or becomes claimable sooner, and
+    ``haiway_jobs_settled`` when a job settles; each session listens on one connection of its own
+    outside the pool, probed for liveness and reconnected when lost, and every wait reads again
+    after a reconnect. While that connection is down, and with ``waking="polling"``, a wait reads
+    again after 0.05 seconds, doubling up to 2 seconds, or at the claimable time when it comes
+    sooner, so a job recorded or given back meanwhile is noticed up to 2 seconds late. A wait for an
+    outcome reads the job once, then again on its notification, or as often as a wait for claimable
+    jobs while polling. The status listed is derived from the stored status, the claimable time and
+    the last attempt, ``"claimed"`` and ``"pending"`` after a deadline included by the clock of the
+    database. A cancellation sets the stored status of a pending job to ``'cancelled'``, clears its
+    claimable time and records the time of the cancellation, in one transaction with the next
+    occurrence when the job is the occurrence of a schedule. PostgreSQL 16 is the minimum verified
+    version.
 
     A row holding a status or an attempt outcome which the store does not know raises
     ``PostgresException`` naming the value when it is read.
@@ -1528,6 +1535,10 @@ def PostgresJobStore(
     ----------
     pool : PostgresConnectionPool
         The pool of the store.
+    waking : Literal["notifications", "polling"], default "notifications"
+        How waits learn about changes: through ``LISTEN`` on a connection of their own, or by
+        reading again after a backoff, for a pooler which does not support ``LISTEN`` such as
+        PgBouncer in transaction mode.
 
     Returns
     -------
