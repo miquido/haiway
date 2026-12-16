@@ -13,7 +13,7 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 from asyncpg.exceptions import InterfaceError
 
 from haiway import ctx
-from haiway.context.jobs.types import JobClaim, JobClaimWait
+from haiway.context.jobs.types import JobClaim, JobClaimWait, JobOutcomeWait
 from haiway.postgres import (
     PostgresConnection,
     PostgresConnectionPool,
@@ -338,7 +338,7 @@ async def test_failed_termination_does_not_replace_the_cancellation() -> None:
 
 # the schema check of the store finds the schema, and the claim finds one candidate
 _STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
-    jobs_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"missing": None, "blank": False},),
+    jobs_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"missing": None, "blank": False, "relation": 1},),
     jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
         {
             "identifier": UUID(int=2),
@@ -397,6 +397,32 @@ async def test_cancelled_claimable_wait_terminates_its_read(
             waking="polling",
         ).open() as session:
             await session.await_claimable(JobClaimWait(names={"job"}))
+
+    async with ctx.scope("test"):
+        task = await _finished(waiting(), cancel_when=connection.hanging_entered)
+
+    assert task.cancelled()
+    assert connection.events == ["fetch", "release", "fetch", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_cancelled_outcome_wait_terminates_its_read(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # the read of an outcome wait as the read of a wait for claimable jobs: the runtime cancels
+    # it after its bound, and a caller whenever it likes
+    connection = _DriverConnection(
+        stalled=True,
+        hanging=jobs_module.JOB_RESULT_STATEMENT,
+        rows=_STORE_ROWS,
+    )
+
+    async def waiting() -> None:
+        async with PostgresJobStore(
+            _connection_pool(monkeypatch, connection),
+            waking="polling",
+        ).open() as session:
+            await session.await_outcome(JobOutcomeWait(identifier=UUID(int=2)))
 
     async with ctx.scope("test"):
         task = await _finished(waiting(), cancel_when=connection.hanging_entered)

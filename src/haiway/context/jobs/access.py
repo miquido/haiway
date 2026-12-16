@@ -50,11 +50,11 @@ class Jobs:
         when the scope was entered. A single claimer asks the store for one job at a time,
         whenever fewer than ``concurrency_limit`` tries run. When the store has no job for it,
         the claimer waits until the store tells that one may be claimable - how soon it notices
-        a job depends on the store - and for 60 seconds at most, then asks again. When the
-        store fails, it asks again after 0.05 seconds, doubling the delay up to 2 seconds until
-        it answers. A wait which returns sooner than the delay, followed by a claim which finds
-        nothing, is followed by that delay, doubled after every one, before the next wait - so
-        the claimer never asks the store more often than by that backoff. Each try runs in a
+        a job depends on the store - and for 60 seconds at most, then asks again. A claim which
+        finds nothing or fails, and a wait which fails, is followed by the next claim no sooner
+        than 0.05 seconds after it, doubling the delay up to 2 seconds until a claim gets a job:
+        however often the store wakes it, the claimer never asks the store more often than by
+        that backoff, while a claim long after the last one is made at once. Each try runs in a
         task and a ``ctx.scope`` of its own, named after the job, which logs its failure and
         holds the tasks the job spawns. A cancellation the job requests of its own task fails
         its try like any other exception.

@@ -50,9 +50,8 @@ __all__ = (
 # seconds a wait of the store lasts at most before the runtime reads the store again, so a change
 # the store did not notice - a missed wake, a job removed while pending - delays it no longer
 STORE_WAIT_MAX: Final[float] = 60.0
-# seconds before the store is asked again after a failed claim, a failed wait, a wait returning
-# sooner than the delay and followed by an empty claim, or a failed release, doubled after every
-# one
+# seconds before the store is asked again after an empty or a failed claim, a failed wait, or a
+# failed release, doubled after every one
 _RETRY_DELAY_MIN: Final[float] = 0.05
 _RETRY_DELAY_MAX: Final[float] = 2.0
 # seconds a release is retried for at least, also past the deadline of its claim - the store
@@ -236,11 +235,13 @@ class JobsExecutor:
         assert self._concurrency_limit > 0  # nosec: B101
         loop = get_running_loop()
         slots: Semaphore = Semaphore(self._concurrency_limit)
+        # after an empty or a failed claim, and a failed wait, the next claim is made no sooner
+        # than the delay after it, doubled after each and back to the least once a claim hands
+        # out a job: however often the store wakes the claimer - for a job another claim holds,
+        # or one taken by another runtime meanwhile - it never asks more often than by this
+        # backoff, while a claim long after the last one is made at once
         delay: float = _RETRY_DELAY_MIN
-        # the last wait returned sooner than the delay and nothing was claimed since: the store
-        # sees a job as claimable which the claim does not hand out, such as one another claim
-        # holds, or its wait does not wait - the next wait follows the backoff instead
-        hasty: bool = False
+        resuming: float = loop.time()  # the loop time from which the next claim is made
 
         def complete(
             task: Task[None],
@@ -252,13 +253,17 @@ class JobsExecutor:
             while True:  # until cancelled by the shutdown
                 # a single claimer, claiming once whenever a slot is free
                 await slots.acquire()
+                pause: float = resuming - loop.time()
+                if pause > 0:
+                    await sleep(pause)
+
                 # a runner of its own for each claim, so only this claim may release what it
                 # claimed - not a late try of an earlier claim of this runtime
                 runner: UUID = uuid7()
                 match await self._claim(runner):
                     case _Claimed() as claimed:
                         delay = _RETRY_DELAY_MIN
-                        hasty = False
+                        resuming = loop.time()  # the next one at once
                         # started at once, so a cancellation of the group cannot drop the request
                         # before the try takes it - not kept in a local: the frame outlives the
                         # loop in the traceback of its cancellation, which would keep the task and
@@ -277,26 +282,19 @@ class JobsExecutor:
 
                     case "empty":
                         slots.release()
-                        if hasty:
-                            await sleep(delay)
-                            delay = min(delay * 2, _RETRY_DELAY_MAX)
-
+                        resuming = loop.time() + delay
                         # waiting for a job to claim - the store tells when one may be claimable
-                        waited: float = loop.time()
                         if await self._await_claimable():
-                            hasty = loop.time() - waited < delay
-                            if not hasty:
-                                delay = _RETRY_DELAY_MIN  # it waited for as long at least
-
+                            delay = min(delay * 2, _RETRY_DELAY_MAX)
                             continue
 
                     case "failed" | "unregistered":
                         slots.release()
 
-                # the store failed, or nothing is registered to wait for: asked again after a while
-                await sleep(delay)
+                # the store failed, or nothing is registered to wait for: asked again after a while,
+                # counted from the failed wait when it follows an empty claim
+                resuming = loop.time() + delay
                 delay = min(delay * 2, _RETRY_DELAY_MAX)
-                hasty = False
 
     async def _execute_job(
         self,
@@ -366,21 +364,8 @@ class JobsExecutor:
             if isinstance(exc, TimeoutError) and limit.expired():
                 return True  # claimed after a while in any case
 
-            if isinstance(exc, CancelledError):
-                waiting: Task[Any] | None = current_task()
-                assert waiting is not None  # nosec: B101
-                stopping: int = waiting.cancelling()
-                # the task holds what it raises, which holds this frame - kept by a local, it
-                # would keep itself
-                del waiting
-                if stopping:
-                    raise  # stopped by the shutdown
-
-                # the store raised a cancellation nobody requested, which its contract rules
-                # out - backed off like any other failure of the store
-                ctx.log_error(
-                    "Store raised a cancellation waiting for claimable jobs, which it must never do"
-                )
+            if isinstance(exc, CancelledError) and _requested("waiting for claimable jobs"):
+                raise  # stopped by the shutdown
 
             self._wait_failures.failed(exc)
             return False
@@ -474,15 +459,8 @@ class JobsExecutor:
                 )
 
         except (CancelledError, Exception) as exc:
-            if isinstance(exc, CancelledError):
-                claiming: Task[Any] | None = current_task()
-                assert claiming is not None  # nosec: B101
-                if claiming.cancelling():
-                    raise  # abandoned by the shutdown
-
-                # the store raised a cancellation nobody requested, which its contract rules
-                # out - claimed again after a while, like after any other failure of the store
-                ctx.log_error("Store raised a cancellation claiming jobs, which it must never do")
+            if isinstance(exc, CancelledError) and _requested("claiming jobs"):
+                raise  # abandoned by the shutdown
 
             # the store is unavailable, claimed again after a while
             self._claim_failures.failed(exc)
@@ -755,6 +733,22 @@ class JobsExecutor:
             )
 
         return JobFail(detail=failure.__class__.__qualname__)
+
+
+def _requested(
+    operation: str,
+    /,
+) -> bool:
+    # whether the cancellation the store raised was requested of the current task - by the
+    # shutdown - otherwise the store raised one nobody requested, which its contract rules out:
+    # logged, and backed off like any other failure of the store
+    task: Task[Any] | None = current_task()
+    assert task is not None  # nosec: B101
+    if task.cancelling():
+        return True
+
+    ctx.log_error("Store raised a cancellation %s, which it must never do", operation)
+    return False
 
 
 def _stopped(

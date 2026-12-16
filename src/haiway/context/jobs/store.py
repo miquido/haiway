@@ -168,7 +168,9 @@ class JobsStoreSession(State):
     unless a release before that deadline gives it back, to the time of its retry or of its
     return. Each time is by the clock of the store. Every operation takes one record, so a field
     with a default can be added to a record later without breaking a store. A time limit and a
-    retry delay are at most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days.
+    retry delay are at most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days. A wait - ``claim_awaiting``
+    and ``outcome_awaiting`` - in progress when its session closes ends at once by raising, as
+    does one made after: the runtime raises ``JobsMissing`` instead.
 
     A schedule holds its definition - key, name, argument as JSON text, period and delay - its
     current occurrence and the time ``following``. The occurrence is a job the schedule

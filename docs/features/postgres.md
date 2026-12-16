@@ -490,8 +490,9 @@ sent as one statement. Give that pool a generous `command_timeout`, or none (`0`
 
 A runtime opening a store on a database whose schema was never set up raises `PostgresException` -
 run `migrate_postgres_jobs` first. The check sees that the three tables, the `haiway_jobs_notify`
-function and the `haiway_jobs_recorded` and `haiway_jobs_changed` triggers exist, and fails with a
-message naming what is missing, as the waits of a schema without its triggers would never be woken.
+function and the `haiway_jobs_recorded` and `haiway_jobs_changed` triggers exist, the triggers
+enabled and executing that function, and fails with a message naming what is missing, as the waits
+of a schema without its triggers would never be woken.
 
 ### The Pool
 
@@ -545,9 +546,13 @@ A worker with nothing to claim, and a `Job.wait()`, wait on the store instead of
 channels the waits listen to when a change of a job commits, whichever session made it.
 
 - `haiway_jobs_claimable` - a pending job became claimable or claimable sooner. The payload holds
-  the milliseconds until it is claimable and the first 1000 characters of the job name. A claim
-  never notifies, as it makes a job claimable later.
-- `haiway_jobs_settled` - a job settled. The payload is the job identifier.
+  the OID of the `haiway_jobs` table, the milliseconds until the job is claimable and the first 1000
+  characters of its name. A claim never notifies, as it makes a job claimable later.
+- `haiway_jobs_settled` - a job settled. The payload holds the OID of the `haiway_jobs` table and
+  the job identifier.
+
+The channels are shared by every schema of the database, so each session drops the notifications of
+a table other than its own: stores in separate schemas of one database never wake each other.
 
 A wait for claimable jobs reads the time until the earliest pending job of its names is claimable,
 by the clock of the database, and sleeps until then, or until a notification tells of an earlier
@@ -569,7 +574,10 @@ committing statements which notify serialize on a lock of the whole cluster, and
 and earlier every listening connection adds work to the writers.
 
 Any database role able to `LISTEN` can see the names and the identifiers of jobs on the channels,
-never their arguments or results. A forged notification only causes an extra read of the store.
+never their arguments or results. A forged notification only causes an extra read of the store: the
+reads notifications ask for follow one another 0.05 seconds apart at first, doubling up to 2 seconds
+\- for each wait for an outcome, and for the waits for claimable jobs of a session together - and a
+burst of notifications which do not parse wakes each wait once.
 
 ### Listing
 

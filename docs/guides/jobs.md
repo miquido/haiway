@@ -161,9 +161,12 @@ may be claimable, instead of polling it, whatever process spawned the job. A sch
 retried or deadline-expired job starts at its due time. A job spawned starts within milliseconds
 with the notifications of the Postgres store, and as soon as the store notices it otherwise, see
 [Custom Stores](#custom-stores). An idle worker reads the store again at least every 60 seconds as a
-safety net, and when the store fails it asks again after 50 milliseconds, doubling the pause up to 2
-seconds until it answers. A claim which the store does not answer within the shortest time limit of
-the registered jobs, and at most 30 seconds, is given up, logged and asked again after a pause.
+safety net. A claim which finds nothing or fails, and a wait which fails, is followed by the next
+claim no sooner than 50 milliseconds after it, doubling the pause up to 2 seconds until a claim gets
+a job: however often the store wakes it, the claimer never asks more often than that, while a claim
+long after the last one is made at once. A claim which the store does not answer within the shortest
+time limit of the registered jobs, and at most 30 seconds, is given up, logged and asked again after
+a pause.
 
 Jobs run in a context copied when the block is entered, and from nothing else. Enter
 `ctx.scope(...)` with the state and disposables the jobs need around `Jobs.scope(...)`: state merged

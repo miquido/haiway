@@ -947,3 +947,21 @@ async def test_await_outcome_cancelled_leaves_no_waiter(
         await session.cancel(JobCancel(identifier=identifier))
         assert await asyncio.wait_for(second, 0.01) == JobCancelled(name="a", identifier=identifier)
         assert no_waiters(jobs)
+
+
+async def test_waits_in_progress_raise_once_the_session_closes(
+    jobs: memory_module._InMemoryJobs,
+) -> None:
+    async with jobs.open() as session:
+        identifier: UUID = await session.record(JobSpawn(name="a", argument="{}"))
+        claiming = await started(session.await_claimable(JobClaimWait(names={"b"})))
+        waiting = await started(session.await_outcome(JobOutcomeWait(identifier=identifier)))
+        # what they wait for comes as the session closes, before they look again
+        await session.record(JobSpawn(name="b", argument="{}"))
+        await session.cancel(JobCancel(identifier=identifier))
+
+    for task in (claiming, waiting):
+        with pytest.raises(RuntimeError, match=r"^Job store session is closed$"):
+            await task
+
+    assert no_waiters(jobs)

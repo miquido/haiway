@@ -294,7 +294,8 @@ class _InMemoryJobs:
         match state:
             case datetime():
                 heappush(self._claimable.setdefault(job.name, []), (state, identifier))
-                # the waits of its name read the index again, it may be claimable sooner now
+                # the waits of its name read the index again: it may be claimable sooner now - a
+                # claim makes it claimable later, and they wait again
                 for waiter in self._claim_waiters.get(job.name, ()):
                     _wake(waiter)
 
@@ -379,6 +380,7 @@ class _InMemoryJobs:
     ) -> None:
         names: Collection[str] = wait.names
         while True:  # each change of a job of the names, and the timer, read the index again
+            waits.check_open()
             head: tuple[datetime, UUID] | None = self._head(names)
             now: datetime = datetime.now(UTC)
             if head is not None and head[0] <= now:
@@ -461,6 +463,7 @@ class _InMemoryJobs:
     ) -> JobSettledOutcome:
         identifier: UUID = wait.identifier
         while True:  # woken once the job settles, or the session closes
+            waits.check_open()
             outcome: JobFetchOutcome = self._outcome(identifier)
             if not isinstance(outcome, JobPending):
                 return outcome
@@ -655,34 +658,51 @@ def _wake(
 @final
 class _SessionWaits:
     # the waits of a session in progress, woken when it closes - a wait raises once it closed
-    __slots__ = ("_waiters",)
+    __slots__ = ("_state",)
 
     def __init__(self) -> None:
-        self._waiters: set[Future[None]] | None = set()  # None once the session closed
+        self._state: set[Future[None]] | Literal["closed"] = set()
+
+    def check_open(self) -> None:
+        self._open()
 
     def add(
         self,
         waiter: Future[None],
         /,
     ) -> None:
-        if self._waiters is None:
-            raise RuntimeError("Job store session is closed")
+        self._open().add(waiter)
 
-        self._waiters.add(waiter)
+    def _open(self) -> set[Future[None]]:
+        match self._state:
+            case "closed":
+                raise RuntimeError("Job store session is closed")
+
+            case waiters:
+                return waiters
 
     def discard(
         self,
         waiter: Future[None],
         /,
     ) -> None:
-        if self._waiters is not None:
-            self._waiters.discard(waiter)
+        match self._state:
+            case "closed":
+                pass
+
+            case waiters:
+                waiters.discard(waiter)
 
     def close(self) -> None:
-        waiters: set[Future[None]] | None = self._waiters
-        self._waiters = None
-        for waiter in waiters or ():
-            _wake(waiter)
+        state: set[Future[None]] | Literal["closed"] = self._state
+        self._state = "closed"
+        match state:
+            case "closed":
+                pass
+
+            case waiters:
+                for waiter in waiters:
+                    _wake(waiter)
 
 
 async def _woken[Key](

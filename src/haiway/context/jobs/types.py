@@ -442,9 +442,6 @@ class JobFetch(State):
     identifier: UUID
 
 
-type JobFetchOutcome = JobResult | JobError | JobCancelled | JobPending | Missing
-
-
 @final
 class JobOutcomeWait(State):
     """
@@ -461,6 +458,8 @@ class JobOutcomeWait(State):
 
 # the outcome of a settled job, or Missing when the store does not hold it
 type JobSettledOutcome = JobResult | JobError | JobCancelled | Missing
+
+type JobFetchOutcome = JobSettledOutcome | JobPending
 
 
 @final

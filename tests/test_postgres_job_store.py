@@ -219,7 +219,7 @@ def _pool(
 
     monkeypatch.setattr(client_module, "create_pool", create_pool)
     pool.connection.schema_rows = [
-        {"missing": None, "blank": False}
+        {"missing": None, "blank": False, "relation": 1}
         if schema_present
         else {"missing": ", ".join(SCHEMA_PARTS), "blank": True}
     ]
@@ -1053,11 +1053,14 @@ async def test_claimable_wait_reads_again_backing_off_and_never_past_the_due_tim
 ) -> None:
     store, pool = _store(monkeypatch)
     pool.connection.rows = [{"due": 0.3}]
-    delays = recording_waits(monkeypatch, pool, answered={"due": -0.001}, after=6)
+    delays = recording_waits(monkeypatch, pool, answered={"due": 0.3}, after=1)
     async with store.open() as session:
+        before = len(pool.connection.calls)
         await session.await_claimable(JobClaimWait(names={"job"}))
 
-    assert delays == [0.05, 0.1, 0.2, 0.3, 0.3, 0.3]
+    # returns at the due time without reading again
+    assert delays == pytest.approx([0.05, 0.1, 0.2, 0.3], abs=0.01)
+    assert len(pool.connection.calls) - before == 4
 
 
 @pytest.mark.asyncio
@@ -1070,7 +1073,7 @@ async def test_claimable_wait_without_a_pending_job_backs_off_up_to_two_seconds(
     async with store.open() as session:
         await session.await_claimable(JobClaimWait(names={"job"}))
 
-    assert delays == [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 2.0]
+    assert delays == pytest.approx([0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 2.0], abs=0.01)
 
 
 @pytest.mark.asyncio
@@ -1300,13 +1303,16 @@ async def test_open_refuses_an_incomplete_schema_naming_what_it_lacks(
 def test_schema_check_looks_for_every_part_through_the_search_path() -> None:
     check: str = jobs_module.JOBS_SCHEMA_CHECK_STATEMENT
     for table in ("haiway_jobs", "haiway_job_attempts", "haiway_job_schedules"):
-        assert f"to_regclass('{table}') IS NOT NULL" in check
+        assert f"to_regclass('{table}')" in check
         assert f"CREATE TABLE IF NOT EXISTS {table} (" in jobs_module.JOBS_SCHEMA
-    assert "to_regprocedure('haiway_jobs_notify()') IS NOT NULL" in check
+    assert "to_regprocedure('haiway_jobs_notify()')" in check
     assert "CREATE OR REPLACE FUNCTION haiway_jobs_notify()" in jobs_module.JOBS_SCHEMA
     for trigger in ("haiway_jobs_recorded", "haiway_jobs_changed"):
         assert f"tgname = '{trigger}'" in check
         assert f"CREATE OR REPLACE TRIGGER {trigger}\n" in jobs_module.JOBS_SCHEMA
+        assert "EXECUTE FUNCTION haiway_jobs_notify();" in jobs_module.JOBS_SCHEMA
+    # enabled, and bound to the function of the schema
+    assert check.count("AND tgfoid = f.notify AND tgenabled IN ('O', 'A')") == 2
     for part in SCHEMA_PARTS:
         assert f"'{part}'" in check
 
@@ -1786,6 +1792,7 @@ def _wakes(monkeypatch: MonkeyPatch) -> Any:
     return jobs_module._Wakes(
         PostgresConnectionPool(connection_limit=1),
         "notifications",
+        RELATION,
         contextvars.copy_context(),
     )
 
@@ -1795,12 +1802,16 @@ async def _woken(waiter: Any) -> Any:
     return await waiter.woken(0)
 
 
-def _claimable(wakes: Any, payload: str) -> None:
-    wakes._notified(None, 1, jobs_module.JOBS_CLAIMABLE_CHANNEL, payload)
+# the oid of the jobs table of the session of the tests
+RELATION = 16384
 
 
-def _settled(wakes: Any, payload: str) -> None:
-    wakes._notified(None, 1, jobs_module.JOBS_SETTLED_CHANNEL, payload)
+def _claimable(wakes: Any, payload: str, relation: int = RELATION) -> None:
+    wakes._notified(None, 1, jobs_module.JOBS_CLAIMABLE_CHANNEL, f"{relation} {payload}")
+
+
+def _settled(wakes: Any, payload: str, relation: int = RELATION) -> None:
+    wakes._notified(None, 1, jobs_module.JOBS_SETTLED_CHANNEL, f"{relation} {payload}")
 
 
 @pytest.mark.asyncio
@@ -1841,9 +1852,20 @@ async def test_notifications_before_a_wait_looks_merge_into_what_covers_them(
         assert await _woken(waiter) == "due"
 
         _claimable(wakes, "0 a")
-        _claimable(wakes, "not a delay a")
+        wakes._wake_every()
         _claimable(wakes, "0 a")
         assert await _woken(waiter) == "read"
+
+        # a notification which does not parse wakes the waits once the ones received are in
+        _claimable(wakes, "500 a")
+        _claimable(wakes, "not a delay a")
+        await asyncio.sleep(0)
+        assert await _woken(waiter) == "notified"
+
+        _claimable(wakes, "not a delay a")
+        await asyncio.sleep(0)
+        _claimable(wakes, "0 a")
+        assert await _woken(waiter) == "due"
 
     await wakes.close()
 
@@ -1863,9 +1885,79 @@ async def test_claimable_notification_which_does_not_parse_wakes_every_wait_to_r
         wakes.outcome_waiting(IDENTIFIER) as outcome,
     ):
         _claimable(wakes, payload)
-        assert await _woken(first) == "read"
-        assert await _woken(second) == "read"
+        assert await _woken(first) == "notified"
+        assert await _woken(second) == "notified"
         assert await _woken(outcome) is None
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ("", "forged", "x 0 a", "1.5 0 a", "0a"))
+async def test_notification_without_the_oid_of_a_table_wakes_every_wait_of_its_channel(
+    monkeypatch: MonkeyPatch,
+    payload: str,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with wakes.claim_waiting(["a"]) as claim, wakes.outcome_waiting(IDENTIFIER) as outcome:
+        wakes._notified(None, 1, jobs_module.JOBS_CLAIMABLE_CHANNEL, payload)
+        assert await _woken(claim) == "notified"
+        assert await _woken(outcome) is None
+
+        wakes._notified(None, 1, jobs_module.JOBS_SETTLED_CHANNEL, payload)
+        assert await _woken(outcome) == "notified"
+        assert await _woken(claim) is None
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_notifications_of_another_table_wake_no_wait(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with wakes.claim_waiting(["a"]) as claim, wakes.outcome_waiting(IDENTIFIER) as outcome:
+        for relation in (RELATION + 1, 0, -RELATION):
+            _claimable(wakes, "0 a", relation=relation)
+            _claimable(wakes, "not a delay a", relation=relation)
+            _settled(wakes, str(IDENTIFIER), relation=relation)
+            _settled(wakes, "not an identifier", relation=relation)
+
+        await asyncio.sleep(0)
+        assert await _woken(claim) is None
+        assert await _woken(outcome) is None
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_notifications_which_do_not_parse_wake_each_wait_once_for_all_received_meanwhile(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    woken: list[Any] = []
+    waking: Any = jobs_module._Waiter.wake
+
+    def wake(self: Any, cause: Any, /) -> None:
+        woken.append(cause)
+        waking(self, cause)
+
+    monkeypatch.setattr(jobs_module._Waiter, "wake", wake)
+    identifiers = [UUID(int=number) for number in range(3)]
+    with (
+        wakes.outcome_waiting(identifiers[0]),
+        wakes.outcome_waiting(identifiers[1]),
+        wakes.outcome_waiting(identifiers[2]),
+    ):
+        for sent in range(50):  # as a burst of them is handed over, one callback each
+            _settled(wakes, f"forged {sent}")
+
+        await asyncio.sleep(0)
+        assert woken == ["notified"] * 3
+
+        _settled(wakes, "forged again")
+        await asyncio.sleep(0)
+        assert woken == ["notified"] * 6
 
     await wakes.close()
 
@@ -1896,14 +1988,14 @@ async def test_settled_notification_wakes_the_waits_of_its_job_only(
         wakes.claim_waiting(["a"]) as claim,
     ):
         _settled(wakes, str(IDENTIFIER))
-        assert await _woken(first) == "read"
-        assert await _woken(again) == "read"
+        assert await _woken(first) == "notified"
+        assert await _woken(again) == "notified"
         assert await _woken(second) is None
         assert await _woken(claim) is None
 
         _settled(wakes, "not an identifier")
-        assert await _woken(first) == "read"
-        assert await _woken(second) == "read"
+        assert await _woken(first) == "notified"
+        assert await _woken(second) == "notified"
         assert await _woken(claim) is None
 
     await wakes.close()

@@ -3,11 +3,12 @@ import json
 import logging
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from itertools import pairwise
 from logging import getLogger
 from typing import Any
 from uuid import UUID, uuid4
 
-from pytest import LogCaptureFixture, MonkeyPatch, mark, raises
+from pytest import LogCaptureFixture, MonkeyPatch, approx, mark, raises
 
 from haiway import LoggerObservability, Observability, ObservabilityLink, State, ctx
 from haiway.context import ContextIdentifier, ScopeKind
@@ -1231,12 +1232,47 @@ async def test_claimer_backs_off_after_waits_returning_at_once_and_resets_once_i
             while len(delays) < 9:
                 await asyncio.sleep(0.001)
 
-    # the first wait follows the first empty claim at once, every later one the backoff: never
-    # more than one claim and one wait in each delay
-    assert delays == [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 0.05, 0.1]
-    assert claims == [2, 3, 4, 5, 6, 7, 8, 11, 12]
-    assert store.waits == 10
+    # the first wait follows the first empty claim at once, every later claim the backoff after
+    # the one before: never more than one claim and one wait in each delay
+    assert delays == approx([0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 0.05, 0.1], abs=0.01)
+    assert claims == [1, 2, 3, 4, 5, 6, 7, 9, 10]
+    assert store.waits == 9
     assert isinstance(store.jobs[spawned[0]].outcome, JobResult)
+
+
+class WakingEvery(MemoryStore):
+    """A store whose wait returns every period, as for wakes of jobs other runtimes take."""
+
+    def __init__(self, period: float) -> None:
+        super().__init__()
+        self.period: float = period
+        self.claimed: list[float] = []  # the loop times of the claims
+
+    async def claim(self, claim: JobClaim) -> JobRequest | None:
+        self.claimed.append(asyncio.get_running_loop().time())
+        return await super().claim(claim)
+
+    async def await_claimable(self, wait: JobClaimWait) -> None:
+        await asyncio.sleep(self.period)
+
+
+@mark.asyncio
+@mark.parametrize("period", (0.1, 0.3))
+async def test_claims_follow_the_backoff_not_the_wakes_of_the_store(period: float) -> None:
+    @Jobs.register(name="executor_woken_often")
+    async def finishes(request: Request) -> Output:
+        return Output(n=request.n)
+
+    store: WakingEvery = WakingEvery(period)
+    async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+        await asyncio.sleep(2.0)
+
+    # each claim finding nothing is followed by the next one no sooner than the backoff, however
+    # often the store wakes the claimer: 2 seconds pass once a claim found nothing 6 times
+    gaps: list[float] = [later - earlier for earlier, later in pairwise(store.claimed)]
+    assert len(gaps) >= 4
+    for gap, delay in zip(gaps, (0.05, 0.1, 0.2, 0.4, 0.8, 1.6), strict=False):
+        assert gap >= delay - 0.005
 
 
 class CountingClaims:
@@ -1272,7 +1308,8 @@ async def test_idle_runtime_claims_nothing_until_a_job_is_spawned() -> None:
         assert store.claims == 1
 
         await Jobs.spawn(finishes, Request())
-        await asyncio.wait_for(started.wait(), 0.05)  # woken by the spawn, no backoff
+        # woken by the spawn, no backoff - a 2 second poll would take much longer
+        await asyncio.wait_for(started.wait(), 0.5)
         await asyncio.sleep(0.5)
         assert store.claims == 3  # the one which found the job, and the one after it
 
@@ -1294,7 +1331,7 @@ async def test_retried_job_starts_again_at_the_time_of_its_retry() -> None:
         assert await asyncio.wait_for(job.wait(), 5) == Output(n=3)
 
     # polling would start it on its next claim after the retry: 0.75 seconds after the first try
-    assert 0.5 <= starts[1] - starts[0] < 0.55
+    assert 0.5 <= starts[1] - starts[0] < 0.7
 
 
 class NeverReturning(MemoryStore):
@@ -1364,7 +1401,7 @@ async def test_wait_failures_are_backed_off_and_logged_first_and_once_waiting_re
             outcome: JobResult | JobError = await settled(store, spawned.identifier)
 
     assert isinstance(outcome, JobResult)
-    assert delays[:3] == [0.05, 0.1, 0.2]
+    assert delays[:3] == approx([0.05, 0.1, 0.2], abs=0.01)
     assert [
         (record.levelno, record.getMessage())
         for record in caplog.records
@@ -1400,7 +1437,7 @@ async def test_store_raising_a_cancellation_from_a_wait_is_backed_off_like_a_fai
             outcome: JobResult | JobError = await settled(store, spawned.identifier)
 
     assert isinstance(outcome, JobResult)
-    assert delays[:2] == [0.05, 0.1]
+    assert delays[:2] == approx([0.05, 0.1], abs=0.01)
     assert caplog.text.count("Store raised a cancellation waiting for claimable jobs") == 2
     assert "Jobs executor" not in caplog.text  # still running
 
@@ -1437,7 +1474,7 @@ async def test_store_raising_a_cancellation_from_a_claim_is_backed_off_like_a_fa
             outcome: JobResult | JobError = await settled(store, spawned.identifier)
 
     assert isinstance(outcome, JobResult)
-    assert delays[:3] == [0.05, 0.1, 0.2]
+    assert delays[:3] == approx([0.05, 0.1, 0.2], abs=0.01)
     assert caplog.text.count("Store raised a cancellation claiming jobs") == 3
     assert "Jobs executor" not in caplog.text  # still running
 
