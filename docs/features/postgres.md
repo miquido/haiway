@@ -557,8 +557,10 @@ a table other than its own: stores in separate schemas of one database never wak
 A wait for claimable jobs reads the time until the earliest pending job of its names is claimable,
 by the clock of the database, and sleeps until then, or until a notification tells of an earlier
 one. A job spawned in another process starts within milliseconds, a delayed, retried or scheduled
-one at its due time. The runtime reads the store again at least every 60 seconds whatever happens,
-so a change which no notification told of is noticed by then.
+one at its due time, unless the backoff of the claimer holds it back, up to 2 seconds after claims
+which found nothing, see [The Runtime](../guides/jobs.md#the-runtime). The runtime reads the store
+again at least every 60 seconds whatever happens, so a change which no notification told of is
+noticed by then.
 
 Each open store session that waits uses one dedicated connection outside of the pool, as a pool
 clears listeners on release: a process uses the pool limit plus one connection for each such

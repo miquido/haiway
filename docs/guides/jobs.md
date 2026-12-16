@@ -164,9 +164,10 @@ with the notifications of the Postgres store, and as soon as the store notices i
 safety net. A claim which finds nothing or fails, and a wait which fails, is followed by the next
 claim no sooner than 50 milliseconds after it, doubling the pause up to 2 seconds until a claim gets
 a job: however often the store wakes it, the claimer never asks more often than that, while a claim
-long after the last one is made at once. A claim which the store does not answer within the shortest
-time limit of the registered jobs, and at most 30 seconds, is given up, logged and asked again after
-a pause.
+long after the last one is made at once. So a worker whose recent claims found nothing, such as one
+losing jobs to other workers, may start a job spawned meanwhile up to 2 seconds late. A claim which
+the store does not answer within the shortest time limit of the registered jobs, and at most 30
+seconds, is given up, logged and asked again after a pause.
 
 Jobs run in a context copied when the block is entered, and from nothing else. Enter
 `ctx.scope(...)` with the state and disposables the jobs need around `Jobs.scope(...)`: state merged
