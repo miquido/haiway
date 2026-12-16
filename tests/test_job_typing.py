@@ -1,8 +1,9 @@
 from uuid import uuid4
 
 from haiway import State
-from haiway.context.jobs import Job, JobFunction, Jobs
+from haiway.context.jobs import Job, JobFunction, Jobs, JobSchedule
 from haiway.types import Missing
+from haiway.utils.pagination import Paginated, Pagination
 
 
 class Argument(State):
@@ -62,3 +63,20 @@ async def typed_handle_gives_the_result_of_the_job() -> Job[Result]:
     handle: Job[State] | Missing = await Jobs.handle(uuid4())
     assert isinstance(handle, Job)
     return handle.typed(returning)
+
+
+async def schedule_gives_the_schedule() -> JobSchedule:
+    return await Jobs.schedule(returning, Argument(n=1), key="typing", period=1.0, delay=0.5)
+
+
+async def schedule_takes_the_argument_of_the_job() -> JobSchedule:
+    # negative control: an argument of another type is not the argument of the job
+    return await Jobs.schedule(returning, Result(x=1), key="typing", period=1.0)  # pyright: ignore[reportArgumentType]
+
+
+async def unschedule_gives_the_schedule_or_missing() -> JobSchedule | Missing:
+    return await Jobs.unschedule("typing")
+
+
+async def schedules_give_a_page_of_schedules() -> Paginated[JobSchedule]:
+    return await Jobs.schedules(keys={"typing"}, pagination=Pagination.of(limit=10))

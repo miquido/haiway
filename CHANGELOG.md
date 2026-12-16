@@ -2,6 +2,35 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.74.0
+
+### Added
+
+- Periodic jobs: `Jobs.schedule(job, argument, key=..., period=..., delay=...)` stores a schedule
+  in the job store which runs the job every `period` seconds, the first run `delay` seconds after
+  it was scheduled; `Jobs.unschedule(key)` removes it and `Jobs.schedules(keys=..., pagination=...)`
+  lists them. Scheduling the same key again from any process updates the schedule: an equal
+  definition changes nothing, a changed period or delay restarts its timing, a changed job or
+  argument replaces the next run when it has not started. The next run of a schedule is an
+  ordinary pending job (`JobSchedule.occurrence`), which the store creates when the previous run
+  settles: at most one run of a schedule is pending or running at a time, and the points of the
+  grid which pass meanwhile are skipped. Periods are 1 second to 365 days. Scheduling at server
+  start is done from a lifespan wrapping the one of `ServerContext`, see the Starlette and FastAPI
+  guides.
+
+### Changed
+
+- Breaking: `JobsStoreSession` requires three more functions, `scheduling`, `unscheduling` and
+  `schedules_querying`, and settling the current run of a schedule (finish, fail, a late finish,
+  cancel) has to record its next run atomically.
+- Breaking: the PostgreSQL job store schema has no versions and no migrations any more: it is one
+  flat schema, with the new `haiway_job_schedules` table and the `schedule` column of `haiway_jobs`,
+  which `migrate_postgres_jobs` creates in one transaction, idempotently (the
+  `haiway_jobs_migrations` table is gone). Opening the store checks that the schema was set up. A
+  database set up by an earlier release has to be recreated.
+- `JobSummary` has a `schedule` field, the key of the schedule which created the job, `Missing`
+  for a job spawned directly.
+
 ## 0.73.1
 
 ### Fixed

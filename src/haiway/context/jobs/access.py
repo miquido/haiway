@@ -10,7 +10,12 @@ from haiway.context.jobs.executor import JobsExecutor
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.runtime import Job, JobsBinding, JobsRuntime
 from haiway.context.jobs.store import JobsStore
-from haiway.context.jobs.types import JobObservabilityPreparing, JobStatus, JobSummary
+from haiway.context.jobs.types import (
+    JobObservabilityPreparing,
+    JobSchedule,
+    JobStatus,
+    JobSummary,
+)
 from haiway.context.types import JobsMissing
 from haiway.types import Missing
 from haiway.utils.completion import completed
@@ -38,7 +43,8 @@ class Jobs:
         Open the store and run the registered jobs for the duration of the scope.
 
         The runtime is bound to the context for the scope, making ``Jobs.spawn``,
-        ``Jobs.handle``, ``Jobs.query`` and ``Jobs.cancel`` available, and ``Jobs.binding``
+        ``Jobs.handle``, ``Jobs.query``, ``Jobs.cancel``, ``Jobs.schedule``,
+        ``Jobs.unschedule`` and ``Jobs.schedules`` available, and ``Jobs.binding``
         to bind it elsewhere. While the scope lasts it claims pending
         jobs of the registered names from the store and runs them, each in a context copied
         when the scope was entered. A single claimer asks the store for one job at a time,
@@ -459,7 +465,8 @@ class Jobs:
         Request handlers of a server often run outside of the context of its lifespan, which
         opened ``Jobs.scope``. Make the binding inside the scope, keep it, and enter it
         around the handler with ``with binding:``: ``Jobs.spawn``, ``Jobs.handle``,
-        ``Jobs.query`` and ``Jobs.cancel`` work inside. It can be entered any number of
+        ``Jobs.query``, ``Jobs.cancel``, ``Jobs.schedule``, ``Jobs.unschedule`` and
+        ``Jobs.schedules`` work inside. It can be entered any number of
         times, nested and by many tasks at once.
 
         Returns
@@ -542,6 +549,167 @@ class Jobs:
             identifiers=None if identifiers is None else frozenset(identifiers),
             names=None if names is None else frozenset(names),
             statuses=None if statuses is None else frozenset(statuses),
+            pagination=pagination,
+        )
+
+    @staticmethod
+    async def schedule[Argument: State, Result: State](
+        job: JobFunction[Argument, Result],
+        /,
+        argument: Argument,
+        *,
+        key: str,
+        period: float,
+        delay: float = 0.0,
+    ) -> JobSchedule:
+        """
+        Run a registered job periodically, under a key, whichever process runs it.
+
+        The schedule is held by the job store: calling this with the same ``key`` from any
+        process updates it, so every replica can schedule at its start. Its next run is an
+        ordinary pending job, ``JobSchedule.occurrence``, claimable from the time it is due
+        - read it through ``Jobs.query``. ``Jobs.cancel`` on it skips that one run and the
+        schedule continues. Any runtime sharing the store which registered the job may run it.
+
+        A definition equal to the stored one - the same job, argument, period and delay -
+        changes nothing, so the timing does not move. A change of the period or the delay
+        restarts the timing: the first run is due ``delay`` seconds from now. A changed job or
+        argument replaces the occurrence which has not started, due at the same time, while an
+        occurrence which started finishes with what it started with, and the runs after it use
+        the new definition. A schedule whose run was settled without its next one being
+        recorded - by a change made directly in the store - gets its next run here,
+        whether or not the definition changed: due at the next point of its grid, or ``delay``
+        seconds from now when the period or the delay changed.
+
+        The runs are on a fixed grid, a period apart. A run picked up late runs once, and the
+        grid points missed meanwhile are skipped. There is at most one unsettled run of a
+        schedule: the points falling due while a run is pending or running, retries included,
+        are skipped, and the next run is the first point after the one which ended. A run
+        cancelled with ``Jobs.cancel`` while running is settled at once and its next run is
+        recorded, while the cancelled try is not interrupted and can overlap it. A run which
+        fails, retries used up, does not stop the schedule. A runtime which stops in the middle
+        of a run, or crashes, delays the next one until the deadline of the run passes: give
+        scheduled jobs a ``time_limit`` in proportion to their period.
+
+        Parameters
+        ----------
+        job : JobFunction[Argument, Result]
+            The job returned by ``Jobs.register``.
+        argument : Argument
+            The argument of every run, stored as its ``to_json`` text.
+        key : str
+            The key of the schedule, not empty.
+        period : float
+            Seconds between the runs, finite, at least ``MINIMUM_SCHEDULE_PERIOD``, 1 second,
+            and at most 365 days.
+        delay : float, default=0.0
+            Seconds from now to the first run, finite, at least 0 and at most 365 days.
+
+        Returns
+        -------
+        JobSchedule
+            The schedule as stored.
+
+        Raises
+        ------
+        JobsMissing
+            When used outside of any ``Jobs.scope``.
+        ValueError
+            When ``job`` is not the ``JobFunction`` registered under its name, before the
+            argument is validated, or when the store rejects the key, the period or the
+            delay. Nothing is stored.
+        ValidationError
+            When the argument is refused by the annotation of the job's argument, its
+            validators or verifiers. Nothing is stored.
+        JobContentRejected
+            When the store cannot hold the argument as JSON, nothing is stored.
+        """
+        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+        if runtime is None:
+            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+
+        return await runtime.schedule(
+            job,
+            argument,
+            key=key,
+            period=period,
+            delay=delay,
+        )
+
+    @staticmethod
+    async def unschedule(
+        key: str,
+        /,
+    ) -> JobSchedule | Missing:
+        """
+        Remove a schedule, whichever process created it.
+
+        Its occurrence is cancelled when it has not started. A run which started finishes,
+        retries included, and nothing follows it.
+
+        Parameters
+        ----------
+        key : str
+            The key of the schedule.
+
+        Returns
+        -------
+        JobSchedule | Missing
+            The schedule removed, ``Missing`` when the store does not hold the key.
+
+        Raises
+        ------
+        JobsMissing
+            When used outside of any ``Jobs.scope``.
+        """
+        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+        if runtime is None:
+            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+
+        return await runtime.unschedule(key)
+
+    @staticmethod
+    async def schedules(
+        *,
+        keys: Collection[str] | None = None,
+        pagination: Pagination,
+    ) -> Paginated[JobSchedule]:
+        """
+        List the stored schedules, ordered by key, a page at a time.
+
+        Schedules are listed whether or not their jobs are registered in this process.
+
+        Parameters
+        ----------
+        keys : Collection[str] | None, default=None
+            Keys, any of. Every key by default, an empty collection matches no schedule. Not a
+            ``str``.
+        pagination : Pagination
+            The page requested. Tokens are made by the store and only passed back to it.
+
+        Returns
+        -------
+        Paginated[JobSchedule]
+            The page, as returned by the store.
+
+        Raises
+        ------
+        JobsMissing
+            When used outside of any ``Jobs.scope``.
+        TypeError
+            When ``keys`` is a single ``str`` instead of a collection.
+        ValueError
+            When the store rejects the pagination, passed on unchanged.
+        """
+        if isinstance(keys, str):
+            raise TypeError("Jobs schedules keys have to be a collection, not a str")
+
+        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+        if runtime is None:
+            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+
+        return await runtime.schedules(
+            keys=None if keys is None else frozenset(keys),
             pagination=pagination,
         )
 

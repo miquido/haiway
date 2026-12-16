@@ -434,13 +434,23 @@ still pending and a return records nothing, see
 [Deadlines and Late Releases](../guides/jobs.md#deadlines-and-late-releases). The `status` column of
 `haiway_jobs` is `pending` until a release finishes or fails the job, or `cancelled` once
 `Jobs.cancel(...)` cancelled it, and the status listed is derived from it, from `claimable` and from
-the last attempt. A cancellation is one `UPDATE` which sets the status and the `cancelled` time of a
-pending job and clears `claimable`: a cancelled job is never claimed again and the release of a try
-running meanwhile ends its attempt only - a result ends it as finished, a failure or a retry as
-failed, a return records nothing. The schema is still version 1, changed in place since 0.70.x with
-no path to migrate it: a database created by 0.70.x has to be recreated. Opening the store does not
-detect it, as it checks only the recorded version number, and fails on the first statement which
-touches a changed column.
+the last attempt. A cancellation is a transaction: an `UPDATE` which sets the status and the
+`cancelled` time of a pending job and clears `claimable`, and, for the occurrence of a schedule, the
+recording of its successor. A cancelled job is never claimed again and the release of a try running
+meanwhile ends its attempt only - a result ends it as finished, a failure or a retry as failed, a
+return records nothing.
+
+[Periodic jobs](../guides/jobs.md#periodic-jobs) are kept in the `haiway_job_schedules` table, one
+row for each key: the `name`, the `argument` as JSONB, the `period` and the `delay`, the grid point
+`following` the current run, and its `occurrence`, the identifier of the job which is the next or
+running run. The occurrence is an ordinary row of `haiway_jobs` which has the key in its `schedule`
+column, kept when the schedule is gone. A transaction which finishes, fails or cancels the
+occurrence inserts its successor, and `occurrence` is unique and references `haiway_jobs`.
+`Jobs.schedule(...)` and `Jobs.unschedule(...)` can be called from any process sharing the database.
+
+The schema has no versions and no migrations: it is created as a whole by `migrate_postgres_jobs`. A
+database set up by an earlier release has to be recreated: setting it up again creates only the
+tables it lacks and leaves the existing ones as they are.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool, and claims and the reads of `Job.result()` and
@@ -457,25 +467,22 @@ Under a server, `migrate_postgres_jobs` runs as a deploy step, or before the lif
 application is entered: opening the store checks the schema and fails otherwise, see
 [Starlette](starlette.md#jobs).
 
-`await migrate_postgres_jobs(pool, timeout=300.0)` installs or upgrades the schema: the
-`haiway_jobs` and `haiway_job_attempts` tables and their indexes, tracked in
-`haiway_jobs_migrations`. It runs every migration not recorded yet under an advisory lock, each in
-its own transaction, and needs no `Postgres` in the context. It enters and exits the pool it is
-given, which must not be entered already, nor be the pool of an open store. `timeout` is the seconds
-any statement may wait for a lock, `300` by default, `0` to disable the bound. It does not use the
-`migrations` table of `Postgres.execute_migrations`.
+`await migrate_postgres_jobs(pool, timeout=300.0)` installs the schema: the `haiway_jobs`,
+`haiway_job_attempts` and `haiway_job_schedules` tables and their indexes, created in one
+transaction under an advisory lock, each only when it does not exist yet, so running it again, or
+from several processes at once, changes nothing. A schema whose tables all exist is left untouched,
+so setting it up at each deploy takes no lock on the tables of running stores. It needs no
+`Postgres` in the context. It enters and exits the pool it is given, which must not be entered
+already, nor be the pool of an open store. `timeout` is the seconds any statement may wait for a
+lock, `300` by default, `0` to disable the bound. It does not use the `migrations` table of
+`Postgres.execute_migrations`.
 
-The `command_timeout` of the pool given to `migrate_postgres_jobs` bounds each migration as well,
-sent as one script, and a later migration which builds an index over a large table can run far
-longer than any statement of the store. Give the migrating pool a generous `command_timeout`, or
-none (`0`, the default unless `POSTGRES_COMMAND_TIMEOUT` sets one), rather than the short one of the
-store's pool.
+The `command_timeout` of the pool given to `migrate_postgres_jobs` bounds the schema script as well,
+sent as one statement. Give that pool a generous `command_timeout`, or none (`0`, the default unless
+`POSTGRES_COMMAND_TIMEOUT` sets one), rather than the short one of the store's pool.
 
-A runtime opening a store whose schema is missing or older than the store's raises
-`PostgresException` naming both versions - run `migrate_postgres_jobs` first. This check sees the
-version number only, so it does not catch the schema changed in place of version 1. A schema of a
-higher version opens: later migrations of these tables are additive and compatible with stores of
-earlier versions, so during a rolling deploy a newer replica can migrate first.
+A runtime opening a store on a database whose schema was never set up raises `PostgresException` -
+run `migrate_postgres_jobs` first. The check only sees that the three tables exist.
 
 ### The Pool
 
@@ -552,6 +559,14 @@ WHERE j.status IN ('finished', 'failed', 'cancelled')
 
 The condition on `status` and `created` is served by the `haiway_jobs_statuses` index
 `(status, created, identifier)`, so the statement does not scan every settled row.
+
+The statement does not reach the occurrence of a schedule, which is not settled while its schedule
+holds it, and deleting the row of an occurrence is refused by the foreign key of
+`haiway_job_schedules`. A schedule whose occurrence was settled by a change made directly in the
+database holds a settled occurrence: the statement then fails as a whole, deleting nothing, until
+the next `Jobs.schedule` call for that key records its next run, or the key is unscheduled. Every
+run of a schedule is a job of its own, so the history grows by one job for each run, and the
+retention keeps it bounded.
 
 The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found
 by `Jobs.handle(...)`, and `Job.result()` of a handle taken before raises `JobMissingException`.

@@ -35,6 +35,10 @@ __all__ = (
     "JobResult",
     "JobRetry",
     "JobReturn",
+    "JobSchedule",
+    "JobScheduleDrop",
+    "JobSchedulePut",
+    "JobSchedulesQuery",
     "JobSpawn",
     "JobStatus",
     "JobSummary",
@@ -448,6 +452,95 @@ class JobQuery(State):
 
 
 @final
+class JobSchedule(State):
+    """
+    A schedule held by the job store.
+
+    It runs the job named ``name`` every ``period`` seconds, the first run ``delay`` seconds
+    after it was scheduled or re-timed. It carries no argument, as ``JobSummary`` has none.
+
+    Attributes
+    ----------
+    key : str
+        The key of the schedule.
+    name : str
+        The registered name of the job it runs.
+    period : float
+        Seconds between the runs.
+    delay : float
+        Seconds from the time it was scheduled, or re-timed, to its first run.
+    occurrence : UUID
+        The identifier of its current occurrence: the job which is its next or running run,
+        never settled. The time of the next run is the ``claimable`` of that job while it has
+        no attempt, read through ``Jobs.query``.
+    """
+
+    key: str
+    name: str
+    period: float
+    delay: float
+    occurrence: UUID
+
+
+@final
+class JobSchedulePut(State):
+    """
+    A schedule to store, replacing the one of the same key.
+
+    Attributes
+    ----------
+    key : str
+        The key of the schedule.
+    name : str
+        The registered name of the job to run.
+    argument : str
+        The argument of the job as JSON text.
+    period : float
+        Seconds between the runs: finite, at least ``MINIMUM_SCHEDULE_PERIOD`` and at most
+        ``MAXIMUM_TIME_LIMIT``.
+    delay : float
+        Seconds before the first run: finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT``.
+    """
+
+    key: str
+    name: str
+    argument: str
+    period: float
+    delay: float = 0.0
+
+
+@final
+class JobScheduleDrop(State):
+    """
+    A request to drop a schedule.
+
+    Attributes
+    ----------
+    key : str
+        The key of the schedule.
+    """
+
+    key: str
+
+
+@final
+class JobSchedulesQuery(State):
+    """
+    A request for a page of schedules matching every given filter.
+
+    Attributes
+    ----------
+    keys : Set[str] | None
+        Keys, any of. ``None`` does not filter, an empty set matches nothing.
+    pagination : Pagination
+        The page requested.
+    """
+
+    keys: Set[str] | None = None
+    pagination: Pagination
+
+
+@final
 class JobAttemptFinished(State):
     """
     The end of an attempt released with a result.
@@ -588,6 +681,8 @@ class JobSummary(State):
         back after a ``JobReturn``. Claims hand out the job claimable the longest first.
     cancelled : datetime | Missing
         When the job was cancelled, by the clock of the store, ``Missing`` when it was not.
+    schedule : str | Missing
+        The key of the schedule which created the job, ``Missing`` for a job spawned directly.
     status : JobStatus
         Derived: ``"cancelled"`` when the job was cancelled, otherwise for a settled job
         ``"finished"`` when any attempt ended finished - a failure never settles a job
@@ -610,6 +705,7 @@ class JobSummary(State):
     created: datetime
     claimable: datetime | Missing
     cancelled: datetime | Missing = Missing
+    schedule: str | Missing = Missing
 
     @property
     def updated(self) -> datetime:

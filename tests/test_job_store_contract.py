@@ -14,7 +14,7 @@ import json
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import inf, nan
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -25,7 +25,8 @@ import pytest_asyncio
 
 from haiway import JobException, ObservabilityLink, Pagination, State
 from haiway.context.jobs import Job, Jobs, JobsStore
-from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT
+from haiway.context.jobs import memory as memory_module
+from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT, MINIMUM_SCHEDULE_PERIOD
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.store import JobsStoreSession
 from haiway.context.jobs.types import (
@@ -48,6 +49,10 @@ from haiway.context.jobs.types import (
     JobResult,
     JobRetry,
     JobReturn,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobStatus,
     JobSummary,
@@ -69,7 +74,8 @@ EXPIRED = 0.35
 
 
 @asynccontextmanager
-async def postgres_session() -> AsyncGenerator[JobsStoreSession]:
+async def postgres_session() -> AsyncGenerator[tuple[JobsStoreSession, Any]]:
+    # the session, and an admin connection to the schema of the test for direct SQL
     # imported here so the suite runs without the postgres extra
     import asyncpg  # noqa: PLC0415
 
@@ -84,6 +90,7 @@ async def postgres_session() -> AsyncGenerator[JobsStoreSession]:
     admin: Any = await asyncpg.connect(DSN)  # asyncpg is untyped
     try:
         await admin.execute(f"CREATE SCHEMA {schema}")
+        await admin.execute(f"SET search_path TO {schema}")
         parts = urlsplit(DSN)
         dsn: str = urlunsplit(
             parts._replace(query=urlencode([*parse_qsl(parts.query), ("search_path", schema)]))
@@ -92,7 +99,7 @@ async def postgres_session() -> AsyncGenerator[JobsStoreSession]:
         async with PostgresJobStore(PostgresConnectionPool.of(dsn, connection_limit=8)).open() as (
             opened
         ):
-            yield opened
+            yield opened, admin
 
     finally:
         try:
@@ -121,8 +128,69 @@ async def session(kind: Kind) -> AsyncGenerator[JobsStoreSession]:
             yield opened
 
     else:
-        async with postgres_session() as opened:
+        async with postgres_session() as (opened, _):
             yield opened
+
+
+# settles a job without recording a successor, as a change made directly in the database does:
+# finished ends its running attempt, cancelled is for a job never claimed
+type Unchaining = Callable[[UUID, Literal["finished", "cancelled"]], Awaitable[None]]
+
+
+@pytest_asyncio.fixture
+async def unchained(kind: Kind) -> AsyncGenerator[tuple[JobsStoreSession, Unchaining]]:
+    if kind == "memory":
+        # the in-memory store always records the successor: its internals are changed directly
+        jobs = memory_module._InMemoryJobs()
+
+        async def settle_in_memory(
+            identifier: UUID,
+            status: Literal["finished", "cancelled"],
+        ) -> None:
+            job = jobs._jobs[identifier]
+            now: datetime = datetime.now(UTC)
+            match status:
+                case "finished":
+                    job.attempts[-1] = job.attempts[-1].updating(end=JobAttemptFinished(ended=now))
+                    job.state = memory_module._Finished(CONTENT)
+
+                case "cancelled":
+                    job.state = memory_module._Cancelled(now)
+
+        async with jobs.open() as opened:
+            yield opened, settle_in_memory
+
+    else:
+        async with postgres_session() as (opened, admin):
+
+            async def settle_in_postgres(
+                identifier: UUID,
+                status: Literal["finished", "cancelled"],
+            ) -> None:
+                match status:
+                    case "finished":
+                        await admin.execute(
+                            "UPDATE haiway_job_attempts"
+                            " SET ended = statement_timestamp(), outcome = 'finished'"
+                            " WHERE job = $1 AND ended IS NULL",
+                            identifier,
+                        )
+                        await admin.execute(
+                            "UPDATE haiway_jobs SET status = 'finished', result = $2::JSONB,"
+                            " claimable = NULL WHERE identifier = $1",
+                            identifier,
+                            CONTENT,
+                        )
+
+                    case "cancelled":
+                        await admin.execute(
+                            "UPDATE haiway_jobs SET status = 'cancelled',"
+                            " cancelled = statement_timestamp(), claimable = NULL"
+                            " WHERE identifier = $1",
+                            identifier,
+                        )
+
+            yield opened, settle_in_postgres
 
 
 async def record(
@@ -2144,3 +2212,665 @@ async def test_updated_of_a_cancelled_job_is_the_time_of_its_cancellation(
     assert isinstance(cancelled, JobSummary)
     assert cancelled.cancelled is not Missing
     assert cancelled.updated == cancelled.cancelled
+
+
+# schedules
+
+KEY = "every-minute"
+PERIOD = 60.0
+
+
+async def schedule(
+    session: JobsStoreSession,
+    key: str = KEY,
+    *,
+    name: str = NAME,
+    argument: str = ARGUMENT,
+    period: float = PERIOD,
+    delay: float = 0.0,
+) -> JobSchedule:
+    return await session.schedule(
+        JobSchedulePut(key=key, name=name, argument=argument, period=period, delay=delay)
+    )
+
+
+async def held(
+    session: JobsStoreSession,
+    key: str = KEY,
+) -> JobSchedule | None:
+    page = await session.schedules(JobSchedulesQuery(keys={key}, pagination=Pagination.of(limit=1)))
+    return page.items[0] if page.items else None
+
+
+async def unsettled(
+    session: JobsStoreSession,
+    key: str = KEY,
+) -> list[JobSummary]:
+    # the jobs the schedule of the key recorded which are not settled, oldest first
+    page = await session.query(
+        JobQuery(statuses={"pending", "claimed"}, pagination=Pagination.of(limit=1000))
+    )
+    return [item for item in page.items if item.schedule == key]
+
+
+async def successor(
+    session: JobsStoreSession,
+    key: str = KEY,
+) -> JobSummary:
+    # the one unsettled job of the schedule, which is its occurrence
+    (found,) = await unsettled(session, key)
+    current: JobSchedule | None = await held(session, key)
+    assert current is not None
+    assert current.occurrence == found.identifier
+    assert found.status == "pending"
+    assert found.attempts == ()
+    return found
+
+
+def claimable_of(found: JobSummary) -> datetime:
+    assert isinstance(found.claimable, datetime)
+    return found.claimable
+
+
+async def release(
+    session: JobsStoreSession,
+    runner: UUID,
+    identifier: UUID,
+    outcome: JobFinish | JobFail | JobRetry | JobReturn,
+) -> None:
+    await session.release(JobRelease(runner=runner, identifier=identifier, outcome=outcome))
+
+
+@pytest.mark.asyncio
+async def test_schedule_of_a_new_key_records_a_pending_occurrence_claimable_at_once(
+    session: JobsStoreSession,
+) -> None:
+    before: datetime = datetime.now(UTC)
+    stored: JobSchedule = await schedule(session)
+    spawned: UUID = await record(session)
+
+    assert stored == JobSchedule(
+        key=KEY,
+        name=NAME,
+        period=PERIOD,
+        delay=0.0,
+        occurrence=stored.occurrence,
+    )
+    assert await held(session) == stored
+    found: JobSummary = await summary(session, stored.occurrence)
+    assert found.status == "pending"
+    assert found.name == NAME
+    assert found.schedule == KEY
+    assert found.attempts == ()
+    assert found.claimable == found.created
+    # the clocks of a server may differ a little from the local one
+    assert abs((found.created - before).total_seconds()) < 5.0
+    assert (await summary(session, spawned)).schedule is Missing
+
+    request: JobRequest | None = await claim(session)
+    assert request is not None
+    assert request.identifier == stored.occurrence
+    assert request.attempt == 1
+    assert request.origin is Missing
+    assert same_json(json.loads(request.content), json.loads(ARGUMENT))
+
+
+@pytest.mark.asyncio
+async def test_schedule_with_a_delay_makes_its_occurrence_claimable_after_it(
+    session: JobsStoreSession,
+) -> None:
+    stored: JobSchedule = await schedule(session, delay=30.0)
+
+    assert stored.delay == 30.0
+    found: JobSummary = await summary(session, stored.occurrence)
+    assert claimable_of(found) - found.created == timedelta(seconds=30)
+    assert await claim(session) is None
+
+
+@pytest.mark.asyncio
+async def test_schedule_with_an_equal_definition_changes_nothing(
+    session: JobsStoreSession,
+) -> None:
+    first: JobSchedule = await schedule(session, delay=30.0)
+    before: JobSummary = await summary(session, first.occurrence)
+
+    second: JobSchedule = await schedule(session, delay=30.0)
+
+    assert second == first
+    assert await summary(session, first.occurrence) == before
+    assert [found.identifier for found in await unsettled(session)] == [first.occurrence]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "argument"),
+    [("renamed", ARGUMENT), (NAME, '{"a": 2}')],
+    ids=["name", "argument"],
+)
+async def test_schedule_with_a_changed_name_or_argument_replaces_an_unstarted_occurrence(
+    session: JobsStoreSession,
+    name: str,
+    argument: str,
+) -> None:
+    first: JobSchedule = await schedule(session)
+    due: datetime = claimable_of(await summary(session, first.occurrence))
+
+    second: JobSchedule = await schedule(session, name=name, argument=argument)
+
+    assert second.occurrence != first.occurrence
+    assert second.name == name
+    old: JobSummary = await summary(session, first.occurrence)
+    assert old.status == "cancelled"
+    assert old.name == NAME
+    # the replaced occurrence keeps its due time, and its cancellation records no successor
+    new: JobSummary = await successor(session)
+    assert new.identifier == second.occurrence
+    assert new.name == name
+    assert claimable_of(new) == due
+    request: JobRequest | None = await claim(session, name=name)
+    assert request is not None
+    assert request.identifier == second.occurrence
+    assert same_json(json.loads(request.content), json.loads(argument))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("period", "delay"),
+    [(120.0, 10.0), (PERIOD, 30.0), (PERIOD, 0.0)],
+    ids=["period", "delay", "no-delay"],
+)
+async def test_schedule_with_a_changed_period_or_delay_retimes_an_unstarted_occurrence(
+    session: JobsStoreSession,
+    period: float,
+    delay: float,
+) -> None:
+    first: JobSchedule = await schedule(session, delay=10.0)
+
+    second: JobSchedule = await schedule(session, period=period, delay=delay)
+
+    assert second.occurrence != first.occurrence
+    assert (second.period, second.delay) == (period, delay)
+    assert await held(session) == second
+    assert (await summary(session, first.occurrence)).status == "cancelled"
+    new: JobSummary = await successor(session)
+    assert claimable_of(new) - new.created == timedelta(seconds=delay)
+    # cancelled before it is due, the occurrence is skipped: the next point of the new grid
+    await cancel(session, new.identifier)
+    following: JobSummary = await successor(session)
+    assert claimable_of(following) == claimable_of(new) + timedelta(seconds=period)
+
+
+@pytest.mark.asyncio
+async def test_schedule_change_of_the_name_leaves_a_started_occurrence_on_its_grid(
+    session: JobsStoreSession,
+) -> None:
+    first: JobSchedule = await schedule(session)
+    due: datetime = claimable_of(await summary(session, first.occurrence))
+    runner: UUID = uuid4()
+    request: JobRequest | None = await claim(session, runner)
+    assert request is not None
+
+    second: JobSchedule = await schedule(session, name="renamed", argument='{"a": 2}')
+
+    assert second.occurrence == first.occurrence
+    assert second.name == "renamed"
+    running: JobSummary = await summary(session, first.occurrence)
+    assert running.status == "claimed"
+    assert running.name == NAME
+    await release(session, runner, first.occurrence, JobFinish(content=CONTENT))
+    following: JobSummary = await successor(session)
+    assert following.name == "renamed"
+    assert claimable_of(following) == due + timedelta(seconds=PERIOD)
+
+
+@pytest.mark.asyncio
+async def test_schedule_change_of_the_timing_starts_a_new_grid_after_a_started_occurrence(
+    session: JobsStoreSession,
+) -> None:
+    first: JobSchedule = await schedule(session)
+    runner: UUID = uuid4()
+    request: JobRequest | None = await claim(session, runner)
+    assert request is not None
+
+    second: JobSchedule = await schedule(session, period=120.0, delay=5.0)
+
+    assert second.occurrence == first.occurrence
+    assert (await summary(session, first.occurrence)).status == "claimed"
+    await release(session, runner, first.occurrence, JobFinish(content=CONTENT))
+    settled: JobSummary = await summary(session, first.occurrence)
+    following: JobSummary = await successor(session)
+    # the first point of the new grid: the delay after the change, before the old next point
+    assert timedelta(0) < claimable_of(following) - settled.updated <= timedelta(seconds=5)
+    await cancel(session, following.identifier)
+    assert claimable_of(await successor(session)) == claimable_of(following) + timedelta(
+        seconds=120
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "status"),
+    [(JobFinish(content=CONTENT), "finished"), (JobFail(detail="ValueError"), "failed")],
+    ids=["finish", "fail"],
+)
+async def test_release_which_settles_an_occurrence_records_one_successor(
+    session: JobsStoreSession,
+    outcome: JobFinish | JobFail,
+    status: JobStatus,
+) -> None:
+    stored: JobSchedule = await schedule(session)
+    due: datetime = claimable_of(await summary(session, stored.occurrence))
+    runner: UUID = uuid4()
+    request: JobRequest | None = await claim(session, runner)
+    assert request is not None
+
+    await release(session, runner, stored.occurrence, outcome)
+
+    settled: JobSummary = await summary(session, stored.occurrence)
+    assert settled.status == status
+    following: JobSummary = await successor(session)
+    assert following.name == NAME
+    assert following.schedule == KEY
+    assert claimable_of(following) == due + timedelta(seconds=PERIOD)
+    assert claimable_of(following) > settled.updated
+    # the settled job is no occurrence any more: nothing it goes through records another one
+    await release(session, runner, stored.occurrence, outcome)
+    await cancel(session, stored.occurrence)
+    assert await successor(session) == following
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True], ids=["pending", "claimed"])
+async def test_cancel_of_an_occurrence_records_one_successor_skipping_its_point(
+    session: JobsStoreSession,
+    started: bool,
+) -> None:
+    stored: JobSchedule = await schedule(session, delay=0.0 if started else 30.0)
+    due: datetime = claimable_of(await summary(session, stored.occurrence))
+    if started:
+        assert await claim(session) is not None
+
+    cancelled = await cancel(session, stored.occurrence)
+
+    assert isinstance(cancelled, JobSummary)
+    assert cancelled.status == "cancelled"
+    following: JobSummary = await successor(session)
+    assert claimable_of(following) == due + timedelta(seconds=PERIOD)
+    await cancel(session, stored.occurrence)
+    assert await successor(session) == following
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [JobRetry(delay=0.0, detail="ValueError"), JobReturn()],
+    ids=["retry", "return"],
+)
+async def test_release_which_gives_an_occurrence_back_records_no_successor(
+    session: JobsStoreSession,
+    outcome: JobRetry | JobReturn,
+) -> None:
+    stored: JobSchedule = await schedule(session)
+    runner: UUID = uuid4()
+    assert await claim(session, runner) is not None
+
+    await release(session, runner, stored.occurrence, outcome)
+
+    found: JobSummary = await summary(session, stored.occurrence)
+    assert found.status == "pending"
+    assert [item.identifier for item in await unsettled(session)] == [stored.occurrence]
+    assert await held(session) == stored
+
+
+@pytest.mark.asyncio
+async def test_late_finish_of_a_pending_occurrence_records_one_successor(
+    session: JobsStoreSession,
+) -> None:
+    stored: JobSchedule = await schedule(session)
+    due: datetime = claimable_of(await summary(session, stored.occurrence))
+    runner: UUID = uuid4()
+    assert await claim(session, runner, limit=SHORT) is not None
+    await asyncio.sleep(EXPIRED)
+
+    await release(session, runner, stored.occurrence, JobFinish(content=CONTENT))
+
+    assert (await summary(session, stored.occurrence)).status == "finished"
+    assert claimable_of(await successor(session)) == due + timedelta(seconds=PERIOD)
+
+
+@pytest.mark.asyncio
+async def test_late_failure_of_a_pending_occurrence_records_no_successor(
+    session: JobsStoreSession,
+) -> None:
+    stored: JobSchedule = await schedule(session)
+    runner: UUID = uuid4()
+    assert await claim(session, runner, limit=SHORT) is not None
+    await asyncio.sleep(EXPIRED)
+
+    await release(session, runner, stored.occurrence, JobFail(detail="ValueError"))
+
+    assert (await summary(session, stored.occurrence)).status == "pending"
+    assert [item.identifier for item in await unsettled(session)] == [stored.occurrence]
+
+
+@pytest.mark.asyncio
+async def test_successor_of_an_occurrence_settled_past_its_next_point_skips_to_the_grid(
+    session: JobsStoreSession,
+) -> None:
+    period: timedelta = timedelta(seconds=MINIMUM_SCHEDULE_PERIOD)
+    stored: JobSchedule = await schedule(session, period=MINIMUM_SCHEDULE_PERIOD)
+    due: datetime = claimable_of(await summary(session, stored.occurrence))
+    runner: UUID = uuid4()
+    assert await claim(session, runner) is not None
+    # past the next point of the grid, which the running occurrence covered
+    await asyncio.sleep(
+        max(0.0, (due + period * 1.1 - datetime.now(UTC)).total_seconds()),
+    )
+
+    await release(session, runner, stored.occurrence, JobFinish(content=CONTENT))
+
+    settled: JobSummary = await summary(session, stored.occurrence)
+    following: datetime = claimable_of(await successor(session))
+    assert settled.updated < following <= settled.updated + period
+    assert following >= due + 2 * period
+    assert (following - due) % period == timedelta(0)
+
+
+@pytest.mark.asyncio
+async def test_unschedule_removes_the_schedule_and_cancels_an_unstarted_occurrence(
+    session: JobsStoreSession,
+) -> None:
+    stored: JobSchedule = await schedule(session, delay=30.0)
+
+    dropped = await session.unschedule(JobScheduleDrop(key=KEY))
+
+    assert dropped == stored
+    assert await held(session) is None
+    found: JobSummary = await summary(session, stored.occurrence)
+    assert found.status == "cancelled"
+    assert found.schedule == KEY
+    assert await unsettled(session) == []
+    assert await session.unschedule(JobScheduleDrop(key=KEY)) is Missing
+
+
+@pytest.mark.asyncio
+async def test_unschedule_leaves_a_started_occurrence_to_its_end_without_a_successor(
+    session: JobsStoreSession,
+) -> None:
+    stored: JobSchedule = await schedule(session)
+    runner: UUID = uuid4()
+    assert await claim(session, runner) is not None
+
+    dropped = await session.unschedule(JobScheduleDrop(key=KEY))
+
+    assert dropped == stored
+    assert await held(session) is None
+    assert (await summary(session, stored.occurrence)).status == "claimed"
+    await release(session, runner, stored.occurrence, JobRetry(delay=0.0))
+    assert await claim(session, runner) is not None  # its retries included
+    await release(session, runner, stored.occurrence, JobFinish(content=CONTENT))
+    found: JobSummary = await summary(session, stored.occurrence)
+    assert found.status == "finished"
+    assert found.schedule == KEY
+    assert await unsettled(session) == []
+
+
+@pytest.mark.asyncio
+async def test_unschedule_of_an_unknown_key_is_missing(session: JobsStoreSession) -> None:
+    await schedule(session, "other")
+
+    assert await session.unschedule(JobScheduleDrop(key=KEY)) is Missing
+    assert await held(session, "other") is not None
+
+
+@pytest.mark.asyncio
+async def test_started_occurrence_of_a_removed_schedule_does_not_chain_into_a_new_one(
+    session: JobsStoreSession,
+) -> None:
+    old: JobSchedule = await schedule(session)
+    runner: UUID = uuid4()
+    assert await claim(session, runner) is not None
+    await session.unschedule(JobScheduleDrop(key=KEY))
+
+    new: JobSchedule = await schedule(session, delay=30.0)
+    await release(session, runner, old.occurrence, JobFinish(content=CONTENT))
+
+    assert new.occurrence != old.occurrence
+    assert await successor(session) == await summary(session, new.occurrence)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["cancelled", "finished"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({}, id="equal"),
+        pytest.param({"argument": '{"a": 2}'}, id="argument"),
+        pytest.param({"argument": '{"a": 2}', "period": 120.0}, id="period"),
+        pytest.param({"argument": '{"a": 2}', "delay": 30.0}, id="delay"),
+    ],
+)
+async def test_schedule_records_the_next_run_of_an_occurrence_settled_without_a_successor(
+    unchained: tuple[JobsStoreSession, Unchaining],
+    status: Literal["finished", "cancelled"],
+    changes: dict[str, Any],
+) -> None:
+    session, settle = unchained
+    first: JobSchedule = await schedule(session)
+    due: datetime = claimable_of(await summary(session, first.occurrence))
+    if status == "finished":
+        assert await claim(session) is not None
+
+    await settle(first.occurrence, status)
+    old: JobSummary = await summary(session, first.occurrence)
+    assert old.status == status
+
+    stored: JobSchedule = await schedule(session, **changes)
+
+    assert stored.occurrence != first.occurrence
+    assert await held(session) == stored
+    new: JobSummary = await successor(session)
+    assert new.identifier == stored.occurrence
+    assert new.name == NAME
+    assert new.schedule == KEY
+    assert await summary(session, first.occurrence) == old
+    period: timedelta = timedelta(seconds=stored.period)
+    retimed: bool = "period" in changes or "delay" in changes
+    if retimed:
+        # a new grid from the delay after the operation, exactly: claimable at once without one
+        assert claimable_of(new) - new.created == timedelta(seconds=stored.delay)
+
+    else:
+        # the grid of the settled occurrence, the first point after the operation
+        assert claimable_of(new) == due + period
+
+    if stored.delay == 0.0 and retimed:
+        request: JobRequest | None = await claim(session)
+        assert request is not None
+        assert request.identifier == stored.occurrence
+        assert same_json(json.loads(request.content), json.loads('{"a": 2}'))
+
+    # the schedule holds the definition given, and the grid of the run recorded
+    assert await schedule(session, **changes) == stored
+    await cancel(session, stored.occurrence)
+    assert claimable_of(await successor(session)) == claimable_of(new) + period
+
+
+async def listed_schedules(
+    session: JobsStoreSession,
+    *,
+    keys: set[str] | None = None,
+    limit: int = 1000,
+) -> list[str]:
+    page = await session.schedules(
+        JobSchedulesQuery(keys=keys, pagination=Pagination.of(limit=limit))
+    )
+    return [item.key for item in page.items]
+
+
+# keys a collation of a language orders otherwise than their code points
+KEYS = ("b", "B", "a", "_x", "a-1", "a1", "\u00e9")
+
+
+@pytest.mark.asyncio
+async def test_schedules_are_listed_in_the_order_of_their_keys(
+    session: JobsStoreSession,
+) -> None:
+    stored: dict[str, JobSchedule] = {key: await schedule(session, key) for key in KEYS}
+
+    page = await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=1000)))
+
+    assert [item.key for item in page.items] == sorted(KEYS)
+    assert list(page.items) == [stored[key] for key in sorted(KEYS)]
+    assert page.pagination.token is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 2, 3, 7])
+async def test_schedules_pages_walk_every_schedule_without_repeats(
+    session: JobsStoreSession,
+    limit: int,
+) -> None:
+    for key in KEYS:
+        await schedule(session, key)
+
+    walked: list[str] = []
+    pagination: Pagination = Pagination.of(limit=limit)
+    while True:
+        page = await session.schedules(JobSchedulesQuery(pagination=pagination))
+        walked.extend(item.key for item in page.items)
+        assert len(page.items) <= limit
+        if page.pagination.token is None:
+            assert len(page.items) < limit
+            break
+
+        assert len(page.items) == limit
+        pagination = page.pagination
+
+    assert walked == sorted(KEYS)
+
+
+@pytest.mark.asyncio
+async def test_schedules_filter_by_keys(session: JobsStoreSession) -> None:
+    for key in KEYS:
+        await schedule(session, key)
+
+    assert await listed_schedules(session, keys={"b", "a", "unknown"}) == ["a", "b"]
+    assert await listed_schedules(session, keys=set()) == []
+    assert await listed_schedules(session, keys={"unknown"}) == []
+
+    first = await session.schedules(
+        JobSchedulesQuery(keys={"b", "a", "B"}, pagination=Pagination.of(limit=2))
+    )
+    assert [item.key for item in first.items] == ["B", "a"]
+    rest = await session.schedules(
+        JobSchedulesQuery(keys={"b", "a", "B"}, pagination=first.pagination)
+    )
+    assert [item.key for item in rest.items] == ["b"]
+    assert rest.pagination.token is None
+
+
+@pytest.mark.asyncio
+async def test_schedules_token_of_the_last_schedule_continues_with_an_empty_page(
+    session: JobsStoreSession,
+) -> None:
+    await schedule(session, "a")
+    first = await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=1)))
+    assert first.pagination.token is not None
+    await session.unschedule(JobScheduleDrop(key="a"))
+
+    rest = await session.schedules(JobSchedulesQuery(pagination=first.pagination))
+
+    assert list(rest.items) == []
+    assert rest.pagination.token is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -1, 1001])
+async def test_schedules_refuse_a_limit_out_of_the_range(
+    session: JobsStoreSession,
+    limit: int,
+) -> None:
+    with pytest.raises(ValueError):
+        await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=limit)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token", ["", 5])
+async def test_schedules_refuse_a_malformed_token(
+    session: JobsStoreSession,
+    token: Any,
+) -> None:
+    with pytest.raises(ValueError):
+        await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=10, token=token)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"key": ""}, id="empty-key"),
+        *(
+            pytest.param({"period": period}, id=f"period-{period}")
+            for period in (nan, inf, -inf, 0.0, -1.0, MINIMUM_SCHEDULE_PERIOD / 2)
+        ),
+        pytest.param({"period": MAXIMUM_TIME_LIMIT + 1.0}, id="period-above-maximum"),
+        *(
+            pytest.param({"delay": delay}, id=f"delay-{delay}")
+            for delay in (nan, inf, -inf, -0.001)
+        ),
+        pytest.param({"delay": MAXIMUM_TIME_LIMIT + 1.0}, id="delay-above-maximum"),
+    ],
+)
+async def test_schedule_refuses_a_key_period_or_delay_out_of_range(
+    session: JobsStoreSession,
+    changes: dict[str, Any],
+) -> None:
+    held_before: JobSchedule = await schedule(session)
+
+    with pytest.raises(ValueError):
+        await schedule(session, **changes)
+
+    assert await listed_schedules(session) == [KEY]
+    assert await held(session) == held_before
+    assert len(await unsettled(session)) == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_accepts_the_limits_of_its_ranges(session: JobsStoreSession) -> None:
+    shortest: JobSchedule = await schedule(session, "shortest", period=MINIMUM_SCHEDULE_PERIOD)
+    longest: JobSchedule = await schedule(
+        session, "longest", period=MAXIMUM_TIME_LIMIT, delay=MAXIMUM_TIME_LIMIT
+    )
+
+    assert shortest.period == MINIMUM_SCHEDULE_PERIOD
+    assert (longest.period, longest.delay) == (MAXIMUM_TIME_LIMIT, MAXIMUM_TIME_LIMIT)
+    found: JobSummary = await summary(session, longest.occurrence)
+    assert claimable_of(found) - found.created == timedelta(seconds=MAXIMUM_TIME_LIMIT)
+    await cancel(session, longest.occurrence)
+    following: JobSummary = await successor(session, "longest")
+    assert claimable_of(following) - claimable_of(found) == timedelta(seconds=MAXIMUM_TIME_LIMIT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", UNHOLDABLE)
+async def test_schedule_of_an_argument_the_store_cannot_hold_is_rejected(
+    kind: Kind,
+    session: JobsStoreSession,
+    content: str,
+) -> None:
+    if kind != "postgres":
+        pytest.skip("the in-memory store holds any content")
+
+    with pytest.raises(JobContentRejected) as caught:
+        await schedule(session, "new", argument=content)
+
+    assert "u0000" not in str(caught.value) and "ud800" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert await held(session, "new") is None
+    stored: JobSchedule = await schedule(session)
+    with pytest.raises(JobContentRejected):
+        await schedule(session, argument=content)
+
+    assert await held(session) == stored
+    assert await listed(session) == [stored.occurrence]

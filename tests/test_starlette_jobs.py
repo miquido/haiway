@@ -477,3 +477,33 @@ async def test_the_preparing_observability_is_called_for_each_try_of_a_retried_j
     assert isinstance(outcome, JobResult)
     assert len(store.jobs[job.identifier].claims) == 3
     assert prepared == [(None, None)] * 4  # the request and the three tries
+
+
+@mark.asyncio
+async def test_a_lifespan_wrapping_the_one_of_the_server_schedules_a_job_which_runs() -> None:
+    scheduled_runs: asyncio.Event = asyncio.Event()
+
+    @Jobs.register(name="sl_scheduled")
+    async def scheduled(request: Request) -> Output:
+        scheduled_runs.set()
+        return Output(n=1)
+
+    context = ServerContext(Config())
+
+    @asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncGenerator[None]:
+        async with context.lifespan(app):
+            # the runtime of the jobs is bound inside the lifespan of the server
+            await Jobs.schedule(scheduled, Request(), key="sl_start", period=1.0)
+            yield
+
+    app: Starlette = Starlette(lifespan=lifespan)
+
+    async with running(app):
+        await wait_for(scheduled_runs.wait(), timeout=5)
+        with context.request_jobs_runtime:
+            held = await Jobs.schedules(pagination=Pagination.of(limit=10))
+
+    assert [(schedule.key, schedule.name) for schedule in held.items] == [
+        ("sl_start", scheduled.name)
+    ]

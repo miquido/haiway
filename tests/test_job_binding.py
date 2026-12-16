@@ -189,6 +189,15 @@ async def test_operations_inside_an_entered_binding_raise_after_the_scope_exited
             with raises(JobsMissing):
                 await job.result()
 
+            with raises(JobsMissing):
+                await Jobs.schedule(double, Request(), key="key", period=1.0)
+
+            with raises(JobsMissing):
+                await Jobs.unschedule("key")
+
+            with raises(JobsMissing):
+                await Jobs.schedules(pagination=Pagination.of(limit=1))
+
     async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=0):
         job: Job[Output] = await Jobs.spawn(double, Request())
         task = asyncio.create_task(requesting(Jobs.binding(), job), context=Context())

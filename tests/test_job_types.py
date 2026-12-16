@@ -3,6 +3,13 @@ from uuid import uuid4
 
 import pytest
 
+from haiway.context.jobs.checks import (
+    MAXIMUM_TIME_LIMIT,
+    MINIMUM_SCHEDULE_PERIOD,
+    check_schedule_delay,
+    check_schedule_key,
+    check_schedule_period,
+)
 from haiway.context.jobs.types import (
     JobAttempt,
     JobAttemptEnd,
@@ -10,10 +17,15 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobAttemptReturned,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobStatus,
     JobSummary,
 )
 from haiway.types import Missing
+from haiway.utils.pagination import Pagination
 
 NOW = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
 LATER = NOW + timedelta(seconds=5)
@@ -172,3 +184,83 @@ def test_status_of_a_job_whose_last_attempt_was_returned_is_pending() -> None:
 
     assert summary(returned).status == "pending"
     assert summary(attempt(JobAttemptFailed(ended=NOW)), returned).status == "pending"
+
+
+def test_summary_schedule_defaults_to_missing_and_is_kept() -> None:
+    assert summary().schedule is Missing
+
+    scheduled: JobSummary = JobSummary(
+        name="a",
+        identifier=uuid4(),
+        attempts=(),
+        created=NOW,
+        claimable=NOW,
+        schedule="nightly",
+    )
+
+    assert scheduled.schedule == "nightly"
+    assert JobSummary.from_json(scheduled.to_json()) == scheduled
+
+
+def test_schedule_records_round_trip_through_json() -> None:
+    schedule: JobSchedule = JobSchedule(
+        key="nightly",
+        name="a",
+        period=60.0,
+        delay=5.0,
+        occurrence=uuid4(),
+    )
+    put: JobSchedulePut = JobSchedulePut(key="nightly", name="a", argument="{}", period=60.0)
+    drop: JobScheduleDrop = JobScheduleDrop(key="nightly")
+    query: JobSchedulesQuery = JobSchedulesQuery(pagination=Pagination.of(limit=10))
+
+    assert put.delay == 0.0
+    assert query.keys is None
+    assert JobSchedule.from_json(schedule.to_json()) == schedule
+    assert JobSchedulePut.from_json(put.to_json()) == put
+    assert JobScheduleDrop.from_json(drop.to_json()) == drop
+    assert JobSchedulesQuery.from_json(query.to_json()) == query
+
+
+def test_schedule_key_check_rejects_an_empty_key() -> None:
+    check_schedule_key("a")
+
+    with pytest.raises(ValueError):
+        check_schedule_key("")
+
+
+@pytest.mark.parametrize("period", [MINIMUM_SCHEDULE_PERIOD, 60.0, MAXIMUM_TIME_LIMIT])
+def test_schedule_period_check_accepts(period: float) -> None:
+    check_schedule_period(period)
+
+
+@pytest.mark.parametrize(
+    "period",
+    [
+        MINIMUM_SCHEDULE_PERIOD / 2,
+        0.0,
+        -1.0,
+        MAXIMUM_TIME_LIMIT + 1,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+    ],
+)
+def test_schedule_period_check_rejects(period: float) -> None:
+    with pytest.raises(ValueError):
+        check_schedule_period(period)
+
+
+@pytest.mark.parametrize("delay", [0.0, 60.0, MAXIMUM_TIME_LIMIT])
+def test_schedule_delay_check_accepts(delay: float) -> None:
+    check_schedule_delay(delay)
+
+
+@pytest.mark.parametrize(
+    "delay",
+    [-0.001, MAXIMUM_TIME_LIMIT + 1, float("nan"), float("inf"), float("-inf"), True],
+)
+def test_schedule_delay_check_rejects(delay: float) -> None:
+    with pytest.raises(ValueError):
+        check_schedule_delay(delay)

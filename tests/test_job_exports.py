@@ -23,6 +23,7 @@ INTERFACE_NAMES = (
     "JobFunction",
     "JobMissingException",
     "JobObservabilityPreparing",
+    "JobSchedule",
     "JobStatus",
     "JobSummary",
     "Jobs",
@@ -54,10 +55,17 @@ STORE_NAMES = (
     "JobResult",
     "JobRetry",
     "JobReturn",
+    "JobScheduleDrop",
+    "JobSchedulePut",
+    "JobSchedulesQuerying",
+    "JobSchedulesQuery",
+    "JobScheduling",
     "JobSpawn",
     "JobsStoreOpening",
+    "JobUnscheduling",
     "JobsStoreSession",
     "MAXIMUM_TIME_LIMIT",
+    "MINIMUM_SCHEDULE_PERIOD",
 )
 
 REMOVED_NAMES = (
