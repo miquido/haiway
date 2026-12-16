@@ -1849,11 +1849,12 @@ async def hurry_occurrences(database: Database, finish: float) -> None:
 async def test_schedule_changes_racing_settles_under_load_keep_the_invariants(
     database: Database,
 ) -> None:
-    finish: float = asyncio.get_running_loop().time() + 2.0
     async with (
         database.store(connections=16).open() as first,
         database.store(connections=16).open() as second,
     ):
+        # the window of the load starts once both stores are open
+        finish: float = asyncio.get_running_loop().time() + 2.0
         # a deadlock or any other failure of a statement fails the test
         await gather(
             *(settle_occurrences(first if index % 2 else second, finish) for index in range(6)),
@@ -1869,6 +1870,11 @@ async def test_schedule_changes_racing_settles_under_load_keep_the_invariants(
         "SELECT count(*) FROM haiway_jobs WHERE schedule IS NOT NULL AND status <> 'pending'"
     )
     assert settled > 20  # the changes raced settles indeed
+    released = await database.admin.fetchval(
+        "SELECT count(*) FROM haiway_jobs"
+        " WHERE schedule IS NOT NULL AND status IN ('finished', 'failed')"
+    )
+    assert released > 0  # releases settled occurrences, not only the cancels of the changes
 
 
 @pytest.mark.asyncio

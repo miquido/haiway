@@ -1457,6 +1457,7 @@ async def test_schedule_refuses_a_definition_out_of_range_before_any_statement(
         urlsafe_b64encode(dumps({"key": ""}).encode()).decode(),
         urlsafe_b64encode(dumps({"key": 1}).encode()).decode(),
         urlsafe_b64encode(dumps({"key": "a", "extra": 1}).encode()).decode(),
+        urlsafe_b64encode(dumps({"key": "a\x00b"}).encode()).decode(),
         urlsafe_b64encode(b"[" * 10_000_000).decode(),
     ],
 )

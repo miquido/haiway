@@ -177,7 +177,7 @@ from haiway import Jobs
 from haiway.fastapi import ContextMiddleware, ServerContext
 from haiway.postgres import PostgresConnectionPool, PostgresJobStore
 
-# clean_up and Cleanup as in the Starlette example
+# clean_up, Cleanup and Cleaned as in the Starlette example
 context = ServerContext(jobs_store=PostgresJobStore(PostgresConnectionPool()))
 
 

@@ -737,10 +737,10 @@ PERIODS = (
 )
 
 
-async def test_due_is_the_following_point_while_it_is_ahead() -> None:
-    for period in PERIODS:
-        assert memory_module._due(GRID, period, GRID - MICROSECOND) == GRID
-        assert memory_module._due(GRID, period, GRID - period * 3) == GRID
+@pytest.mark.parametrize("period", PERIODS)
+async def test_due_is_the_following_point_while_it_is_ahead(period: timedelta) -> None:
+    assert memory_module._due(GRID, period, GRID - MICROSECOND) == GRID
+    assert memory_module._due(GRID, period, GRID - period * 3) == GRID
 
 
 @pytest.mark.parametrize(

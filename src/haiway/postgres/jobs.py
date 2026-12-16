@@ -133,7 +133,8 @@ def _decode_key_token(token: PaginationToken) -> str:
 
     try:
         match loads(b64decode(token, altchars=b"-_", validate=True)):
-            case {"key": str() as key, **rest} if key and not rest:
+            # a key with NUL is none this store handed out: PostgreSQL TEXT cannot hold it
+            case {"key": str() as key, **rest} if key and "\x00" not in key and not rest:
                 return key
 
             case _:

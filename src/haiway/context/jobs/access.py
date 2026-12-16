@@ -577,14 +577,16 @@ class Jobs:
         argument replaces the occurrence which has not started, due at the same time, while an
         occurrence which started finishes with what it started with, and the runs after it use
         the new definition. A schedule whose run was settled without its next one being
-        recorded - by an earlier haiway release sharing the store - gets its next run here,
+        recorded - by a change made directly in the store - gets its next run here,
         whether or not the definition changed: due at the next point of its grid, or ``delay``
         seconds from now when the period or the delay changed.
 
         The runs are on a fixed grid, a period apart. A run picked up late runs once, and the
-        grid points missed meanwhile are skipped. There is at most one active run of a
+        grid points missed meanwhile are skipped. There is at most one unsettled run of a
         schedule: the points falling due while a run is pending or running, retries included,
-        are skipped, and the next run is the first point after the one which ended. A run which
+        are skipped, and the next run is the first point after the one which ended. A run
+        cancelled with ``Jobs.cancel`` while running is settled at once and its next run is
+        recorded, while the cancelled try is not interrupted and can overlap it. A run which
         fails, retries used up, does not stop the schedule. A runtime which stops in the middle
         of a run, or crashes, delays the next one until the deadline of the run passes: give
         scheduled jobs a ``time_limit`` in proportion to their period.

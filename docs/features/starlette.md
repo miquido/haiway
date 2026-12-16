@@ -703,8 +703,12 @@ class Cleanup(State):
     older_than_days: int
 
 
+class Cleaned(State):
+    removed: int
+
+
 @Jobs.register(time_limit=300.0)
-async def clean_up(request: Cleanup) -> None: ...
+async def clean_up(request: Cleanup) -> Cleaned: ...
 
 
 context = ServerContext(
