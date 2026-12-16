@@ -736,7 +736,7 @@ class _PostgresJobs:
                         break
 
                     occurrence = read[0].get_uuid("occurrence", required=True)
-                    if read[0].get_bool("same", required=True):
+                    if read[0].get_bool("kept", required=True):
                         break
 
                     async with connection.transaction(isolation="read_committed"):
@@ -749,13 +749,14 @@ class _PostgresJobs:
                         if not locked or locked[0].get_uuid("occurrence") != occurrence:
                             continue  # removed or chained since the read
 
-                        if locked[0].get_bool("same", required=True):
+                        if locked[0].get_bool("kept", required=True):
                             break
 
-                        if locked[0].get_bool("attempted", required=True):
+                        if locked[0].get_bool("running", required=True):
                             await connection.execute(JOB_SCHEDULE_REDEFINE_STATEMENT, *definition)
                             break
 
+                        # not started, or settled by a store which records no successor
                         replaced: UUID = uuid7()
                         await connection.execute(
                             JOB_SCHEDULE_REPLACE_STATEMENT,
@@ -1276,13 +1277,15 @@ EXISTS (SELECT FROM haiway_job_attempts AS a WHERE a.job = s.occurrence)\
 """
 
 # $1 key, $2 name, $3 argument, $4 period, $5 delay. The occurrence of the schedule, and whether
-# it holds the definition given, read without a lock
+# the schedule is kept as it is - it holds the definition given and its occurrence is pending - read
+# without a lock
 JOB_SCHEDULE_READ_STATEMENT: Final[str] = "\n".join(
     (
         "SELECT s.occurrence,",
-        indent(JOB_SCHEDULE_SAME_EXPRESSION, "    ") + " AS same",
+        indent(JOB_SCHEDULE_SAME_EXPRESSION, "    ") + " AND j.status = 'pending' AS kept",
         """\
 FROM haiway_job_schedules AS s
+JOIN haiway_jobs AS j ON j.identifier = s.occurrence
 WHERE s.key = $1::TEXT;\
 """,
     )
@@ -1305,28 +1308,31 @@ FROM first;\
 """
 
 # $1 key, $2 name, $3 argument, $4 period, $5 delay. Locks the schedule after its occurrence, and
-# reads as a new statement whether the occurrence started: a claim committed while the lock of
-# the occurrence was awaited is seen
+# reads as a new statement whether the schedule is kept as it is and whether its occurrence is
+# running - pending with an attempt: a claim or a settling committed while the lock of the
+# occurrence was awaited is seen, and the lock held keeps the occurrence as read
 JOB_SCHEDULE_LOCK_STATEMENT: Final[str] = "\n".join(
     (
         "SELECT s.occurrence,",
-        indent(JOB_SCHEDULE_SAME_EXPRESSION, "    ") + " AS same,",
-        indent(JOB_SCHEDULE_ATTEMPTED_EXPRESSION, "    ") + " AS attempted",
+        indent(JOB_SCHEDULE_SAME_EXPRESSION, "    ") + " AND j.status = 'pending' AS kept,",
+        "    j.status = 'pending' AND " + JOB_SCHEDULE_ATTEMPTED_EXPRESSION + " AS running",
         """\
 FROM haiway_job_schedules AS s
+JOIN haiway_jobs AS j ON j.identifier = s.occurrence
 WHERE s.key = $1::TEXT
-FOR UPDATE;\
+FOR UPDATE OF s;\
 """,
     )
 )
 
-# $1 key, $2 name, $3 argument, $4 period, $5 delay, $6 the locked occurrence without attempts,
-# $7 identifier of the new occurrence. Replaces the occurrence by a job of the new definition,
-# claimable from the time of the old one when the timing is unchanged, otherwise after the
-# delay, and cancels the old one while it is pending, which is no occurrence any more to chain.
-# The new one does not depend on that cancellation, as PostgreSQL runs a data-modifying WITH to
-# completion whether or not its rows are read: an old occurrence settled by a store of an earlier
-# version, which records no successor, is replaced as well
+# $1 key, $2 name, $3 argument, $4 period, $5 delay, $6 the locked occurrence, without attempts
+# or settled, $7 identifier of the new occurrence. Replaces the occurrence by a job of the new
+# definition, claimable after the delay when the timing changed. Otherwise a pending occurrence
+# is replaced from its own time, and one settled by a store of an earlier version, which records
+# no successor, is followed from the first grid point after the time of the statement, as the
+# chain does. The old one is cancelled while it is pending, which is no occurrence any more to
+# chain, and a settled one is left as it is. Every part reads the jobs as they were before the
+# statement, so the time of the new one follows the status the lock found
 JOB_SCHEDULE_REPLACE_STATEMENT: Final[str] = "\n".join(
     (
         """\
@@ -1340,13 +1346,17 @@ next AS (
     INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
     SELECT $7::UUID, $2::TEXT, $3::JSONB, 'pending', statement_timestamp(),
         CASE""",
-        "            WHEN " + JOB_SCHEDULE_TIMING_EXPRESSION,
+        "            WHEN NOT " + JOB_SCHEDULE_TIMING_EXPRESSION,
         """\
-                THEN s.following - make_interval(secs => s.period)
-            ELSE statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
+                THEN statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
+            WHEN j.status = 'pending' THEN s.following - make_interval(secs => s.period)
+            ELSE""",
+        indent(JOB_SCHEDULE_DUE_EXPRESSION, "                "),
+        """\
         END,
         s.key
     FROM haiway_job_schedules AS s
+    JOIN haiway_jobs AS j ON j.identifier = s.occurrence
     WHERE s.key = $1::TEXT
     RETURNING identifier, claimable
 )

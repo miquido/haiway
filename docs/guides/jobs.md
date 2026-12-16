@@ -425,10 +425,12 @@ A schedule is kept by a chain of jobs, each settled run recording the next, and 
 predates this feature does not record it. When processes of an older release run jobs on a database
 which holds schedules - during a rolling deploy which is not finished, or after a rollback of the
 application - the older code settles the occurrences without creating the next one, and the
-schedules stop. Schedule jobs once no process of an older release runs jobs. A schedule stopped that
-way is recovered with `Jobs.unschedule(key)` followed by `Jobs.schedule(...)` from the newer
-release: scheduling the same definition again alone changes nothing. Until it is unscheduled, the
-settled occurrence is still referenced by its schedule and the row cannot be deleted, see
+schedules stop. The next call of `Jobs.schedule(...)` for such a key repairs it, whether the
+definition is the same or changed: the store records the next run in the same step, on the grid as
+if the run had settled at the time of the call (at the time of the call plus the delay when the
+period or the delay changed), and the settled run is left as it is. Scheduling at the start-up of
+each replica therefore repairs the schedules once the newer release runs. Until then the schedule
+does not run, and its settled run is still referenced by it, so its row cannot be deleted, see
 [Postgres](../features/postgres.md#retention).
 
 ## Binding the Runtime

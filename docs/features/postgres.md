@@ -490,8 +490,8 @@ not catch the schema changed in place of version 1. A schema of a higher version
 migrations of these tables are additive and compatible with stores of earlier versions, so during a
 rolling deploy a newer replica can migrate first. Schedules are the exception: a store of a release
 before version 2 settles the run of a schedule without recording the next one, which stops the
-schedule, see [Periodic Jobs](../guides/jobs.md#periodic-jobs). Schedule jobs only once no process
-of an older release runs jobs on the database.
+schedule until the next `Jobs.schedule` call for its key repairs it, for example at the start-up of
+a replica, see [Periodic Jobs](../guides/jobs.md#periodic-jobs).
 
 ### The Pool
 
@@ -572,9 +572,10 @@ The condition on `status` and `created` is served by the `haiway_jobs_statuses` 
 The statement does not reach the occurrence of a schedule, which is not settled while its schedule
 holds it, and deleting the row of an occurrence is refused by the foreign key of
 `haiway_job_schedules`. A schedule stopped by a store of an older release (see [Schema](#schema))
-holds a settled occurrence: the statement then fails as a whole, deleting nothing, until that
-schedule is unscheduled. Every run of a schedule is a job of its own, so the history grows by one
-job for each run, and the retention keeps it bounded.
+holds a settled occurrence: the statement then fails as a whole, deleting nothing, until the next
+`Jobs.schedule` call for that key records its next run, or the key is unscheduled. Every run of a
+schedule is a job of its own, so the history grows by one job for each run, and the retention keeps
+it bounded.
 
 The attempt rows of a deleted job follow it (`ON DELETE CASCADE`). A deleted job is no longer found
 by `Jobs.handle(...)`, and `Job.result()` of a handle taken before raises `JobMissingException`.

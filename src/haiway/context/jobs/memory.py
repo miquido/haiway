@@ -481,11 +481,12 @@ class _InMemoryJobs:
             ).described(key)
 
         retimed: bool = held.period != period or held.delay != delay
-        if not retimed and held.name == put.name and held.argument == put.argument:
+        occurrence: _Job = self._jobs[held.occurrence]
+        pending: bool = isinstance(occurrence.state, datetime)
+        if pending and not retimed and held.name == put.name and held.argument == put.argument:
             return held.described(key)
 
-        occurrence: _Job = self._jobs[held.occurrence]
-        if occurrence.attempts:  # started: it ends with what it was started with
+        if pending and occurrence.attempts:  # started: it ends with what it was started with
             redefined: _Schedule = _Schedule(
                 put.name,
                 put.argument,
@@ -497,21 +498,30 @@ class _InMemoryJobs:
             self._schedules[key] = redefined
             return redefined.described(key)
 
-        # replaced before the old one is cancelled, which then is no occurrence to chain
+        due: datetime
+        if retimed:
+            due = now + timedelta(seconds=delay)
+
+        elif pending:  # replaced from its own time
+            due = held.following - timedelta(seconds=held.period)
+
+        else:  # settled by a store which records no successor: followed as the chain does
+            due = _due(held.following, timedelta(seconds=held.period), now)
+
+        # replaced before an old one pending is cancelled, which then is no occurrence to chain,
+        # and a settled one is left as it is
         replaced: _Schedule = self._occur(
             key=key,
             name=put.name,
             argument=put.argument,
             period=period,
             delay=delay,
-            due=(
-                now + timedelta(seconds=delay)
-                if retimed
-                else held.following - timedelta(seconds=held.period)
-            ),
+            due=due,
             now=now,
         )
-        self._change(held.occurrence, occurrence, _Cancelled(now), now)
+        if pending:
+            self._change(held.occurrence, occurrence, _Cancelled(now), now)
+
         return replaced.described(key)
 
     async def _unschedule(

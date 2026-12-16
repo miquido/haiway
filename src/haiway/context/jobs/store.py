@@ -222,19 +222,25 @@ class JobsStoreSession(State):
         origin, claimable from the delay added to the time of the operation, as the occurrence,
         and ``following`` is a period after that time. For a key the store holds with an equal
         definition - the same name, argument, period and delay, the argument compared as the
-        store compares JSON - it changes nothing. Otherwise it stores the new definition. An
-        occurrence without attempts is replaced: a pending job of the new name and argument
-        becomes the occurrence, then the old one is cancelled, without a successor as it is not
-        the occurrence any more. The new one is claimable from the time the old one was when
-        the period and the delay are unchanged, otherwise from the delay added to the time of
-        the operation, and ``following`` is a period, the new one, after that time. An
-        occurrence with an attempt runs to its end with what it was started with, and when the
-        period or the delay changed ``following`` becomes the delay added to the time of the
-        operation, so its successor starts the new grid. It raises ``ValueError`` for an empty
-        key, a period which is not finite, at least ``MINIMUM_SCHEDULE_PERIOD`` and at most
-        ``MAXIMUM_TIME_LIMIT``, or a delay which is not finite, at least 0 and at most
-        ``MAXIMUM_TIME_LIMIT``, and ``JobContentRejected`` when the store cannot hold the
-        argument.
+        store compares JSON - and an occurrence which is not settled, it changes nothing.
+        Otherwise it stores the new definition. An occurrence settled already, by a store which
+        records no successor such as an earlier version sharing the database, is left as it is
+        and a pending job of the new name and argument becomes the occurrence, recorded in the
+        same step: claimable from the first grid point after the time of the operation, by the
+        rule of a successor above, when the period and the delay are unchanged, otherwise from
+        the delay added to the time of the operation, and ``following`` is a period, the new
+        one, after that time. A pending occurrence without attempts is replaced: a pending job
+        of the new name and argument becomes the occurrence, then the old one is cancelled,
+        without a successor as it is not the occurrence any more. The new one is claimable from
+        the time the old one was when the period and the delay are unchanged, otherwise from the
+        delay added to the time of the operation, and ``following`` is a period, the new one,
+        after that time. A pending occurrence with an attempt runs to its end with what it was
+        started with, and when the period or the delay changed ``following`` becomes the delay
+        added to the time of the operation, so its successor starts the new grid. It raises
+        ``ValueError`` for an empty key, a period which is not finite, at least
+        ``MINIMUM_SCHEDULE_PERIOD`` and at most ``MAXIMUM_TIME_LIMIT``, or a delay which is not
+        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT``, and ``JobContentRejected`` when
+        the store cannot hold the argument.
     unscheduling : JobUnscheduling
         Removes a schedule and returns it as it was, ``Missing`` when the store does not hold
         the key. Its occurrence is cancelled when it has no attempt; one with an attempt runs

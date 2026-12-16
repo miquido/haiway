@@ -25,6 +25,7 @@ import pytest_asyncio
 
 from haiway import JobException, ObservabilityLink, Pagination, State
 from haiway.context.jobs import Job, Jobs, JobsStore
+from haiway.context.jobs import memory as memory_module
 from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT, MINIMUM_SCHEDULE_PERIOD
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.store import JobsStoreSession
@@ -73,7 +74,8 @@ EXPIRED = 0.35
 
 
 @asynccontextmanager
-async def postgres_session() -> AsyncGenerator[JobsStoreSession]:
+async def postgres_session() -> AsyncGenerator[tuple[JobsStoreSession, Any]]:
+    # the session, and an admin connection to the schema of the test for direct SQL
     # imported here so the suite runs without the postgres extra
     import asyncpg  # noqa: PLC0415
 
@@ -88,6 +90,7 @@ async def postgres_session() -> AsyncGenerator[JobsStoreSession]:
     admin: Any = await asyncpg.connect(DSN)  # asyncpg is untyped
     try:
         await admin.execute(f"CREATE SCHEMA {schema}")
+        await admin.execute(f"SET search_path TO {schema}")
         parts = urlsplit(DSN)
         dsn: str = urlunsplit(
             parts._replace(query=urlencode([*parse_qsl(parts.query), ("search_path", schema)]))
@@ -96,7 +99,7 @@ async def postgres_session() -> AsyncGenerator[JobsStoreSession]:
         async with PostgresJobStore(PostgresConnectionPool.of(dsn, connection_limit=8)).open() as (
             opened
         ):
-            yield opened
+            yield opened, admin
 
     finally:
         try:
@@ -125,8 +128,69 @@ async def session(kind: Kind) -> AsyncGenerator[JobsStoreSession]:
             yield opened
 
     else:
-        async with postgres_session() as opened:
+        async with postgres_session() as (opened, _):
             yield opened
+
+
+# settles a job the way a store which records no successor does - a release of an earlier version
+# sharing the database: finished ends its running attempt, cancelled is for a job never claimed
+type Unchaining = Callable[[UUID, Literal["finished", "cancelled"]], Awaitable[None]]
+
+
+@pytest_asyncio.fixture
+async def unchained(kind: Kind) -> AsyncGenerator[tuple[JobsStoreSession, Unchaining]]:
+    if kind == "memory":
+        # the in-memory store always records the successor: its internals are changed directly
+        jobs = memory_module._InMemoryJobs()
+
+        async def settle_in_memory(
+            identifier: UUID,
+            status: Literal["finished", "cancelled"],
+        ) -> None:
+            job = jobs._jobs[identifier]
+            now: datetime = datetime.now(UTC)
+            match status:
+                case "finished":
+                    job.attempts[-1] = job.attempts[-1].updating(end=JobAttemptFinished(ended=now))
+                    job.state = memory_module._Finished(CONTENT)
+
+                case "cancelled":
+                    job.state = memory_module._Cancelled(now)
+
+        async with jobs.open() as opened:
+            yield opened, settle_in_memory
+
+    else:
+        async with postgres_session() as (opened, admin):
+
+            async def settle_in_postgres(
+                identifier: UUID,
+                status: Literal["finished", "cancelled"],
+            ) -> None:
+                match status:
+                    case "finished":
+                        await admin.execute(
+                            "UPDATE haiway_job_attempts"
+                            " SET ended = statement_timestamp(), outcome = 'finished'"
+                            " WHERE job = $1 AND ended IS NULL",
+                            identifier,
+                        )
+                        await admin.execute(
+                            "UPDATE haiway_jobs SET status = 'finished', result = $2::JSONB,"
+                            " claimable = NULL WHERE identifier = $1",
+                            identifier,
+                            CONTENT,
+                        )
+
+                    case "cancelled":
+                        await admin.execute(
+                            "UPDATE haiway_jobs SET status = 'cancelled',"
+                            " cancelled = statement_timestamp(), claimable = NULL"
+                            " WHERE identifier = $1",
+                            identifier,
+                        )
+
+            yield opened, settle_in_postgres
 
 
 async def record(
@@ -2573,6 +2637,63 @@ async def test_started_occurrence_of_a_removed_schedule_does_not_chain_into_a_ne
 
     assert new.occurrence != old.occurrence
     assert await successor(session) == await summary(session, new.occurrence)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["cancelled", "finished"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({}, id="equal"),
+        pytest.param({"argument": '{"a": 2}'}, id="argument"),
+        pytest.param({"argument": '{"a": 2}', "period": 120.0}, id="period"),
+        pytest.param({"argument": '{"a": 2}', "delay": 30.0}, id="delay"),
+    ],
+)
+async def test_schedule_records_the_next_run_of_an_occurrence_settled_without_a_successor(
+    unchained: tuple[JobsStoreSession, Unchaining],
+    status: Literal["finished", "cancelled"],
+    changes: dict[str, Any],
+) -> None:
+    session, settle = unchained
+    first: JobSchedule = await schedule(session)
+    due: datetime = claimable_of(await summary(session, first.occurrence))
+    if status == "finished":
+        assert await claim(session) is not None
+
+    await settle(first.occurrence, status)
+    old: JobSummary = await summary(session, first.occurrence)
+    assert old.status == status
+
+    stored: JobSchedule = await schedule(session, **changes)
+
+    assert stored.occurrence != first.occurrence
+    assert await held(session) == stored
+    new: JobSummary = await successor(session)
+    assert new.identifier == stored.occurrence
+    assert new.name == NAME
+    assert new.schedule == KEY
+    assert await summary(session, first.occurrence) == old
+    period: timedelta = timedelta(seconds=stored.period)
+    retimed: bool = "period" in changes or "delay" in changes
+    if retimed:
+        # a new grid from the delay after the operation, exactly: claimable at once without one
+        assert claimable_of(new) - new.created == timedelta(seconds=stored.delay)
+
+    else:
+        # the grid of the settled occurrence, the first point after the operation
+        assert claimable_of(new) == due + period
+
+    if stored.delay == 0.0 and retimed:
+        request: JobRequest | None = await claim(session)
+        assert request is not None
+        assert request.identifier == stored.occurrence
+        assert same_json(json.loads(request.content), json.loads('{"a": 2}'))
+
+    # the schedule holds the definition given, and the grid of the run recorded
+    assert await schedule(session, **changes) == stored
+    await cancel(session, stored.occurrence)
+    assert claimable_of(await successor(session)) == claimable_of(new) + period
 
 
 async def listed_schedules(

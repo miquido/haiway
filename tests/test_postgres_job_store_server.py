@@ -2026,23 +2026,53 @@ async def test_schedule_table_refuses_a_negative_delay(database: Database) -> No
 
 
 @pytest.mark.asyncio
-async def test_schedule_replaces_an_occurrence_settled_without_a_successor(
+async def test_concurrent_schedules_record_one_next_run_of_an_occurrence_settled_by_an_old_release(
     database: Database,
-    session: JobsStoreSession,
 ) -> None:
-    stored: JobSchedule = await session.schedule(put())
-    # settled as an earlier release sharing the database does it, which records no successor
-    await database.admin.execute(
-        "UPDATE haiway_jobs SET status = 'cancelled', cancelled = statement_timestamp(),"
-        " claimable = NULL WHERE identifier = $1",
-        stored.occurrence,
-    )
+    async with (
+        database.store(connections=16).open() as first,
+        database.store(connections=16).open() as second,
+    ):
+        stored: JobSchedule = await first.schedule(put())
+        assert await claim(first) is not None
+        # finished as an earlier release sharing the database does it, which records no
+        # successor, after sixty points of the grid passed while it ran
+        await database.admin.execute(
+            "UPDATE haiway_job_attempts SET ended = statement_timestamp(), outcome = 'finished'"
+            " WHERE job = $1",
+            stored.occurrence,
+        )
+        await database.admin.execute(
+            "UPDATE haiway_jobs SET status = 'finished', result = '1', claimable = NULL"
+            " WHERE identifier = $1",
+            stored.occurrence,
+        )
+        await database.admin.execute(
+            "UPDATE haiway_job_schedules SET following = following - interval '1 hour'"
+        )
+        following: datetime = await database.admin.fetchval(
+            "SELECT following FROM haiway_job_schedules WHERE key = 'k'"
+        )
+        settled = await database.job(stored.occurrence)
 
-    replaced: JobSchedule = await session.schedule(put(name="other"))
+        repaired: list[JobSchedule] = await gather(
+            *((first if index % 2 else second).schedule(put()) for index in range(24))
+        )
 
-    assert replaced.occurrence != stored.occurrence
-    assert await occurrence_of(database, "k") == replaced.occurrence
-    job = await database.job(replaced.occurrence)
-    assert (job["status"], job["name"], job["schedule"]) == ("pending", "other", "k")
-    assert (await database.job(stored.occurrence))["status"] == "cancelled"
+    assert len({item.occurrence for item in repaired}) == 1
+    (successor,) = await unsettled_of(database, "k")
+    assert successor == repaired[0].occurrence != stored.occurrence
+    assert await occurrence_of(database, "k") == successor
+    assert (
+        await database.admin.fetchval("SELECT count(*) FROM haiway_jobs WHERE schedule = 'k'")
+    ) == 2
+    assert await database.job(stored.occurrence) == settled
+    job = await database.job(successor)
+    assert (job["status"], job["name"], job["schedule"]) == ("pending", "job", "k")
+    # the first point of the grid after the operation
+    assert job["created"] < job["claimable"] <= job["created"] + timedelta(seconds=60)
+    assert (job["claimable"] - following) % timedelta(seconds=60) == timedelta(0)
+    assert await database.admin.fetchval(
+        "SELECT following FROM haiway_job_schedules WHERE key = 'k'"
+    ) == job["claimable"] + timedelta(seconds=60)
     await check_invariants(database)

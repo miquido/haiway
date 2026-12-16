@@ -26,8 +26,9 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - Breaking: the PostgreSQL job store uses schema version 2 (the `haiway_job_schedules` table and
   the `schedule` column of `haiway_jobs`). Run `migrate_postgres_jobs` before opening the store:
   it refuses a version 1 database. The migration is additive and older stores still open the
-  database, but they settle the runs of a schedule without recording the next one: schedule jobs
-  only once no process of an older release runs jobs on it.
+  database, but they settle the runs of a schedule without recording the next one, which stops the
+  schedule until the next `Jobs.schedule` call for its key (such as at the start-up of a replica)
+  records its next run.
 - `JobSummary` has a `schedule` field, the key of the schedule which created the job, `Missing`
   for a job spawned directly.
 
