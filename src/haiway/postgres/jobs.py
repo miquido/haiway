@@ -10,7 +10,14 @@ from typing import Final, Literal, final, get_args
 from uuid import UUID, uuid7
 
 from haiway.context import ctx
-from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
+from haiway.context.jobs.checks import (
+    check_page_limit,
+    check_retry_delay,
+    check_schedule_delay,
+    check_schedule_key,
+    check_schedule_period,
+    check_time_limit,
+)
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttempt,
@@ -35,6 +42,10 @@ from haiway.context.jobs.types import (
     JobResult,
     JobRetry,
     JobReturn,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobStatus,
     JobSummary,
@@ -109,6 +120,28 @@ def _decode_token(token: PaginationToken) -> tuple[datetime, UUID]:
     # RecursionError: a nesting too deep for the stack of the decoder
     except (ValueError, TypeError, RecursionError) as exc:
         raise ValueError("Invalid job pagination token") from exc
+
+
+def _encode_key_token(key: str) -> str:
+    return urlsafe_b64encode(dumps({"key": key}).encode()).decode()
+
+
+def _decode_key_token(token: PaginationToken) -> str:
+    # never echoes the token: it is caller input
+    if not isinstance(token, str):  # a token of another store
+        raise ValueError("Invalid job schedule pagination token")
+
+    try:
+        match loads(b64decode(token, altchars=b"-_", validate=True)):
+            case {"key": str() as key, **rest} if key and not rest:
+                return key
+
+            case _:
+                raise ValueError("unexpected shape")
+
+    # RecursionError: a nesting too deep for the stack of the decoder
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValueError("Invalid job schedule pagination token") from exc
 
 
 def _unexpected(
@@ -224,6 +257,7 @@ def _summary(
 ) -> JobSummary:
     claimable: datetime | None = row.get_datetime("claimable")
     cancelled: datetime | None = row.get_datetime("cancelled")
+    schedule: str | None = row.get_str("schedule")
     return JobSummary(
         name=row.get_str("name", required=True),
         identifier=row.get_uuid("identifier", required=True),
@@ -231,6 +265,17 @@ def _summary(
         created=row.get_datetime("created", required=True),
         claimable=Missing if claimable is None else claimable,
         cancelled=Missing if cancelled is None else cancelled,
+        schedule=Missing if schedule is None else schedule,
+    )
+
+
+def _schedule_of(row: PostgresRow) -> JobSchedule:
+    return JobSchedule(
+        key=row.get_str("key", required=True),
+        name=row.get_str("name", required=True),
+        period=row.get_float("period", required=True),
+        delay=row.get_float("delay", required=True),
+        occurrence=row.get_uuid("occurrence", required=True),
     )
 
 
@@ -419,6 +464,9 @@ class _PostgresJobs:
                 querying=self._query,
                 fetching=self._fetch,
                 cancelling=self._cancel,
+                scheduling=self._schedule,
+                unscheduling=self._unschedule,
+                schedules_querying=self._schedules,
             )
 
     async def _check_schema(self) -> None:
@@ -569,6 +617,16 @@ class _PostgresJobs:
                         release.identifier,
                         *arguments,
                     )
+                    # a job recorded by a schedule which a finish or a failure may have settled:
+                    # the chain checks whether it did and whether it is the occurrence still
+                    if locked[0].get_str("schedule") is not None and isinstance(
+                        release.outcome, JobFinish | JobFail
+                    ):
+                        await connection.execute(
+                            JOB_SCHEDULE_CHAIN_STATEMENT,
+                            release.identifier,
+                            uuid7(),
+                        )
 
     async def _cancel(
         self,
@@ -576,7 +634,19 @@ class _PostgresJobs:
     ) -> JobSummary | Missing:
         identifier: UUID = cancel.identifier
         with _operation("cancel"):
-            await self._run(JOB_CANCEL_STATEMENT, identifier)
+            connection: PostgresConnection
+            async with self._pool.acquire_connection() as connection:
+                async with connection.transaction(isolation="read_committed"):
+                    cancelled: Sequence[PostgresRow] = await connection.fetch(
+                        JOB_CANCEL_STATEMENT, identifier
+                    )
+                    # cancelled now, by this statement, and recorded by a schedule
+                    if cancelled and cancelled[0].get_str("schedule") is not None:
+                        await connection.execute(
+                            JOB_SCHEDULE_CHAIN_STATEMENT,
+                            identifier,
+                            uuid7(),
+                        )
 
         # a job is settled by now, whichever statement settled it, and no operation unsettles it
         page: Paginated[JobSummary] = await self._query(
@@ -628,6 +698,146 @@ class _PostgresJobs:
             token = _encode_token(summaries[-1].created, summaries[-1].identifier)
 
         return Paginated(summaries, pagination=pagination.with_token(token))
+
+    async def _schedule(
+        self,
+        put: JobSchedulePut,
+    ) -> JobSchedule:
+        key: str = put.key
+        check_schedule_key(key)
+        check_schedule_period(put.period)
+        check_schedule_delay(put.delay)
+        definition: tuple[PostgresValue, ...] = (key, put.name, put.argument, put.period, put.delay)
+        # every lock is taken in one order: the job of the occurrence, then the schedule
+        with _rejecting("schedule"), _operation("schedule"):
+            connection: PostgresConnection
+            async with self._pool.acquire_connection() as connection:
+                while True:  # until a step finds the schedule as it read it
+                    read: Sequence[PostgresRow] = await connection.fetch(
+                        JOB_SCHEDULE_READ_STATEMENT, *definition
+                    )
+                    occurrence: UUID
+                    if not read:
+                        occurrence = uuid7()
+                        try:
+                            # one statement: the job is not kept when the key is taken
+                            await connection.execute(
+                                JOB_SCHEDULE_CREATE_STATEMENT,
+                                *definition,
+                                occurrence,
+                            )
+
+                        except PostgresException as exc:
+                            if exc.sqlstate != PostgresErrorCode.unique_violation:
+                                raise
+
+                            continue  # created by another step since the read
+
+                        break
+
+                    occurrence = read[0].get_uuid("occurrence", required=True)
+                    if read[0].get_bool("same", required=True):
+                        break
+
+                    async with connection.transaction(isolation="read_committed"):
+                        await connection.fetch(JOB_RELEASE_LOCK_STATEMENT, occurrence)
+                        # a new statement after the lock: it reads the attempts committed
+                        # while it waited
+                        locked: Sequence[PostgresRow] = await connection.fetch(
+                            JOB_SCHEDULE_LOCK_STATEMENT, *definition
+                        )
+                        if not locked or locked[0].get_uuid("occurrence") != occurrence:
+                            continue  # removed or chained since the read
+
+                        if locked[0].get_bool("same", required=True):
+                            break
+
+                        if locked[0].get_bool("attempted", required=True):
+                            await connection.execute(JOB_SCHEDULE_REDEFINE_STATEMENT, *definition)
+                            break
+
+                        replaced: UUID = uuid7()
+                        await connection.execute(
+                            JOB_SCHEDULE_REPLACE_STATEMENT,
+                            *definition,
+                            occurrence,
+                            replaced,
+                        )
+                        occurrence = replaced
+                        break
+
+        return JobSchedule(
+            key=key,
+            name=put.name,
+            period=put.period,
+            delay=put.delay,
+            occurrence=occurrence,
+        )
+
+    async def _unschedule(
+        self,
+        drop: JobScheduleDrop,
+    ) -> JobSchedule | Missing:
+        key: str = drop.key
+        # every lock is taken in one order: the job of the occurrence, then the schedule
+        with _operation("unschedule"):
+            connection: PostgresConnection
+            async with self._pool.acquire_connection() as connection:
+                while True:  # until the lock finds the occurrence it read
+                    read: Sequence[PostgresRow] = await connection.fetch(
+                        JOB_SCHEDULE_OCCURRENCE_STATEMENT, key
+                    )
+                    if not read:
+                        return Missing
+
+                    occurrence: UUID = read[0].get_uuid("occurrence", required=True)
+                    async with connection.transaction(isolation="read_committed"):
+                        await connection.fetch(JOB_RELEASE_LOCK_STATEMENT, occurrence)
+                        locked: Sequence[PostgresRow] = await connection.fetch(
+                            JOB_SCHEDULE_DROP_LOCK_STATEMENT, key
+                        )
+                        if not locked:
+                            return Missing  # removed since the read
+
+                        if locked[0].get_uuid("occurrence") != occurrence:
+                            continue  # chained or replaced since the read
+
+                        # a new statement after the lock: it reads the attempts committed while
+                        # it waited
+                        await connection.execute(JOB_SCHEDULE_DROP_STATEMENT, key)
+                        return _schedule_of(locked[0])
+
+    async def _schedules(
+        self,
+        query: JobSchedulesQuery,
+    ) -> Paginated[JobSchedule]:
+        keys: Set[str] | None = query.keys
+        pagination: Pagination = query.pagination
+        # the exact int an int subclass holds, as the query of jobs takes it
+        limit: int = int.__index__(pagination.limit)
+        check_page_limit(limit)
+        after: str | None = (
+            None if pagination.token is None else _decode_key_token(pagination.token)
+        )
+        if keys is not None and not keys:
+            return Paginated((), pagination=pagination.with_token(None))
+
+        with _operation("schedules"):
+            rows: Sequence[PostgresRow] = await self._run(
+                JOB_SCHEDULES_PAGE_STATEMENT,
+                None if keys is None else sorted(keys),
+                after,
+                limit,
+            )
+
+        with _decoding("schedules"):
+            schedules: Sequence[JobSchedule] = tuple(_schedule_of(row) for row in rows)
+
+        token: str | None = None
+        if len(schedules) == limit:
+            token = _encode_key_token(schedules[-1].key)
+
+        return Paginated(schedules, pagination=pagination.with_token(token))
 
     async def _fetch(
         self,
@@ -687,7 +897,8 @@ def PostgresJobStore(
     ignored. The status listed is derived from the stored status, the claimable time and the
     last attempt, ``"claimed"`` and ``"pending"`` after a deadline included by the clock of the
     database. A cancellation sets the stored status of a pending job to ``'cancelled'``, clears
-    its claimable time and records the time of the cancellation in one statement. Later schema
+    its claimable time and records the time of the cancellation, in one transaction with the
+    next occurrence when the job is the occurrence of a schedule. Later schema
     versions are additive and compatible with stores of earlier versions: a store opens a
     schema of a higher version than its own. PostgreSQL 16 is the minimum verified version.
 
@@ -709,12 +920,13 @@ def PostgresJobStore(
     ValueError
         From the operations of its session: for a time limit which is not finite, above 0 and
         at most ``MAXIMUM_TIME_LIMIT`` (365 days) in ``claim``, for a retry delay which is not
-        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, and for a limit
-        outside 1 to 1000 or a malformed pagination token in ``query``.
+        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, for a limit
+        outside 1 to 1000 or a malformed pagination token in ``query`` and ``schedules``, and
+        for an empty key, a period or a delay out of its range in ``schedule``.
     JobContentRejected
-        From ``record`` and ``release`` when ``JSONB`` cannot hold the JSON text given, for
-        example an escaped ``\\u0000`` or an escaped lone surrogate, text which is not JSON, or
-        a value over the size limits of ``JSONB``. Its message never holds the content.
+        From ``record``, ``release`` and ``schedule`` when ``JSONB`` cannot hold the JSON text
+        given, for example an escaped ``\\u0000`` or an escaped lone surrogate, text which is not
+        JSON, or a value over the size limits of ``JSONB``. Its message never holds the content.
     PostgresException
         From opening when the pool cannot be created, is entered already, or the schema is
         missing or older than the store's, from every operation when a statement fails or no
@@ -796,8 +1008,29 @@ CREATE TABLE haiway_job_attempts (
 );\
 """
 
+# schedules, see JOB_SCHEDULE_CHAIN_STATEMENT
+JOBS_SCHEMA_VERSION_2: Final[str] = """\
+-- the key of the schedule which recorded the job, kept when the schedule is gone
+ALTER TABLE haiway_jobs ADD COLUMN schedule TEXT;
+
+CREATE TABLE haiway_job_schedules (
+    key TEXT PRIMARY KEY CHECK (key <> ''),
+    name TEXT NOT NULL CHECK (name <> ''),
+    argument JSONB NOT NULL,
+    -- seconds: a period which rounds to a zero interval has no grid
+    period DOUBLE PRECISION NOT NULL CHECK (make_interval(secs => period) > INTERVAL '0'),
+    delay DOUBLE PRECISION NOT NULL CHECK (delay >= 0),
+    -- the grid point right after the one of the occurrence, or the first point of a new grid
+    following TIMESTAMPTZ NOT NULL,
+    -- the job which is the next or running run, never settled: a schedule always has one, and
+    -- the job is not deleted while it is the occurrence
+    occurrence UUID NOT NULL UNIQUE REFERENCES haiway_jobs (identifier)
+);\
+"""
+
 # every schema version by number, the latest one is the highest
-JOBS_MIGRATIONS: Final[Mapping[int, str]] = {1: JOBS_SCHEMA_VERSION_1}
+JOBS_MIGRATIONS: Final[Mapping[int, str]] = {1: JOBS_SCHEMA_VERSION_1, 2: JOBS_SCHEMA_VERSION_2}
+
 JOBS_LATEST_VERSION: Final[int] = max(JOBS_MIGRATIONS)
 
 # the database clock is the only clock: every time is a statement time of the server
@@ -889,9 +1122,10 @@ WHERE j.identifier = attempt.job;\
 
 # $1 identifier. Takes the lock which orders a release against a claim and a cancellation, of a
 # settled job as well, whose attempts a late release still ends: the statement which follows
-# reads what they committed
+# reads what they committed. The schedule tells a job a schedule recorded, which may be its
+# occurrence. Changes of a schedule take it as well on its occurrence, before the schedule
 JOB_RELEASE_LOCK_STATEMENT: Final[str] = """\
-SELECT identifier FROM haiway_jobs
+SELECT identifier, schedule FROM haiway_jobs
 WHERE identifier = $1::UUID
 FOR UPDATE;\
 """
@@ -954,15 +1188,237 @@ WHERE j.identifier = $2::UUID
   AND (attempt.on_time OR $3::TEXT = 'finished');\
 """
 
+# what a cancellation sets on a pending job, in the SET clause of an update of haiway_jobs
+JOB_CANCEL_ASSIGNMENT: Final[str] = """\
+status = 'cancelled', cancelled = statement_timestamp(), claimable = NULL\
+"""
+
 # $1 identifier. Cancels the job unless it is settled or cancelled already, the status is the fence
 # of every claim and release which follow
-JOB_CANCEL_STATEMENT: Final[str] = """\
-UPDATE haiway_jobs
-SET status = 'cancelled',
-    cancelled = statement_timestamp(),
-    claimable = NULL
+JOB_CANCEL_STATEMENT: Final[str] = "\n".join(
+    (
+        "UPDATE haiway_jobs",
+        "SET " + JOB_CANCEL_ASSIGNMENT,
+        """\
 WHERE identifier = $1::UUID
-  AND status = 'pending';\
+  AND status = 'pending'
+RETURNING schedule;\
+""",
+    )
+)
+
+# the lock order of every statement which changes a schedule is the job of its occurrence first,
+# then the schedule: a settling holds the job already, and a change of a schedule locks the
+# occurrence it read, then the schedule, and starts over when the schedule moved on meanwhile
+
+# the first point of the grid of the following point and the period of the schedule s strictly
+# after the time of the statement: whole microseconds, an integer division of the time passed
+# since the following point by the period, which is never a zero interval
+JOB_SCHEDULE_DUE_EXPRESSION: Final[str] = """\
+CASE WHEN statement_timestamp() < s.following THEN s.following
+ELSE s.following + make_interval(secs => s.period) * (
+    (extract(epoch FROM statement_timestamp() - s.following) * 1000000)::BIGINT
+    / (extract(epoch FROM make_interval(secs => s.period)) * 1000000)::BIGINT
+    + 1
+)
+END\
+"""
+
+# $1 settled job, $2 identifier of the next occurrence. Records the successor of the job when it
+# is settled and the occurrence of a schedule, by the definition the schedule holds: claimable
+# from the first grid point after the time of the statement, and the point after it becomes the
+# following one. Anything else changes nothing, so it can follow every release and cancellation
+# of a job a schedule recorded, and the lock of the schedule is taken after the one of the job
+JOB_SCHEDULE_CHAIN_STATEMENT: Final[str] = "\n".join(
+    (
+        """\
+WITH s AS (
+    SELECT s.key, s.name, s.argument, s.period,""",
+        indent(JOB_SCHEDULE_DUE_EXPRESSION, "        ") + " AS due",
+        """\
+    FROM haiway_job_schedules AS s
+    JOIN haiway_jobs AS j ON j.identifier = s.occurrence
+    WHERE s.occurrence = $1::UUID
+      AND j.status <> 'pending'
+    FOR UPDATE OF s
+),
+next AS (
+    INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
+    SELECT $2::UUID, s.name, s.argument, 'pending', statement_timestamp(), s.due, s.key
+    FROM s
+    RETURNING identifier, claimable
+)
+UPDATE haiway_job_schedules AS t
+SET occurrence = next.identifier,
+    following = next.claimable + make_interval(secs => s.period)
+FROM s, next
+WHERE t.key = s.key;\
+""",
+    )
+)
+
+# whether the schedule s has the timing given, $4 period and $5 delay
+JOB_SCHEDULE_TIMING_EXPRESSION: Final[str] = """\
+(s.period = $4::DOUBLE PRECISION AND s.delay = $5::DOUBLE PRECISION)\
+"""
+
+# whether the schedule s holds the definition given, $2 name, $3 argument, $4 period, $5 delay
+JOB_SCHEDULE_SAME_EXPRESSION: Final[str] = "\n".join(
+    (
+        "(s.name = $2::TEXT AND s.argument = $3::JSONB",
+        "    AND " + JOB_SCHEDULE_TIMING_EXPRESSION + ")",
+    )
+)
+
+# whether the occurrence of the schedule s has an attempt: it started
+JOB_SCHEDULE_ATTEMPTED_EXPRESSION: Final[str] = """\
+EXISTS (SELECT FROM haiway_job_attempts AS a WHERE a.job = s.occurrence)\
+"""
+
+# $1 key, $2 name, $3 argument, $4 period, $5 delay. The occurrence of the schedule, and whether
+# it holds the definition given, read without a lock
+JOB_SCHEDULE_READ_STATEMENT: Final[str] = "\n".join(
+    (
+        "SELECT s.occurrence,",
+        indent(JOB_SCHEDULE_SAME_EXPRESSION, "    ") + " AS same",
+        """\
+FROM haiway_job_schedules AS s
+WHERE s.key = $1::TEXT;\
+""",
+    )
+)
+
+# $1 key, $2 name, $3 argument, $4 period, $5 delay, $6 identifier of the occurrence. Records the
+# schedule with its first occurrence, claimable after the delay; a key taken already fails the
+# whole statement with a unique violation, so no job is kept
+JOB_SCHEDULE_CREATE_STATEMENT: Final[str] = """\
+WITH first AS (
+    INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
+    VALUES ($6::UUID, $2::TEXT, $3::JSONB, 'pending', statement_timestamp(),
+        statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION), $1::TEXT)
+    RETURNING identifier, claimable
+)
+INSERT INTO haiway_job_schedules (key, name, argument, period, delay, following, occurrence)
+SELECT $1::TEXT, $2::TEXT, $3::JSONB, $4::DOUBLE PRECISION, $5::DOUBLE PRECISION,
+    first.claimable + make_interval(secs => $4::DOUBLE PRECISION), first.identifier
+FROM first;\
+"""
+
+# $1 key, $2 name, $3 argument, $4 period, $5 delay. Locks the schedule after its occurrence, and
+# reads as a new statement whether the occurrence started: a claim committed while the lock of
+# the occurrence was awaited is seen
+JOB_SCHEDULE_LOCK_STATEMENT: Final[str] = "\n".join(
+    (
+        "SELECT s.occurrence,",
+        indent(JOB_SCHEDULE_SAME_EXPRESSION, "    ") + " AS same,",
+        indent(JOB_SCHEDULE_ATTEMPTED_EXPRESSION, "    ") + " AS attempted",
+        """\
+FROM haiway_job_schedules AS s
+WHERE s.key = $1::TEXT
+FOR UPDATE;\
+""",
+    )
+)
+
+# $1 key, $2 name, $3 argument, $4 period, $5 delay, $6 the locked occurrence without attempts,
+# $7 identifier of the new occurrence. Replaces the occurrence by a job of the new definition,
+# claimable from the time of the old one when the timing is unchanged, otherwise after the
+# delay, and cancels the old one while it is pending, which is no occurrence any more to chain.
+# The new one does not depend on that cancellation, as PostgreSQL runs a data-modifying WITH to
+# completion whether or not its rows are read: an old occurrence settled by a store of an earlier
+# version, which records no successor, is replaced as well
+JOB_SCHEDULE_REPLACE_STATEMENT: Final[str] = "\n".join(
+    (
+        """\
+WITH cancelled AS (
+    UPDATE haiway_jobs""",
+        "    SET " + JOB_CANCEL_ASSIGNMENT,
+        """\
+    WHERE identifier = $6::UUID AND status = 'pending'
+),
+next AS (
+    INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
+    SELECT $7::UUID, $2::TEXT, $3::JSONB, 'pending', statement_timestamp(),
+        CASE""",
+        "            WHEN " + JOB_SCHEDULE_TIMING_EXPRESSION,
+        """\
+                THEN s.following - make_interval(secs => s.period)
+            ELSE statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
+        END,
+        s.key
+    FROM haiway_job_schedules AS s
+    WHERE s.key = $1::TEXT
+    RETURNING identifier, claimable
+)
+UPDATE haiway_job_schedules AS t
+SET name = $2::TEXT, argument = $3::JSONB, period = $4::DOUBLE PRECISION,
+    delay = $5::DOUBLE PRECISION, occurrence = next.identifier,
+    following = next.claimable + make_interval(secs => $4::DOUBLE PRECISION)
+FROM next
+WHERE t.key = $1::TEXT;\
+""",
+    )
+)
+
+# $1 key, $2 name, $3 argument, $4 period, $5 delay. Redefines a schedule whose occurrence
+# started, which runs to its end: a new timing starts a new grid after the delay
+JOB_SCHEDULE_REDEFINE_STATEMENT: Final[str] = "\n".join(
+    (
+        """\
+UPDATE haiway_job_schedules AS s
+SET name = $2::TEXT, argument = $3::JSONB,
+    following = CASE""",
+        "        WHEN " + JOB_SCHEDULE_TIMING_EXPRESSION + " THEN s.following",
+        """\
+        ELSE statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
+    END,
+    period = $4::DOUBLE PRECISION, delay = $5::DOUBLE PRECISION
+WHERE s.key = $1::TEXT;\
+""",
+    )
+)
+
+# $1 key. The occurrence of the schedule, read without a lock
+JOB_SCHEDULE_OCCURRENCE_STATEMENT: Final[str] = """\
+SELECT occurrence FROM haiway_job_schedules
+WHERE key = $1::TEXT;\
+"""
+
+# $1 key. Locks the schedule after its occurrence
+JOB_SCHEDULE_DROP_LOCK_STATEMENT: Final[str] = """\
+SELECT key, name, period, delay, occurrence FROM haiway_job_schedules
+WHERE key = $1::TEXT
+FOR UPDATE;\
+"""
+
+# $1 key. Removes the locked schedule and cancels its occurrence unless it started, as a new
+# statement after the lock of the occurrence: a claim committed while it was awaited is seen. The
+# schedule is gone, so the cancellation does not chain and a started occurrence has no successor
+JOB_SCHEDULE_DROP_STATEMENT: Final[str] = "\n".join(
+    (
+        """\
+WITH s AS (
+    DELETE FROM haiway_job_schedules WHERE key = $1::TEXT RETURNING occurrence
+)
+UPDATE haiway_jobs AS j""",
+        "SET " + JOB_CANCEL_ASSIGNMENT,
+        """\
+FROM s
+WHERE j.identifier = s.occurrence
+  AND j.status = 'pending'""",
+        "  AND NOT " + JOB_SCHEDULE_ATTEMPTED_EXPRESSION + ";",
+    )
+)
+
+# $1 keys, NULL for any, $2 the key of the last schedule listed, NULL for none, $3 limit. Keys
+# are ordered by code point whatever the collation of the database
+JOB_SCHEDULES_PAGE_STATEMENT: Final[str] = """\
+SELECT key, name, period, delay, occurrence
+FROM haiway_job_schedules
+WHERE ($1::TEXT[] IS NULL OR key = ANY($1::TEXT[]))
+  AND ($2::TEXT IS NULL OR key COLLATE "C" > $2::TEXT)
+ORDER BY key COLLATE "C"
+LIMIT $3::INTEGER;\
 """
 
 # $1 identifier. The detail of a failed job is the one of its last attempt, the only one which
@@ -1192,7 +1648,7 @@ def _names_page(
 # the page is cut before its attempts are joined, one statement reads both
 JOB_QUERY_HEAD: Final[str] = """\
 WITH page AS (
-    SELECT j.identifier, j.name, j.created, j.claimable, j.cancelled
+    SELECT j.identifier, j.name, j.created, j.claimable, j.cancelled, j.schedule
     FROM haiway_jobs AS j\
 """
 # the last attempt of each job, which JOB_STATUS_EXPRESSION reads
@@ -1207,7 +1663,7 @@ JOB_QUERY_LAST_ATTEMPT_JOIN: Final[str] = """\
 # the page of names is cut from what its branches read of the index, then read from the table
 JOB_QUERY_NAMES_HEAD: Final[str] = """\
 WITH page AS (
-    SELECT j.identifier, j.name, j.created, j.claimable, j.cancelled
+    SELECT j.identifier, j.name, j.created, j.claimable, j.cancelled, j.schedule
     FROM (\
 """
 # a branch reads the index of names and statuses only, for each name given
@@ -1226,7 +1682,7 @@ JOB_QUERY_NAMES_PAGE_JOIN: Final[str] = """\
 """
 JOB_QUERY_TAIL: Final[str] = """\
 )
-SELECT page.identifier, page.name, page.created, page.claimable, page.cancelled,
+SELECT page.identifier, page.name, page.created, page.claimable, page.cancelled, page.schedule,
     a.runner AS attempt_runner, a.started AS attempt_started, a.ended AS attempt_ended,
     a.outcome AS attempt_outcome, a.detail AS attempt_detail
 FROM page

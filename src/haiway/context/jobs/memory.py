@@ -5,7 +5,14 @@ from heapq import heappop, heappush
 from typing import Final, Literal, final
 from uuid import UUID, uuid7
 
-from haiway.context.jobs.checks import check_page_limit, check_retry_delay, check_time_limit
+from haiway.context.jobs.checks import (
+    check_page_limit,
+    check_retry_delay,
+    check_schedule_delay,
+    check_schedule_key,
+    check_schedule_period,
+    check_time_limit,
+)
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttempt,
@@ -30,6 +37,10 @@ from haiway.context.jobs.types import (
     JobResult,
     JobRetry,
     JobReturn,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobSummary,
 )
@@ -78,6 +89,7 @@ class _Job:
         "created",
         "name",
         "origin",
+        "schedule",
         "state",
     )
 
@@ -86,11 +98,14 @@ class _Job:
         name: str,
         argument: str,
         origin: ObservabilityLink | Missing,
+        schedule: str | Missing,
         now: datetime,
     ) -> None:
         self.name: str = name
         self.argument: str = argument
         self.origin: ObservabilityLink | Missing = origin
+        # the key of the schedule which recorded the job, kept when the schedule is gone
+        self.schedule: str | Missing = schedule
         self.attempts: list[JobAttempt] = []
         self.created: datetime = now
         self.state: _State = now
@@ -124,12 +139,50 @@ class _Job:
             created=self.created,
             claimable=self.state if isinstance(self.state, datetime) else Missing,
             cancelled=self.state.at if isinstance(self.state, _Cancelled) else Missing,
+            schedule=self.schedule,
+        )
+
+
+@final
+class _Schedule:
+    # a definition with its timing, never changed once made: every change of a schedule stores
+    # a new one under its key
+    __slots__ = ("argument", "delay", "following", "name", "occurrence", "period")
+
+    def __init__(
+        self,
+        name: str,
+        argument: str,
+        period: float,
+        delay: float,
+        following: datetime,
+        occurrence: UUID,
+    ) -> None:
+        self.name: str = name
+        self.argument: str = argument
+        self.period: float = period
+        self.delay: float = delay
+        # the grid point right after the one of the occurrence, or the first of a new grid
+        self.following: datetime = following
+        # the job which is the next or running run, never settled
+        self.occurrence: UUID = occurrence
+
+    def described(
+        self,
+        key: str,
+    ) -> JobSchedule:
+        return JobSchedule(
+            key=key,
+            name=self.name,
+            period=self.period,
+            delay=self.delay,
+            occurrence=self.occurrence,
         )
 
 
 @final
 class _InMemoryJobs:
-    __slots__ = ("_claimable", "_jobs", "_settled")
+    __slots__ = ("_claimable", "_jobs", "_schedules", "_settled")
 
     def __init__(self) -> None:
         # insertion order is the order of creation, oldest first, which is the order of the
@@ -142,6 +195,7 @@ class _InMemoryJobs:
         # claimable time a job gets, and is current while the job holds that time - the others,
         # of jobs settled, removed or claimable from another time now, are dropped once first
         self._claimable: dict[str, list[tuple[datetime, UUID]]] = {}
+        self._schedules: dict[str, _Schedule] = {}
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
@@ -152,38 +206,87 @@ class _InMemoryJobs:
             fetching=self._fetch,
             cancelling=self._cancel,
             querying=self._query,
+            scheduling=self._schedule,
+            unscheduling=self._unschedule,
+            schedules_querying=self._schedules_query,
         )
 
     async def _record(
         self,
         spawn: JobSpawn,
     ) -> UUID:
+        now: datetime = datetime.now(UTC)
+        return self._insert(spawn.name, spawn.argument, spawn.origin, Missing, now, now)
+
+    def _insert(
+        self,
+        name: str,
+        argument: str,
+        origin: ObservabilityLink | Missing,
+        schedule: str | Missing,
+        now: datetime,
+        claimable: datetime,
+    ) -> UUID:
         identifier: UUID = uuid7()
         assert next(reversed(self._jobs), identifier) <= identifier  # nosec: B101
-        job: _Job = _Job(
-            spawn.name,
-            spawn.argument,
-            spawn.origin,
-            datetime.now(UTC),
-        )
+        job: _Job = _Job(name, argument, origin, schedule, now)
         self._jobs[identifier] = job
-        self._change(identifier, job, job.created)
+        self._change(identifier, job, claimable, now)
         return identifier
+
+    def _occur(
+        self,
+        *,
+        key: str,
+        name: str,
+        argument: str,
+        period: float,
+        delay: float,
+        due: datetime,
+        now: datetime,
+    ) -> _Schedule:
+        # a new occurrence of the schedule claimable from a point of its grid
+        schedule: _Schedule = _Schedule(
+            name,
+            argument,
+            period,
+            delay,
+            due + timedelta(seconds=period),
+            self._insert(name, argument, Missing, key, now, due),
+        )
+        self._schedules[key] = schedule
+        return schedule
 
     def _change(
         self,
         identifier: UUID,
         job: _Job,
         state: _State,
+        now: datetime,
     ) -> None:
-        # every change of the state of a job, which the claim index and the order of the
-        # settled jobs follow in the same step - a job settles only while pending
+        # every change of the state of a job, which the claim index, the order of the settled
+        # jobs and the schedules follow in the same step - a job settles only while pending
         job.state = state
         match state:
             case datetime():
                 heappush(self._claimable.setdefault(job.name, []), (state, identifier))
 
             case _Finished() | "failed" | _Cancelled():
+                # the current occurrence of a schedule settled: its successor is the next one
+                if isinstance(job.schedule, str):
+                    schedule: _Schedule | None = self._schedules.get(job.schedule)
+                    if schedule is not None and schedule.occurrence == identifier:
+                        self._occur(
+                            key=job.schedule,
+                            name=schedule.name,
+                            argument=schedule.argument,
+                            period=schedule.period,
+                            delay=schedule.delay,
+                            due=_due(schedule.following, timedelta(seconds=schedule.period), now),
+                            now=now,
+                        )
+
+                # no longer an occurrence, if it was one: occurrences are never removed
                 self._settled[identifier] = None
                 while len(self._settled) > _SETTLED_LIMIT:
                     oldest: UUID = next(iter(self._settled))
@@ -222,7 +325,7 @@ class _InMemoryJobs:
         job = self._jobs[identifier]
         job.attempts.append(JobAttempt(runner=claim.runner, started=now))
         # the deadline of the claim, the entry of the candidate is no longer current
-        self._change(identifier, job, now + timedelta(seconds=limits[job.name]))
+        self._change(identifier, job, now + timedelta(seconds=limits[job.name]), now)
         return JobRequest(
             name=job.name,
             identifier=identifier,
@@ -253,11 +356,11 @@ class _InMemoryJobs:
         match job.state, outcome:
             case datetime() as deadline, _ if index == len(job.attempts) - 1 and deadline > now:
                 end, state = _on_time(outcome, now)
-                self._change(release.identifier, job, state)
+                self._change(release.identifier, job, state, now)
 
             case datetime(), JobFinish(content=content):
                 end = JobAttemptFinished(ended=now)
-                self._change(release.identifier, job, _Finished(content))
+                self._change(release.identifier, job, _Finished(content), now)
 
             case _Finished() | _Cancelled(), JobFinish():
                 end = JobAttemptFinished(ended=now)
@@ -283,7 +386,8 @@ class _InMemoryJobs:
             return Missing
 
         if isinstance(job.state, datetime):  # a settled job, cancelled included, is left as it is
-            self._change(identifier, job, _Cancelled(datetime.now(UTC)))
+            now: datetime = datetime.now(UTC)
+            self._change(identifier, job, _Cancelled(now), now)
 
         return job.summary(identifier)
 
@@ -353,6 +457,120 @@ class _InMemoryJobs:
             ),
         )
 
+    async def _schedule(
+        self,
+        put: JobSchedulePut,
+    ) -> JobSchedule:
+        key: str = put.key
+        period: float = put.period
+        delay: float = put.delay
+        check_schedule_key(key)
+        check_schedule_period(period)
+        check_schedule_delay(delay)
+        now: datetime = datetime.now(UTC)
+        held: _Schedule | None = self._schedules.get(key)
+        if held is None:
+            return self._occur(
+                key=key,
+                name=put.name,
+                argument=put.argument,
+                period=period,
+                delay=delay,
+                due=now + timedelta(seconds=delay),
+                now=now,
+            ).described(key)
+
+        retimed: bool = held.period != period or held.delay != delay
+        if not retimed and held.name == put.name and held.argument == put.argument:
+            return held.described(key)
+
+        occurrence: _Job = self._jobs[held.occurrence]
+        if occurrence.attempts:  # started: it ends with what it was started with
+            redefined: _Schedule = _Schedule(
+                put.name,
+                put.argument,
+                period,
+                delay,
+                now + timedelta(seconds=delay) if retimed else held.following,
+                held.occurrence,
+            )
+            self._schedules[key] = redefined
+            return redefined.described(key)
+
+        # replaced before the old one is cancelled, which then is no occurrence to chain
+        replaced: _Schedule = self._occur(
+            key=key,
+            name=put.name,
+            argument=put.argument,
+            period=period,
+            delay=delay,
+            due=(
+                now + timedelta(seconds=delay)
+                if retimed
+                else held.following - timedelta(seconds=held.period)
+            ),
+            now=now,
+        )
+        self._change(held.occurrence, occurrence, _Cancelled(now), now)
+        return replaced.described(key)
+
+    async def _unschedule(
+        self,
+        drop: JobScheduleDrop,
+    ) -> JobSchedule | Missing:
+        key: str = drop.key
+        held: _Schedule | None = self._schedules.pop(key, None)
+        if held is None:
+            return Missing
+
+        # removed before the cancellation, which then is no occurrence to chain
+        occurrence: _Job = self._jobs[held.occurrence]
+        if not occurrence.attempts:
+            now: datetime = datetime.now(UTC)
+            self._change(held.occurrence, occurrence, _Cancelled(now), now)
+
+        return held.described(key)
+
+    async def _schedules_query(
+        self,
+        query: JobSchedulesQuery,
+    ) -> Paginated[JobSchedule]:
+        keys = query.keys
+        pagination: Pagination = query.pagination
+        limit: int = pagination.limit
+        check_page_limit(limit)
+        after: str | None = _decode_key_token(pagination.token)
+        schedules: list[JobSchedule] = []
+        for key in sorted(self._schedules):
+            if after is not None and key <= after:
+                continue  # listed already, the schedule of the token may be gone
+
+            if keys is not None and key not in keys:
+                continue
+
+            schedules.append(self._schedules[key].described(key))
+            if len(schedules) == limit:
+                break
+
+        listed: Sequence[JobSchedule] = tuple(schedules)
+        return Paginated(
+            listed,
+            pagination=pagination.with_token(listed[-1].key if len(listed) == limit else None),
+        )
+
+
+def _due(
+    following: datetime,
+    period: timedelta,
+    now: datetime,
+) -> datetime:
+    # the first point of the grid of following and period strictly after now, the only timing
+    # rule of the schedules: integer microseconds, exact
+    if now < following:
+        return following
+
+    return following + period * ((now - following) // period + 1)
+
 
 def _on_time(
     outcome: JobReleaseOutcome,
@@ -396,15 +614,30 @@ def _decode_token(
     return identifier
 
 
+def _decode_key_token(
+    token: PaginationToken | None,
+    /,
+) -> str | None:
+    if token is None:
+        return None
+
+    # never echoes the token: it is caller input, made by the store as the key of the last
+    # schedule listed, which is never empty
+    if not isinstance(token, str) or not token:
+        raise ValueError("Invalid job schedule pagination token")
+
+    return token
+
+
 def InMemoryJobsStore() -> JobsStore:
     """
     Create a job store keeping jobs in the memory of the process.
 
     Jobs live as long as the returned store: every session opened from it shares them, and
     they are lost with the process. Only runtimes of this process can run them. Every time is
-    read from the clock of the process. Pending jobs are all kept, settled jobs - finished,
-    failed or cancelled - only the 256 which settled last: once one more settles, the one
-    which settled first is removed and the store does not hold it any more. It holds any
+    read from the clock of the process. Schedules and pending jobs are all kept, settled jobs
+    - finished, failed or cancelled - only the 256 which settled last: once one more settles,
+    the one which settled first is removed and the store does not hold it any more. It holds any
     content and never raises ``JobContentRejected``. Use it for development, tests and
     applications whose jobs may be lost on restart, and a persistent store, such as
     ``PostgresJobStore``, otherwise.
@@ -419,8 +652,11 @@ def InMemoryJobsStore() -> JobsStore:
     ValueError
         From the operations of its session: for a time limit which is not finite, above 0 and
         at most ``MAXIMUM_TIME_LIMIT`` (365 days) in ``claim``, for a retry delay which is not
-        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, and for a limit
-        outside 1 to 1000 or a pagination token the store did not make in ``query``.
+        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, for a limit
+        outside 1 to 1000 or a malformed pagination token in ``query`` and ``schedules`` - one
+        which is not the text of an identifier in ``query``, and one which is not a string or is
+        empty in ``schedules``, where any other is taken as the key to list after - and for an
+        empty key, a period or a delay out of its range in ``schedule``.
 
     Examples
     --------

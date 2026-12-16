@@ -20,6 +20,10 @@ from haiway.context.jobs import (
     JobResult,
     JobRetry,
     JobReturn,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobsStoreSession,
     JobSummary,
@@ -164,6 +168,24 @@ class MemoryStore:
     ) -> JobSummary | Missing:
         raise NotImplementedError("the tests do not cancel the jobs of this store")
 
+    async def schedule(
+        self,
+        put: JobSchedulePut,
+    ) -> JobSchedule:
+        raise NotImplementedError("the tests do not schedule the jobs of this store")
+
+    async def unschedule(
+        self,
+        drop: JobScheduleDrop,
+    ) -> JobSchedule | Missing:
+        raise NotImplementedError("the tests do not schedule the jobs of this store")
+
+    async def schedules(
+        self,
+        query: JobSchedulesQuery,
+    ) -> Paginated[JobSchedule]:
+        raise NotImplementedError("the tests do not schedule the jobs of this store")
+
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
         yield JobsStoreSession(
@@ -173,6 +195,9 @@ class MemoryStore:
             fetching=self.fetch,
             cancelling=self.cancel,
             querying=self.query,
+            scheduling=self.schedule,
+            unscheduling=self.unschedule,
+            schedules_querying=self.schedules,
         )
 
 

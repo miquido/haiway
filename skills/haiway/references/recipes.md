@@ -102,11 +102,33 @@ the commit.
 Write job bodies to be idempotent: a job can run again after a crash or a claim lost past its
 deadline. Find stored jobs with `Jobs.handle(identifier)` (a `Job` or `Missing`) and
 `Jobs.query(pagination=Pagination.of(limit=50))`; the status of a `JobSummary` is `"pending"`,
-`"claimed"`, `"failed"` or `"finished"`; there is no cancelling of a job. With a
+`"claimed"`, `"failed"`, `"finished"` or `"cancelled"`; `Jobs.cancel(identifier)` cancels a job
+which is not settled. With a
 shared `PostgresJobStore`, every process which registers a job runs it, unless its runtime only
 spawns (`concurrency_limit=0`, `ServerContext(jobs_concurrency_limit=0)`). `InMemoryJobsStore`
-removes settled jobs once no handle to them is kept. `ServerContext(jobs_store=...)` serves jobs from
+keeps the last 256 settled jobs. `ServerContext(jobs_store=...)` serves jobs from
 Starlette or FastAPI.
+
+A job which runs again and again is scheduled under a key, whichever process calls it:
+
+```python
+async with ctx.scope("app"), Jobs.scope(store=store):
+    await Jobs.schedule(
+        build_report,
+        ReportRequest(month="2026-11"),
+        key="report-2026-11",  # rebuilt daily while the month is open
+        period=86400.0,  # seconds, from 1 s to 365 days
+        delay=60.0,  # the first run, 0 by default
+    )
+    await Jobs.unschedule("report-2026-11")  # a run which started finishes, none follows
+```
+
+Schedule at application start-up, in every replica: an equal definition changes nothing and a
+changed one replaces the stored one. Runs sit on a grid, at most one is active (a late run runs once,
+missed points are skipped), and each run is an ordinary job - `Jobs.cancel` of the next one skips
+that run only. Give the job a `time_limit` in proportion to the period: after a crash its next run
+waits for the deadline of the claim. In Starlette or FastAPI schedule inside a lifespan of your own
+which enters `context.lifespan(app)` (guide: `docs/guides/jobs.md#periodic-jobs`).
 
 ## Resilient adapter around an unreliable call
 

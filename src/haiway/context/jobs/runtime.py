@@ -20,6 +20,10 @@ from haiway.context.jobs.types import (
     JobPending,
     JobQuery,
     JobResult,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobStatus,
     JobSummary,
@@ -143,13 +147,11 @@ class JobsRuntime:
         if isinstance(self._state, _Closed):
             raise JobsMissing("Jobs are not available after the end of Jobs.scope")
 
-    async def spawn[Argument: State, Result: State](
+    def _argument_json[Argument: State, Result: State](
         self,
         job: JobFunction[Argument, Result],
         argument: Argument,
-        /,
-    ) -> Job[Result]:
-        self._ensure_store_open()
+    ) -> str:
         if not JobsRegistry.registered(job):
             # its name would run the registered one, or nothing at all
             raise ValueError(f"Job {job.name!r} is not the job registered under its name")
@@ -157,6 +159,16 @@ class JobsRuntime:
         # refused right here rather than by the run, which would never accept it - what
         # is stored is the argument as given, the run validates it again
         job._validated_argument(argument)  # pyright: ignore[reportPrivateUsage]
+        return argument.to_json()
+
+    async def spawn[Argument: State, Result: State](
+        self,
+        job: JobFunction[Argument, Result],
+        argument: Argument,
+        /,
+    ) -> Job[Result]:
+        self._ensure_store_open()
+        argument_json: str = self._argument_json(job, argument)
         origin: ObservabilityLink | Missing
         try:
             origin = ObservabilityLink.current()
@@ -168,12 +180,51 @@ class JobsRuntime:
             identifier=await self._store_session.record(
                 JobSpawn(
                     name=job.name,
-                    argument=argument.to_json(),
+                    argument=argument_json,
                     origin=origin,
                 )
             ),
             name=job.name,
             _runtime=self,
+        )
+
+    async def schedule[Argument: State, Result: State](
+        self,
+        job: JobFunction[Argument, Result],
+        argument: Argument,
+        *,
+        key: str,
+        period: float,
+        delay: float,
+    ) -> JobSchedule:
+        self._ensure_store_open()
+        return await self._store_session.schedule(
+            JobSchedulePut(
+                key=key,
+                name=job.name,
+                argument=self._argument_json(job, argument),
+                period=period,
+                delay=delay,
+            )
+        )
+
+    async def unschedule(
+        self,
+        key: str,
+        /,
+    ) -> JobSchedule | Missing:
+        self._ensure_store_open()
+        return await self._store_session.unschedule(JobScheduleDrop(key=key))
+
+    async def schedules(
+        self,
+        *,
+        keys: Set[str] | None,
+        pagination: Pagination,
+    ) -> Paginated[JobSchedule]:
+        self._ensure_store_open()
+        return await self._store_session.schedules(
+            JobSchedulesQuery(keys=keys, pagination=pagination)
         )
 
     async def fetch(
@@ -269,7 +320,8 @@ class JobsBinding:
     Binds the runtime of an open ``Jobs.scope`` to the current context.
 
     Made by ``Jobs.binding``. It is a synchronous context manager: inside ``with binding:``
-    the jobs interface - ``Jobs.spawn``, ``Jobs.handle``, ``Jobs.query``, ``Jobs.cancel`` - is
+    the jobs interface - ``Jobs.spawn``, ``Jobs.handle``, ``Jobs.query``, ``Jobs.cancel``,
+    ``Jobs.schedule``, ``Jobs.unschedule``, ``Jobs.schedules`` - is
     available as inside the scope which made it, and the previous state of the context is
     restored on exit. It holds the runtime and shows nothing of it. It can be entered any
     number of times, nested and by many tasks at once, each use restores exactly what it

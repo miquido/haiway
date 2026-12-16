@@ -11,6 +11,10 @@ from haiway.context.jobs.types import (
     JobQuery,
     JobRelease,
     JobRequest,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobSummary,
 )
@@ -25,6 +29,9 @@ __all__ = (
     "JobQuerying",
     "JobRecording",
     "JobReleasing",
+    "JobSchedulesQuerying",
+    "JobScheduling",
+    "JobUnscheduling",
     "JobsStore",
     "JobsStoreOpening",
     "JobsStoreSession",
@@ -91,6 +98,36 @@ class JobFetching(Protocol):
     ) -> JobFetchOutcome: ...
 
 
+class JobScheduling(Protocol):
+    """Stores a schedule, replacing the one of the same key, returns it."""
+
+    async def __call__(
+        self,
+        put: JobSchedulePut,
+        /,
+    ) -> JobSchedule: ...
+
+
+class JobUnscheduling(Protocol):
+    """Drops a schedule, returns it, ``Missing`` if unknown."""
+
+    async def __call__(
+        self,
+        drop: JobScheduleDrop,
+        /,
+    ) -> JobSchedule | Missing: ...
+
+
+class JobSchedulesQuerying(Protocol):
+    """Lists the schedules matching every given filter, a page at a time."""
+
+    async def __call__(
+        self,
+        query: JobSchedulesQuery,
+        /,
+    ) -> Paginated[JobSchedule]: ...
+
+
 @final
 class JobsStoreSession(State):
     """
@@ -107,6 +144,24 @@ class JobsStoreSession(State):
     return. Each time is by the clock of the store. Every operation takes one record, so a field
     with a default can be added to a record later without breaking a store. A time limit and a
     retry delay are at most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days.
+
+    A schedule holds its definition - key, name, argument as JSON text, period and delay - its
+    current occurrence and the time ``following``. The occurrence is a job the schedule
+    recorded, its next or running run, which is never settled: a schedule always has one. Its
+    grid is ``following`` and every whole number of periods before or after it, exact to the
+    microsecond, and ``following`` is the grid point right after the one of the occurrence -
+    or the first point of a new grid when the timing changed while the occurrence was running.
+    Every step which settles the current occurrence of a schedule - a release which finishes
+    or fails it, a late ``JobFinish`` which finishes it, and a cancellation - records its
+    successor atomically with the settling, from the definition the schedule holds then: a
+    pending job of its name and argument, which becomes the occurrence, claimable from the
+    first grid point after the time of the step - ``following`` while the step comes before
+    it, otherwise ``following + period * (floor((time - following) / period) + 1)`` - and
+    ``following`` becomes the grid point after that one. So the points which passed while the
+    occurrence was pending or running, retries included, are skipped, and so is the point of
+    an occurrence cancelled before it. A ``JobRetry`` and a ``JobReturn`` settle nothing and
+    record no successor, and settling a job which is not the current occurrence of a schedule
+    records none.
 
     Attributes
     ----------
@@ -140,7 +195,8 @@ class JobsStoreSession(State):
         without a retry; a late ``JobReturn`` records nothing, the claim stays counted as a
         try. It raises ``JobContentRejected`` when the store cannot hold the content of a
         ``JobFinish``, and ``ValueError`` for a retry delay which is not finite, at least 0 and
-        at most ``MAXIMUM_TIME_LIMIT``.
+        at most ``MAXIMUM_TIME_LIMIT``. A release which settles the current occurrence of a
+        schedule records its successor in the same step, as described above.
     fetching : JobFetching
         Returns the outcome of a job: a ``JobResult`` when it finished, a ``JobError`` when it
         failed, a ``JobCancelled`` when it was cancelled, and a ``JobPending`` while the store
@@ -152,13 +208,42 @@ class JobsStoreSession(State):
         never claimed again and the releases of its claims end their attempts only, as late
         ones, a claim running is not interrupted. A job already settled - finished, failed or
         cancelled - is left unchanged, the time of an earlier cancellation does not move. It
-        returns ``Missing`` when the store does not hold the job.
+        returns ``Missing`` when the store does not hold the job. A cancellation of the current
+        occurrence of a schedule records its successor in the same step, as described above.
     querying : JobQuerying
         Lists jobs matching every given filter, oldest first. ``None`` does not filter, an empty
         set matches nothing. Pagination tokens are made by the store and opaque to callers. It
         raises ``ValueError`` for a malformed token or a limit it does not accept: the
         runtime passes it on to the caller. The statuses filtered are the ones
         ``JobSummary.status`` derives, by the clock of the store.
+    scheduling : JobScheduling
+        Stores a schedule and returns it. For a key the store does not hold, it records a
+        pending job of the name and argument whose ``schedule`` is the key and which has no
+        origin, claimable from the delay added to the time of the operation, as the occurrence,
+        and ``following`` is a period after that time. For a key the store holds with an equal
+        definition - the same name, argument, period and delay, the argument compared as the
+        store compares JSON - it changes nothing. Otherwise it stores the new definition. An
+        occurrence without attempts is replaced: a pending job of the new name and argument
+        becomes the occurrence, then the old one is cancelled, without a successor as it is not
+        the occurrence any more. The new one is claimable from the time the old one was when
+        the period and the delay are unchanged, otherwise from the delay added to the time of
+        the operation, and ``following`` is a period, the new one, after that time. An
+        occurrence with an attempt runs to its end with what it was started with, and when the
+        period or the delay changed ``following`` becomes the delay added to the time of the
+        operation, so its successor starts the new grid. It raises ``ValueError`` for an empty
+        key, a period which is not finite, at least ``MINIMUM_SCHEDULE_PERIOD`` and at most
+        ``MAXIMUM_TIME_LIMIT``, or a delay which is not finite, at least 0 and at most
+        ``MAXIMUM_TIME_LIMIT``, and ``JobContentRejected`` when the store cannot hold the
+        argument.
+    unscheduling : JobUnscheduling
+        Removes a schedule and returns it as it was, ``Missing`` when the store does not hold
+        the key. Its occurrence is cancelled when it has no attempt; one with an attempt runs
+        to its end, retries included, keeps its ``schedule`` and has no successor.
+    schedules_querying : JobSchedulesQuerying
+        Lists the schedules matching every given filter in the order of their keys, by code
+        point. ``None`` does not filter, an empty set matches nothing. Pagination tokens are
+        made by the store and opaque to callers. It raises ``ValueError`` for a malformed token
+        or a limit outside 1 to 1000.
     """
 
     recording: JobRecording
@@ -167,6 +252,9 @@ class JobsStoreSession(State):
     fetching: JobFetching
     cancelling: JobCancelling
     querying: JobQuerying
+    scheduling: JobScheduling
+    unscheduling: JobUnscheduling
+    schedules_querying: JobSchedulesQuerying
 
     @statemethod
     async def record(
@@ -221,6 +309,33 @@ class JobsStoreSession(State):
     ) -> Paginated[JobSummary]:
         """List the jobs matching every given filter, oldest first."""
         return await self.querying(query)
+
+    @statemethod
+    async def schedule(
+        self,
+        put: JobSchedulePut,
+        /,
+    ) -> JobSchedule:
+        """Store a schedule, replacing the one of the same key, and return it."""
+        return await self.scheduling(put)
+
+    @statemethod
+    async def unschedule(
+        self,
+        drop: JobScheduleDrop,
+        /,
+    ) -> JobSchedule | Missing:
+        """Remove a schedule and return it, ``Missing`` if unknown."""
+        return await self.unscheduling(drop)
+
+    @statemethod
+    async def schedules(
+        self,
+        query: JobSchedulesQuery,
+        /,
+    ) -> Paginated[JobSchedule]:
+        """List the schedules matching every given filter, in the order of their keys."""
+        return await self.schedules_querying(query)
 
 
 class JobsStoreOpening(Protocol):

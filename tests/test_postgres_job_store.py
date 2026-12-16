@@ -22,12 +22,13 @@ from asyncpg.exceptions import (
 )
 
 from haiway import Pagination
-from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT
+from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT, MINIMUM_SCHEDULE_PERIOD
 from haiway.context.jobs.store import JobsStore
 from haiway.context.jobs.types import (
     JobAttemptFailed,
     JobAttemptFinished,
     JobAttemptRetried,
+    JobCancel,
     JobClaim,
     JobContentRejected,
     JobError,
@@ -41,6 +42,9 @@ from haiway.context.jobs.types import (
     JobResult,
     JobRetry,
     JobReturn,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobStatus,
 )
@@ -1292,7 +1296,7 @@ async def test_record_generates_a_uuid7_identifier(monkeypatch: MonkeyPatch) -> 
 
 
 def test_schema_holds_the_cancelled_status_and_time() -> None:
-    assert jobs_module.JOBS_LATEST_VERSION == 1
+    assert jobs_module.JOBS_LATEST_VERSION == 2
     assert "cancelled TIMESTAMPTZ" in jobs_module.JOBS_SCHEMA_VERSION_1
     assert "'cancelled'" in jobs_module.JOBS_SCHEMA_VERSION_1
     assert "haiway_jobs_cancelled_check" in jobs_module.JOBS_SCHEMA_VERSION_1
@@ -1349,5 +1353,270 @@ async def test_content_the_database_cannot_hold_is_rejected_without_the_content(
                 )
 
     assert operation in str(caught.value)
+    assert "secret" not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+# schedules
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "chained"),
+    (
+        (JobFinish(content="{}"), True),
+        (JobFail(detail="ValueError"), True),
+        (JobRetry(delay=1.0), False),
+        (JobReturn(), False),
+    ),
+    ids=("finished", "failed", "retried", "returned"),
+)
+async def test_release_of_a_job_of_a_schedule_chains_in_its_transaction_when_it_may_settle(
+    monkeypatch: MonkeyPatch,
+    outcome: JobReleaseOutcome,
+    chained: bool,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"identifier": IDENTIFIER, "schedule": "nightly"}]
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        await session.release(JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=outcome))
+
+    calls = pool.connection.calls[before:]
+    assert [statement for statement, _ in calls] == [
+        "BEGIN",
+        jobs_module.JOB_RELEASE_LOCK_STATEMENT,
+        jobs_module.JOB_RELEASE_STATEMENT,
+        *((jobs_module.JOB_SCHEDULE_CHAIN_STATEMENT,) if chained else ()),
+        "COMMIT",
+    ]
+    if chained:
+        identifier, successor = calls[3][1]
+        assert identifier == IDENTIFIER
+        assert successor.version == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "chained"),
+    (
+        ([{"identifier": IDENTIFIER, "name": "job", "created": NOW, "schedule": "nightly"}], True),
+        ([{"identifier": IDENTIFIER, "name": "job", "created": NOW, "schedule": None}], False),
+        ([], False),
+    ),
+    ids=("occurrence", "spawned", "settled-already"),
+)
+async def test_cancel_chains_in_its_transaction_only_a_job_of_a_schedule_it_cancelled(
+    monkeypatch: MonkeyPatch,
+    rows: list[dict[str, Any]],
+    chained: bool,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = rows
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        await session.cancel(JobCancel(identifier=IDENTIFIER))
+
+    statements = [statement for statement, _ in pool.connection.calls[before:]]
+    assert statements[:3] == [
+        "BEGIN",
+        jobs_module.JOB_CANCEL_STATEMENT,
+        *((jobs_module.JOB_SCHEDULE_CHAIN_STATEMENT,) if chained else ("COMMIT",)),
+    ]
+    assert statements[3 if chained else 2] == "COMMIT"
+    assert "RETURNING schedule" in jobs_module.JOB_CANCEL_STATEMENT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "put",
+    (
+        JobSchedulePut(key="", name="job", argument="{}", period=60.0),
+        JobSchedulePut(key="k", name="job", argument="{}", period=MINIMUM_SCHEDULE_PERIOD / 2),
+        JobSchedulePut(key="k", name="job", argument="{}", period=float("nan")),
+        JobSchedulePut(key="k", name="job", argument="{}", period=MAXIMUM_TIME_LIMIT + 1.0),
+        JobSchedulePut(key="k", name="job", argument="{}", period=60.0, delay=-1.0),
+        JobSchedulePut(key="k", name="job", argument="{}", period=60.0, delay=float("inf")),
+    ),
+    ids=("key", "period-below", "period-nan", "period-above", "delay-below", "delay-inf"),
+)
+async def test_schedule_refuses_a_definition_out_of_range_before_any_statement(
+    monkeypatch: MonkeyPatch,
+    put: JobSchedulePut,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        with raises(ValueError, match="schedule"):
+            await session.schedule(put)
+
+        assert len(pool.connection.calls) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "token",
+    [
+        "",
+        "garbage",
+        "e30=",
+        7,
+        _token("2026-12-02T12:00:00+00:00", str(IDENTIFIER)),
+        urlsafe_b64encode(dumps({"key": ""}).encode()).decode(),
+        urlsafe_b64encode(dumps({"key": 1}).encode()).decode(),
+        urlsafe_b64encode(dumps({"key": "a", "extra": 1}).encode()).decode(),
+        urlsafe_b64encode(b"[" * 10_000_000).decode(),
+    ],
+)
+async def test_schedules_refuse_a_foreign_token_before_any_statement(
+    monkeypatch: MonkeyPatch,
+    token: str | int,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        with raises(ValueError, match="Invalid job schedule pagination token") as caught:
+            await session.schedules(
+                JobSchedulesQuery(pagination=Pagination.of(token=token, limit=5))
+            )
+
+        assert str(token) not in str(caught.value) or str(token) == ""
+        assert len(pool.connection.calls) == before
+
+
+@pytest.mark.asyncio
+async def test_schedules_token_of_a_full_page_is_read_back_as_its_key(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [
+        {"key": "b", "name": "job", "period": 60.0, "delay": 0.0, "occurrence": IDENTIFIER}
+    ]
+    async with store.open() as session:
+        page = await session.schedules(
+            JobSchedulesQuery(keys={"b", "a"}, pagination=Pagination.of(limit=1))
+        )
+        assert isinstance(page.token, str)
+        assert "b" not in page.token
+        await session.schedules(
+            JobSchedulesQuery(keys={"b", "a"}, pagination=Pagination.of(token=page.token, limit=1))
+        )
+        empty = await session.schedules(
+            JobSchedulesQuery(keys=set(), pagination=Pagination.of(limit=1))
+        )
+
+    assert len(empty) == 0
+    assert empty.token is None
+    statement, arguments = pool.connection.calls[-1]
+    assert statement == jobs_module.JOB_SCHEDULES_PAGE_STATEMENT
+    assert arguments == (["a", "b"], "b", 1)
+
+
+@pytest.mark.asyncio
+async def test_schedules_bind_the_int_a_subclass_holds_as_its_limit(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        page = await session.schedules(
+            JobSchedulesQuery(pagination=Pagination.of(limit=_HostileLimit(7)))
+        )
+        with raises(ValueError, match="limit"):
+            await session.schedules(
+                JobSchedulesQuery(pagination=Pagination.of(limit=_HostileLimit(1001)))
+            )
+
+    _, arguments = pool.connection.calls[-1]
+    assert arguments == (None, None, 7)
+    assert type(arguments[2]) is int
+    assert page.token is None
+
+
+def test_schema_version_2_keeps_a_schedule_and_its_occurrence() -> None:
+    schema: str = jobs_module.JOBS_SCHEMA_VERSION_2
+    assert jobs_module.JOBS_MIGRATIONS == {
+        1: jobs_module.JOBS_SCHEMA_VERSION_1,
+        2: jobs_module.JOBS_SCHEMA_VERSION_2,
+    }
+    assert "ALTER TABLE haiway_jobs ADD COLUMN schedule TEXT;" in schema
+    assert "CHECK (make_interval(secs => period) > INTERVAL '0')" in schema
+    assert "occurrence UUID NOT NULL UNIQUE REFERENCES haiway_jobs (identifier)" in schema
+    assert "ON DELETE" not in schema
+    assert "haiway_jobs_migrations" not in schema
+
+
+@pytest.mark.asyncio
+async def test_migrate_upgrades_the_first_version(monkeypatch: MonkeyPatch) -> None:
+    connection_pool, pool = _pool(monkeypatch)
+    pool.connection.rows = [{"version": 1}]
+    await migrate_postgres_jobs(connection_pool)
+
+    calls = [(statement.strip(), args) for statement, args in pool.connection.calls]
+    statements = [statement for statement, _ in calls]
+    assert jobs_module.JOBS_SCHEMA_VERSION_1.strip() not in statements
+    assert jobs_module.JOBS_SCHEMA_VERSION_2.strip() in statements
+    assert (jobs_module.JOBS_MIGRATION_COMPLETION_STATEMENT.strip(), (2,)) in calls
+
+
+@pytest.mark.asyncio
+async def test_open_refuses_the_first_version(monkeypatch: MonkeyPatch) -> None:
+    store, pool = _store(monkeypatch, version=1)
+    with raises(PostgresException, match="version is 1, the store needs 2"):
+        async with store.open():
+            pass
+
+    assert pool.closed == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ("schedule", "unschedule", "schedules"))
+async def test_driver_errors_of_schedules_name_the_operation_and_keep_the_sqlstate(
+    monkeypatch: MonkeyPatch,
+    operation: str,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.errors = {"haiway_job_schedules": UniqueViolationError("secret-argument")}
+    async with store.open() as session:
+        with raises(PostgresException) as caught:
+            match operation:
+                case "schedule":
+                    await session.schedule(
+                        JobSchedulePut(key="k", name="job", argument='{"secret": 1}', period=60.0)
+                    )
+
+                case "unschedule":
+                    await session.unschedule(JobScheduleDrop(key="k"))
+
+                case _:
+                    await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=5)))
+
+    assert str(caught.value).startswith(f"Job store {operation} failed")
+    assert "secret" not in str(caught.value)
+    assert caught.value.sqlstate == "23505"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    (
+        UntranslatableCharacterError("secret-argument"),
+        InvalidTextRepresentationError("secret-argument"),
+        ProgramLimitExceededError("secret-argument"),
+    ),
+    ids=("untranslatable", "invalid-text", "program-limit"),
+)
+async def test_schedule_of_content_the_database_cannot_hold_is_rejected_without_the_content(
+    monkeypatch: MonkeyPatch,
+    error: BaseException,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.errors = {"haiway_job_schedules": error}
+    async with store.open() as session:
+        with raises(JobContentRejected) as caught:
+            await session.schedule(
+                JobSchedulePut(key="k", name="job", argument='{"secret": 1}', period=60.0)
+            )
+
+    assert "schedule" in str(caught.value)
     assert "secret" not in str(caught.value)
     assert caught.value.__cause__ is None

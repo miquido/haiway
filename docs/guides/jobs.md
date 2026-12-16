@@ -167,10 +167,10 @@ Jobs run in a context copied when the block is entered, and from nothing else. E
 later in its body never reaches a job.
 
 `concurrency_limit=0` makes the runtime spawn only: it never claims. `Jobs.spawn`, `Jobs.handle`,
-`Jobs.query`, `Jobs.cancel` and `Job.result()` work as usual, and the jobs it spawns run in other
-runtimes sharing the store - a web process spawning for worker processes, see
-[Web and Worker Processes](#web-and-worker-processes). A spawn-only runtime on the in-memory store
-runs nothing, since no other runtime shares that store.
+`Jobs.query`, `Jobs.cancel`, `Jobs.schedule` and `Job.result()` work as usual, and the jobs it
+spawns and schedules run in other runtimes sharing the store - a web process spawning for worker
+processes, see [Web and Worker Processes](#web-and-worker-processes). A spawn-only runtime on the
+in-memory store runs nothing, since no other runtime shares that store.
 
 Every other runtime runs the jobs registered in its process.
 
@@ -303,6 +303,133 @@ async def import_pages(request: Import) -> Imported:
 
     return Imported(pages=request.pages)
 ```
+
+## Periodic Jobs
+
+`await Jobs.schedule(job, argument, key=..., period=..., delay=...)` runs a registered job again and
+again: the first run is due `delay` seconds from now (0 by default), then one every `period`
+seconds. The schedule is held by the job store under its `key`, and every run is an ordinary job. It
+returns the `JobSchedule` stored: its `key`, `name`, `period`, `delay` and `occurrence`, the
+identifier of the job which is its next or running run. `Jobs.unschedule(key)` removes a schedule
+and returns it, `Missing` when the store does not hold the key.
+`Jobs.schedules(*, keys=None, pagination)` lists the schedules ordered by key, a page at a time,
+like `Jobs.query`: `None` does not filter, an empty collection matches nothing, a single `str`
+instead of a collection raises `TypeError`, and the limit of a page is from 1 to 1000. All three
+work wherever `Jobs.spawn` does, and raise `JobsMissing` outside of it. `JobSchedule` is exported by
+`haiway`.
+
+```python
+from haiway import InMemoryJobsStore, Jobs, Pagination, State, ctx
+
+
+class Cleanup(State):
+    older_than_days: int
+
+
+class Cleaned(State):
+    removed: int
+
+
+@Jobs.register(time_limit=300.0)
+async def clean_up(request: Cleanup) -> Cleaned:
+    ...  # remove what is older than the limit
+    return Cleaned(removed=0)
+
+
+async def main() -> None:
+    async with ctx.scope("app"), Jobs.scope(store=InMemoryJobsStore()):
+        schedule = await Jobs.schedule(
+            clean_up,
+            Cleanup(older_than_days=30),
+            key="cleanup",
+            period=3600.0,  # every hour, the first run in a minute
+            delay=60.0,
+        )
+        ctx.log_info("Next run is the job %s", schedule.occurrence)
+
+        page = await Jobs.schedules(pagination=Pagination.of(limit=50))
+        for held in page.items:
+            ctx.log_info("%s runs %s every %s s", held.key, held.name, held.period)
+
+        await Jobs.unschedule("cleanup")
+```
+
+Limits: the `period` is from 1 second to 365 days and the `delay` from 0 to 365 days, both finite,
+and the `key` is not empty. The store raises `ValueError` for anything else, and nothing is stored.
+As for `Jobs.spawn`, `Jobs.schedule` raises `ValueError` for a function which is not the one
+registered under its name, `ValidationError` for an argument the job refuses and
+`JobContentRejected` for one the store cannot hold, before anything is stored. The argument is
+stored as JSON, as the argument of a job, see [Stores](#stores).
+
+### Timing
+
+The runs sit on a grid: the first at now plus `delay`, then one every `period` after it. A run
+picked up late runs once, and the grid points missed meanwhile are skipped. A schedule has at most
+one active run, so the points falling due while a run is pending or running, retries included, are
+skipped too. The next run is the first grid point after the one which ended, so a run which was
+retried delays the next one, and a run slower than the period does not pile up runs behind it. A run
+which fails, retries used up, does not stop the schedule.
+
+### Updating a Schedule
+
+`Jobs.schedule(...)` with a key the store holds updates the schedule, from any process, and is safe
+to call from many at once.
+
+- An equal definition - the same job, argument, period and delay - changes nothing and does not move
+  the timing.
+- A changed `period` or `delay` restarts the timing: the first run is due `delay` seconds from now.
+- A changed job or argument replaces the next run when it has not started, due at the same time as
+  before. A run which started finishes with what it started with, and the runs after it use the new
+  definition.
+
+So the way to keep a schedule in step with the code is to call `Jobs.schedule(...)` from the
+start-up of the application, in every replica: it is a no-op while the definition is the one stored,
+and it installs the new one after a deploy. In a Starlette or FastAPI application that is a lifespan
+of your own, see [Starlette](../features/starlette.md#scheduling-at-startup).
+
+During a rolling deploy which changes a definition, the old and the new replicas replace each
+other's definition at their start until the old ones are gone, and each flip cancels a next run
+which has not started.
+
+### Runs and Their Handling
+
+The next run exists as soon as the schedule does: it is a pending job, `JobSchedule.occurrence`,
+which `Jobs.query` lists with the `claimable` time it is due at. The `schedule` of its `JobSummary`
+is the key of the schedule, `Missing` for a job spawned directly. Every run of a schedule carries
+its key.
+
+- `Jobs.cancel(...)` of the next run skips that one run, and the schedule continues with the next
+  grid point. Cancelling a run which is running settles it at once and the next run is recorded
+  then, while the cancelled try is not interrupted, see [Cancelling](#cancelling): its tail can
+  overlap the next run.
+- `Jobs.unschedule(key)` cancels the next run when it has not started. A run which started finishes,
+  retries included, and nothing follows it.
+- The runs have no origin: no scope spawned them, so no try is linked to the scope which scheduled,
+  and each starts a trace of its own, see [Linked Scopes](#linked-scopes).
+- A schedule of a job which no process registers keeps waiting, as the jobs of an unregistered name
+  do, until a process registers it or the schedule is removed with `Jobs.unschedule(key)`.
+- A run whose stored argument no longer decodes with the argument class fails, and so does each run
+  after it, until the job is scheduled again with a valid argument, see
+  [Changing Argument and Result Classes](#changing-argument-and-result-classes).
+- After a crash of the worker, or a runtime which stopped without releasing it, a run stays claimed
+  until its deadline, the `time_limit` of the job, 3600 seconds by default, and the schedule resumes
+  after that. Give a scheduled job a `time_limit` in proportion to its period.
+
+With a database store any process can schedule, whether or not it runs jobs: a web process with
+`concurrency_limit=0` schedules, and the workers sharing the store run the jobs, see
+[Web and Worker Processes](#web-and-worker-processes).
+
+A schedule does not cover cron expressions or time zones: it is a fixed interval and a first delay.
+
+A schedule is kept by a chain of jobs, each settled run recording the next, and a release which
+predates this feature does not record it. When processes of an older release run jobs on a database
+which holds schedules - during a rolling deploy which is not finished, or after a rollback of the
+application - the older code settles the occurrences without creating the next one, and the
+schedules stop. Schedule jobs once no process of an older release runs jobs. A schedule stopped that
+way is recovered with `Jobs.unschedule(key)` followed by `Jobs.schedule(...)` from the newer
+release: scheduling the same definition again alone changes nothing. Until it is unscheduled, the
+settled occurrence is still referenced by its schedule and the row cannot be deleted, see
+[Postgres](../features/postgres.md#retention).
 
 ## Binding the Runtime
 
@@ -547,7 +674,8 @@ with `concurrency_limit=0`, and worker processes which run. Both import the modu
 jobs, since spawning takes the registered job, and both use `PostgresJobStore`, see
 [Postgres](../features/postgres.md#job-store). Registered names are shared by every runtime on one
 store, also across applications. Install the schema first, once per deployment, with
-`migrate_postgres_jobs`.
+`migrate_postgres_jobs`. Scheduling works from a process which only spawns as well: it stores the
+schedule, and the workers sharing the store run its jobs, see [Periodic Jobs](#periodic-jobs).
 
 ```python
 # jobs.py
@@ -698,17 +826,19 @@ A custom store is a `JobsStore(opening=...)`, typed by `JobsStoreOpening`: `open
 async context manager yielding a `JobsStoreSession`, opened by `Jobs.scope(...)` for as long as the
 scope lasts. The types of this interface are for store authors and are imported from
 `haiway.context.jobs`: `JobsStore`, `JobsStoreOpening`, `JobsStoreSession`, the protocols
-`JobRecording`, `JobClaiming`, `JobReleasing`, `JobFetching`, `JobCancelling` and `JobQuerying`, the
-records `JobSpawn`, `JobClaim`, `JobRelease`, `JobFetch`, `JobCancel` and `JobQuery`, the release
-outcomes `JobFinish`, `JobFail`, `JobRetry` and `JobReturn` (`JobReleaseOutcome` is their union),
-the answers `JobRequest`, `JobResult`, `JobError`, `JobCancelled`, `JobPending` and `JobSummary`,
-and `JobStatus`. `haiway` exports `JobAttempt`, `JobAttemptEnd`, `JobAttemptFinished`,
-`JobAttemptFailed`, `JobAttemptRetried`, `JobAttemptReturned`, `JobCancelledException`,
-`JobContentRejected`, `JobMissingException`, `JobsBinding`, `JobStatus` and `JobSummary`.
+`JobRecording`, `JobClaiming`, `JobReleasing`, `JobFetching`, `JobCancelling`, `JobQuerying`,
+`JobScheduling`, `JobUnscheduling` and `JobSchedulesQuerying`, the records `JobSpawn`, `JobClaim`,
+`JobRelease`, `JobFetch`, `JobCancel`, `JobQuery`, `JobSchedulePut`, `JobScheduleDrop` and
+`JobSchedulesQuery`, the release outcomes `JobFinish`, `JobFail`, `JobRetry` and `JobReturn`
+(`JobReleaseOutcome` is their union), the answers `JobRequest`, `JobResult`, `JobError`,
+`JobCancelled`, `JobPending`, `JobSummary` and `JobSchedule`, and `JobStatus`. `haiway` exports
+`JobAttempt`, `JobAttemptEnd`, `JobAttemptFinished`, `JobAttemptFailed`, `JobAttemptRetried`,
+`JobAttemptReturned`, `JobCancelledException`, `JobContentRejected`, `JobMissingException`,
+`JobsBinding`, `JobSchedule`, `JobStatus` and `JobSummary`.
 
-An author constructs the session from six functions, each typed by a protocol and taking one record.
-Records can gain fields with defaults in later versions, so a store reads the fields it knows and
-accepts the ones it does not. Every time a store records or compares is its own clock:
+An author constructs the session from nine functions, each typed by a protocol and taking one
+record. Records can gain fields with defaults in later versions, so a store reads the fields it
+knows and accepts the ones it does not. Every time a store records or compares is its own clock:
 
 - `recording=` (`JobRecording`) takes a `JobSpawn` - the `name`, the `argument` and the `origin` of
   a new job, an `ObservabilityLink` or `Missing` - stores it pending and returns its identifier. The
@@ -758,6 +888,36 @@ accepts the ones it does not. Every time a store records or compares is its own 
   raises `ValueError` for a token it did not make or a limit it does not accept, and the runtime
   passes that on to the caller. The statuses filtered are the ones `JobSummary.status` derives, by
   the clock of the store.
+- `scheduling=` (`JobScheduling`) takes a `JobSchedulePut` - the `key`, the `name`, the `argument`
+  as JSON text, the `period` and the `delay` - stores the schedule and returns the `JobSchedule`.
+  For a new key it records the first occurrence: a pending job of that name and argument, with the
+  key as its `schedule` and no origin, claimable from the delay added to the time of the operation.
+  For a key it holds with an equal definition it changes nothing. For a changed one it stores the
+  new definition: an occurrence without attempts is replaced by a new pending job, due at the same
+  time when the period and the delay are unchanged and otherwise from the delay added to the time of
+  the operation, and the old one is cancelled without a successor; an occurrence with an attempt
+  runs to its end with what it started with, and when the period or the delay changed its successor
+  starts the new grid. It raises `ValueError` for an empty key, a period outside 1 second to
+  `MAXIMUM_TIME_LIMIT` or a delay outside 0 to `MAXIMUM_TIME_LIMIT`, and `JobContentRejected` when
+  it cannot hold the argument.
+- `unscheduling=` (`JobUnscheduling`) takes a `JobScheduleDrop` with the `key`, removes the schedule
+  and returns it, `Missing` when it does not hold the key. It cancels the occurrence when it has no
+  attempt; one with an attempt runs to its end, retries included, keeps its `schedule` and has no
+  successor.
+- `schedules_querying=` (`JobSchedulesQuerying`) takes a `JobSchedulesQuery` - `keys` and the
+  `pagination` - and lists the schedules matching every given filter ordered by key, by code point,
+  as a `Paginated[JobSchedule]`. `None` does not filter, an empty set matches nothing. It raises
+  `ValueError` for a token it did not make or a limit outside 1 to 1000.
+
+A schedule is a chain of jobs, and the store keeps the chain: a schedule always has one occurrence,
+the job which is its next or running run, never settled. Every step which settles the current
+occurrence - a release which finishes or fails it, a late `JobFinish` which finishes it, and a
+cancellation - records its successor atomically with the settling, from the definition the schedule
+holds then: a pending job of its name and argument, which becomes the occurrence, claimable from the
+first point of the grid after the time of the step. The points which passed while the occurrence was
+pending or running, retries included, are skipped. A `JobRetry` and a `JobReturn` settle nothing and
+record no successor, and settling a job which is not the current occurrence of a schedule records
+none.
 
 Store authors upgrading from a release before cancellation: `JobsStoreSession` has a new required
 operation, `cancelling`, so a session built without it fails validation. `JobFetchOutcome` has a new
@@ -780,7 +940,8 @@ failed. A release for a settled or cancelled job ends its attempt only. `claimin
 claimable the longest first, by `claimable` and then by identifier.
 
 The runtime calls them through the methods of `JobsStoreSession`: `record(spawn)`, `claim(claim)`,
-`release(release)`, `fetch(fetch)`, `cancel(cancel)` and `query(query)`.
+`release(release)`, `fetch(fetch)`, `cancel(cancel)`, `query(query)`, `schedule(put)`,
+`unschedule(drop)` and `schedules(query)`.
 
 ```python
 from collections.abc import AsyncGenerator
@@ -799,6 +960,10 @@ from haiway.context.jobs import (
     JobRelease,
     JobRequest,
     JobResult,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobsStore,
     JobsStoreSession,
     JobSpawn,
@@ -826,6 +991,15 @@ async def cancel(cancel: JobCancel) -> JobSummary | Missing: ...
 async def query(query: JobQuery) -> Paginated[JobSummary]: ...
 
 
+async def schedule(put: JobSchedulePut) -> JobSchedule: ...
+
+
+async def unschedule(drop: JobScheduleDrop) -> JobSchedule | Missing: ...
+
+
+async def schedules(query: JobSchedulesQuery) -> Paginated[JobSchedule]: ...
+
+
 @asynccontextmanager
 async def opening() -> AsyncGenerator[JobsStoreSession]:
     # open connections here, close them after the yield
@@ -836,11 +1010,20 @@ async def opening() -> AsyncGenerator[JobsStoreSession]:
         fetching=fetch,
         cancelling=cancel,
         querying=query,
+        scheduling=schedule,
+        unscheduling=unschedule,
+        schedules_querying=schedules,
     )
 
 
 store = JobsStore(opening=opening)
 ```
+
+Store authors upgrading from a release before periodic jobs: `JobsStoreSession` has three new
+required operations, `scheduling`, `unscheduling` and `schedules_querying`, so a session built
+without them fails validation, and `JobSummary` has a new field, `schedule`, with a default, the key
+of the schedule which recorded the job. `JobSpawn` and `JobRecording` are unchanged: only a schedule
+records a job with a `schedule`.
 
 A `JobError` holds the `name` and `identifier` of the job and the `detail` of the failure, the
 qualified name of the exception type, never its message, or `Missing`. A `JobRetry` holds the
@@ -901,6 +1084,9 @@ custom `ObservabilityScopeEntering` has to accept the keyword `links`.
 - A job can run more than once, see [Execution](#execution). Two tries run at the same time only
   when one ignores its cancellation, or blocks the event loop, past its deadline while this or
   another runtime claims the job.
+- A schedule runs its job on a fixed interval after a first delay: no cron expressions, no time
+  zones. After a crash of the worker its next run waits for the deadline of the run, and cancelling
+  a run which is running can overlap the next one, see [Periodic Jobs](#periodic-jobs).
 - A cancelled job is not interrupted while it runs: it runs until it returns, fails or reaches its
   time limit, and its result is discarded, see [Cancelling](#cancelling).
 - The PostgreSQL store never deletes jobs, see [Postgres](../features/postgres.md#retention). The

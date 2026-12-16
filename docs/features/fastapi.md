@@ -162,6 +162,36 @@ In a test, `TestClient` runs the lifespan: entering it with `with TestClient(app
 the runtime, and leaving the client closes it, cancelling the running jobs and giving them back to
 the store, see [Closing](../guides/jobs.md#closing).
 
+To schedule a [periodic job](../guides/jobs.md#periodic-jobs) at every start of the application, in
+every replica, build the application by hand: the factory installs the lifespan of the context
+alone. Enter that lifespan within one of your own and call `Jobs.schedule(...)` inside it, where the
+runtime of the jobs is bound - see [Scheduling at Startup](starlette.md#scheduling-at-startup) and
+[Existing Applications](#existing-applications):
+
+```python
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from haiway import Jobs
+from haiway.fastapi import ContextMiddleware, ServerContext
+from haiway.postgres import PostgresConnectionPool, PostgresJobStore
+
+# clean_up and Cleanup as in the Starlette example
+context = ServerContext(jobs_store=PostgresJobStore(PostgresConnectionPool()))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    async with context.lifespan(app):
+        await Jobs.schedule(clean_up, Cleanup(older_than_days=30), key="cleanup", period=3600.0)
+        yield  # suspend until shutdown
+
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(ContextMiddleware, context=context)
+```
+
 `middleware` and `debug` work exactly as in the Starlette factory - `debug` included its default of
 `__debug__`, see [Starlette](starlette.md#request-handling) - and `ContextMiddleware` is installed
 around the whole middleware stack of the application. There is no `max_body_size` here - FastAPI

@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncGenerator, Set
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import inf, nan
 from typing import Any
 from uuid import UUID, uuid4
@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 
 from haiway import ObservabilityLink, Pagination
+from haiway.context.jobs import memory as memory_module
 from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
@@ -30,6 +31,10 @@ from haiway.context.jobs.types import (
     JobRequest,
     JobResult,
     JobRetry,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobStatus,
     JobSummary,
@@ -717,3 +722,103 @@ async def test_claims_keep_their_order_across_returns_retries_and_evictions(
     assert handed == [*recorded[1:], recorded[0]]
     assert returned.identifier == recorded[0]
     assert await session.fetch(JobFetch(identifier=recorded[0])) == result(recorded[0], "b")
+
+
+# schedules
+
+GRID = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+MICROSECOND = timedelta(microseconds=1)
+PERIODS = (
+    timedelta(seconds=1),
+    timedelta(seconds=1, microseconds=1),
+    timedelta(seconds=7, microseconds=333_333),
+    timedelta(hours=1),
+    timedelta(days=365),
+)
+
+
+async def test_due_is_the_following_point_while_it_is_ahead() -> None:
+    for period in PERIODS:
+        assert memory_module._due(GRID, period, GRID - MICROSECOND) == GRID
+        assert memory_module._due(GRID, period, GRID - period * 3) == GRID
+
+
+@pytest.mark.parametrize(
+    ("period", "passed"),
+    [
+        (period, passed)
+        for period in PERIODS
+        for passed in (0, 1, 2, 1_000, 10_000_000)
+        # points within the dates a datetime holds
+        if passed < 10_000_000 or period < timedelta(days=1)
+    ],
+)
+async def test_due_is_exact_one_microsecond_around_each_grid_point(
+    period: timedelta,
+    passed: int,
+) -> None:
+    point: datetime = GRID + period * passed
+    # a microsecond before a point it is due, on it and after it the next one is
+    assert memory_module._due(GRID, period, point - MICROSECOND) == (point if passed else GRID)
+    assert memory_module._due(GRID, period, point) == point + period
+    assert memory_module._due(GRID, period, point + MICROSECOND) == point + period
+
+
+@pytest.mark.parametrize("period", PERIODS)
+async def test_due_is_the_first_grid_point_strictly_after_any_time(period: timedelta) -> None:
+    for offset in range(0, 10_000_000_000, 7_654_321):
+        now: datetime = GRID + timedelta(microseconds=offset)
+        due: datetime = memory_module._due(GRID, period, now)
+        assert now < due <= now + period
+        assert (due - GRID) % period == timedelta(0)
+
+
+async def schedule(
+    session: JobsStoreSession,
+    argument: str = "{}",
+    period: float = 1.0,
+    delay: float = 0.0,
+) -> JobSchedule:
+    return await session.schedule(
+        JobSchedulePut(key="k", name="a", argument=argument, period=period, delay=delay)
+    )
+
+
+async def test_schedule_compares_the_argument_as_text(session: JobsStoreSession) -> None:
+    first: JobSchedule = await schedule(session, argument='{"a": 1}')
+
+    second: JobSchedule = await schedule(session, argument='{"a":1}')
+
+    # an equivalent spelling replaces the occurrence, which has not started, at its due time
+    assert second.occurrence != first.occurrence
+    (old,) = await summaries(session, identifiers={first.occurrence})
+    (new,) = await summaries(session, identifiers={second.occurrence})
+    assert old.status == "cancelled"
+    assert new.claimable == old.created
+    assert (await claimed(session)).content == '{"a":1}'
+
+
+async def test_occurrences_chain_across_evictions_on_their_grid(
+    session: JobsStoreSession,
+) -> None:
+    first: JobSchedule = await schedule(session, delay=30.0)
+    (found,) = await summaries(session, identifiers={first.occurrence})
+    due = found.claimable
+    assert isinstance(due, datetime)
+
+    # every cancelled occurrence is settled and skips its point, the oldest ones are removed
+    occurrence = first.occurrence
+    for _ in range(300):
+        await session.cancel(JobCancel(identifier=occurrence))
+        page = await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=1)))
+        occurrence = page.items[0].occurrence
+
+    assert await session.fetch(JobFetch(identifier=first.occurrence)) is Missing
+    (current,) = await summaries(session, statuses={"pending"})
+    assert current.identifier == occurrence
+    assert current.claimable == due + timedelta(seconds=300)
+    assert len(await summaries(session)) == 257
+
+
+async def test_unschedule_does_not_check_the_key(session: JobsStoreSession) -> None:
+    assert await session.unschedule(JobScheduleDrop(key="")) is Missing

@@ -13,7 +13,7 @@ import json
 import os
 from asyncio import gather
 from collections.abc import AsyncGenerator, Sequence, Set
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
@@ -26,6 +26,7 @@ pytest.importorskip("asyncpg", reason="requires the postgres extra")
 import asyncpg
 
 from haiway import JobCancelledException, Jobs, ObservabilityLink, Pagination, State
+from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttemptFailed,
@@ -46,6 +47,10 @@ from haiway.context.jobs.types import (
     JobResult,
     JobRetry,
     JobReturn,
+    JobSchedule,
+    JobScheduleDrop,
+    JobSchedulePut,
+    JobSchedulesQuery,
     JobSpawn,
     JobStatus,
 )
@@ -55,6 +60,7 @@ from haiway.postgres import (
     PostgresJobStore,
     migrate_postgres_jobs,
 )
+from haiway.postgres import jobs as jobs_module
 from haiway.types import Missing
 
 DSN: str | None = os.environ.get("HAIWAY_TEST_POSTGRES_DSN")
@@ -216,7 +222,7 @@ def summarize(page: Sequence[object]) -> list[object]:
 async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None:
     await blank.migrate()
     await blank.migrate()
-    assert await blank.versions() == [1]
+    assert await blank.versions() == [1, 2]
     tables = {
         row["tablename"]
         for row in await blank.admin.fetch(
@@ -224,7 +230,12 @@ async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None
             blank.schema,
         )
     }
-    assert tables == {"haiway_jobs", "haiway_job_attempts", "haiway_jobs_migrations"}
+    assert tables == {
+        "haiway_jobs",
+        "haiway_job_attempts",
+        "haiway_job_schedules",
+        "haiway_jobs_migrations",
+    }
     indexes = {
         row["indexname"]
         for row in await blank.admin.fetch(
@@ -255,7 +266,7 @@ async def test_migrate_creates_schema_and_is_idempotent(blank: Database) -> None
 @pytest.mark.asyncio
 async def test_concurrent_migrations_record_each_version_once(blank: Database) -> None:
     await gather(blank.migrate(), blank.migrate())
-    assert await blank.versions() == [1]
+    assert await blank.versions() == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -265,7 +276,7 @@ async def test_migrate_on_an_open_store_raises_and_changes_nothing(database: Dat
         with pytest.raises(PostgresException):
             await migrate_postgres_jobs(pool)
 
-    assert await database.versions() == [1]
+    assert await database.versions() == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -279,7 +290,7 @@ async def test_open_checks_the_schema_version(blank: Database) -> None:
     async with store.open():
         pass
 
-    await blank.admin.execute("INSERT INTO haiway_jobs_migrations (version) VALUES (2)")
+    await blank.admin.execute("INSERT INTO haiway_jobs_migrations (version) VALUES (3)")
     async with store.open():
         pass
 
@@ -1644,3 +1655,394 @@ async def test_runtime_cancel_during_a_running_attempt_records_its_end_only(
     assert row["result"] is None
     assert row["claimable"] is None
     assert (await database.attempts(job.identifier))[-1]["outcome"] == "finished"
+
+
+# schedules
+
+
+def put(
+    key: str = "k",
+    *,
+    name: str = "job",
+    argument: str = ARGUMENT,
+    period: float = 60.0,
+    delay: float = 0.0,
+) -> JobSchedulePut:
+    return JobSchedulePut(key=key, name=name, argument=argument, period=period, delay=delay)
+
+
+async def unsettled_of(database: Database, key: str) -> list[UUID]:
+    return [
+        row["identifier"]
+        for row in await database.admin.fetch(
+            "SELECT identifier FROM haiway_jobs WHERE schedule = $1 AND status = 'pending'"
+            " ORDER BY identifier",
+            key,
+        )
+    ]
+
+
+async def occurrence_of(database: Database, key: str) -> UUID:
+    occurrence = await database.admin.fetchval(
+        "SELECT occurrence FROM haiway_job_schedules WHERE key = $1", key
+    )
+    assert isinstance(occurrence, UUID)
+    return occurrence
+
+
+async def check_invariants(database: Database) -> None:
+    # every schedule has a pending occurrence, recorded by it, and every pending job a schedule
+    # recorded which never started is the occurrence of the schedule of its key
+    broken = await database.admin.fetch(
+        "SELECT s.key FROM haiway_job_schedules AS s"
+        " JOIN haiway_jobs AS j ON j.identifier = s.occurrence"
+        " WHERE j.status <> 'pending' OR j.schedule IS DISTINCT FROM s.key"
+    )
+    assert broken == []
+    orphaned = await database.admin.fetch(
+        "SELECT j.identifier FROM haiway_jobs AS j"
+        " WHERE j.schedule IS NOT NULL AND j.status = 'pending'"
+        " AND NOT EXISTS (SELECT FROM haiway_job_attempts AS a WHERE a.job = j.identifier)"
+        " AND NOT EXISTS ("
+        "     SELECT FROM haiway_job_schedules AS s WHERE s.occurrence = j.identifier"
+        " )"
+    )
+    assert orphaned == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_schedules_of_a_new_key_record_one_schedule_and_one_job(
+    database: Database,
+) -> None:
+    async with (
+        database.store(connections=16).open() as first,
+        database.store(connections=16).open() as second,
+    ):
+        for key in ("a", "b", "c"):
+            stored: list[JobSchedule] = await gather(
+                *((first if index % 2 else second).schedule(put(key)) for index in range(24))
+            )
+
+            assert len({item.occurrence for item in stored}) == 1
+            assert await unsettled_of(database, key) == [stored[0].occurrence]
+            assert (
+                await database.admin.fetchval(
+                    "SELECT count(*) FROM haiway_jobs WHERE schedule = $1", key
+                )
+                == 1
+            )
+
+    assert (await database.admin.fetchval("SELECT count(*) FROM haiway_job_schedules")) == 3
+    await check_invariants(database)
+
+
+@pytest.mark.asyncio
+async def test_schedule_compares_the_argument_as_jsonb(session: JobsStoreSession) -> None:
+    first: JobSchedule = await session.schedule(put(argument='{"a": 1, "b": [2]}'))
+
+    second: JobSchedule = await session.schedule(put(argument='{"b":[2],"a":1}'))
+
+    assert second == first
+
+
+@pytest.mark.asyncio
+async def test_release_racing_a_cancel_of_an_occurrence_records_one_successor(
+    database: Database,
+) -> None:
+    async with database.store(connections=8).open() as session:
+        for index in range(20):
+            key: str = f"k{index}"
+            stored: JobSchedule = await session.schedule(put(key))
+            assert await claim(session) is not None
+            await gather(
+                session.release(
+                    JobRelease(
+                        runner=RUNNER,
+                        identifier=stored.occurrence,
+                        outcome=JobFinish(content="1"),
+                    )
+                ),
+                session.cancel(JobCancel(identifier=stored.occurrence)),
+            )
+
+            row = await database.job(stored.occurrence)
+            assert row["status"] in ("finished", "cancelled")
+            (successor,) = await unsettled_of(database, key)
+            assert successor == await occurrence_of(database, key)
+
+    await check_invariants(database)
+
+
+def running(finish: float) -> bool:
+    return asyncio.get_running_loop().time() < finish
+
+
+async def settle_occurrences(session: JobsStoreSession, finish: float) -> None:
+    while running(finish):
+        runner: UUID = uuid4()
+        request = await session.claim(JobClaim(runner=runner, limits={"job": 60.0}))
+        if request is None:
+            await asyncio.sleep(0.001)
+            continue
+
+        outcome: JobReleaseOutcome = (
+            JobFinish(content="1"),
+            JobFail(detail="ValueError"),
+            JobRetry(delay=0.0),
+            JobReturn(),
+        )[request.identifier.int % 4]
+        await session.release(
+            JobRelease(runner=runner, identifier=request.identifier, outcome=outcome)
+        )
+
+
+async def change_schedule(session: JobsStoreSession, key: str, finish: float) -> None:
+    index: int = 0
+    while running(finish):
+        index += 1
+        match index % 4:
+            case 0:
+                await session.unschedule(JobScheduleDrop(key=key))
+
+            case 1:
+                current = await session.schedules(
+                    JobSchedulesQuery(keys={key}, pagination=Pagination.of(limit=1))
+                )
+                if current.items:
+                    await session.cancel(JobCancel(identifier=current.items[0].occurrence))
+
+            case _:
+                pass
+
+        await session.schedule(put(key, argument=f'{{"v": {index % 3}}}', period=1.0 + index % 2))
+
+
+async def hurry_occurrences(database: Database, finish: float) -> None:
+    # occurrences due at once, so they are settled while they are changed
+    while running(finish):
+        await database.admin.execute(
+            "UPDATE haiway_jobs SET claimable = statement_timestamp()"
+            " WHERE schedule IS NOT NULL AND status = 'pending'"
+            " AND claimable > statement_timestamp()"
+            " AND NOT EXISTS (SELECT FROM haiway_job_attempts AS a WHERE a.job = identifier)"
+        )
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_schedule_changes_racing_settles_under_load_keep_the_invariants(
+    database: Database,
+) -> None:
+    finish: float = asyncio.get_running_loop().time() + 2.0
+    async with (
+        database.store(connections=16).open() as first,
+        database.store(connections=16).open() as second,
+    ):
+        # a deadlock or any other failure of a statement fails the test
+        await gather(
+            *(settle_occurrences(first if index % 2 else second, finish) for index in range(6)),
+            *(
+                change_schedule(first if index % 2 else second, key, finish)
+                for index, key in enumerate(("a", "b", "c", "d") * 2)
+            ),
+            hurry_occurrences(database, finish),
+        )
+
+    await check_invariants(database)
+    settled = await database.admin.fetchval(
+        "SELECT count(*) FROM haiway_jobs WHERE schedule IS NOT NULL AND status <> 'pending'"
+    )
+    assert settled > 20  # the changes raced settles indeed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "period",
+    [1.0, 1.000001, 7.333333, 3600.0, MAXIMUM_TIME_LIMIT],
+)
+@pytest.mark.parametrize("zone", ["UTC", "Europe/Warsaw"])
+async def test_due_expression_is_exact_one_microsecond_around_grid_points(
+    database: Database,
+    period: float,
+    zone: str,
+) -> None:
+    await database.admin.execute(f"SET TimeZone TO '{zone}'")
+    # due as the chain computes it, for a time given instead of the time of the statement
+    statement: str = (
+        "SELECT "
+        + jobs_module.JOB_SCHEDULE_DUE_EXPRESSION.replace(
+            "statement_timestamp()", "$1::TIMESTAMPTZ"
+        )
+        + " AS due FROM (VALUES ($2::TIMESTAMPTZ, $3::DOUBLE PRECISION)) AS s (following, period)"
+    )
+    interval: timedelta = await database.admin.fetchval(
+        "SELECT make_interval(secs => $1::DOUBLE PRECISION)", period
+    )
+    microsecond: timedelta = timedelta(microseconds=1)
+    # a daylight saving time switch of the zone lies within the first periods
+    following: datetime = datetime(2026, 10, 25, 0, 59, 59, 999_999, tzinfo=UTC)
+    for passed in (0, 1, 2, 3, 1_000, 100_000):
+        if interval.total_seconds() * passed > 5_000 * 365 * 86_400:
+            continue  # beyond the dates a datetime holds
+
+        point: datetime = following + interval * passed
+        for now, expected in (
+            (point - microsecond, point if passed else following),
+            (point, point + interval),
+            (point + microsecond, point + interval),
+        ):
+            due: datetime = await database.admin.fetchval(statement, now, following, period)
+            assert due == expected, (passed, now)
+
+
+@pytest.mark.asyncio
+async def test_occurrence_settled_after_many_grid_points_has_one_successor_on_the_grid(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    stored: JobSchedule = await session.schedule(put())
+    due: datetime = (await database.job(stored.occurrence))["claimable"]
+    assert await claim(session) is not None
+    # sixty points of the grid passed while it ran
+    await database.admin.execute(
+        "UPDATE haiway_job_schedules SET following = following - interval '1 hour'"
+    )
+    following: datetime = due + timedelta(seconds=60) - timedelta(hours=1)
+
+    await session.release(
+        JobRelease(runner=RUNNER, identifier=stored.occurrence, outcome=JobFinish(content="1"))
+    )
+
+    (successor,) = await unsettled_of(database, "k")
+    claimable: datetime = (await database.job(successor))["claimable"]
+    ended: datetime = (await database.attempts(stored.occurrence))[0]["ended"]
+    assert ended < claimable <= ended + timedelta(seconds=60)
+    assert (claimable - following) % timedelta(seconds=60) == timedelta(0)
+    assert await database.admin.fetchval(
+        "SELECT following FROM haiway_job_schedules WHERE key = 'k'"
+    ) == claimable + timedelta(seconds=60)
+
+
+@pytest.mark.asyncio
+async def test_open_refuses_the_first_version_and_migrate_upgrades_it(blank: Database) -> None:
+    await blank.admin.execute(jobs_module.JOBS_MIGRATIONS_TABLE_CREATE_STATEMENT)
+    await blank.admin.execute(jobs_module.JOBS_SCHEMA_VERSION_1)
+    await blank.admin.execute("INSERT INTO haiway_jobs_migrations (version) VALUES (1)")
+    kept: UUID = uuid4()
+    await blank.admin.execute(
+        "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
+        " VALUES ($1, 'job', '{}', 'pending', statement_timestamp(), statement_timestamp())",
+        kept,
+    )
+    store: JobsStore = blank.store()
+    with pytest.raises(PostgresException, match="version is 1, the store needs 2"):
+        async with store.open():
+            pass
+
+    await blank.migrate()
+
+    assert await blank.versions() == [1, 2]
+    async with store.open() as session:
+        page = await session.query(JobQuery(pagination=Pagination.of(limit=10)))
+        assert [(item.identifier, item.schedule) for item in page.items] == [(kept, Missing)]
+        stored: JobSchedule = await session.schedule(put())
+        assert (await database_job_schedule(blank, stored.occurrence)) == "k"
+
+
+async def database_job_schedule(database: Database, identifier: UUID) -> str | None:
+    return (await database.job(identifier))["schedule"]
+
+
+@pytest.mark.asyncio
+async def test_occurrence_rows_are_not_deleted_while_the_retention_delete_passes(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    stored: JobSchedule = await session.schedule(put())
+    assert await claim(session) is not None
+    await session.release(
+        JobRelease(runner=RUNNER, identifier=stored.occurrence, outcome=JobFinish(content="1"))
+    )
+    occurrence: UUID = await occurrence_of(database, "k")
+
+    with pytest.raises(asyncpg.ForeignKeyViolationError):
+        await database.admin.execute("DELETE FROM haiway_jobs WHERE identifier = $1", occurrence)
+
+    # the retention of the documentation deletes the settled ones only
+    await database.admin.execute(
+        "DELETE FROM haiway_jobs AS j"
+        " WHERE j.status IN ('finished', 'failed', 'cancelled')"
+        "   AND j.created < $1",
+        datetime.now(UTC) + timedelta(hours=1),
+    )
+    assert await unsettled_of(database, "k") == [occurrence]
+    assert (
+        await database.admin.fetchval("SELECT count(*) FROM haiway_jobs WHERE schedule = 'k'")
+    ) == 1
+    await check_invariants(database)
+
+
+@pytest.mark.asyncio
+async def test_schedule_table_refuses_a_period_of_a_zero_interval(database: Database) -> None:
+    identifier: UUID = uuid4()
+    await database.admin.execute(
+        "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
+        " VALUES ($1, 'job', '{}', 'pending', statement_timestamp(), statement_timestamp())",
+        identifier,
+    )
+    with pytest.raises(asyncpg.CheckViolationError):
+        await database.admin.execute(
+            "INSERT INTO haiway_job_schedules"
+            " (key, name, argument, period, delay, following, occurrence)"
+            " VALUES ('k', 'job', '{}', 0.0000001, 0, statement_timestamp(), $1)",
+            identifier,
+        )
+
+
+@pytest.mark.asyncio
+async def test_schedule_table_refuses_a_negative_delay(database: Database) -> None:
+    identifier: UUID = uuid4()
+    await database.admin.execute(
+        "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
+        " VALUES ($1, 'job', '{}', 'pending', statement_timestamp(), statement_timestamp())",
+        identifier,
+    )
+    with pytest.raises(asyncpg.CheckViolationError):
+        await database.admin.execute(
+            "INSERT INTO haiway_job_schedules"
+            " (key, name, argument, period, delay, following, occurrence)"
+            " VALUES ('k', 'job', '{}', 60, -1, statement_timestamp(), $1)",
+            identifier,
+        )
+
+    await database.admin.execute(
+        "INSERT INTO haiway_job_schedules"
+        " (key, name, argument, period, delay, following, occurrence)"
+        " VALUES ('k', 'job', '{}', 60, 0, statement_timestamp(), $1)",
+        identifier,
+    )
+    with pytest.raises(asyncpg.CheckViolationError):
+        await database.admin.execute("UPDATE haiway_job_schedules SET delay = -0.5")
+
+
+@pytest.mark.asyncio
+async def test_schedule_replaces_an_occurrence_settled_without_a_successor(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    stored: JobSchedule = await session.schedule(put())
+    # settled as an earlier release sharing the database does it, which records no successor
+    await database.admin.execute(
+        "UPDATE haiway_jobs SET status = 'cancelled', cancelled = statement_timestamp(),"
+        " claimable = NULL WHERE identifier = $1",
+        stored.occurrence,
+    )
+
+    replaced: JobSchedule = await session.schedule(put(name="other"))
+
+    assert replaced.occurrence != stored.occurrence
+    assert await occurrence_of(database, "k") == replaced.occurrence
+    job = await database.job(replaced.occurrence)
+    assert (job["status"], job["name"], job["schedule"]) == ("pending", "other", "k")
+    assert (await database.job(stored.occurrence))["status"] == "cancelled"
+    await check_invariants(database)

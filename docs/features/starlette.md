@@ -679,6 +679,65 @@ expose it, so routes use `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)
   [Postgres](postgres.md#schema).
 - The lifespan has to be installed as the application lifespan, as for every request context.
 
+### Scheduling at Startup
+
+A [periodic job](../guides/jobs.md#periodic-jobs) is scheduled once and kept by the store, and the
+way to keep its definition in step with the code is to schedule it at every start of the
+application, in every replica: it changes nothing while the stored definition is equal. The factory
+installs the lifespan of the context alone, so build the application by hand and enter that lifespan
+within one of your own. The runtime of the jobs is bound inside it, so `Jobs.schedule(...)` is
+called after `async with context.lifespan(app)` is entered:
+
+```python
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from haiway import Jobs, State
+from haiway.postgres import PostgresConnectionPool, PostgresJobStore
+from haiway.starlette import ContextMiddleware, ServerContext
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+
+
+class Cleanup(State):
+    older_than_days: int
+
+
+@Jobs.register(time_limit=300.0)
+async def clean_up(request: Cleanup) -> None: ...
+
+
+context = ServerContext(
+    jobs_store=PostgresJobStore(
+        PostgresConnectionPool(connection_limit=4, connection_reset="minimal"),
+    ),
+)
+
+
+@asynccontextmanager
+async def lifespan(app: Starlette) -> AsyncGenerator[None]:
+    async with context.lifespan(app):
+        await Jobs.schedule(
+            clean_up,
+            Cleanup(older_than_days=30),
+            key="cleanup",
+            period=3600.0,
+        )
+        yield  # suspend until shutdown
+
+
+app = Starlette(
+    routes=[...],
+    middleware=[Middleware(ContextMiddleware, context=context)],
+    lifespan=lifespan,
+)
+```
+
+The schedule is in the store, so it works with `jobs_concurrency_limit=0` as well: the worker
+processes sharing the store run the job, see
+[Web and Worker Processes](../guides/jobs.md#web-and-worker-processes). With the default
+`InMemoryJobsStore` it lives and runs in this process only.
+
 ## Context Presets
 
 Presets declared by the application context are available within request scopes, which lets an
