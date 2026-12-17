@@ -550,7 +550,10 @@ class PostgresConnectionPool:
         lost already, when ``UNLISTEN *`` fails or times out, and when a
         transaction is left open, whose rollback on release would undo
         ``UNLISTEN``. A failed ``UNLISTEN`` on a connection still open is logged
-        and not raised, as nothing the caller did is lost.
+        and not raised, as nothing the caller did is lost. Once ``UNLISTEN *``
+        succeeded, the connection listens to nothing: a cancellation arriving
+        while it is returned leaves the release to finish as the release of
+        every connection of the pool does, bounded by ``acquire_timeout``.
 
         The callbacks registered on the connection are the caller's to remove
         before leaving normally: ``asyncpg`` warns about notification and log
