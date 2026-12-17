@@ -17,17 +17,49 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   grid which pass meanwhile are skipped. Periods are 1 second to 365 days. Scheduling at server
   start is done from a lifespan wrapping the one of `ServerContext`, see the Starlette and FastAPI
   guides.
+- Store-owned waits replace the polling of Jobs. After an empty claim a worker waits on the store
+  until a job of its registered names may be claimable, so scheduled, delayed, retried and
+  deadline-expired jobs start at their due time and a spawned job within milliseconds with the
+  notifications; idle workers read the store again at least every 60 seconds. `Job.wait()` waits
+  through the store and returns once the job settles, instead of reading it every `interval`.
+- `PostgresJobStore(pool, waking="notifications" | "polling")`: by default each open store
+  session listens to the channels `haiway_jobs_claimable` and `haiway_jobs_settled`, which every
+  store notifies itself, with either `waking`, in a statement of its own after each of its writes
+  committed (never inside the writing transaction, which would serialize every notifying commit of
+  the cluster). A crash or a lost connection between the commit and the notification, and a write
+  made to the tables with SQL outside of a store, notify nobody and are noticed by listening waits
+  at their next read, at the latest after 60 seconds; a failed notification is logged and not
+  raised. A session that waits listens on one connection held from its pool, kept alive by a probe,
+  replaced by another one of the pool when lost and returned to it listening to nothing when the
+  session closes, so the pool of a listening store needs a `connection_limit` of at least 2
+  (`ValueError` otherwise). Behind a pooler which does not support `LISTEN`, such as PgBouncer in
+  transaction mode, pass `waking="polling"`.
+- `PostgresConnectionPool.acquire_connection(cancelled_fetch="terminate")` closes the connection
+  at once when a `fetch` outside of a transaction block is cancelled, instead of returning it to
+  the pool, which waits for the server to acknowledge the cancellation. The default `"release"`
+  keeps the previous behaviour.
+- `PostgresConnectionPool.acquire_listening_connection()` lends the `asyncpg` connection of the
+  pool for `LISTEN`, counted against `connection_limit`: leaving it normally runs `UNLISTEN *` and
+  returns it to the pool, leaving it by an exception or a cancellation terminates it.
+- `JobClaimWait`, `JobOutcomeWait`, `JobSettledOutcome`, `JobClaimAwaiting` and
+  `JobOutcomeAwaiting` in `haiway.context.jobs`.
 
 ### Changed
 
 - Breaking: `JobsStoreSession` requires three more functions, `scheduling`, `unscheduling` and
   `schedules_querying`, and settling the current run of a schedule (finish, fail, a late finish,
   cancel) has to record its next run atomically.
+- Breaking: `JobsStoreSession` requires two more functions, `claim_awaiting` (`await_claimable`)
+  and `outcome_awaiting` (`await_outcome`), see Custom Stores in the Jobs guide. A store can
+  implement them by sleeping and re-reading.
+- Breaking: `Job.wait()` takes no `interval` parameter any more: remove it from the calls. Bound
+  the wait with `asyncio.timeout`.
 - Breaking: the PostgreSQL job store schema has no versions and no migrations any more: it is one
   flat schema, with the new `haiway_job_schedules` table and the `schedule` column of `haiway_jobs`,
   which `migrate_postgres_jobs` creates in one transaction, idempotently (the
   `haiway_jobs_migrations` table is gone). Opening the store checks that the schema was set up. A
-  database set up by an earlier release has to be recreated.
+  database set up by an earlier release has to be recreated. The schema has no trigger or function,
+  and opening the store checks the three tables only.
 - `JobSummary` has a `schedule` field, the key of the schedule which created the job, `Missing`
   for a job spawned directly.
 

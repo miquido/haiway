@@ -1,6 +1,8 @@
-from collections.abc import AsyncGenerator, Sequence
+from asyncio import Future, TimerHandle, get_running_loop
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from heapq import heappop, heappush
 from typing import Final, Literal, final
 from uuid import UUID, uuid7
@@ -24,11 +26,13 @@ from haiway.context.jobs.types import (
     JobCancel,
     JobCancelled,
     JobClaim,
+    JobClaimWait,
     JobError,
     JobFail,
     JobFetch,
     JobFetchOutcome,
     JobFinish,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -41,6 +45,7 @@ from haiway.context.jobs.types import (
     JobScheduleDrop,
     JobSchedulePut,
     JobSchedulesQuery,
+    JobSettledOutcome,
     JobSpawn,
     JobSummary,
 )
@@ -182,7 +187,14 @@ class _Schedule:
 
 @final
 class _InMemoryJobs:
-    __slots__ = ("_claimable", "_jobs", "_schedules", "_settled")
+    __slots__ = (
+        "_claim_waiters",
+        "_claimable",
+        "_jobs",
+        "_outcome_waiters",
+        "_schedules",
+        "_settled",
+    )
 
     def __init__(self) -> None:
         # insertion order is the order of creation, oldest first, which is the order of the
@@ -196,20 +208,32 @@ class _InMemoryJobs:
         # of jobs settled, removed or claimable from another time now, are dropped once first
         self._claimable: dict[str, list[tuple[datetime, UUID]]] = {}
         self._schedules: dict[str, _Schedule] = {}
+        # the waits in progress, woken by the changes of the jobs: a wait for claimable jobs under
+        # each name it waits for, a wait for an outcome under its job. Each wait adds a future of
+        # its own and removes it once it ends
+        self._claim_waiters: dict[str, set[Future[None]]] = {}
+        self._outcome_waiters: dict[UUID, set[Future[None]]] = {}
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
-        yield JobsStoreSession(
-            recording=self._record,
-            claiming=self._claim,
-            releasing=self._release,
-            fetching=self._fetch,
-            cancelling=self._cancel,
-            querying=self._query,
-            scheduling=self._schedule,
-            unscheduling=self._unschedule,
-            schedules_querying=self._schedules_query,
-        )
+        waits: _SessionWaits = _SessionWaits()
+        try:
+            yield JobsStoreSession(
+                recording=self._record,
+                claiming=self._claim,
+                claim_awaiting=partial(self._await_claimable, waits),
+                releasing=self._release,
+                fetching=self._fetch,
+                outcome_awaiting=partial(self._await_outcome, waits),
+                cancelling=self._cancel,
+                querying=self._query,
+                scheduling=self._schedule,
+                unscheduling=self._unschedule,
+                schedules_querying=self._schedules_query,
+            )
+
+        finally:
+            waits.close()
 
     async def _record(
         self,
@@ -270,8 +294,16 @@ class _InMemoryJobs:
         match state:
             case datetime():
                 heappush(self._claimable.setdefault(job.name, []), (state, identifier))
+                # the waits of its name read the index again: it may be claimable sooner now - a
+                # claim makes it claimable later, and they wait again
+                for waiter in self._claim_waiters.get(job.name, ()):
+                    _wake(waiter)
 
             case _Finished() | "failed" | _Cancelled():
+                # the waits read the job once the change completes, the end of its attempt too
+                for waiter in self._outcome_waiters.get(identifier, ()):
+                    _wake(waiter)
+
                 # the current occurrence of a schedule settled: its successor is the next one
                 if isinstance(job.schedule, str):
                     schedule: _Schedule | None = self._schedules.get(job.schedule)
@@ -302,27 +334,12 @@ class _InMemoryJobs:
             check_time_limit(name, time_limit)
 
         now: datetime = datetime.now(UTC)
-        # the job claimable the longest, the older identifier first among equal times: the
-        # first current entry of each name requested, the earliest of them
-        candidate: tuple[datetime, UUID] | None = None
-        for name in limits:
-            queue: list[tuple[datetime, UUID]] = self._claimable.get(name, [])
-            while queue:
-                claimable, identifier = queue[0]
-                indexed: _Job | None = self._jobs.get(identifier)
-                if indexed is not None and indexed.state == claimable:
-                    break
-
-                heappop(queue)  # the job moved on from the time of the entry
-
-            if queue and queue[0][0] <= now and (candidate is None or queue[0] < candidate):
-                candidate = queue[0]
-
-        if candidate is None:
+        head: tuple[datetime, UUID] | None = self._head(limits)
+        if head is None or head[0] > now:
             return None
 
-        identifier = candidate[1]
-        job = self._jobs[identifier]
+        identifier: UUID = head[1]
+        job: _Job = self._jobs[identifier]
         job.attempts.append(JobAttempt(runner=claim.runner, started=now))
         # the deadline of the claim, the entry of the candidate is no longer current
         self._change(identifier, job, now + timedelta(seconds=limits[job.name]), now)
@@ -333,6 +350,48 @@ class _InMemoryJobs:
             attempt=job.tries(),
             origin=job.origin,
         )
+
+    def _head(
+        self,
+        names: Collection[str],
+    ) -> tuple[datetime, UUID] | None:
+        # the job of the names claimable the longest, the older identifier first among equal
+        # times: the first current entry of each name, the earliest of them
+        head: tuple[datetime, UUID] | None = None
+        for name in names:
+            queue: list[tuple[datetime, UUID]] = self._claimable.get(name, [])
+            while queue:
+                claimable, identifier = queue[0]
+                indexed: _Job | None = self._jobs.get(identifier)
+                if indexed is not None and indexed.state == claimable:
+                    break
+
+                heappop(queue)  # the job moved on from the time of the entry
+
+            if queue and (head is None or queue[0] < head):
+                head = queue[0]
+
+        return head
+
+    async def _await_claimable(
+        self,
+        waits: _SessionWaits,
+        wait: JobClaimWait,
+    ) -> None:
+        names: Collection[str] = wait.names
+        while True:  # each change of a job of the names, and the timer, read the index again
+            waits.check_open()
+            head: tuple[datetime, UUID] | None = self._head(names)
+            now: datetime = datetime.now(UTC)
+            if head is not None and head[0] <= now:
+                return
+
+            await _woken(
+                self._claim_waiters,
+                names,
+                waits,
+                after=None if head is None else (head[0] - now).total_seconds(),
+            )
 
     async def _release(
         self,
@@ -395,7 +454,26 @@ class _InMemoryJobs:
         self,
         fetch: JobFetch,
     ) -> JobFetchOutcome:
-        identifier: UUID = fetch.identifier
+        return self._outcome(fetch.identifier)
+
+    async def _await_outcome(
+        self,
+        waits: _SessionWaits,
+        wait: JobOutcomeWait,
+    ) -> JobSettledOutcome:
+        identifier: UUID = wait.identifier
+        while True:  # woken once the job settles, or the session closes
+            waits.check_open()
+            outcome: JobFetchOutcome = self._outcome(identifier)
+            if not isinstance(outcome, JobPending):
+                return outcome
+
+            await _woken(self._outcome_waiters, (identifier,), waits)
+
+    def _outcome(
+        self,
+        identifier: UUID,
+    ) -> JobFetchOutcome:
         job: _Job | None = self._jobs.get(identifier)
         if job is None:
             return Missing
@@ -569,6 +647,97 @@ class _InMemoryJobs:
         )
 
 
+def _wake(
+    waiter: Future[None],
+    /,
+) -> None:
+    if not waiter.done():  # woken already, or cancelled
+        waiter.set_result(None)
+
+
+@final
+class _SessionWaits:
+    # the waits of a session in progress, woken when it closes - a wait raises once it closed
+    __slots__ = ("_state",)
+
+    def __init__(self) -> None:
+        self._state: set[Future[None]] | Literal["closed"] = set()
+
+    def check_open(self) -> None:
+        self._open()
+
+    def add(
+        self,
+        waiter: Future[None],
+        /,
+    ) -> None:
+        self._open().add(waiter)
+
+    def _open(self) -> set[Future[None]]:
+        match self._state:
+            case "closed":
+                raise RuntimeError("Job store session is closed")
+
+            case waiters:
+                return waiters
+
+    def discard(
+        self,
+        waiter: Future[None],
+        /,
+    ) -> None:
+        match self._state:
+            case "closed":
+                pass
+
+            case waiters:
+                waiters.discard(waiter)
+
+    def close(self) -> None:
+        state: set[Future[None]] | Literal["closed"] = self._state
+        self._state = "closed"
+        match state:
+            case "closed":
+                pass
+
+            case waiters:
+                for waiter in waiters:
+                    _wake(waiter)
+
+
+async def _woken[Key](
+    waiters: dict[Key, set[Future[None]]],
+    keys: Collection[Key],
+    waits: _SessionWaits,
+    /,
+    *,
+    after: float | None = None,
+) -> None:
+    # until a change wakes the wait under any of the keys, the session closes, or `after` seconds
+    # pass when given - a future made for this wait on the running loop, registered only while
+    # it waits
+    loop = get_running_loop()
+    waiter: Future[None] = loop.create_future()
+    waits.add(waiter)
+    timer: TimerHandle | None = None if after is None else loop.call_later(after, _wake, waiter)
+    for key in keys:
+        waiters.setdefault(key, set()).add(waiter)
+
+    try:
+        await waiter
+
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+        waits.discard(waiter)
+        for key in keys:
+            registered: set[Future[None]] = waiters[key]
+            registered.discard(waiter)
+            if not registered:
+                del waiters[key]
+
+
 def _due(
     following: datetime,
     period: timedelta,
@@ -648,9 +817,10 @@ def InMemoryJobsStore() -> JobsStore:
     read from the clock of the process. Schedules and pending jobs are all kept, settled jobs
     - finished, failed or cancelled - only the 256 which settled last: once one more settles,
     the one which settled first is removed and the store does not hold it any more. It holds any
-    content and never raises ``JobContentRejected``. Use it for development, tests and
-    applications whose jobs may be lost on restart, and a persistent store, such as
-    ``PostgresJobStore``, otherwise.
+    content and never raises ``JobContentRejected``. Its waits are woken by the changes of
+    its jobs and by timers to the time a job is claimable from, never by reading it
+    periodically. Use it for development, tests and applications whose jobs may be lost on
+    restart, and a persistent store, such as ``PostgresJobStore``, otherwise.
 
     Returns
     -------

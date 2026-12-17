@@ -1,7 +1,9 @@
 import asyncio
+import contextvars
 import re
 from base64 import urlsafe_b64encode
-from collections.abc import Generator, Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from json import dumps
 from types import TracebackType
@@ -28,12 +30,15 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobCancel,
+    JobCancelled,
     JobClaim,
+    JobClaimWait,
     JobContentRejected,
     JobError,
     JobFail,
     JobFetch,
     JobFinish,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -95,6 +100,14 @@ class _Record:
         return self._values[key]
 
 
+# every part of the schema, as the schema check names it
+SCHEMA_PARTS = (
+    "table haiway_jobs",
+    "table haiway_job_attempts",
+    "table haiway_job_schedules",
+)
+
+
 class _Transaction:
     def __init__(self, connection: _Connection) -> None:
         self.connection: _Connection = connection
@@ -117,6 +130,8 @@ class _Connection:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.rows: list[Mapping[str, Any]] = []
+        # the rows of the statements answered otherwise than with the rows above
+        self.answers: dict[str, list[Mapping[str, Any]]] = {}
         self.schema_rows: list[Mapping[str, Any]] = []
         self.errors: dict[str, BaseException] = {}
         # when set, the statements of the tables of jobs wait for it
@@ -139,7 +154,7 @@ class _Connection:
         if self.hold is not None:
             await self.hold.wait()
 
-        return [_Record(row) for row in self.rows]
+        return [_Record(row) for row in self.answers.get(statement, self.rows)]
 
     async def execute(self, statement: str, *args: Any) -> str:
         self._answer(statement, args)
@@ -203,7 +218,11 @@ def _pool(
         return pool
 
     monkeypatch.setattr(client_module, "create_pool", create_pool)
-    pool.connection.schema_rows = [{"present": schema_present}]
+    pool.connection.schema_rows = [
+        {"missing": None, "blank": False, "relation": 1}
+        if schema_present
+        else {"missing": ", ".join(SCHEMA_PARTS), "blank": True}
+    ]
 
     return PostgresConnectionPool(connection_limit=2), pool
 
@@ -214,7 +233,8 @@ def _store(
     schema_present: bool = True,
 ) -> tuple[JobsStore, _Pool]:
     connection_pool, pool = _pool(monkeypatch, schema_present=schema_present)
-    return PostgresJobStore(connection_pool), pool
+    # the fake pool makes no connection of its own to listen through
+    return PostgresJobStore(connection_pool, waking="polling"), pool
 
 
 def _token(created: object, identifier: object) -> str:
@@ -901,7 +921,7 @@ async def test_release_locks_the_job_whatever_its_status_and_ends_the_attempt_in
     store, pool = _store(monkeypatch)
     # a settled job is locked as well: a late release still ends its attempt
     assert "status" not in jobs_module.JOB_RELEASE_LOCK_STATEMENT
-    pool.connection.rows = [{"identifier": IDENTIFIER}]
+    pool.connection.rows = [{"identifier": IDENTIFIER, "name": "job", "claimable": None}]
     async with store.open() as session:
         before = len(pool.connection.calls)
         await session.release(JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=outcome))
@@ -924,6 +944,7 @@ async def test_release_locks_the_job_whatever_its_status_and_ends_the_attempt_in
         (jobs_module.JOB_RELEASE_LOCK_STATEMENT, (IDENTIFIER,)),
         (jobs_module.JOB_RELEASE_STATEMENT, (RUNNER, IDENTIFIER, *arguments)),
         ("COMMIT", ()),
+        (jobs_module.JOBS_NOTIFY_STATEMENT, ([IDENTIFIER], ["job"], [None])),
     ]
 
 
@@ -990,6 +1011,119 @@ async def test_fetch_refuses_values_it_does_not_know(
 
     if named is not None:
         assert named in str(caught.value)
+
+
+def recording_waits(
+    monkeypatch: MonkeyPatch,
+    pool: _Pool,
+    *,
+    answered: Mapping[str, Any],
+    after: int,
+) -> list[float | None]:
+    # the seconds a wait waits for as it asks for them, without waiting and woken by nothing -
+    # the store answers `answered` once `after` waits passed
+    delays: list[float | None] = []
+
+    async def woken(waiter: object, delay: float | None, /) -> None:
+        delays.append(delay)
+        if len(delays) == after:
+            pool.connection.rows = [answered]
+
+    monkeypatch.setattr(jobs_module._Waiter, "woken", woken)
+    return delays
+
+
+@pytest.mark.asyncio
+async def test_claimable_wait_reads_the_delay_of_the_names_sorted_and_returns_once_due(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"due": 0.0}]
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        await session.await_claimable(JobClaimWait(names={"b", "a"}))
+
+    assert pool.connection.calls[before:] == [
+        (jobs_module.JOB_CLAIMABLE_DELAY_STATEMENT, (["a", "b"],))
+    ]
+
+
+@pytest.mark.asyncio
+async def test_claimable_wait_reads_again_backing_off_and_never_past_the_due_time(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"due": 0.3}]
+    delays = recording_waits(monkeypatch, pool, answered={"due": 0.3}, after=1)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        await session.await_claimable(JobClaimWait(names={"job"}))
+
+    # returns at the due time without reading again
+    assert delays == pytest.approx([0.05, 0.1, 0.2, 0.3], abs=0.01)
+    assert len(pool.connection.calls) - before == 4
+
+
+@pytest.mark.asyncio
+async def test_claimable_wait_without_a_pending_job_backs_off_up_to_two_seconds(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"due": None}]
+    delays = recording_waits(monkeypatch, pool, answered={"due": 0.0}, after=8)
+    async with store.open() as session:
+        await session.await_claimable(JobClaimWait(names={"job"}))
+
+    assert delays == pytest.approx([0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 2.0], abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_claimable_wait_of_no_names_waits_without_a_statement(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        with raises(TimeoutError):
+            await asyncio.wait_for(session.await_claimable(JobClaimWait(names=set())), 0.05)
+
+        assert len(pool.connection.calls) == before
+
+
+@pytest.mark.asyncio
+async def test_outcome_wait_reads_the_job_again_backing_off_until_it_is_settled(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"name": "job", "status": "pending"}]
+    delays = recording_waits(
+        monkeypatch,
+        pool,
+        answered={"name": "job", "status": "cancelled"},
+        after=3,
+    )
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+        outcome = await session.await_outcome(JobOutcomeWait(identifier=IDENTIFIER))
+
+    assert outcome == JobCancelled(name="job", identifier=IDENTIFIER)
+    assert delays == [0.05, 0.1, 0.2]
+    assert (
+        pool.connection.calls[before:]
+        == [
+            (jobs_module.JOB_RESULT_STATEMENT, (IDENTIFIER,)),
+        ]
+        * 4
+    )
+
+
+@pytest.mark.asyncio
+async def test_outcome_wait_of_an_unknown_job_is_missing_at_once(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, _ = _store(monkeypatch)
+    async with store.open() as session:
+        assert await session.await_outcome(JobOutcomeWait(identifier=IDENTIFIER)) is Missing
 
 
 @pytest.mark.asyncio
@@ -1150,11 +1284,56 @@ async def test_open_refuses_a_missing_schema_and_exits_pool(monkeypatch: MonkeyP
     assert pool.closed == 1
 
 
-def test_schema_check_looks_for_every_table_through_the_search_path() -> None:
+@pytest.mark.asyncio
+async def test_open_refuses_an_incomplete_schema_naming_what_it_lacks(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.schema_rows = [{"missing": "table haiway_job_schedules", "blank": False}]
+    with raises(
+        PostgresException,
+        match=r"^Job store schema is incomplete, missing table haiway_job_schedules$",
+    ):
+        async with store.open():
+            pass
+
+    assert pool.closed == 1
+
+
+def test_schema_check_looks_for_every_part_through_the_search_path() -> None:
     check: str = jobs_module.JOBS_SCHEMA_CHECK_STATEMENT
     for table in ("haiway_jobs", "haiway_job_attempts", "haiway_job_schedules"):
-        assert f"to_regclass('{table}') IS NOT NULL" in check
+        assert f"to_regclass('{table}')" in check
         assert f"CREATE TABLE IF NOT EXISTS {table} (" in jobs_module.JOBS_SCHEMA
+    # the stores notify after their commits: the schema holds no trigger
+    for part in ("TRIGGER", "FUNCTION", "NOTIFY", "notify"):
+        assert part not in jobs_module.JOBS_SCHEMA
+        assert part not in check
+    for part in SCHEMA_PARTS:
+        assert f"'{part}'" in check
+
+
+@pytest.mark.asyncio
+async def test_migrate_of_an_incomplete_schema_raises_naming_what_it_lacks_and_creates_nothing(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection_pool, pool = _pool(monkeypatch)
+    pool.connection.schema_rows = [
+        {"missing": "table haiway_job_attempts, table haiway_job_schedules", "blank": False}
+    ]
+    with raises(
+        PostgresException,
+        match=(
+            r"^Job store schema is incomplete, missing table haiway_job_attempts,"
+            r" table haiway_job_schedules$"
+        ),
+    ):
+        await migrate_postgres_jobs(connection_pool)
+
+    statements = [statement.strip() for statement, _ in pool.connection.calls]
+    assert jobs_module.JOBS_SCHEMA.strip() not in statements
+    assert jobs_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
+    assert pool.closed == 1
 
 
 @pytest.mark.asyncio
@@ -1349,6 +1528,122 @@ async def test_content_the_database_cannot_hold_is_rejected_without_the_content(
     assert caught.value.__cause__ is None
 
 
+# notifications
+
+# a row every statement of a write may read, answering as the job changed
+_CHANGED: Mapping[str, Any] = {
+    "identifier": IDENTIFIER,
+    "name": "job",
+    "claimable": None,
+    "created": NOW,
+    "schedule": None,
+    "key": "k",
+    "period": 60.0,
+    "delay": 0.0,
+    "occurrence": IDENTIFIER,
+    "kept": False,
+    "running": False,
+}
+
+
+async def _write(store: JobsStore, operation: str) -> None:
+    async with store.open() as session:
+        match operation:
+            case "record":
+                await session.record(JobSpawn(name="job", argument="{}"))
+
+            case "release":
+                await session.release(
+                    JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=JobFinish(content="1"))
+                )
+
+            case "cancel":
+                await session.cancel(JobCancel(identifier=IDENTIFIER))
+
+            case "create" | "replace":
+                await session.schedule(
+                    JobSchedulePut(key="k", name="job", argument="{}", period=60.0)
+                )
+
+            case "unschedule":
+                await session.unschedule(JobScheduleDrop(key="k"))
+
+            case _:
+                raise AssertionError(operation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "written"),
+    (
+        ("record", jobs_module.JOB_INSERT_STATEMENT),
+        ("release", "COMMIT"),
+        ("cancel", "COMMIT"),
+        ("create", jobs_module.JOB_SCHEDULE_CREATE_STATEMENT),
+        ("replace", "COMMIT"),
+        ("unschedule", "COMMIT"),
+    ),
+)
+async def test_writes_notify_their_changes_after_the_commit_in_a_statement_of_their_own(
+    monkeypatch: MonkeyPatch,
+    operation: str,
+    written: str,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [_CHANGED]
+    if operation == "create":
+        pool.connection.answers = {jobs_module.JOB_SCHEDULE_READ_STATEMENT: []}
+
+    await _write(store, operation)
+    statements = [statement for statement, _ in pool.connection.calls]
+    assert statements.count(jobs_module.JOBS_NOTIFY_STATEMENT) == 1
+    notified: int = statements.index(jobs_module.JOBS_NOTIFY_STATEMENT)
+    # a write outside of a transaction block is committed once it returns
+    assert statements[notified - 1] == written
+    assert pool.connection.calls[notified][1] == ([IDENTIFIER], ["job"], [None])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "answers"),
+    (
+        ("cancel", {jobs_module.JOB_CANCEL_STATEMENT: []}),
+        ("release", {jobs_module.JOB_RELEASE_STATEMENT: []}),
+        ("unschedule", {jobs_module.JOB_SCHEDULE_DROP_STATEMENT: []}),
+    ),
+    ids=("cancelled-already", "claimable-later", "started"),
+)
+async def test_write_which_changes_nothing_waited_for_sends_no_notification(
+    monkeypatch: MonkeyPatch,
+    operation: str,
+    answers: dict[str, list[Mapping[str, Any]]],
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [_CHANGED]
+    pool.connection.answers = answers
+    await _write(store, operation)
+    assert jobs_module.JOBS_NOTIFY_STATEMENT not in [
+        statement for statement, _ in pool.connection.calls
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_the_notification_is_raised_after_the_write(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [_CHANGED]
+    pool.connection.errors = {"pg_notify": asyncio.CancelledError()}
+    with raises(asyncio.CancelledError):
+        await _write(store, "release")
+
+    assert [statement for statement, _ in pool.connection.calls][-3:] == [
+        jobs_module.JOB_RELEASE_STATEMENT,
+        "COMMIT",
+        jobs_module.JOBS_NOTIFY_STATEMENT,
+    ]
+
+
 # schedules
 
 
@@ -1369,7 +1664,9 @@ async def test_release_of_a_job_of_a_schedule_chains_in_its_transaction_when_it_
     chained: bool,
 ) -> None:
     store, pool = _store(monkeypatch)
-    pool.connection.rows = [{"identifier": IDENTIFIER, "schedule": "nightly"}]
+    pool.connection.rows = [
+        {"identifier": IDENTIFIER, "name": "job", "claimable": None, "schedule": "nightly"}
+    ]
     async with store.open() as session:
         before = len(pool.connection.calls)
         await session.release(JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=outcome))
@@ -1381,6 +1678,7 @@ async def test_release_of_a_job_of_a_schedule_chains_in_its_transaction_when_it_
         jobs_module.JOB_RELEASE_STATEMENT,
         *((jobs_module.JOB_SCHEDULE_CHAIN_STATEMENT,) if chained else ()),
         "COMMIT",
+        jobs_module.JOBS_NOTIFY_STATEMENT,
     ]
     if chained:
         identifier, successor = calls[3][1]
@@ -1594,3 +1892,423 @@ async def test_schedule_of_content_the_database_cannot_hold_is_rejected_without_
     assert "schedule" in str(caught.value)
     assert "secret" not in str(caught.value)
     assert caught.value.__cause__ is None
+
+
+# waking by notifications
+
+
+def _wakes(monkeypatch: MonkeyPatch) -> Any:
+    # the wakes of a session whose listening connection is never acquired: its notifications
+    # are given by hand
+    @asynccontextmanager
+    async def never_acquired(_: PostgresConnectionPool) -> AsyncGenerator[Any]:
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(PostgresConnectionPool, "acquire_listening_connection", never_acquired)
+    return jobs_module._Wakes(
+        PostgresConnectionPool(connection_limit=2),
+        "notifications",
+        RELATION,
+        contextvars.copy_context(),
+    )
+
+
+async def _woken(waiter: Any) -> Any:
+    # what woke the waiter, None when nothing did
+    return await waiter.woken(0)
+
+
+# the oid of the jobs table of the session of the tests
+RELATION = 16384
+
+
+def _claimable(wakes: Any, payload: str, relation: int = RELATION) -> None:
+    wakes._notified(None, 1, jobs_module.JOBS_CLAIMABLE_CHANNEL, f"{relation} {payload}")
+
+
+def _settled(wakes: Any, payload: str, relation: int = RELATION) -> None:
+    wakes._notified(None, 1, jobs_module.JOBS_SETTLED_CHANNEL, f"{relation} {payload}")
+
+
+@pytest.mark.asyncio
+async def test_claimable_notification_wakes_the_waits_of_its_name_only(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with wakes.claim_waiting(["a", "c"]) as first, wakes.claim_waiting(["b"]) as second:
+        _claimable(wakes, "0 a")
+        _claimable(wakes, "-20 c")
+        assert await _woken(first) == "due"
+        assert await _woken(second) is None
+
+        _claimable(wakes, "1500 b")
+        woken = await _woken(second)
+        assert isinstance(woken, float)
+        assert woken == pytest.approx(asyncio.get_running_loop().time() + 1.5, abs=0.1)
+        assert await _woken(first) is None
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_notifications_before_a_wait_looks_merge_into_what_covers_them(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with wakes.claim_waiting(["a"]) as waiter:
+        _claimable(wakes, "1500 a")
+        _claimable(wakes, "500 a")
+        _claimable(wakes, "900 a")
+        woken = await _woken(waiter)
+        assert woken == pytest.approx(asyncio.get_running_loop().time() + 0.5, abs=0.1)
+
+        _claimable(wakes, "500 a")
+        _claimable(wakes, "0 a")
+        _claimable(wakes, "500 a")
+        assert await _woken(waiter) == "due"
+
+        _claimable(wakes, "0 a")
+        wakes._wake_every()
+        _claimable(wakes, "0 a")
+        assert await _woken(waiter) == "read"
+
+        # a notification which does not parse wakes the waits once the ones received are in
+        _claimable(wakes, "500 a")
+        _claimable(wakes, "not a delay a")
+        await asyncio.sleep(0)
+        assert await _woken(waiter) == "notified"
+
+        _claimable(wakes, "not a delay a")
+        await asyncio.sleep(0)
+        _claimable(wakes, "0 a")
+        assert await _woken(waiter) == "due"
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload", ("", "a", "5", "1.5 a", "x a", "a 0", "1e3 a", "9" * 400 + " a", "9" * 5000 + " a")
+)
+async def test_claimable_notification_which_does_not_parse_wakes_every_wait_to_read(
+    monkeypatch: MonkeyPatch,
+    payload: str,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with (
+        wakes.claim_waiting(["a"]) as first,
+        wakes.claim_waiting(["b"]) as second,
+        wakes.outcome_waiting(IDENTIFIER) as outcome,
+    ):
+        _claimable(wakes, payload)
+        assert await _woken(first) == "notified"
+        assert await _woken(second) == "notified"
+        assert await _woken(outcome) is None
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ("", "forged", "x 0 a", "1.5 0 a", "0a"))
+async def test_notification_without_the_oid_of_a_table_wakes_every_wait_of_its_channel(
+    monkeypatch: MonkeyPatch,
+    payload: str,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with wakes.claim_waiting(["a"]) as claim, wakes.outcome_waiting(IDENTIFIER) as outcome:
+        wakes._notified(None, 1, jobs_module.JOBS_CLAIMABLE_CHANNEL, payload)
+        assert await _woken(claim) == "notified"
+        assert await _woken(outcome) is None
+
+        wakes._notified(None, 1, jobs_module.JOBS_SETTLED_CHANNEL, payload)
+        assert await _woken(outcome) == "notified"
+        assert await _woken(claim) is None
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_notifications_of_another_table_wake_no_wait(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with wakes.claim_waiting(["a"]) as claim, wakes.outcome_waiting(IDENTIFIER) as outcome:
+        for relation in (RELATION + 1, 0, -RELATION):
+            _claimable(wakes, "0 a", relation=relation)
+            _claimable(wakes, "not a delay a", relation=relation)
+            _settled(wakes, str(IDENTIFIER), relation=relation)
+            _settled(wakes, "not an identifier", relation=relation)
+
+        await asyncio.sleep(0)
+        assert await _woken(claim) is None
+        assert await _woken(outcome) is None
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_notifications_which_do_not_parse_wake_each_wait_once_for_all_received_meanwhile(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    woken: list[Any] = []
+    waking: Any = jobs_module._Waiter.wake
+
+    def wake(self: Any, cause: Any, /) -> None:
+        woken.append(cause)
+        waking(self, cause)
+
+    monkeypatch.setattr(jobs_module._Waiter, "wake", wake)
+    identifiers = [UUID(int=number) for number in range(3)]
+    with (
+        wakes.outcome_waiting(identifiers[0]),
+        wakes.outcome_waiting(identifiers[1]),
+        wakes.outcome_waiting(identifiers[2]),
+    ):
+        for sent in range(50):  # as a burst of them is handed over, one callback each
+            _settled(wakes, f"forged {sent}")
+
+        await asyncio.sleep(0)
+        assert woken == ["notified"] * 3
+
+        _settled(wakes, "forged again")
+        await asyncio.sleep(0)
+        assert woken == ["notified"] * 6
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_claimable_notification_names_a_long_name_by_its_first_characters(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    name = "é" * 1500
+    with wakes.claim_waiting([name]) as waiter:
+        _claimable(wakes, "0 " + name[: jobs_module.JOBS_NOTIFIED_NAME_LENGTH])
+        assert await _woken(waiter) == "due"
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_settled_notification_wakes_the_waits_of_its_job_only(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    other = UUID(int=7)
+    with (
+        wakes.outcome_waiting(IDENTIFIER) as first,
+        wakes.outcome_waiting(IDENTIFIER) as again,
+        wakes.outcome_waiting(other) as second,
+        wakes.claim_waiting(["a"]) as claim,
+    ):
+        _settled(wakes, str(IDENTIFIER))
+        assert await _woken(first) == "notified"
+        assert await _woken(again) == "notified"
+        assert await _woken(second) is None
+        assert await _woken(claim) is None
+
+        _settled(wakes, "not an identifier")
+        assert await _woken(first) == "notified"
+        assert await _woken(second) == "notified"
+        assert await _woken(claim) is None
+
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_waits_ended_or_cancelled_leave_no_registration(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with wakes.claim_waiting(["a", "b"]), wakes.outcome_waiting(IDENTIFIER):
+        pass
+
+    async def waiting() -> None:
+        with wakes.claim_waiting(["a"]) as waiter, wakes.outcome_waiting(IDENTIFIER):
+            await waiter.woken(None)
+
+    task = asyncio.create_task(waiting())
+    await asyncio.sleep(0)
+    assert wakes._claim_waiters and wakes._outcome_waiters and wakes._waiters
+    task.cancel()
+    with raises(asyncio.CancelledError):
+        await task
+
+    assert wakes._claim_waiters == {}
+    assert wakes._outcome_waiters == {}
+    assert wakes._waiters == set()
+    await wakes.close()
+
+
+@pytest.mark.asyncio
+async def test_closing_wakes_every_wait_and_stops_the_listening(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    with wakes.claim_waiting(["a"]) as claim, wakes.outcome_waiting(IDENTIFIER) as outcome:
+        supervisor = wakes._state.supervisor
+        await asyncio.sleep(0)
+        await wakes.close()
+        assert await _woken(claim) == "read"
+        assert await _woken(outcome) == "read"
+
+    assert supervisor.cancelled()
+    with raises(PostgresException, match=r"^Job store session is closed$"):
+        wakes.check_open()
+
+
+class _Listening:
+    """A listening connection lent by a context which records how it was left."""
+
+    def __init__(self) -> None:
+        self.channels: set[str] = set()
+        self.termination: set[Any] = set()
+        self.unlistening: asyncio.Event = asyncio.Event()
+        self.unlistened: asyncio.Event = asyncio.Event()  # released to end UNLISTEN
+        self.unlistened.set()
+        self.left: list[type[BaseException] | None] = []
+
+    def add_termination_listener(self, callback: Any) -> None:
+        self.termination.add(callback)
+
+    def remove_termination_listener(self, callback: Any) -> None:
+        self.termination.discard(callback)
+
+    async def add_listener(self, channel: str, callback: Any) -> None:
+        self.channels.add(channel)
+
+    async def remove_listener(self, channel: str, callback: Any) -> None:
+        self.unlistening.set()
+        await self.unlistened.wait()
+        self.channels.discard(channel)
+
+    async def execute(self, query: str) -> str:
+        return "SELECT 1"
+
+
+def _listened(monkeypatch: MonkeyPatch, connection: _Listening) -> Any:
+    # the wakes of a session whose listening connection is the one given
+    @asynccontextmanager
+    async def lent(_: PostgresConnectionPool) -> AsyncGenerator[_Listening]:
+        try:
+            yield connection
+
+        except BaseException as exc:
+            connection.left.append(type(exc))
+            raise
+
+        connection.left.append(None)
+
+    monkeypatch.setattr(PostgresConnectionPool, "acquire_listening_connection", lent)
+    return jobs_module._Wakes(
+        PostgresConnectionPool(connection_limit=2),
+        "notifications",
+        RELATION,
+        contextvars.copy_context(),
+    )
+
+
+async def _listening_to(wakes: Any, channel: str) -> None:
+    async with asyncio.timeout(1):
+        while not wakes.listening(channel):
+            await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_closing_returns_the_listening_connection_listening_to_nothing(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _Listening()
+    wakes = _listened(monkeypatch, connection)
+    with wakes.claim_waiting(["a"]), wakes.outcome_waiting(IDENTIFIER):
+        await _listening_to(wakes, jobs_module.JOBS_SETTLED_CHANNEL)
+        supervisor = wakes._state.supervisor
+        assert connection.channels == {
+            jobs_module.JOBS_CLAIMABLE_CHANNEL,
+            jobs_module.JOBS_SETTLED_CHANNEL,
+        }
+        assert len(connection.termination) == 1
+        await wakes.close()
+
+    assert connection.left == [None]  # left normally, which runs UNLISTEN * on a real one
+    assert connection.channels == set()
+    assert connection.termination == set()
+    assert not supervisor.cancelled()
+    assert supervisor.exception() is None
+
+
+@pytest.mark.asyncio
+async def test_closing_cancelled_terminates_the_listening_connection(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _Listening()
+    connection.unlistened.clear()  # UNLISTEN is never answered
+    wakes = _listened(monkeypatch, connection)
+    with wakes.claim_waiting(["a"]):
+        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        supervisor = wakes._state.supervisor
+        closing = asyncio.create_task(wakes.close())
+        await asyncio.wait_for(connection.unlistening.wait(), 1)
+        closing.cancel()
+        with raises(asyncio.CancelledError):
+            await closing
+
+    assert connection.left == [asyncio.CancelledError]  # what terminates a real one
+    assert supervisor.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_listening_cancelled_from_outside_terminates_the_listening_connection(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _Listening()
+    wakes = _listened(monkeypatch, connection)
+    with wakes.claim_waiting(["a"]):
+        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        supervisor = wakes._state.supervisor
+        supervisor.cancel()
+        await asyncio.wait((supervisor,))
+        assert connection.left == [asyncio.CancelledError]
+        assert not wakes.listening(jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        await wakes.close()
+
+    assert connection.left == [asyncio.CancelledError]
+
+
+@pytest.mark.asyncio
+async def test_closing_while_pausing_before_another_connection_cancels_the_listening(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _Listening()
+    wakes = _listened(monkeypatch, connection)
+    with wakes.claim_waiting(["a"]):
+        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        supervisor = wakes._state.supervisor
+        for callback in tuple(connection.termination):
+            callback(connection)  # lost: left, then a pause before the next one
+
+        async with asyncio.timeout(1):
+            while connection.left != [None]:
+                await asyncio.sleep(0)
+
+        await wakes.close()
+
+    assert supervisor.cancelled()
+    assert connection.left == [None]
+
+
+def test_spread_grows_with_each_claim_lost_and_ends_with_a_claim_won(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    wakes = _wakes(monkeypatch)
+    spreads: list[float] = []
+    for _ in range(7):
+        wakes.contended()
+        spreads.append(wakes.spread)
+
+    assert spreads == [0.01, 0.02, 0.04, 0.08, 0.16, 0.25, 0.25]
+    wakes.claimed()
+    assert wakes.spread == 0.0

@@ -1,13 +1,12 @@
-from asyncio import Task, current_task, sleep
+from asyncio import Task, Timeout, current_task, timeout
 from collections.abc import Set
 from contextvars import ContextVar, Token
-from math import isfinite
 from types import TracebackType
 from typing import Any, ClassVar, Literal, Self, final
 from uuid import UUID
 
 from haiway.attributes import State
-from haiway.context.jobs.executor import JobsExecutor
+from haiway.context.jobs.executor import STORE_WAIT_MAX, JobsExecutor
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
 from haiway.context.jobs.types import (
@@ -17,6 +16,7 @@ from haiway.context.jobs.types import (
     JobFetch,
     JobFetchOutcome,
     JobObservabilityPreparing,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobResult,
@@ -24,6 +24,7 @@ from haiway.context.jobs.types import (
     JobScheduleDrop,
     JobSchedulePut,
     JobSchedulesQuery,
+    JobSettledOutcome,
     JobSpawn,
     JobStatus,
     JobSummary,
@@ -235,6 +236,32 @@ class JobsRuntime:
         self._ensure_store_open()
         return await self._store_session.fetch(JobFetch(identifier=identifier))
 
+    async def outcome(
+        self,
+        identifier: UUID,
+        /,
+    ) -> JobSettledOutcome:
+        while True:
+            self._ensure_store_open()
+            # waited for again after a while, which reads the job again - a store which missed
+            # its settling or its removal delays the wait no longer
+            limit: Timeout = timeout(STORE_WAIT_MAX)
+            try:
+                async with limit:
+                    return await self._store_session.await_outcome(
+                        JobOutcomeWait(identifier=identifier)
+                    )
+
+            except Exception as exc:
+                if not (isinstance(exc, TimeoutError) and limit.expired()):
+                    # the store closing with Jobs.scope ends its waits
+                    self._ensure_store_open()
+                    raise  # raised by the store
+
+            finally:
+                # the limit holds the waiting task, and what it raised holds this frame
+                del limit
+
     async def handle(
         self,
         identifier: UUID,
@@ -421,6 +448,46 @@ class Job[Result: State = State](State, serializable=False):
             When no job is registered under its name in this process.
         """
         outcome: JobFetchOutcome = await self._runtime.fetch(self.identifier)
+        if isinstance(outcome, JobPending):
+            return Missing
+
+        return self._settled(outcome)
+
+    async def wait(self) -> Result:
+        """
+        Wait until the job is settled and return its result.
+
+        The job is waited for through the store of the runtime which created the handle, which
+        has to be open: it returns at once when the job is settled already, and once the store
+        sees it settled otherwise - how soon depends on the store, the runtime reads the job
+        again at least every 60 seconds. The wait has no timeout of its own: bound it with
+        ``asyncio.timeout``. Cancelling the wait never affects the job.
+
+        Returns
+        -------
+        Result
+            The result of the job, decoded as ``result`` decodes it.
+
+        Raises
+        ------
+        JobMissingException
+            When the store does not hold the job.
+        JobException
+            When the job failed.
+        JobCancelledException
+            When the job was cancelled.
+        JobDecodeFailure
+            When the stored result does not decode as the result type.
+        RuntimeError
+            When no job is registered under its name in this process.
+        """
+        return self._settled(await self._runtime.outcome(self.identifier))
+
+    def _settled(
+        self,
+        outcome: JobSettledOutcome,
+        /,
+    ) -> Result:
         if outcome is Missing:
             raise JobMissingException(self.name, self.identifier)
 
@@ -443,60 +510,6 @@ class Job[Result: State = State](State, serializable=False):
 
             case JobCancelled() as cancelled:
                 raise cancelled.exception()
-
-            case JobPending():
-                return Missing
-
-    async def wait(
-        self,
-        *,
-        interval: float = 1.0,
-    ) -> Result:
-        """
-        Wait until the job is settled and return its result.
-
-        The job is read from the store of the runtime which created the handle, which has to
-        be open, through ``result`` at once and then every ``interval`` seconds until it has an
-        outcome. Each read is one lookup of the job in the store. The wait has no timeout of
-        its own: bound it with ``asyncio.timeout``. Cancelling the wait never affects the job.
-
-        Parameters
-        ----------
-        interval : float, default 1.0
-            The seconds between two reads of the store, finite and above 0.
-
-        Returns
-        -------
-        Result
-            The result of the job, decoded as ``result`` decodes it.
-
-        Raises
-        ------
-        ValueError
-            When ``interval`` is not finite or not above 0, before any read.
-        JobMissingException
-            When the store does not hold the job.
-        JobException
-            When the job failed.
-        JobCancelledException
-            When the job was cancelled.
-        JobDecodeFailure
-            When the stored result does not decode as the result type.
-        RuntimeError
-            When no job is registered under its name in this process.
-        """
-        # asyncio does not enforce it: a zero or negative interval makes sleep return at once, so
-        # the wait would query the store, whose pool it shares with claims and releases, in a
-        # busy loop
-        if isinstance(interval, bool) or not isfinite(interval) or interval <= 0:
-            raise ValueError(f"Job wait interval has to be finite and above 0: {interval!r}")
-
-        while True:
-            result: Result | Missing = await self.result()
-            if result is not Missing:
-                return result
-
-            await sleep(interval)
 
     def typed[R: State](
         self,

@@ -176,6 +176,12 @@ saves one round trip per use. Choose it only for a pool whose users leave no ses
 such as the pool of the [job store](#the-pool). The pool exposes the resolved `connection_limit` as
 a read-only property.
 
+`acquire_listening_connection()` lends the `asyncpg` connection of the pool itself, for `LISTEN`
+with its `add_listener`, which a released connection loses. It counts against `connection_limit` and
+waits at most `acquire_timeout` like any acquisition. Leaving it normally runs `UNLISTEN *` and
+returns the connection to the pool; leaving it by an exception or a cancellation, or with the
+connection lost, terminates it, and the pool replaces it.
+
 ### Connection pooling proxies
 
 `asyncpg` names and caches every prepared statement per connection, which is server-side session
@@ -201,6 +207,11 @@ Prefer upgrading the proxy where you can: PgBouncer 1.21 and later can track pro
 statements per server connection (`max_prepared_statements`), which makes transaction pooling work
 without giving up the cache. Pooling by *session* also works unchanged, at the cost of most of the
 multiplexing.
+
+The [job store](#job-store) wakes its waits through `LISTEN`, which a pooler pooling by transaction
+does not support, and it fails silently: the notifications never arrive. Behind such a pooler create
+the store with `PostgresJobStore(pool, waking="polling")`, see
+[Waiting and Notifications](#waiting-and-notifications).
 
 ## Working with Connections
 
@@ -449,13 +460,15 @@ occurrence inserts its successor, and `occurrence` is unique and references `hai
 `Jobs.schedule(...)` and `Jobs.unschedule(...)` can be called from any process sharing the database.
 
 The schema has no versions and no migrations: it is created as a whole by `migrate_postgres_jobs`. A
-database set up by an earlier release has to be recreated: setting it up again creates only the
-tables it lacks and leaves the existing ones as they are.
+database set up by an earlier release has to be recreated: setting it up again creates nothing on a
+database holding any of its tables.
 
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool, and claims and the reads of `Job.result()` and
 `Job.wait()` share it. A process which only spawns and reads needs enough for its concurrent spawns
-and reads.
+and reads. With the notifications, each open store session that waits holds one connection of the
+pool for listening, so the pool needs a `connection_limit` of at least 2 - count one connection more
+for it, see [Waiting and Notifications](#waiting-and-notifications).
 
 Every runtime opened on the store runs the jobs registered in its process, except one with
 `concurrency_limit=0`, which only spawns, see
@@ -468,21 +481,24 @@ application is entered: opening the store checks the schema and fails otherwise,
 [Starlette](starlette.md#jobs).
 
 `await migrate_postgres_jobs(pool, timeout=300.0)` installs the schema: the `haiway_jobs`,
-`haiway_job_attempts` and `haiway_job_schedules` tables and their indexes, created in one
-transaction under an advisory lock, each only when it does not exist yet, so running it again, or
-from several processes at once, changes nothing. A schema whose tables all exist is left untouched,
-so setting it up at each deploy takes no lock on the tables of running stores. It needs no
-`Postgres` in the context. It enters and exits the pool it is given, which must not be entered
-already, nor be the pool of an open store. `timeout` is the seconds any statement may wait for a
-lock, `300` by default, `0` to disable the bound. It does not use the `migrations` table of
-`Postgres.execute_migrations`.
+`haiway_job_attempts` and `haiway_job_schedules` tables, and their indexes, created in one
+transaction under an advisory lock on a database holding none of the tables. The schema has no
+trigger: the stores send the notifications of
+[Waiting and Notifications](#waiting-and-notifications) themselves. When every table exists it
+changes nothing, so running it again, or from several processes at once, and at each deploy, takes
+no lock on the tables of running stores. When only some tables exist it creates nothing and raises
+`PostgresException` naming the missing ones, as opening the store does. It needs no `Postgres` in
+the context. It enters and exits the pool it is given, which must not be entered already, nor be the
+pool of an open store. `timeout` is the seconds any statement may wait for a lock, `300` by default,
+`0` to disable the bound. It does not use the `migrations` table of `Postgres.execute_migrations`.
 
 The `command_timeout` of the pool given to `migrate_postgres_jobs` bounds the schema script as well,
 sent as one statement. Give that pool a generous `command_timeout`, or none (`0`, the default unless
 `POSTGRES_COMMAND_TIMEOUT` sets one), rather than the short one of the store's pool.
 
 A runtime opening a store on a database whose schema was never set up raises `PostgresException` -
-run `migrate_postgres_jobs` first. The check only sees that the three tables exist.
+run `migrate_postgres_jobs` first. The check sees that the three tables exist and fails with a
+message naming what is missing.
 
 ### The Pool
 
@@ -508,11 +524,11 @@ job of a name it runs, so registered names are shared per database. A claim look
 claimable the longest of each name the runtime registers, by `claimable` and then by identifier -
 the claim index is `(name, claimable, identifier)` over the pending jobs - and locks the first of
 them with `FOR UPDATE SKIP LOCKED`, so concurrent claims, of one runtime or of many, never hand out
-one job twice at the same time, before its deadline - after it the job is claimable again. There is
-no `LISTEN` or `NOTIFY`: a runtime sees a job spawned by another one at its next polling round. A
-job whose name no runtime registers waits as it is, until one does. Runtimes of different
-applications sharing a database run each other's jobs of one name, each under its own snapshot of
-state.
+one job twice at the same time, before its deadline - after it the job is claimable again. A runtime
+waiting for jobs is woken by `NOTIFY` by default, or polls with `waking="polling"`, see
+[Waiting and Notifications](#waiting-and-notifications). A job whose name no runtime registers waits
+as it is, until one does. Runtimes of different applications sharing a database run each other's
+jobs of one name, each under its own snapshot of state.
 
 Every time the store stores or compares - creation, claim, claimable time, end and cancellation - is
 read from the clock of the database server, which can differ from the clock of the caller. Arguments
@@ -528,6 +544,62 @@ is dropped with a warning naming the job identifier and the exception type, and 
 
 A row holding a status or an attempt outcome which a newer version wrote and this one does not know
 raises `PostgresException` naming the value when it is read.
+
+### Waiting and Notifications
+
+A worker with nothing to claim, and a `Job.wait()`, wait on the store instead of polling it.
+`PostgresJobStore(pool, waking="notifications")` is the default. Every store, with either `waking`,
+notifies the channels the waits listen to: each write sends its notifications itself, in a statement
+of its own after the write committed. Because of that, polling and listening stores can share a
+database.
+
+- `haiway_jobs_claimable` - a pending job became claimable or claimable sooner. The payload holds
+  the OID of the `haiway_jobs` table, the milliseconds until the job is claimable and the first 1000
+  characters of its name. A claim never notifies, as it makes a job claimable later.
+- `haiway_jobs_settled` - a job settled. The payload holds the OID of the `haiway_jobs` table and
+  the job identifier.
+
+A notification sent inside the writing transaction would serialize every notifying commit of the
+cluster on one lock held through the flush of the log, which caps the write throughput; sent after
+the commit, it does not. A crash or a lost connection between the commit and the notification, and a
+write made to the tables with SQL outside of a store, notify nobody, and the waits notice such a
+change at their read of at least every 60 seconds. A notification which fails is logged, by the type
+of its error only, and not raised, as the write committed already.
+
+The channels are shared by every schema of the database, so each session drops the notifications of
+a table other than its own: stores in separate schemas of one database never wake each other.
+
+A wait for claimable jobs reads the time until the earliest pending job of its names is claimable,
+by the clock of the database, and sleeps until then, or until a notification tells of an earlier
+one. A job spawned in another process starts within milliseconds, a delayed, retried or scheduled
+one at its due time, unless the backoff of the claimer holds it back, up to 2 seconds after claims
+which found nothing, see [The Runtime](../guides/jobs.md#the-runtime). The runtime reads the store
+again at least every 60 seconds whatever happens, so a change which no notification told of is
+noticed by then.
+
+Each open store session that waits holds one connection of its pool from its first wait until it
+closes, as a pool clears listeners on release, so a process never uses more connections than the
+pool limit. Closing the session returns it to the pool listening to nothing; it is terminated
+instead, and replaced by the pool, when that fails or the closing is cancelled. `PostgresJobStore`
+raises `ValueError` for a listening store whose pool has a `connection_limit` below 2, which would
+leave no connection for its other operations: use a larger pool, or `waking="polling"`. The
+connection is probed with `SELECT 1` every 15 seconds, and a probe which takes more than 5 seconds
+replaces it. A lost connection is terminated and replaced by another one of the pool automatically,
+after a pause growing from 0.1 to 5 seconds. While it is down the waits poll the store, 0.05 seconds
+at first, doubling up to 2 seconds, and still start due jobs on time. After it listens again every
+wait reads the store.
+
+`waking="polling"` keeps no connection and uses only the polling. Use it behind a pooler which does
+not support `LISTEN`, see [Connection pooling proxies](#connection-pooling-proxies), where the
+notifications fail silently, and for a very high rate of jobs with many worker processes: on
+PostgreSQL 17 and earlier every listening connection adds work to the writers. The store still sends
+its notifications, for the stores which listen.
+
+Any database role able to `LISTEN` can see the names and the identifiers of jobs on the channels,
+never their arguments or results. A forged notification only causes an extra read of the store: the
+reads notifications ask for follow one another 0.05 seconds apart at first, doubling up to 2 seconds
+\- for each wait for an outcome, and for the waits for claimable jobs of a session together - and a
+burst of notifications which do not parse wakes each wait once.
 
 ### Listing
 

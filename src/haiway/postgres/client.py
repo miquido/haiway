@@ -1,5 +1,6 @@
 from asyncio import CancelledError, timeout
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from ssl import SSLContext
 from time import monotonic
 from types import TracebackType
@@ -170,7 +171,7 @@ class PostgresConnectionPool:
     # the rest of the configuration lives in these closures, the connection limit is the
     # attribute above - see the note above
     _prepare_pool: Callable[[], Pool]
-    _prepare_connection_context: Callable[[Pool, _CancelledFetch], PostgresConnectionContext]
+    _prepare_connection_context: Callable[[Pool, _CancelledFetch], _ConnectionContext]
     _close_pool: Callable[[Pool], Coroutine[None, None, None]]
 
     @classmethod
@@ -363,7 +364,7 @@ class PostgresConnectionPool:
             pool: Pool,
             cancelled_fetch: _CancelledFetch,
             /,
-        ) -> PostgresConnectionContext:
+        ) -> _ConnectionContext:
             return _ConnectionContext(
                 _pool=pool,
                 _acquire_timeout=resolved_acquire_timeout or None,
@@ -471,8 +472,24 @@ class PostgresConnectionPool:
                 exception=exc,
             )
 
-    def acquire_connection(self) -> PostgresConnectionContext:
+    def acquire_connection(
+        self,
+        *,
+        cancelled_fetch: _CancelledFetch = "release",
+    ) -> PostgresConnectionContext:
         """Return a connection-acquiring context bound to this pool.
+
+        Parameters
+        ----------
+        cancelled_fetch : Literal["release", "terminate"], default="release"
+            What a ``fetch`` cancelled outside of a transaction block does with the
+            connection. ``"release"`` returns it to the pool as usual, which waits for
+            the server to acknowledge the cancelled statement - up to
+            ``acquire_timeout``, unbounded when it is disabled, on a connection the
+            server no longer answers. ``"terminate"`` closes it at once and the pool
+            replaces it, for a statement whose cancellation must not wait on the
+            server. A statement cancelled inside a transaction block terminates the
+            connection either way, by the exit of the block.
 
         Returns
         -------
@@ -491,15 +508,6 @@ class PostgresConnectionPool:
         from the pool and handed over as is, so acquiring costs no round trip
         and ``acquire_timeout`` bounds the whole call.
         """
-        return self._acquire_connection("release")
-
-    def _acquire_connection(
-        self,
-        cancelled_fetch: _CancelledFetch,
-        /,
-    ) -> PostgresConnectionContext:
-        # "terminate" only for the candidate query of the job store, which runs outside of a
-        # transaction block
         pool: Pool | None = self._pool
         if pool is None:
             raise PostgresException(
@@ -507,6 +515,56 @@ class PostgresConnectionPool:
             )
 
         return self._prepare_connection_context(pool, cancelled_fetch)
+
+    def acquire_listening_connection(self) -> AbstractAsyncContextManager[Connection]:
+        """Return a context lending a connection of this pool for ``LISTEN``.
+
+        A pooled connection loses its listeners when it is released, so whatever
+        has to listen for notifications keeps one connection of the pool for as
+        long as it listens - the driver's own connection, whose ``add_listener``
+        and ``add_termination_listener`` the state of
+        :meth:`acquire_connection` does not offer. It is taken like any other
+        connection of the pool: it counts against ``connection_limit``, waits at
+        most ``acquire_timeout`` for a free one, and records the same wait and
+        occupancy metrics.
+
+        Returns
+        -------
+        AbstractAsyncContextManager[Connection]
+            Async context manager yielding the ``asyncpg`` connection.
+
+        Raises
+        ------
+        PostgresException
+            If the pool has not been entered, or was already closed, and when
+            entering the context if no connection is acquired in time.
+
+        Notes
+        -----
+        No listening outlives the context. Leaving it normally runs ``UNLISTEN *``,
+        bounded by ``acquire_timeout`` as the release of every connection is, and
+        returns the connection to the pool: ``connection_reset="minimal"`` skips
+        the reset query which would otherwise remove ``LISTEN`` registrations.
+        The connection is terminated instead, and replaced by the pool, when the
+        context is left by an exception or a cancellation, when it is closed or
+        lost already, when ``UNLISTEN *`` fails or times out, and when a
+        transaction is left open, whose rollback on release would undo
+        ``UNLISTEN``. A failed ``UNLISTEN`` on a connection still open is logged
+        and not raised, as nothing the caller did is lost.
+
+        The callbacks registered on the connection are the caller's to remove
+        before leaving normally: ``asyncpg`` warns about notification and log
+        listeners left on a released connection, and keeps its termination
+        listeners for the next holder.
+        """
+        pool: Pool | None = self._pool
+        if pool is None:
+            raise PostgresException(
+                "Postgres connection pool is not initialized",
+            )
+
+        # no fetch of the state of a connection runs on it, so what a cancelled one does is moot
+        return self._prepare_connection_context(pool, "release").listening()
 
 
 # how a transaction ended, recorded with its duration
@@ -751,6 +809,26 @@ class _ConnectionContext:
         self._record_acquired(started)
         return acquired_connection  # pyright: ignore[reportUnknownVariableType]
 
+    @asynccontextmanager
+    async def listening(self) -> AsyncGenerator[Connection]:
+        acquired_connection: PoolConnectionProxy = await self._acquire()
+        try:
+            # asyncpg counts the proxies of its pools among the instances of its connection,
+            # which tells the type checker what the pool hands out
+            if not isinstance(acquired_connection, Connection):
+                raise PostgresException("Postgres pool handed out an unknown connection type")
+
+            yield acquired_connection
+            await _stop_listening(acquired_connection, self._acquire_timeout)
+
+        except BaseException as exc:
+            # whatever it listens to ends with the session, and the pool replaces the connection
+            _terminate(acquired_connection)
+            await self.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+
+        await self.__aexit__(None, None, None)
+
     async def __aenter__(self) -> PostgresConnection:
         acquired_connection: PoolConnectionProxy = await self._acquire()
 
@@ -882,6 +960,35 @@ def _terminate(
             "Failed to terminate Postgres connection",
             exception=exc,
         )
+
+
+async def _stop_listening(
+    connection: PoolConnectionProxy,
+    acquire_timeout: float | None,
+    /,
+) -> None:
+    # leaves the connection listening to nothing, or terminated - only a cancellation is raised
+    try:
+        if connection.is_in_transaction():
+            # the release rolls the transaction back, and an UNLISTEN made in it with it
+            _terminate(connection)
+            return
+
+        # bounded as the release is, which would run the reset query of the pool
+        async with timeout(acquire_timeout):
+            await connection.execute("UNLISTEN *")
+
+    except InterfaceError:
+        # closed or lost already, released back to the pool when it was lost
+        _terminate(connection)
+
+    except Exception as exc:
+        # failed or not answered: the listening ends with the session
+        ctx.log_warning(
+            "Failed to stop listening on Postgres connection, terminated it instead",
+            exception=exc,
+        )
+        _terminate(connection)
 
 
 def _terminate_outside_transaction(

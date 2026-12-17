@@ -1,12 +1,34 @@
-from asyncio import CancelledError
+from asyncio import (
+    FIRST_COMPLETED,
+    AbstractEventLoop,
+    CancelledError,
+    Future,
+    Task,
+    get_running_loop,
+    sleep,
+    timeout,
+    wait,
+)
 from base64 import b64decode, urlsafe_b64encode
-from collections.abc import AsyncGenerator, Generator, Mapping, Sequence, Set
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Collection,
+    Coroutine,
+    Generator,
+    Mapping,
+    Sequence,
+    Set,
+)
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import Context, copy_context
 from datetime import datetime
+from functools import partial
 from json import dumps, loads
-from math import ceil, isfinite
+from math import ceil, inf, isfinite
+from secrets import SystemRandom
 from textwrap import indent
-from typing import Final, Literal, final, get_args
+from typing import Final, Literal, Protocol, final, get_args
 from uuid import UUID, uuid7
 
 from haiway.context import ctx
@@ -29,12 +51,14 @@ from haiway.context.jobs.types import (
     JobCancel,
     JobCancelled,
     JobClaim,
+    JobClaimWait,
     JobContentRejected,
     JobError,
     JobFail,
     JobFetch,
     JobFetchOutcome,
     JobFinish,
+    JobOutcomeWait,
     JobPending,
     JobQuery,
     JobRelease,
@@ -46,6 +70,7 @@ from haiway.context.jobs.types import (
     JobScheduleDrop,
     JobSchedulePut,
     JobSchedulesQuery,
+    JobSettledOutcome,
     JobSpawn,
     JobStatus,
     JobSummary,
@@ -77,6 +102,30 @@ __all__ = (
 type _StoredStatus = Literal["pending", "failed", "finished", "cancelled"]
 type _SettledStatus = Literal["failed", "finished", "cancelled"]
 _STORED_STATUSES: Final[tuple[_StoredStatus, ...]] = get_args(_StoredStatus.__value__)
+
+# seconds before a wait reads the store again while it has nothing to return and is not woken by
+# notifications, doubled after every read
+_POLL_DELAY_MIN: Final[float] = 0.05
+_POLL_DELAY_MAX: Final[float] = 2.0
+# seconds between the probes of a listening connection, and seconds a probe may take: the driver
+# never notices a connection dropped silently, so a probe which does not answer replaces it - the
+# notifications it would miss are missed for both at most, a third of the bound of every wait
+_PROBE_INTERVAL: Final[float] = 15.0
+_PROBE_TIMEOUT: Final[float] = 5.0
+_PROBE_STATEMENT: Final[str] = "SELECT 1"
+# seconds before a listening connection is made again once it was lost or could not be made,
+# doubled after every failure and back to the least once a probe answered
+_RECONNECT_DELAY_MIN: Final[float] = 0.1
+_RECONNECT_DELAY_MAX: Final[float] = 5.0
+# the least connections of the pool of a listening store: one held by the listening of a session,
+# one at least for its other operations, which would wait for the held one otherwise
+_LISTENING_CONNECTION_LIMIT_MIN: Final[int] = 2
+# seconds over which a wait spreads the read of a job due now once claims of its session lost a
+# job to other sessions: none while its claims win, at least the least once one lost, doubled
+# after each one lost up to the most - every session woken for one job reads at once otherwise,
+# and all but one lose it
+_SPREAD_MIN: Final[float] = 0.01
+_SPREAD_MAX: Final[float] = 0.25
 
 # the sqlstates of JSON text JSONB cannot hold: characters it refuses, text which is not JSON, and
 # values over its size limits
@@ -338,6 +387,742 @@ def _rejecting(name: str) -> Generator[None]:
         raise JobContentRejected(f"Job store {name} cannot hold the content given") from None
 
 
+async def _notify(
+    connection: PostgresConnection,
+    changed: Sequence[PostgresRow],
+) -> None:
+    # after the commit of the write which returned the jobs changed, on its connection. The write
+    # stands whatever happens here: a failure is logged, by its type only as the statement carries
+    # names, and the waits notice the change by their bound. A cancellation is raised as from any
+    # statement of the operation, and the change is noticed the same way
+    if not changed:
+        return  # nothing the waits are told of
+
+    identifiers: list[UUID] = [row.get_uuid("identifier", required=True) for row in changed]
+    names: list[str] = [row.get_str("name", required=True) for row in changed]
+    claimable: list[datetime | None] = [row.get_datetime("claimable") for row in changed]
+    try:
+        await connection.execute(JOBS_NOTIFY_STATEMENT, identifiers, names, claimable)
+
+    except PostgresException as exc:
+        ctx.log_error(
+            "Job store failed to notify the waits of a change, they notice it by their bound: %s",
+            exc.__class__.__qualname__,
+        )
+
+
+# what woke a wait since it last looked: the store has to be read again at once - the listening
+# changed, nothing is replayed - a job of its names is claimable now, a notification asks for a
+# read - the settling of its job, or one which does not parse, which anyone can send, so it is
+# read by the pacing - or a job of its names is claimable sooner, from the loop time given
+type _Woken = Literal["read", "due", "notified"] | float
+
+
+def _merged(
+    earlier: _Woken,
+    later: _Woken,
+) -> _Woken:
+    # a read covers every other cause, a job due now a read by the pacing - the claim made then
+    # reads the store - and a read by the pacing any job due later
+    if "read" in (earlier, later):
+        return "read"
+
+    if "due" in (earlier, later):
+        return "due"
+
+    if "notified" in (earlier, later):
+        return "notified"
+
+    return min(earlier, later)
+
+
+def _resolve(future: Future[None]) -> None:
+    if not future.done():  # resolved already, or cancelled
+        future.set_result(None)
+
+
+def _until(
+    loop: AbstractEventLoop,
+    deadline: float | None,
+) -> float | None:
+    # seconds until a loop time, None for no deadline
+    return None if deadline is None else deadline - loop.time()
+
+
+@final
+class _Waiter:
+    # a wait in progress, registered for as long as it lasts, which looks at what woke it between
+    # its reads of the store
+    __slots__ = ("_waiting", "_woken")
+
+    def __init__(self) -> None:
+        self._woken: _Woken | None = None  # None when nothing woke it since it last looked
+        self._waiting: Future[None] | None = None  # set while it waits
+
+    def wake(
+        self,
+        woken: _Woken,
+        /,
+    ) -> None:
+        self._woken = woken if self._woken is None else _merged(self._woken, woken)
+        if self._waiting is not None:
+            _resolve(self._waiting)
+
+    async def woken(
+        self,
+        after: float | None,
+        /,
+    ) -> _Woken | None:
+        # what woke it since it last looked, waited for when nothing did yet - None once `after`
+        # seconds passed first, when given
+        if self._woken is None:
+            loop = get_running_loop()
+            waiting: Future[None] = loop.create_future()
+            timer = None if after is None else loop.call_later(after, _resolve, waiting)
+            self._waiting = waiting
+            try:
+                await waiting
+
+            finally:
+                self._waiting = None
+                if timer is not None:
+                    timer.cancel()
+
+        woken: _Woken | None = self._woken
+        self._woken = None
+        return woken
+
+
+@final
+class _Pacing:
+    # the reads of the store by waits which found nothing they wait for: the next one no sooner
+    # than the delay after the last, doubled after every one, back to the least once it is found
+    # - however often notifications, forged ones included, wake the waits
+    __slots__ = ("_delay", "_ready")
+
+    def __init__(self) -> None:
+        self._delay: float = _POLL_DELAY_MIN
+        self._ready: float = -inf  # the loop time from which the next read is made
+
+    @property
+    def ready(self) -> float:
+        return self._ready
+
+    def missed(self) -> None:
+        self._ready = get_running_loop().time() + self._delay
+        self._delay = min(self._delay * 2, _POLL_DELAY_MAX)
+
+    def found(self) -> None:
+        self._delay = _POLL_DELAY_MIN
+        self._ready = -inf
+
+
+async def _paused(
+    wakes: _Wakes,
+    waiter: _Waiter,
+    until: float,
+    /,
+) -> None:
+    # until the loop time, raising once the session closes - what wakes the wait meanwhile is
+    # covered by the read which follows
+    loop = get_running_loop()
+    while (left := until - loop.time()) > 0:
+        await waiter.woken(left)
+        wakes.check_open()
+
+
+async def _claimable_woken(
+    wakes: _Wakes,
+    waiter: _Waiter,
+    /,
+    *,
+    deadline: float | None,
+    reading: float | None,
+) -> Literal["due", "read"]:
+    # how a wait for claimable jobs ends: a job of its names is due - by a notification, or by
+    # the loop time of the deadline - or the store is to be read again: at once once the
+    # listening changed, otherwise from the loop time of reading, None for not until a
+    # notification asks for it
+    loop = get_running_loop()
+    while True:
+        ending: float | None = deadline
+        ended: Literal["due", "read"] = "due"
+        if reading is not None and (deadline is None or reading < deadline):
+            ending = reading
+            ended = "read"
+
+        woken: _Woken | None = await waiter.woken(_until(loop, ending))
+        wakes.check_open()
+        match woken:
+            case None:
+                return ended
+
+            case "due" | "read":
+                return woken
+
+            case "notified":
+                reading = wakes.claim_pacing.ready if reading is None else reading
+
+            case sooner:
+                deadline = sooner if deadline is None else min(deadline, sooner)
+
+
+class _ListeningConnection(Protocol):
+    # what the supervisor uses of the connection asyncpg makes, which it does not annotate
+
+    def add_termination_listener(
+        self,
+        callback: Callable[[object], None],
+        /,
+    ) -> None: ...
+
+    def remove_termination_listener(
+        self,
+        callback: Callable[[object], None],
+        /,
+    ) -> None: ...
+
+    async def add_listener(
+        self,
+        channel: str,
+        callback: Callable[[object, int, str, str], None],
+        /,
+    ) -> None: ...
+
+    async def remove_listener(
+        self,
+        channel: str,
+        callback: Callable[[object, int, str, str], None],
+        /,
+    ) -> None: ...
+
+    async def execute(
+        self,
+        query: str,
+        /,
+    ) -> str: ...
+
+
+@final
+class _Reconnection:
+    # the failures of the listening connection of a session since it last listened - only the
+    # first of a run is an error, never with its message - and the delay before it is made again
+    __slots__ = ("_delay", "_failures")
+
+    def __init__(self) -> None:
+        self._delay: float = _RECONNECT_DELAY_MIN
+        self._failures: int = 0
+
+    def failed(
+        self,
+        cause: str,
+        /,
+    ) -> None:
+        self._failures += 1
+        if self._failures == 1:
+            ctx.log_error(
+                "Job store stopped listening: %s, waits read the store periodically until it"
+                " listens again",
+                cause,
+            )
+
+        else:
+            ctx.log_debug("Job store listening failed again: %s", cause)
+
+    def listening(self) -> None:
+        if self._failures:
+            ctx.log_info("Job store listening again after %d failures", self._failures)
+            self._failures = 0
+
+    def answered(self) -> None:
+        self._delay = _RECONNECT_DELAY_MIN  # the connection answered for a whole interval
+
+    async def paused(self) -> None:
+        await sleep(self._delay)
+        self._delay = min(self._delay * 2, _RECONNECT_DELAY_MAX)
+
+
+@final
+class _Supervised:
+    # the task keeping the listening connection of a session, the channels its waits need and the
+    # channels the connection listens to now - none while it is not connected
+    __slots__ = ("closing", "listening", "needed", "needing", "supervisor")
+
+    def __init__(
+        self,
+        needed: _Channel,
+        supervising: Callable[[_Supervised], Coroutine[None, None, None]],
+        context: Context,
+    ) -> None:
+        self.needed: set[_Channel] = {needed}
+        self.listening: frozenset[_Channel] = frozenset()
+        # set while the supervisor waits, resolved once a channel is needed which it does not
+        # listen to
+        self.needing: Future[None] | None = None
+        # set while the supervisor holds a connection, resolved by the closing of the session to
+        # have it return the connection to the pool - with none held, the closing cancels it
+        self.closing: Future[None] | None = None
+        self.supervisor: Task[None] = get_running_loop().create_task(
+            supervising(self),
+            context=context,
+        )
+
+
+# how the waits of the store learn about changes: notifications on a connection listening to the
+# channels of the schema, or reading the store again after a backoff alone
+type _Waking = Literal["notifications", "polling"]
+
+# how the waits of a session are woken: by reading the store periodically alone, by notifications
+# of a listening connection made by the first wait, then supervised, until the session closes
+type _WakingState = Literal["polling", "unstarted", "closed"] | _Supervised
+
+
+@final
+class _Wakes:
+    # the waits of a session in progress and what wakes them, used on the loop of the session only
+    __slots__ = (
+        "_claim_waiters",
+        "_context",
+        "_outcome_waiters",
+        "_pool",
+        "_relation",
+        "_spread",
+        "_state",
+        "_unparsed",
+        "_waiters",
+        "claim_pacing",
+    )
+
+    def __init__(
+        self,
+        pool: PostgresConnectionPool,
+        waking: _Waking,
+        relation: int,
+        context: Context,
+    ) -> None:
+        self._pool: PostgresConnectionPool = pool
+        # the oid of the jobs table of the session, which the notifications of its changes
+        # carry: the channels are shared by every table of the store in the database
+        self._relation: int = relation
+        # the context of the opening of the session, where the supervisor runs and logs
+        self._context: Context = context
+        self._state: _WakingState = "polling" if waking == "polling" else "unstarted"
+        # every wait in progress, and the waits for claimable jobs under each name, cut as the
+        # notifications cut it, and the waits for an outcome under its job - kept in step by
+        # the registration of a wait
+        self._waiters: set[_Waiter] = set()
+        self._claim_waiters: dict[str, set[_Waiter]] = {}
+        self._outcome_waiters: dict[UUID, set[_Waiter]] = {}
+        # the channels whose waits are to be woken by a notification which did not parse, once
+        # for every one received until they are
+        self._unparsed: set[_Channel] = set()
+        self._spread: float = 0.0
+        # the reads of the waits for claimable jobs, kept from one wait to the next: the runtime
+        # waits again after a bound of its own
+        self.claim_pacing: _Pacing = _Pacing()
+
+    @property
+    def spread(self) -> float:
+        return self._spread
+
+    def claimed(self) -> None:
+        self._spread = 0.0
+        if not self.listening(JOBS_CLAIMABLE_CHANNEL):
+            # while polling, the reads are back to the least once a claim gets a job, not once a
+            # read finds one due: every session polling reads the same job, all but one lose it
+            self.claim_pacing.found()
+
+    def contended(self) -> None:
+        self._spread = min(max(self._spread * 2, _SPREAD_MIN), _SPREAD_MAX)
+
+    def unclaimed(self) -> None:
+        # a claim which got no job
+        if not self.listening(JOBS_CLAIMABLE_CHANNEL):
+            # while polling, counted as a read of the waits finding nothing: the read after it by
+            # the pacing, not at once
+            self.claim_pacing.missed()
+
+    def due(self) -> None:
+        # a read of a wait found a job due: while listening, the read was asked for by a
+        # notification and the reads are back to the least - while polling, a claim getting a
+        # job resets them
+        if self.listening(JOBS_CLAIMABLE_CHANNEL):
+            self.claim_pacing.found()
+
+    def check_open(self) -> None:
+        if self._state == "closed":
+            raise PostgresException("Job store session is closed")
+
+    def listening(
+        self,
+        channel: _Channel,
+        /,
+    ) -> bool:
+        return isinstance(self._state, _Supervised) and channel in self._state.listening
+
+    @contextmanager
+    def claim_waiting(
+        self,
+        names: Collection[str],
+        /,
+    ) -> Generator[_Waiter]:
+        with self._waiting(
+            self._claim_waiters,
+            {name[:JOBS_NOTIFIED_NAME_LENGTH] for name in names},
+            JOBS_CLAIMABLE_CHANNEL,
+        ) as waiter:
+            yield waiter
+
+    @contextmanager
+    def outcome_waiting(
+        self,
+        identifier: UUID,
+        /,
+    ) -> Generator[_Waiter]:
+        with self._waiting(
+            self._outcome_waiters,
+            (identifier,),
+            JOBS_SETTLED_CHANNEL,
+        ) as waiter:
+            yield waiter
+
+    @contextmanager
+    def _waiting[Key](
+        self,
+        waiters: dict[Key, set[_Waiter]],
+        keys: Collection[Key],
+        channel: _Channel,
+    ) -> Generator[_Waiter]:
+        waiter: _Waiter = _Waiter()
+        self._waiters.add(waiter)
+        for key in keys:
+            waiters.setdefault(key, set()).add(waiter)
+
+        if keys:
+            self._need(channel)
+
+        try:
+            yield waiter
+
+        finally:
+            self._waiters.discard(waiter)
+            for key in keys:
+                registered: set[_Waiter] = waiters[key]
+                registered.discard(waiter)
+                if not registered:
+                    del waiters[key]
+
+    def _need(
+        self,
+        channel: _Channel,
+    ) -> None:
+        match self._state:
+            case "unstarted":
+                self._state = _Supervised(channel, self._supervise, self._context)
+                self._state.supervisor.add_done_callback(
+                    partial(self._stopped, self._state),
+                    context=self._context,
+                )
+
+            case _Supervised(needed=needed, needing=needing) if channel not in needed:
+                needed.add(channel)
+                if needing is not None:
+                    _resolve(needing)
+
+            case _Supervised() | "polling" | "closed":
+                pass
+
+    def _wake_every(self) -> None:
+        # every wait reads the store again: nothing is replayed after a change of the listening
+        for waiter in self._waiters:
+            waiter.wake("read")
+
+    async def close(self) -> None:
+        state: _WakingState = self._state
+        self._state = "closed"
+        self._wake_every()
+        if not isinstance(state, _Supervised):
+            return
+
+        match state.closing:
+            case None:  # acquiring a connection or pausing before it: none to return
+                state.supervisor.cancel()
+
+            case closing:  # it stops listening and returns its connection to the pool
+                _resolve(closing)
+
+        try:
+            await wait((state.supervisor,))
+
+        except CancelledError:
+            # the cancellation terminates the connection instead, the pool replaces it
+            state.supervisor.cancel()
+            await wait((state.supervisor,))
+            raise
+
+    def _stopped(
+        self,
+        supervised: _Supervised,
+        supervisor: Task[None],
+    ) -> None:
+        # it ends only by the closing, returning or cancelled - anything else leaves the waits
+        # reading the store periodically
+        if supervisor.cancelled() or supervisor.exception() is None:
+            return
+
+        ctx.log_error(
+            "Job store listening stopped unexpectedly, waits read the store periodically",
+            exception=supervisor.exception(),
+        )
+        supervised.listening = frozenset()
+        self._wake_every()
+
+    async def _supervise(
+        self,
+        supervised: _Supervised,
+    ) -> None:
+        loop = get_running_loop()
+        reconnection: _Reconnection = _Reconnection()
+        while True:  # until the closing
+            closing: Future[None] = loop.create_future()
+            try:
+                # a connection of the pool, kept while it listens: returned to it listening to
+                # nothing once the closing asks for it, terminated when it is left by a failure
+                # or a cancellation, so the pool replaces it
+                async with self._pool.acquire_listening_connection() as connection:
+                    supervised.closing = closing
+                    await self._listen(supervised, connection, reconnection, closing)
+
+                if closing.done():
+                    return
+
+                reconnection.failed("connection closed")
+
+            except Exception as exc:
+                if closing.done():
+                    ctx.log_warning(
+                        "Job store failed to stop listening on closing: %s, terminated the"
+                        " connection instead",
+                        exc.__class__.__qualname__,
+                    )
+                    return
+
+                reconnection.failed(exc.__class__.__qualname__)
+
+            finally:
+                supervised.closing = None
+                if supervised.listening:
+                    # the waits read the store periodically until it listens again
+                    supervised.listening = frozenset()
+                    self._wake_every()
+
+            await reconnection.paused()
+
+    async def _listen(
+        self,
+        supervised: _Supervised,
+        connection: _ListeningConnection,
+        reconnection: _Reconnection,
+        closing: Future[None],
+    ) -> None:
+        # listens to the channels needed and probes the connection until it closes or the
+        # closing, which leaves it listening to nothing, raises when a statement fails or a probe
+        # is not answered in time
+        loop = get_running_loop()
+        lost: Future[None] = loop.create_future()
+
+        def terminated(_connection: object) -> None:
+            _resolve(lost)
+
+        connection.add_termination_listener(terminated)
+        probing: float = loop.time() + _PROBE_INTERVAL
+        while not lost.done():
+            if closing.done():
+                # asyncpg keeps the callbacks of a connection returned to the pool, for its next
+                # holder - bounded as a probe, as the listening is
+                async with timeout(_PROBE_TIMEOUT):
+                    for channel in sorted(supervised.listening):
+                        await connection.remove_listener(channel, self._notified)
+
+                connection.remove_termination_listener(terminated)
+                return
+
+            if supervised.needed - supervised.listening:
+                for channel in sorted(supervised.needed - supervised.listening):
+                    # bounded as a probe: a connection dropped silently does not answer it either
+                    async with timeout(_PROBE_TIMEOUT):
+                        await connection.add_listener(channel, self._notified)
+
+                    listened: frozenset[_Channel] = frozenset((channel,))
+                    supervised.listening = supervised.listening | listened
+
+                reconnection.listening()
+                # the waits read the store again: what changed before is not replayed
+                self._wake_every()
+                continue  # a channel needed meanwhile is listened to before the wait
+
+            needing: Future[None] = loop.create_future()
+            supervised.needing = needing
+            try:
+                await wait(
+                    (lost, needing, closing),
+                    timeout=probing - loop.time(),
+                    return_when=FIRST_COMPLETED,
+                )
+
+            finally:
+                supervised.needing = None
+
+            if lost.done() or needing.done() or closing.done():
+                continue
+
+            async with timeout(_PROBE_TIMEOUT):
+                await connection.execute(_PROBE_STATEMENT)
+
+            reconnection.answered()
+            probing = loop.time() + _PROBE_INTERVAL
+
+    def _notified(
+        self,
+        connection: object,
+        pid: int,
+        channel: str,
+        payload: str,
+        /,
+    ) -> None:
+        # anyone may notify on the channels, and the stores of every table in the database do: a
+        # payload of another table is dropped, and one which does not parse wakes every wait of
+        # the channel to read the store - which costs a read, paced as every read a wake makes,
+        # and never misses a change
+        head, _, notified = payload.partition(" ")
+        relation: int | None = None
+        try:
+            relation = int(head)
+
+        except ValueError:
+            pass
+
+        if relation is not None and relation != self._relation:
+            return  # of another table
+
+        if channel == JOBS_SETTLED_CHANNEL:
+            if relation is None or not self._settled(notified):
+                self._wake_unparsed(JOBS_SETTLED_CHANNEL)
+
+        elif channel == JOBS_CLAIMABLE_CHANNEL:
+            if relation is None or not self._claimable(notified):
+                self._wake_unparsed(JOBS_CLAIMABLE_CHANNEL)
+
+    def _settled(
+        self,
+        notified: str,
+        /,
+    ) -> bool:
+        # False when the identifier does not parse
+        try:
+            identifier: UUID = UUID(notified)
+
+        except ValueError:
+            return False
+
+        for waiter in self._outcome_waiters.get(identifier, ()):
+            waiter.wake("notified")
+
+        return True
+
+    def _claimable(
+        self,
+        notified: str,
+        /,
+    ) -> bool:
+        # False when the delay or the name does not parse
+        milliseconds, separator, name = notified.partition(" ")
+        try:
+            delay: int = int(milliseconds)
+            woken: _Woken = "due" if delay <= 0 else get_running_loop().time() + delay / 1000
+
+        except ValueError, OverflowError:  # not a number, or none a float holds
+            return False
+
+        if not separator:
+            return False
+
+        for waiter in self._claim_waiters.get(name, ()):
+            waiter.wake(woken)
+
+        return True
+
+    def _wake_unparsed(
+        self,
+        channel: _Channel,
+        /,
+    ) -> None:
+        # once for all of the notifications which do not parse received until the waits are
+        # woken: each one costs no more than a lookup
+        if channel in self._unparsed:
+            return
+
+        self._unparsed.add(channel)
+        get_running_loop().call_soon(self._wake_channel, channel)
+
+    def _wake_channel(
+        self,
+        channel: _Channel,
+        /,
+    ) -> None:
+        self._unparsed.discard(channel)
+        waiters: Mapping[str, set[_Waiter]] | Mapping[UUID, set[_Waiter]] = (
+            self._claim_waiters if channel == JOBS_CLAIMABLE_CHANNEL else self._outcome_waiters
+        )
+        for registered in waiters.values():
+            for waiter in registered:
+                waiter.wake("notified")
+
+
+@final
+class _SchemaComplete:
+    # every part of the schema, and the oid of its jobs table
+    __slots__ = ("relation",)
+
+    def __init__(
+        self,
+        relation: int,
+    ) -> None:
+        self.relation: int = relation
+
+
+@final
+class _SchemaMissing:
+    # the parts of the schema missing next to some which exist, named in the order of the schema
+    __slots__ = ("parts",)
+
+    def __init__(
+        self,
+        parts: str,
+    ) -> None:
+        self.parts: str = parts
+
+
+# what the schema check found: every part, no table of it, or some parts only
+type _SchemaFound = _SchemaComplete | Literal["blank"] | _SchemaMissing
+
+
+def _schema_found(rows: Sequence[PostgresRow]) -> _SchemaFound:
+    row: PostgresRow = rows[0]
+    missing: str | None = row.get_str("missing")
+    if missing is None:
+        return _SchemaComplete(row.get_int("relation", required=True))
+
+    if row.get_bool("blank", required=True):
+        return "blank"
+
+    return _SchemaMissing(missing)
+
+
+def _incomplete(missing: _SchemaMissing) -> PostgresException:
+    return PostgresException(f"Job store schema is incomplete, missing {missing.parts}")
+
+
 async def migrate_postgres_jobs(
     pool: PostgresConnectionPool,
     /,
@@ -347,11 +1132,17 @@ async def migrate_postgres_jobs(
     """
     Install the schema of the Postgres job store.
 
-    Enters ``pool``, creates every table and index of the store which does not exist yet, in one
-    transaction under an advisory lock, and exits the pool. Running it again, or from several
-    processes at once, changes nothing, and a schema whose tables all exist is not touched, so
-    it takes no lock on them. It needs no ``Postgres`` in the context and does not use
-    the ``migrations`` table of ``execute_migrations``.
+    Enters ``pool``, creates the tables and indexes of the store in one transaction under an
+    advisory lock when none of the tables exists, and exits the pool. When every table exists it
+    changes nothing and takes no lock on the tables, so running it again, or from several
+    processes at once, is safe. When only some tables exist it creates nothing and raises
+    ``PostgresException`` naming the missing ones. It needs no ``Postgres`` in the context and
+    does not use the ``migrations`` table of ``execute_migrations``.
+
+    The schema holds no trigger: the stores send the notifications their waits listen to
+    themselves, after the commit of each write, so a write made to the tables by SQL outside of a
+    store notifies nobody: a listening wait notices it when it reads again for another reason,
+    at the latest at the bound of 60 seconds of the runtime.
 
     Parameters
     ----------
@@ -385,21 +1176,29 @@ async def migrate_postgres_jobs(
                     MIGRATIONS_ADVISORY_LOCK_STATEMENT,
                     JOBS_SCHEMA_ADVISORY_LOCK_KEY,
                 )
+                found: _SchemaFound
                 try:
                     async with connection.transaction():
                         # a schema set up already is left alone: creating an index which exists
                         # still takes a SHARE lock on its table, holding up the writes of stores
-                        rows: Sequence[PostgresRow] = await connection.fetch(
-                            JOBS_SCHEMA_CHECK_STATEMENT
-                        )
-                        if not rows[0].get_bool("present", required=True):
+                        found = _schema_found(await connection.fetch(JOBS_SCHEMA_CHECK_STATEMENT))
+                        if found == "blank":
                             await connection.execute(JOBS_SCHEMA)
 
                 except Exception as exc:
                     ctx.log_error("...job store schema setup failed...", exception=exc)
                     raise
 
-                ctx.log_info("...job store schema set up successfully!")
+            match found:
+                case _SchemaComplete() | "blank":
+                    ctx.log_info("...job store schema set up successfully!")
+
+                case _SchemaMissing() as missing:
+                    # no part is created next to parts which exist: nothing tells how they came
+                    # to differ from the schema
+                    error: PostgresException = _incomplete(missing)
+                    ctx.log_error("...job store schema setup failed: %s", error)
+                    raise error
 
         except CancelledError:
             # a transaction cancelled meanwhile terminated the connection, and closing the
@@ -429,40 +1228,67 @@ async def migrate_postgres_jobs(
 
 @final
 class _PostgresJobs:
-    __slots__ = ("_pool",)
+    __slots__ = ("_pool", "_waking")
 
     def __init__(
         self,
         pool: PostgresConnectionPool,
         /,
+        *,
+        waking: _Waking,
     ) -> None:
         self._pool: PostgresConnectionPool = pool
+        self._waking: _Waking = waking
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
         async with self._pool:
-            await self._check_schema()
-            yield JobsStoreSession(
-                recording=self._record,
-                claiming=self._claim,
-                releasing=self._release,
-                querying=self._query,
-                fetching=self._fetch,
-                cancelling=self._cancel,
-                scheduling=self._schedule,
-                unscheduling=self._unschedule,
-                schedules_querying=self._schedules,
+            # the waits of this session, ended with it
+            wakes: _Wakes = _Wakes(
+                self._pool,
+                self._waking,
+                await self._check_schema(),
+                copy_context(),
             )
+            try:
+                yield JobsStoreSession(
+                    recording=self._record,
+                    claiming=partial(self._claim, wakes),
+                    claim_awaiting=partial(self._await_claimable, wakes),
+                    releasing=self._release,
+                    querying=self._query,
+                    fetching=self._fetch,
+                    outcome_awaiting=partial(self._await_outcome, wakes),
+                    cancelling=self._cancel,
+                    scheduling=self._schedule,
+                    unscheduling=self._unschedule,
+                    schedules_querying=self._schedules,
+                )
 
-    async def _check_schema(self) -> None:
+            finally:
+                await wakes.close()
+
+    async def _check_schema(self) -> int:
+        # the oid of the jobs table of a complete schema
         with _operation("schema check"):
-            rows: Sequence[PostgresRow] = await self._run(JOBS_SCHEMA_CHECK_STATEMENT)
-            present: bool = rows[0].get_bool("present", required=True)
+            found: _SchemaFound = _schema_found(await self._run(JOBS_SCHEMA_CHECK_STATEMENT))
 
-        if not present:
-            message: str = "Job store schema is missing - run migrate_postgres_jobs()"
-            ctx.log_error(message)
-            raise PostgresException(message)
+        error: PostgresException
+        match found:
+            case _SchemaComplete(relation=relation):
+                return relation
+
+            case "blank":
+                error = PostgresException(
+                    "Job store schema is missing - run migrate_postgres_jobs()"
+                )
+
+            case _SchemaMissing() as missing:
+                # nothing tells how it came to differ from the schema
+                error = _incomplete(missing)
+
+        ctx.log_error(str(error))
+        raise error
 
     async def _run(
         self,
@@ -480,18 +1306,23 @@ class _PostgresJobs:
     ) -> UUID:
         identifier: UUID = uuid7()
         with _rejecting("record"), _operation("record"):
-            await self._run(
-                JOB_INSERT_STATEMENT,
-                identifier,
-                spawn.name,
-                spawn.argument,
-                None if spawn.origin is Missing else spawn.origin.to_json(),
-            )
+            connection: PostgresConnection
+            async with self._pool.acquire_connection() as connection:
+                # outside of a transaction block: committed once it returns
+                recorded: Sequence[PostgresRow] = await connection.fetch(
+                    JOB_INSERT_STATEMENT,
+                    identifier,
+                    spawn.name,
+                    spawn.argument,
+                    None if spawn.origin is Missing else spawn.origin.to_json(),
+                )
+                await _notify(connection, recorded)
 
         return identifier
 
     async def _claim(
         self,
+        wakes: _Wakes,
         claim: JobClaim,
     ) -> JobRequest | None:
         runner: UUID = claim.runner
@@ -507,7 +1338,7 @@ class _PostgresJobs:
             connection: PostgresConnection
             # the candidate query runs outside of a transaction block, so nothing else bounds
             # its cancellation on a connection the server no longer answers
-            async with self._pool._acquire_connection("terminate") as connection:  # pyright: ignore[reportPrivateUsage]
+            async with self._pool.acquire_connection(cancelled_fetch="terminate") as connection:
                 # the keyset of the last candidate looked at, in the order of the claim index
                 claimable: datetime | None = None
                 identifier: UUID | None = None
@@ -521,6 +1352,12 @@ class _PostgresJobs:
                         identifier,
                     )
                     if not candidates:
+                        if identifier is not None:
+                            # every candidate was taken by another claim: the waits of this
+                            # session spread their reads of jobs due now
+                            wakes.contended()
+
+                        wakes.unclaimed()
                         return None
 
                     candidate: PostgresRow = candidates[0]
@@ -547,6 +1384,7 @@ class _PostgresJobs:
                             runner,
                             limits[name],
                         )
+                        wakes.claimed()
                         return JobRequest(
                             name=name,
                             identifier=identifier,
@@ -554,6 +1392,117 @@ class _PostgresJobs:
                             attempt=state.get_int("tries", required=True) + 1,
                             origin=_origin(identifier, state.get_str("origin")),
                         )
+
+    async def _await_claimable(
+        self,
+        wakes: _Wakes,
+        wait: JobClaimWait,
+    ) -> None:
+        names: Sequence[str] = sorted(wait.names)
+        loop = get_running_loop()
+        pacing: _Pacing = wakes.claim_pacing
+        # registered before the first read: a change committed after it wakes the wait
+        with wakes.claim_waiting(names) as waiter:
+            # while polling, the first read by the pacing as well, as a claim finding nothing
+            # counts as a read - sooner once a change of the listening wakes the wait
+            wakes.check_open()
+            pause: float = pacing.ready - loop.time()
+            if pause > 0 and not wakes.listening(JOBS_CLAIMABLE_CHANNEL):
+                await waiter.woken(pause)
+
+            while True:
+                wakes.check_open()
+                if not names:  # matches nothing, no statement needed: until the session closes
+                    await waiter.woken(None)
+                    continue
+
+                # seconds by the clock of the server, None when no job of the names is pending
+                due: float | None = await self._claimable_delay(names)
+                if due is not None and due <= 0:
+                    wakes.due()
+                    return
+
+                pacing.missed()
+                # until the earliest job is due, sooner when a notification tells of a job
+                # claimable sooner - the time of the server crosses the wire as a duration only
+                if (
+                    await _claimable_woken(
+                        wakes,
+                        waiter,
+                        deadline=None if due is None else loop.time() + due,
+                        # read again by the pacing while not listening, and otherwise only once a
+                        # wake asks for it: a change of the listening, a notification which does
+                        # not parse
+                        reading=None if wakes.listening(JOBS_CLAIMABLE_CHANNEL) else pacing.ready,
+                    )
+                    == "read"
+                ):
+                    continue
+
+                # a job of the names is due: claimed at once, unless claims of this session lost
+                # jobs to other sessions - then read again after a random part of the spread,
+                # by the pacing at the soonest, and claimed only when one is still due
+                spread: float = wakes.spread
+                if not spread:
+                    return
+
+                await _paused(
+                    wakes,
+                    waiter,
+                    max(loop.time() + SystemRandom().uniform(0.0, spread), pacing.ready),
+                )
+
+    async def _claimable_delay(
+        self,
+        names: Sequence[str],
+    ) -> float | None:
+        with _operation("claimable wait"):
+            connection: PostgresConnection
+            # outside of a transaction block, as the candidate query of a claim: nothing else
+            # bounds the cancellation of a wait - by the runtime and the shutdown - on a
+            # connection the server no longer answers
+            async with self._pool.acquire_connection(cancelled_fetch="terminate") as connection:
+                rows: Sequence[PostgresRow] = await connection.fetch(
+                    JOB_CLAIMABLE_DELAY_STATEMENT,
+                    names,
+                )
+
+            return rows[0].get_float("due")
+
+    async def _await_outcome(
+        self,
+        wakes: _Wakes,
+        wait: JobOutcomeWait,
+    ) -> JobSettledOutcome:
+        identifier: UUID = wait.identifier
+        # the reads notifications ask for, and the delay of the reads while not listening
+        pacing: _Pacing = _Pacing()
+        delay: float = _POLL_DELAY_MIN
+        # registered before the first read: a settling committed after it wakes the wait
+        with wakes.outcome_waiting(identifier) as waiter:
+            while True:
+                wakes.check_open()
+                # terminated when cancelled, as the read of a wait for claimable jobs: the runtime
+                # cancels a wait after its bound, and a caller whenever it likes
+                outcome: JobFetchOutcome = await self._outcome_of(
+                    identifier,
+                    "terminate",
+                    operation="outcome wait",
+                )
+                if not isinstance(outcome, JobPending):
+                    return outcome
+
+                if not wakes.listening(JOBS_SETTLED_CHANNEL):
+                    # read again after the backoff, at once once listening
+                    await waiter.woken(delay)
+                    delay = min(delay * 2, _POLL_DELAY_MAX)
+
+                elif await waiter.woken(None) == "notified":
+                    # its settling, or a notification which does not parse: the first read at
+                    # once, the next by the pacing - a change of the listening reads at once
+                    wakes.check_open()
+                    await _paused(wakes, waiter, pacing.ready)
+                    pacing.missed()
 
     async def _release(
         self,
@@ -584,7 +1533,7 @@ class _PostgresJobs:
                     if not locked:
                         return
 
-                    await connection.execute(
+                    changed: Sequence[PostgresRow] = await connection.fetch(
                         JOB_RELEASE_STATEMENT,
                         release.runner,
                         release.identifier,
@@ -595,11 +1544,16 @@ class _PostgresJobs:
                     if locked[0].get_str("schedule") is not None and isinstance(
                         release.outcome, JobFinish | JobFail
                     ):
-                        await connection.execute(
-                            JOB_SCHEDULE_CHAIN_STATEMENT,
-                            release.identifier,
-                            uuid7(),
+                        changed = (
+                            *changed,
+                            *await connection.fetch(
+                                JOB_SCHEDULE_CHAIN_STATEMENT,
+                                release.identifier,
+                                uuid7(),
+                            ),
                         )
+
+                await _notify(connection, changed)
 
     async def _cancel(
         self,
@@ -610,16 +1564,21 @@ class _PostgresJobs:
             connection: PostgresConnection
             async with self._pool.acquire_connection() as connection:
                 async with connection.transaction(isolation="read_committed"):
-                    cancelled: Sequence[PostgresRow] = await connection.fetch(
+                    changed: Sequence[PostgresRow] = await connection.fetch(
                         JOB_CANCEL_STATEMENT, identifier
                     )
                     # cancelled now, by this statement, and recorded by a schedule
-                    if cancelled and cancelled[0].get_str("schedule") is not None:
-                        await connection.execute(
-                            JOB_SCHEDULE_CHAIN_STATEMENT,
-                            identifier,
-                            uuid7(),
+                    if changed and changed[0].get_str("schedule") is not None:
+                        changed = (
+                            *changed,
+                            *await connection.fetch(
+                                JOB_SCHEDULE_CHAIN_STATEMENT,
+                                identifier,
+                                uuid7(),
+                            ),
                         )
+
+                await _notify(connection, changed)
 
         # a job is settled by now, whichever statement settled it, and no operation unsettles it
         page: Paginated[JobSummary] = await self._query(
@@ -685,6 +1644,8 @@ class _PostgresJobs:
         with _rejecting("schedule"), _operation("schedule"):
             connection: PostgresConnection
             async with self._pool.acquire_connection() as connection:
+                # the jobs the step which ends the loop changed, committed once it ends
+                changed: Sequence[PostgresRow] = ()
                 while True:  # until a step finds the schedule as it read it
                     read: Sequence[PostgresRow] = await connection.fetch(
                         JOB_SCHEDULE_READ_STATEMENT, *definition
@@ -694,7 +1655,7 @@ class _PostgresJobs:
                         occurrence = uuid7()
                         try:
                             # one statement: the job is not kept when the key is taken
-                            await connection.execute(
+                            changed = await connection.fetch(
                                 JOB_SCHEDULE_CREATE_STATEMENT,
                                 *definition,
                                 occurrence,
@@ -731,7 +1692,7 @@ class _PostgresJobs:
 
                         # not started, or settled by a store which records no successor
                         replaced: UUID = uuid7()
-                        await connection.execute(
+                        changed = await connection.fetch(
                             JOB_SCHEDULE_REPLACE_STATEMENT,
                             *definition,
                             occurrence,
@@ -739,6 +1700,8 @@ class _PostgresJobs:
                         )
                         occurrence = replaced
                         break
+
+                await _notify(connection, changed)
 
         return JobSchedule(
             key=key,
@@ -778,8 +1741,12 @@ class _PostgresJobs:
 
                         # a new statement after the lock: it reads the attempts committed while
                         # it waited
-                        await connection.execute(JOB_SCHEDULE_DROP_STATEMENT, key)
-                        return _schedule_of(locked[0])
+                        changed: Sequence[PostgresRow] = await connection.fetch(
+                            JOB_SCHEDULE_DROP_STATEMENT, key
+                        )
+
+                    await _notify(connection, changed)
+                    return _schedule_of(locked[0])
 
     async def _schedules(
         self,
@@ -817,20 +1784,35 @@ class _PostgresJobs:
         self,
         fetch: JobFetch,
     ) -> JobFetchOutcome:
-        identifier: UUID = fetch.identifier
-        with _operation("fetch"):
-            rows: Sequence[PostgresRow] = await self._run(JOB_RESULT_STATEMENT, identifier)
+        return await self._outcome_of(fetch.identifier, "release", operation="fetch")
+
+    async def _outcome_of(
+        self,
+        identifier: UUID,
+        # what a cancellation of the read does with its connection, outside of a transaction
+        cancelled: Literal["release", "terminate"],
+        /,
+        *,
+        operation: str,
+    ) -> JobFetchOutcome:
+        rows: Sequence[PostgresRow]
+        with _operation(operation):
+            connection: PostgresConnection
+            async with self._pool.acquire_connection(cancelled_fetch=cancelled) as connection:
+                rows = await connection.fetch(JOB_RESULT_STATEMENT, identifier)
 
         if not rows:
             return Missing
 
-        with _decoding("fetch"):
+        with _decoding(operation):
             return _outcome(identifier, rows[0])
 
 
 def PostgresJobStore(
     pool: PostgresConnectionPool,
     /,
+    *,
+    waking: _Waking = "notifications",
 ) -> JobsStore:
     """
     Create a job store keeping jobs in PostgreSQL, shared by every runtime using the database.
@@ -857,23 +1839,41 @@ def PostgresJobStore(
     report pending.
 
     Each job row holds the time it is claimable from, ``NULL`` exactly when it is settled: its
-    creation, the deadline of its last claim, the time of its retry or of its return. A claim
-    looks up the job of each name claimable the longest and locks the first of them with
-    ``FOR UPDATE SKIP LOCKED``, so concurrent claims, of one runtime or of many, never hand out
-    one job twice. A claim sets the claimable time to its deadline, the time limit of its name
-    added to the claim. A release before that deadline ends the last attempt as finished,
-    failed, retried or returned, with the failure detail of the middle two: a retried attempt
-    sets the claimable time to its retry, a returned one to the time of the release and is not
-    counted in the ``attempt`` of the next request. A release past the deadline, or of an
-    attempt which is not the last, is late: a result finishes the job while it is pending and
-    is recorded on the attempt of any job which did not fail, a failure or a retry is recorded
-    on the attempt as failed, and a return is ignored. A release of an attempt which ended is
-    ignored. The status listed is derived from the stored status, the claimable time and the
-    last attempt, ``"claimed"`` and ``"pending"`` after a deadline included by the clock of the
-    database. A cancellation sets the stored status of a pending job to ``'cancelled'``, clears
-    its claimable time and records the time of the cancellation, in one transaction with the
-    next occurrence when the job is the occurrence of a schedule. PostgreSQL 16 is the minimum
-    verified version.
+    creation, the deadline of its last claim, the time of its retry or of its return. A claim looks
+    up the job of each name claimable the longest and locks the first of them with ``FOR UPDATE SKIP
+    LOCKED``, so concurrent claims, of one runtime or of many, never hand out one job twice. A claim
+    sets the claimable time to its deadline, the time limit of its name added to the claim. A
+    release before that deadline ends the last attempt as finished, failed, retried or returned,
+    with the failure detail of the middle two: a retried attempt sets the claimable time to its
+    retry, a returned one to the time of the release and is not counted in the ``attempt`` of the
+    next request. A release past the deadline, or of an attempt which is not the last, is late: a
+    result finishes the job while it is pending and is recorded on the attempt of any job which did
+    not fail, a failure or a retry is recorded on the attempt as failed, and a return is ignored. A
+    release of an attempt which ended is ignored. A wait for claimable jobs reads the time until the
+    earliest pending job of its names is claimable, by the clock of the database, and returns at
+    that time. Every store, with either ``waking``, notifies the channel ``haiway_jobs_claimable``
+    when it records a pending job or makes one claimable sooner, and ``haiway_jobs_settled`` when
+    it settles a job, in a statement of its own on the connection of the write once the write
+    committed - a notification sent inside the writing transaction would serialize the commits of
+    every notifying transaction of the cluster. A crash or a lost connection between the commit
+    and the notification, and a write made to the tables by SQL outside of a store, notify nobody:
+    a listening wait notices such a change when it reads again for another reason, at the latest
+    at the bound of 60 seconds of the runtime, a polling one at its next read. A notification
+    which fails is logged, by the type of its error only, and not raised, as the write committed
+    already. With ``waking="notifications"`` each session holds one connection of its pool from
+    its first wait until it closes, listening on it, probed for liveness and replaced by another
+    one of the pool when lost, returned to it listening to nothing on closing (terminated when that
+    fails or is cancelled), and every wait reads again after a reconnect - so a listening
+    store's pool needs a ``connection_limit`` of at least 2. While that connection is down, and with
+    ``waking="polling"``, a wait reads again after 0.05 seconds, doubling up to 2 seconds, or at
+    the claimable time when it comes sooner, so a job recorded or given back meanwhile is noticed
+    up to 2 seconds late. A wait for an outcome reads the job once, then again on its notification,
+    or as often as a wait for claimable jobs while polling. The status listed is derived from the
+    stored status, the claimable time and the last attempt, ``"claimed"`` and ``"pending"`` after a
+    deadline included by the clock of the database. A cancellation sets the stored status of a
+    pending job to ``'cancelled'``, clears its claimable time and records the time of the
+    cancellation, in one transaction with the next occurrence when the job is the occurrence of a
+    schedule. PostgreSQL 16 is the minimum verified version.
 
     A row holding a status or an attempt outcome which the store does not know raises
     ``PostgresException`` naming the value when it is read.
@@ -882,6 +1882,10 @@ def PostgresJobStore(
     ----------
     pool : PostgresConnectionPool
         The pool of the store.
+    waking : Literal["notifications", "polling"], default "notifications"
+        How waits learn about changes: through ``LISTEN`` on a connection held from the pool, or
+        by reading again after a backoff, for a pooler which does not support ``LISTEN`` such as
+        PgBouncer in transaction mode.
 
     Returns
     -------
@@ -891,7 +1895,10 @@ def PostgresJobStore(
     Raises
     ------
     ValueError
-        From the operations of its session: for a time limit which is not finite, above 0 and
+        When ``waking`` is ``"notifications"`` and the ``connection_limit`` of ``pool`` is below
+        2: the connection held for listening would leave none for the operations of the store.
+        Use a larger pool, or ``waking="polling"``, which works with a single connection. Also
+        from the operations of its session: for a time limit which is not finite, above 0 and
         at most ``MAXIMUM_TIME_LIMIT`` (365 days) in ``claim``, for a retry delay which is not
         finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, for a limit
         outside 1 to 1000 or a malformed pagination token in ``query`` and ``schedules``, and
@@ -905,13 +1912,35 @@ def PostgresJobStore(
         missing, from every operation when a statement fails or no connection is acquired in
         time, and from a value of a column the store does not know.
     """
-    return JobsStore(opening=_PostgresJobs(pool).open)
+    match waking:
+        case "notifications":
+            # a policy of the store: the pool raises nothing, its acquisitions only wait
+            if pool.connection_limit < _LISTENING_CONNECTION_LIMIT_MIN:
+                raise ValueError(
+                    "PostgresJobStore with waking='notifications' needs a pool with a"
+                    f" connection_limit of at least {_LISTENING_CONNECTION_LIMIT_MIN}, one of them"
+                    f" listening, got {pool.connection_limit} - use a larger pool or"
+                    " waking='polling'"
+                )
+
+        case "polling":
+            pass
+
+    return JobsStore(opening=_PostgresJobs(pool, waking=waking).open)
 
 
 JOBS_SCHEMA_ADVISORY_LOCK_KEY: Final[int] = 1264456024
 
-# the whole schema, see JOB_SCHEDULE_CHAIN_STATEMENT for the schedules. Every part is created only
-# when it does not exist yet, so the setup can run again
+# the channels of the notifications of the schema
+type _Channel = Literal["haiway_jobs_claimable", "haiway_jobs_settled"]
+JOBS_CLAIMABLE_CHANNEL: Final[_Channel] = "haiway_jobs_claimable"
+JOBS_SETTLED_CHANNEL: Final[_Channel] = "haiway_jobs_settled"
+# the characters of a name a notification carries: 4000 bytes at most in UTF-8, below the limit of
+# 8000 bytes of a payload
+JOBS_NOTIFIED_NAME_LENGTH: Final[int] = 1000
+
+# the whole schema, see JOB_SCHEDULE_CHAIN_STATEMENT for the schedules, created by a setup on a
+# database holding none of its tables
 JOBS_SCHEMA: Final[str] = """\
 CREATE TABLE IF NOT EXISTS haiway_jobs (
     identifier UUID PRIMARY KEY,
@@ -982,14 +2011,60 @@ CREATE TABLE IF NOT EXISTS haiway_job_schedules (
 );\
 """
 
-# whether the schema was set up: its tables, found through the search path as every statement
-# finds them
+# the tables of the schema it lacks, in the order of the schema, NULL for none, whether it lacks
+# every table - which a setup creates - and the oid of the jobs table. Found through the search
+# path as every statement finds them
 JOBS_SCHEMA_CHECK_STATEMENT: Final[str] = """\
+WITH f AS (
+    SELECT
+        to_regclass('haiway_jobs') AS jobs,
+        to_regclass('haiway_job_attempts') AS attempts,
+        to_regclass('haiway_job_schedules') AS schedules
+)
 SELECT
-    to_regclass('haiway_jobs') IS NOT NULL
-    AND to_regclass('haiway_job_attempts') IS NOT NULL
-    AND to_regclass('haiway_job_schedules') IS NOT NULL AS present;\
+    f.jobs::OID AS relation,
+    f.jobs IS NULL AND f.attempts IS NULL AND f.schedules IS NULL AS blank,
+    (
+        SELECT string_agg(p.part, ', ' ORDER BY p.position) FILTER (WHERE NOT p.present)
+        FROM (
+            VALUES
+                (1, 'table haiway_jobs', f.jobs IS NOT NULL),
+                (2, 'table haiway_job_attempts', f.attempts IS NOT NULL),
+                (3, 'table haiway_job_schedules', f.schedules IS NOT NULL)
+        ) AS p (position, part, present)
+    ) AS missing
+FROM f;\
 """
+
+# the notifications the waits of the stores listen to, sent by every store after the commit of
+# each write which changed a job the waits are told of, in a statement of its own: a NOTIFY in the
+# writing transaction holds a lock of the cluster through the flush of its commit, which
+# serializes the commits of every notifying transaction. Each write statement returns the jobs it
+# recorded pending, made claimable sooner or settled, as $1 identifiers, $2 names and $3 claimable
+# times, NULL for a job which settled. Each payload starts with the oid of the table, as the
+# channels are shared by the tables of every schema of the database: on the claimable channel the
+# milliseconds until a pending job is claimable, by the clock of the server at this statement, and
+# the first characters of its name follow, on the settled channel the identifier of the job
+JOBS_NOTIFY_STATEMENT: Final[str] = "\n".join(
+    (
+        "SELECT pg_notify(",
+        "    CASE WHEN n.claimable IS NULL THEN '"
+        + JOBS_SETTLED_CHANNEL
+        + "' ELSE '"
+        + JOBS_CLAIMABLE_CHANNEL
+        + "' END,",
+        """\
+    'haiway_jobs'::REGCLASS::OID::TEXT || ' ' || CASE
+        WHEN n.claimable IS NULL THEN n.identifier::TEXT
+        ELSE ceil(extract(epoch FROM n.claimable - statement_timestamp()) * 1000)::BIGINT::TEXT""",
+        "            || ' ' || left(n.name, " + str(JOBS_NOTIFIED_NAME_LENGTH) + ")",
+        """\
+    END
+)
+FROM unnest($1::UUID[], $2::TEXT[], $3::TIMESTAMPTZ[]) AS n (identifier, name, claimable);\
+""",
+    )
+)
 
 # the database clock is the only clock: every time is a statement time of the server
 # $1 identifier, $2 name, $3 argument, $4 origin, NULL for none. Claimable from its creation
@@ -1003,7 +2078,8 @@ VALUES (
     'pending',
     statement_timestamp(),
     statement_timestamp()
-);\
+)
+RETURNING identifier, name, claimable;\
 """
 
 # the tries of a job: its attempts which were not returned
@@ -1036,6 +2112,21 @@ CROSS JOIN LATERAL (
 ) AS c
 ORDER BY c.claimable, c.identifier
 LIMIT 1;\
+"""
+
+# seconds until the pending job of any of the names claimable the soonest is claimable, by the
+# clock of the server: not above 0 when one is claimable now, NULL when none is pending. The first
+# of each name is looked up on its own, by an ordered scan of the claim index. $1 names
+JOB_CLAIMABLE_DELAY_STATEMENT: Final[str] = """\
+SELECT extract(epoch FROM min(c.claimable) - statement_timestamp())::DOUBLE PRECISION AS due
+FROM unnest($1::TEXT[]) AS n (name)
+CROSS JOIN LATERAL (
+    SELECT j.claimable
+    FROM haiway_jobs AS j
+    WHERE j.status = 'pending' AND j.name = n.name
+    ORDER BY j.claimable
+    LIMIT 1
+) AS c;\
 """
 
 # locks a candidate unless another claim or release holds it. $1 identifier
@@ -1095,10 +2186,11 @@ FOR UPDATE;\
 # result as finished, a failure or a retry as failed, and nothing for a return. A late result
 # finishes a pending job and is not recorded for a failed one, so a failed job has no finished
 # attempt. The decision and the end read one statement time, and the attempt is updated whether
-# or not the job is, as PostgreSQL runs a data-modifying WITH to completion
+# or not the job is, as PostgreSQL runs a data-modifying WITH to completion. Returns the job when
+# it settled or became claimable sooner than the deadline of the attempt, for JOBS_NOTIFY_STATEMENT
 JOB_RELEASE_STATEMENT: Final[str] = """\
 WITH target AS (
-    SELECT a.job, a.number, a.ended, j.status,
+    SELECT a.job, a.number, a.ended, j.status, j.claimable,
         COALESCE(
             j.status = 'pending'
                 AND j.claimable > statement_timestamp()
@@ -1131,19 +2223,24 @@ attempt AS (
           OR $3::TEXT IN ('failed', 'retried')
           OR ($3::TEXT = 'finished' AND target.status <> 'failed')
       )
-    RETURNING target.on_time
+    RETURNING target.on_time, target.claimable
+),
+released AS (
+    UPDATE haiway_jobs AS j
+    SET status = CASE WHEN $3::TEXT IN ('retried', 'returned') THEN 'pending' ELSE $3::TEXT END,
+        result = $6::JSONB,
+        claimable = CASE $3::TEXT
+            WHEN 'retried' THEN statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
+            WHEN 'returned' THEN statement_timestamp()
+        END
+    FROM attempt
+    WHERE j.identifier = $2::UUID
+      AND j.status = 'pending'
+      AND (attempt.on_time OR $3::TEXT = 'finished')
+    RETURNING j.identifier, j.name, j.claimable, attempt.claimable AS deadline
 )
-UPDATE haiway_jobs AS j
-SET status = CASE WHEN $3::TEXT IN ('retried', 'returned') THEN 'pending' ELSE $3::TEXT END,
-    result = $6::JSONB,
-    claimable = CASE $3::TEXT
-        WHEN 'retried' THEN statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION)
-        WHEN 'returned' THEN statement_timestamp()
-    END
-FROM attempt
-WHERE j.identifier = $2::UUID
-  AND j.status = 'pending'
-  AND (attempt.on_time OR $3::TEXT = 'finished');\
+SELECT identifier, name, claimable FROM released
+WHERE claimable IS NULL OR claimable < deadline;\
 """
 
 # what a cancellation sets on a pending job, in the SET clause of an update of haiway_jobs
@@ -1152,7 +2249,8 @@ status = 'cancelled', cancelled = statement_timestamp(), claimable = NULL\
 """
 
 # $1 identifier. Cancels the job unless it is settled or cancelled already, the status is the fence
-# of every claim and release which follow
+# of every claim and release which follow. Returns the job it cancelled, for JOBS_NOTIFY_STATEMENT
+# as well
 JOB_CANCEL_STATEMENT: Final[str] = "\n".join(
     (
         "UPDATE haiway_jobs",
@@ -1160,7 +2258,7 @@ JOB_CANCEL_STATEMENT: Final[str] = "\n".join(
         """\
 WHERE identifier = $1::UUID
   AND status = 'pending'
-RETURNING schedule;\
+RETURNING schedule, identifier, name, claimable;\
 """,
     )
 )
@@ -1186,7 +2284,8 @@ END\
 # is settled and the occurrence of a schedule, by the definition the schedule holds: claimable
 # from the first grid point after the time of the statement, and the point after it becomes the
 # following one. Anything else changes nothing, so it can follow every release and cancellation
-# of a job a schedule recorded, and the lock of the schedule is taken after the one of the job
+# of a job a schedule recorded, and the lock of the schedule is taken after the one of the job.
+# Returns the successor recorded, for JOBS_NOTIFY_STATEMENT
 JOB_SCHEDULE_CHAIN_STATEMENT: Final[str] = "\n".join(
     (
         """\
@@ -1204,13 +2303,14 @@ next AS (
     INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
     SELECT $2::UUID, s.name, s.argument, 'pending', statement_timestamp(), s.due, s.key
     FROM s
-    RETURNING identifier, claimable
+    RETURNING identifier, name, claimable
 )
 UPDATE haiway_job_schedules AS t
 SET occurrence = next.identifier,
     following = next.claimable + make_interval(secs => s.period)
 FROM s, next
-WHERE t.key = s.key;\
+WHERE t.key = s.key
+RETURNING next.identifier, next.name, next.claimable;\
 """,
     )
 )
@@ -1250,18 +2350,22 @@ WHERE s.key = $1::TEXT;\
 
 # $1 key, $2 name, $3 argument, $4 period, $5 delay, $6 identifier of the occurrence. Records the
 # schedule with its first occurrence, claimable after the delay; a key taken already fails the
-# whole statement with a unique violation, so no job is kept
+# whole statement with a unique violation, so no job is kept. Returns the occurrence, for
+# JOBS_NOTIFY_STATEMENT
 JOB_SCHEDULE_CREATE_STATEMENT: Final[str] = """\
 WITH first AS (
     INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
     VALUES ($6::UUID, $2::TEXT, $3::JSONB, 'pending', statement_timestamp(),
         statement_timestamp() + make_interval(secs => $5::DOUBLE PRECISION), $1::TEXT)
-    RETURNING identifier, claimable
+    RETURNING identifier, name, claimable
+),
+created AS (
+    INSERT INTO haiway_job_schedules (key, name, argument, period, delay, following, occurrence)
+    SELECT $1::TEXT, $2::TEXT, $3::JSONB, $4::DOUBLE PRECISION, $5::DOUBLE PRECISION,
+        first.claimable + make_interval(secs => $4::DOUBLE PRECISION), first.identifier
+    FROM first
 )
-INSERT INTO haiway_job_schedules (key, name, argument, period, delay, following, occurrence)
-SELECT $1::TEXT, $2::TEXT, $3::JSONB, $4::DOUBLE PRECISION, $5::DOUBLE PRECISION,
-    first.claimable + make_interval(secs => $4::DOUBLE PRECISION), first.identifier
-FROM first;\
+SELECT identifier, name, claimable FROM first;\
 """
 
 # $1 key, $2 name, $3 argument, $4 period, $5 delay. Locks the schedule after its occurrence, and
@@ -1289,7 +2393,7 @@ FOR UPDATE OF s;\
 # grid point after the time of the statement, as the chain does. The old one is cancelled while it
 # is pending, which is no occurrence any more to chain, and a settled one is left as it is. Every
 # part reads the jobs as they were before the statement, so the time of the new one follows the
-# status the lock found
+# status the lock found. Returns the job cancelled and the new one, for JOBS_NOTIFY_STATEMENT
 JOB_SCHEDULE_REPLACE_STATEMENT: Final[str] = "\n".join(
     (
         """\
@@ -1298,6 +2402,7 @@ WITH cancelled AS (
         "    SET " + JOB_CANCEL_ASSIGNMENT,
         """\
     WHERE identifier = $6::UUID AND status = 'pending'
+    RETURNING identifier, name, claimable
 ),
 next AS (
     INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable, schedule)
@@ -1315,14 +2420,19 @@ next AS (
     FROM haiway_job_schedules AS s
     JOIN haiway_jobs AS j ON j.identifier = s.occurrence
     WHERE s.key = $1::TEXT
-    RETURNING identifier, claimable
+    RETURNING identifier, name, claimable
+),
+replaced AS (
+    UPDATE haiway_job_schedules AS t
+    SET name = $2::TEXT, argument = $3::JSONB, period = $4::DOUBLE PRECISION,
+        delay = $5::DOUBLE PRECISION, occurrence = next.identifier,
+        following = next.claimable + make_interval(secs => $4::DOUBLE PRECISION)
+    FROM next
+    WHERE t.key = $1::TEXT
 )
-UPDATE haiway_job_schedules AS t
-SET name = $2::TEXT, argument = $3::JSONB, period = $4::DOUBLE PRECISION,
-    delay = $5::DOUBLE PRECISION, occurrence = next.identifier,
-    following = next.claimable + make_interval(secs => $4::DOUBLE PRECISION)
-FROM next
-WHERE t.key = $1::TEXT;\
+SELECT identifier, name, claimable FROM cancelled
+UNION ALL
+SELECT identifier, name, claimable FROM next;\
 """,
     )
 )
@@ -1360,7 +2470,8 @@ FOR UPDATE;\
 
 # $1 key. Removes the locked schedule and cancels its occurrence unless it started, as a new
 # statement after the lock of the occurrence: a claim committed while it was awaited is seen. The
-# schedule is gone, so the cancellation does not chain and a started occurrence has no successor
+# schedule is gone, so the cancellation does not chain and a started occurrence has no successor.
+# Returns the occurrence cancelled, for JOBS_NOTIFY_STATEMENT
 JOB_SCHEDULE_DROP_STATEMENT: Final[str] = "\n".join(
     (
         """\
@@ -1373,7 +2484,8 @@ UPDATE haiway_jobs AS j""",
 FROM s
 WHERE j.identifier = s.occurrence
   AND j.status = 'pending'""",
-        "  AND NOT " + JOB_SCHEDULE_ATTEMPTED_EXPRESSION + ";",
+        "  AND NOT " + JOB_SCHEDULE_ATTEMPTED_EXPRESSION,
+        "RETURNING j.identifier, j.name, j.claimable;",
     )
 )
 

@@ -1,3 +1,4 @@
+import logging
 from asyncio import CancelledError, Event, Task, create_task, timeout, wait
 from collections.abc import Coroutine, Generator, Mapping, Sequence
 from datetime import UTC, datetime
@@ -10,10 +11,11 @@ from pytest import MonkeyPatch, mark, raises
 
 pytest.importorskip("asyncpg", reason="requires the postgres extra")
 
+from asyncpg.connection import _ConnectionProxy
 from asyncpg.exceptions import InterfaceError
 
 from haiway import ctx
-from haiway.context.jobs.types import JobClaim
+from haiway.context.jobs.types import JobClaim, JobClaimWait, JobOutcomeWait
 from haiway.postgres import (
     PostgresConnection,
     PostgresConnectionPool,
@@ -27,7 +29,7 @@ from haiway.postgres.client import (
 )
 
 
-class _DriverConnection:
+class _DriverConnection(_ConnectionProxy):
     """asyncpg pool connection proxy on a half-open connection.
 
     The server never answers once the block is left by an exception, so a
@@ -35,7 +37,8 @@ class _DriverConnection:
     releasing a connection whose statement was cancelled, which waits for the
     server to acknowledge the cancellation, unless it was terminated. The
     ``hanging`` statement is never answered. Terminating detaches the proxy
-    like asyncpg does, so a second call raises ``InterfaceError``.
+    like asyncpg does, so a second call raises ``InterfaceError``. asyncpg counts its
+    proxies among the instances of its ``Connection``, by their base class.
     """
 
     def __init__(
@@ -69,6 +72,18 @@ class _DriverConnection:
             await Event().wait()
 
         return self.rows.get(statement, ())
+
+    async def execute(
+        self,
+        statement: str,
+        *args: Any,
+    ) -> str:
+        self.events.append(statement)
+        if statement == self.hanging:
+            self.hanging_entered.set()
+            await Event().wait()
+
+        return statement.split(" ", 1)[0]
 
     def transaction(
         self,
@@ -188,12 +203,14 @@ def _connection_context(
 def _connection_pool(
     monkeypatch: MonkeyPatch,
     connection: _DriverConnection,
+    *,
+    acquire_timeout: float = 30.0,
 ) -> PostgresConnectionPool:
     def create_pool(*_: Any, **__: Any) -> _Pool:
         return _Pool(connection)
 
     monkeypatch.setattr(client_module, "create_pool", create_pool)
-    return PostgresConnectionPool(connection_limit=1)
+    return PostgresConnectionPool(connection_limit=1, acquire_timeout=acquire_timeout)
 
 
 async def _finished(
@@ -338,7 +355,7 @@ async def test_failed_termination_does_not_replace_the_cancellation() -> None:
 
 # the schema check of the store finds the schema, and the claim finds one candidate
 _STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
-    jobs_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"present": True},),
+    jobs_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"missing": None, "blank": False, "relation": 1},),
     jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
         {
             "identifier": UUID(int=2),
@@ -352,7 +369,8 @@ _STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
 async def _claim(
     connection_pool: PostgresConnectionPool,
 ) -> None:
-    async with PostgresJobStore(connection_pool).open() as session:
+    # polling: a listening store needs a pool of more than the one connection of the fake
+    async with PostgresJobStore(connection_pool, waking="polling").open() as session:
         await session.claim(JobClaim(runner=UUID(int=1), limits={"job": 5.0}))
 
 
@@ -373,6 +391,59 @@ async def test_cancelled_claim_terminates_the_candidate_query(
             _claim(_connection_pool(monkeypatch, connection)),
             cancel_when=connection.hanging_entered,
         )
+
+    assert task.cancelled()
+    assert connection.events == ["fetch", "release", "fetch", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_cancelled_claimable_wait_terminates_its_read(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # the read of a wait runs outside of a transaction block, as the candidate query does, and
+    # a wait is cancelled often - by the bound of the runtime and by the shutdown
+    connection = _DriverConnection(
+        stalled=True,
+        hanging=jobs_module.JOB_CLAIMABLE_DELAY_STATEMENT,
+        rows=_STORE_ROWS,
+    )
+
+    async def waiting() -> None:
+        # polling: a listening store needs a pool of more than the one connection of the fake
+        async with PostgresJobStore(
+            _connection_pool(monkeypatch, connection),
+            waking="polling",
+        ).open() as session:
+            await session.await_claimable(JobClaimWait(names={"job"}))
+
+    async with ctx.scope("test"):
+        task = await _finished(waiting(), cancel_when=connection.hanging_entered)
+
+    assert task.cancelled()
+    assert connection.events == ["fetch", "release", "fetch", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_cancelled_outcome_wait_terminates_its_read(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # the read of an outcome wait as the read of a wait for claimable jobs: the runtime cancels
+    # it after its bound, and a caller whenever it likes
+    connection = _DriverConnection(
+        stalled=True,
+        hanging=jobs_module.JOB_RESULT_STATEMENT,
+        rows=_STORE_ROWS,
+    )
+
+    async def waiting() -> None:
+        async with PostgresJobStore(
+            _connection_pool(monkeypatch, connection),
+            waking="polling",
+        ).open() as session:
+            await session.await_outcome(JobOutcomeWait(identifier=UUID(int=2)))
+
+    async with ctx.scope("test"):
+        task = await _finished(waiting(), cancel_when=connection.hanging_entered)
 
     assert task.cancelled()
     assert connection.events == ["fetch", "release", "fetch", "terminate", "release"]
@@ -427,6 +498,34 @@ async def test_cancelled_plain_fetch_releases_without_terminating(
 
 
 @mark.asyncio
+@mark.parametrize(
+    ("cancelled_fetch", "events"),
+    (
+        ("terminate", ["fetch", "terminate", "release"]),
+        ("release", ["fetch", "release"]),
+    ),
+)
+async def test_pool_acquisition_chooses_what_a_cancelled_fetch_does_with_its_connection(
+    monkeypatch: MonkeyPatch,
+    cancelled_fetch: Literal["release", "terminate"],
+    events: list[str],
+) -> None:
+    connection = _DriverConnection(stalled=cancelled_fetch == "terminate", hanging="SELECT 1")
+    pool: PostgresConnectionPool = _connection_pool(monkeypatch, connection)
+
+    async def cancelled_call() -> None:
+        async with pool:
+            async with pool.acquire_connection(cancelled_fetch=cancelled_fetch) as postgres:
+                await postgres.fetch("SELECT 1")
+
+    async with ctx.scope("test"):
+        task = await _finished(cancelled_call(), cancel_when=connection.hanging_entered)
+
+    assert task.cancelled()
+    assert connection.events == events
+
+
+@mark.asyncio
 async def test_failed_fetch_termination_does_not_replace_the_cancellation() -> None:
     class _BrokenConnection(_DriverConnection):
         def terminate(self) -> None:
@@ -467,3 +566,212 @@ async def test_fetch_detached_by_a_lost_connection_keeps_the_cancellation() -> N
 
     assert task.cancelled()
     assert connection.events == ["fetch", "release"]
+
+
+async def _listened(
+    connection: _DriverConnection,
+    /,
+    *,
+    acquire_timeout: float = 30.0,
+    body: Coroutine[None, None, None] | None = None,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # takes the connection from the pool to listen on it, runs the body and leaves
+    pool: PostgresConnectionPool = _connection_pool(
+        monkeypatch,
+        connection,
+        acquire_timeout=acquire_timeout,
+    )
+    async with pool:
+        async with pool.acquire_listening_connection() as listening:
+            assert listening is connection
+            if body is not None:
+                await body
+
+
+@mark.asyncio
+async def test_listening_connection_left_normally_stops_listening_and_is_released(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _DriverConnection(stalled=False)
+
+    async with ctx.scope("test"):
+        await _listened(connection, monkeypatch=monkeypatch)
+
+    assert connection.events == ["UNLISTEN *", "release"]
+
+
+@mark.asyncio
+async def test_listening_connection_left_by_an_exception_is_terminated(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _DriverConnection(stalled=True)
+
+    async def failing() -> None:
+        raise ValueError("body failed")
+
+    async with ctx.scope("test"):
+        with raises(ValueError, match="body failed"):
+            await _listened(connection, body=failing(), monkeypatch=monkeypatch)
+
+    assert connection.events == ["terminate", "release"]
+
+
+@mark.asyncio
+async def test_listening_connection_left_by_a_cancellation_is_terminated(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _DriverConnection(stalled=True)
+    entered = Event()
+
+    async def listening() -> None:
+        entered.set()
+        await Event().wait()
+
+    async with ctx.scope("test"):
+        task = await _finished(
+            _listened(connection, body=listening(), monkeypatch=monkeypatch),
+            cancel_when=entered,
+        )
+
+    assert task.cancelled()
+    assert connection.events == ["terminate", "release"]
+
+
+@mark.asyncio
+async def test_listening_connection_failing_to_stop_listening_is_terminated(
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _FailingConnection(_DriverConnection):
+        async def execute(
+            self,
+            statement: str,
+            *args: Any,
+        ) -> str:
+            self.events.append(statement)
+            raise ConnectionResetError("reset by peer")
+
+    connection = _FailingConnection(stalled=False)
+
+    async with ctx.scope("test"):
+        await _listened(connection, monkeypatch=monkeypatch)
+
+    assert connection.events == ["UNLISTEN *", "terminate", "release"]
+    assert any(
+        "Failed to stop listening on Postgres connection, terminated it instead"
+        in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@mark.asyncio
+async def test_listening_connection_not_answering_its_unlisten_is_terminated(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # bounded by the acquire timeout, as the release of the pool is
+    connection = _DriverConnection(stalled=True, hanging="UNLISTEN *")
+
+    async with ctx.scope("test"):
+        task = await _finished(_listened(connection, acquire_timeout=0.01, monkeypatch=monkeypatch))
+
+    assert task.result() is None
+    assert connection.events == ["UNLISTEN *", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_listening_connection_cancelled_while_it_stops_listening_is_terminated(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _DriverConnection(stalled=True, hanging="UNLISTEN *")
+
+    async with ctx.scope("test"):
+        task = await _finished(
+            _listened(connection, monkeypatch=monkeypatch),
+            cancel_when=connection.hanging_entered,
+        )
+
+    assert task.cancelled()
+    assert connection.events == ["UNLISTEN *", "terminate", "release"]
+
+
+@mark.asyncio
+async def test_listening_connection_lost_meanwhile_is_released_without_a_warning(
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # asyncpg detaches the proxy of a lost connection, so every call on it raises
+    class _LostConnection(_DriverConnection):
+        async def execute(
+            self,
+            statement: str,
+            *args: Any,
+        ) -> str:
+            self.events.append(statement)
+            raise InterfaceError(
+                "cannot call Connection.execute(): connection has been released back to the pool"
+            )
+
+    connection = _LostConnection(stalled=False)
+
+    async with ctx.scope("test"):
+        await _listened(connection, monkeypatch=monkeypatch)
+
+    assert connection.events == ["UNLISTEN *", "terminate", "release"]
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@mark.asyncio
+async def test_listening_connection_left_in_a_transaction_is_terminated(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # the release rolls the transaction back, and an UNLISTEN made in it with it
+    connection = _DriverConnection(stalled=False)
+    connection.transactions = 1
+
+    async with ctx.scope("test"):
+        await _listened(connection, monkeypatch=monkeypatch)
+
+    assert connection.events == ["terminate", "release"]
+
+
+def test_listening_connection_of_a_pool_not_entered_raises() -> None:
+    with raises(PostgresException, match="not initialized"):
+        PostgresConnectionPool().acquire_listening_connection()
+
+
+@mark.asyncio
+async def test_listening_connection_not_acquired_in_time_raises(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    class _ExhaustedPool(_Pool):
+        def acquire(
+            self,
+            *,
+            timeout: float | None = None,
+        ) -> Any:
+            return _ExhaustedAcquireContext()
+
+    class _ExhaustedAcquireContext:
+        async def __aenter__(self) -> Any:
+            raise TimeoutError()
+
+    connection = _DriverConnection(stalled=False)
+    monkeypatch.setattr(client_module, "create_pool", lambda *_, **__: _ExhaustedPool(connection))
+    pool = PostgresConnectionPool(connection_limit=1)
+
+    async with ctx.scope("test"), pool:
+        with raises(PostgresException, match="Failed to acquire Postgres connection"):
+            async with pool.acquire_listening_connection():
+                pass
+
+    assert connection.events == []
+
+
+@mark.parametrize("connection_limit", (0, 1))
+def test_listening_store_needs_a_pool_of_two_connections(connection_limit: int) -> None:
+    with raises(ValueError, match=rf"connection_limit of at least 2.*got {connection_limit}"):
+        PostgresJobStore(PostgresConnectionPool(connection_limit=connection_limit))
+
+    PostgresJobStore(PostgresConnectionPool(connection_limit=connection_limit), waking="polling")
+    PostgresJobStore(PostgresConnectionPool(connection_limit=2))

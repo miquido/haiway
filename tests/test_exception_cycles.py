@@ -884,7 +884,7 @@ async def test_job_failure() -> None:
             job = await Jobs.spawn(failing_job, Request())
             try:
                 async with asyncio.timeout(5):
-                    await job.wait(interval=0.01)
+                    await job.wait()
 
             except JobException:
                 pass  # caught here - the task which entered the scope must not keep it
@@ -919,7 +919,7 @@ async def test_job_time_limit() -> None:
             detail: str | None = None
             try:
                 async with asyncio.timeout(5):
-                    await job.wait(interval=0.01)
+                    await job.wait()
 
             except JobException as exc:
                 detail = str(exc.detail)
