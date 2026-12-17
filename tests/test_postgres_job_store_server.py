@@ -2853,6 +2853,7 @@ async def test_wait_of_a_session_losing_claims_reads_after_a_part_of_the_spread(
         wakes_of(session).contended()
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
+        await asyncio.sleep(0.1)  # the read of the wait once it listens is over
 
         # taken by another session before the read: the wait goes on - recorded by SQL, which
         # notifies nobody, and told of once claimed, so the claim comes first however long it takes
