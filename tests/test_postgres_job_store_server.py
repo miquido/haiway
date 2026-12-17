@@ -67,6 +67,7 @@ from haiway.postgres import (
 )
 from haiway.postgres import jobs as jobs_module
 from haiway.types import Missing
+from tests.job_helpers import PostgresSchema, postgres_schema
 
 DSN: str | None = os.environ.get("HAIWAY_TEST_POSTGRES_DSN")
 
@@ -85,16 +86,11 @@ class Database:
 
     def __init__(
         self,
-        dsn: str,
-        schema: str,
-        admin: Any,  # asyncpg is untyped
+        schema: PostgresSchema,
     ) -> None:
-        self.schema: str = schema
-        self.admin: Any = admin
-        parts = urlsplit(dsn)
-        # the application name tells the connections of the test apart in pg_stat_activity
-        query = [*parse_qsl(parts.query), ("search_path", schema), ("application_name", schema)]
-        self.dsn: str = urlunsplit(parts._replace(query=urlencode(query)))
+        self.schema: str = schema.name
+        self.dsn: str = schema.dsn
+        self.admin: Any = schema.admin
 
     def pool(
         self,
@@ -170,19 +166,8 @@ class Database:
 @asynccontextmanager
 async def schema_of_its_own() -> AsyncGenerator[Database]:
     assert DSN is not None
-    schema = "haiway_test_" + uuid4().hex
-    admin: Any = await asyncpg.connect(DSN)
-    try:
-        await admin.execute(f"CREATE SCHEMA {schema}")
-        await admin.execute(f"SET search_path TO {schema}")
-        yield Database(DSN, schema, admin)
-
-    finally:
-        try:
-            await admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-
-        finally:
-            await admin.close()
+    async with postgres_schema(DSN) as schema:
+        yield Database(schema)
 
 
 @pytest_asyncio.fixture
@@ -203,6 +188,14 @@ async def elsewhere() -> AsyncGenerator[Database]:
     async with schema_of_its_own() as database:
         await database.migrate()
         yield database
+
+
+@pytest.fixture
+def slow_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+    # reads by the backoff of the waits which do not listen a minute apart: within a test, only
+    # notifications and changes of the listening wake them
+    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
+    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
 
 
 @pytest_asyncio.fixture
@@ -2525,11 +2518,9 @@ async def test_failed_notification_keeps_the_write_and_logs_the_error_type_only(
 @pytest.mark.asyncio
 async def test_writes_of_a_polling_store_wake_the_waits_of_a_listening_one(
     database: Database,
-    monkeypatch: pytest.MonkeyPatch,
+    slow_polling: None,
 ) -> None:
     # stores of either waking share the database: each one notifies whatever it listens to
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     async with (
         database.store().open() as session,
         database.store(waking="polling").open() as polling,
@@ -2556,12 +2547,11 @@ async def test_wait_reads_again_once_listening_again_and_finds_a_job_recorded_me
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    slow_polling: None,
 ) -> None:
     caplog.set_level(logging.INFO)
     # reads only when woken: a job recorded while the connection is lost notifies nobody, and
     # nothing is replayed once it listens again
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.5)
     async with database.store().open() as session:
         reads = completed_reads(monkeypatch, session)
@@ -2642,9 +2632,8 @@ async def test_listening_connection_is_one_of_the_pool(
 async def test_listening_connection_lost_is_replaced_by_one_of_the_pool(
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
+    slow_polling: None,
 ) -> None:
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.05)
     pool = PostgresConnectionPool.of(
         database.dsn,
@@ -2910,10 +2899,9 @@ async def test_listening_connection_dropped_silently_is_replaced_once_a_probe_ti
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    slow_polling: None,
 ) -> None:
     caplog.set_level(logging.INFO)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     monkeypatch.setattr(jobs_module, "_PROBE_INTERVAL", 0.2)
     monkeypatch.setattr(jobs_module, "_PROBE_TIMEOUT", 0.2)
     monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.05)
@@ -2953,10 +2941,9 @@ async def test_listening_connection_dropped_silently_is_replaced_once_a_probe_ti
 async def test_listening_connection_dropped_silently_while_it_listens_is_replaced(
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
+    slow_polling: None,
 ) -> None:
     # a LISTEN which is never answered holds up no probe: bounded as a probe is
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     monkeypatch.setattr(jobs_module, "_PROBE_TIMEOUT", 0.2)
     monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.05)
     proxy = _Proxy(database)
@@ -3016,10 +3003,8 @@ async def test_notification_which_does_not_parse_wakes_a_wait_to_read(
 async def test_outcome_wait_listens_to_the_settled_channel_only_when_needed(
     database: Database,
     session: JobsStoreSession,
-    monkeypatch: pytest.MonkeyPatch,
+    slow_polling: None,
 ) -> None:
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     identifier = await session.record(JobSpawn(name="job", argument=ARGUMENT))
     waiting = asyncio.create_task(session.await_outcome(JobOutcomeWait(identifier=identifier)))
     await listening_turns(session, True, channel=SETTLED)
@@ -3304,7 +3289,7 @@ async def test_notifications_of_another_schema_neither_wake_nor_end_the_waits(
     monkeypatch.setattr(jobs_module._Waiter, "wake", wake)
     # the notifications of runs of the tests in other schemas which do not parse, which wake
     # every wait - those of other tables, which parse, are what this test is about
-    monkeypatch.setattr(jobs_module._Wakes, "_wake_unparsed", lambda self, channel: None)
+    monkeypatch.setattr(jobs_module._Channeled, "wake_unparsed", lambda self: None)
     async with database.store().open() as session, elsewhere.store().open() as other:
         identifier = await session.record(JobSpawn(name="other", argument=ARGUMENT))
         claiming = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))

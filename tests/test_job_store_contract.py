@@ -17,7 +17,6 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from math import inf, nan
 from typing import Any, Literal
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 import pytest
@@ -25,7 +24,6 @@ import pytest_asyncio
 
 from haiway import JobException, ObservabilityLink, Pagination, State
 from haiway.context.jobs import Job, Jobs, JobsStore
-from haiway.context.jobs import memory as memory_module
 from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT, MINIMUM_SCHEDULE_PERIOD
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.store import JobsStoreSession
@@ -61,7 +59,7 @@ from haiway.context.jobs.types import (
     JobSummary,
 )
 from haiway.types import Missing
-from tests.job_helpers import settled_result
+from tests.job_helpers import postgres_schema, settled_result
 
 # the Postgres store runs in both of its waking modes
 type Kind = Literal["memory", "postgres", "postgres-polling"]
@@ -83,8 +81,6 @@ async def postgres_session(
 ) -> AsyncGenerator[tuple[JobsStoreSession, Any]]:
     # the session, and an admin connection to the schema of the test for direct SQL
     # imported here so the suite runs without the postgres extra
-    import asyncpg  # noqa: PLC0415
-
     from haiway.postgres import (  # noqa: PLC0415
         PostgresConnectionPool,
         PostgresJobStore,
@@ -92,28 +88,13 @@ async def postgres_session(
     )
 
     assert DSN is not None
-    schema: str = "haiway_contract_" + uuid4().hex
-    admin: Any = await asyncpg.connect(DSN)  # asyncpg is untyped
-    try:
-        await admin.execute(f"CREATE SCHEMA {schema}")
-        await admin.execute(f"SET search_path TO {schema}")
-        parts = urlsplit(DSN)
-        dsn: str = urlunsplit(
-            parts._replace(query=urlencode([*parse_qsl(parts.query), ("search_path", schema)]))
-        )
-        await migrate_postgres_jobs(PostgresConnectionPool.of(dsn, connection_limit=4))
+    async with postgres_schema(DSN) as schema:
+        await migrate_postgres_jobs(PostgresConnectionPool.of(schema.dsn, connection_limit=4))
         async with PostgresJobStore(
-            PostgresConnectionPool.of(dsn, connection_limit=8),
+            PostgresConnectionPool.of(schema.dsn, connection_limit=8),
             waking=waking,
         ).open() as opened:
-            yield opened, admin
-
-    finally:
-        try:
-            await admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-
-        finally:
-            await admin.close()
+            yield opened, schema.admin
 
 
 @pytest.fixture(params=("memory", "postgres", "postgres-polling"))
@@ -155,57 +136,41 @@ type Unchaining = Callable[[UUID, Literal["finished", "cancelled"]], Awaitable[N
 @pytest_asyncio.fixture
 async def unchained(kind: Kind) -> AsyncGenerator[tuple[JobsStoreSession, Unchaining]]:
     if kind == "memory":
-        # the in-memory store always records the successor: its internals are changed directly
-        jobs = memory_module._InMemoryJobs()
+        pytest.skip(
+            "only a store others can write to directly can hold a settled occurrence with no"
+            " successor, the in-memory store records it in the same step"
+        )
 
-        async def settle_in_memory(
+    async with postgres_session(waking(kind)) as (opened, admin):
+
+        async def settle_in_postgres(
             identifier: UUID,
             status: Literal["finished", "cancelled"],
         ) -> None:
-            job = jobs._jobs[identifier]
-            now: datetime = datetime.now(UTC)
             match status:
                 case "finished":
-                    job.attempts[-1] = job.attempts[-1].updating(end=JobAttemptFinished(ended=now))
-                    job.state = memory_module._Finished(CONTENT)
+                    await admin.execute(
+                        "UPDATE haiway_job_attempts"
+                        " SET ended = statement_timestamp(), outcome = 'finished'"
+                        " WHERE job = $1 AND ended IS NULL",
+                        identifier,
+                    )
+                    await admin.execute(
+                        "UPDATE haiway_jobs SET status = 'finished', result = $2::JSONB,"
+                        " claimable = NULL WHERE identifier = $1",
+                        identifier,
+                        CONTENT,
+                    )
 
                 case "cancelled":
-                    job.state = memory_module._Cancelled(now)
+                    await admin.execute(
+                        "UPDATE haiway_jobs SET status = 'cancelled',"
+                        " cancelled = statement_timestamp(), claimable = NULL"
+                        " WHERE identifier = $1",
+                        identifier,
+                    )
 
-        async with jobs.open() as opened:
-            yield opened, settle_in_memory
-
-    else:
-        async with postgres_session(waking(kind)) as (opened, admin):
-
-            async def settle_in_postgres(
-                identifier: UUID,
-                status: Literal["finished", "cancelled"],
-            ) -> None:
-                match status:
-                    case "finished":
-                        await admin.execute(
-                            "UPDATE haiway_job_attempts"
-                            " SET ended = statement_timestamp(), outcome = 'finished'"
-                            " WHERE job = $1 AND ended IS NULL",
-                            identifier,
-                        )
-                        await admin.execute(
-                            "UPDATE haiway_jobs SET status = 'finished', result = $2::JSONB,"
-                            " claimable = NULL WHERE identifier = $1",
-                            identifier,
-                            CONTENT,
-                        )
-
-                    case "cancelled":
-                        await admin.execute(
-                            "UPDATE haiway_jobs SET status = 'cancelled',"
-                            " cancelled = statement_timestamp(), claimable = NULL"
-                            " WHERE identifier = $1",
-                            identifier,
-                        )
-
-            yield opened, settle_in_postgres
+        yield opened, settle_in_postgres
 
 
 async def record(

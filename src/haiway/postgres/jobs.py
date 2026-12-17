@@ -1,6 +1,5 @@
 from asyncio import (
     FIRST_COMPLETED,
-    AbstractEventLoop,
     CancelledError,
     Future,
     Task,
@@ -28,7 +27,7 @@ from json import dumps, loads
 from math import ceil, inf, isfinite
 from secrets import SystemRandom
 from textwrap import indent
-from typing import Final, Literal, Protocol, final, get_args
+from typing import Any, Final, Literal, Protocol, final, get_args
 from uuid import UUID, uuid7
 
 from haiway.context import ctx
@@ -147,51 +146,50 @@ def _encode_token(
     ).decode()
 
 
-def _decode_token(token: PaginationToken) -> tuple[datetime, UUID]:
+def _decoded[Decoded](
+    token: PaginationToken,
+    decoding: Callable[[Any], Decoded],  # given the JSON as loads returns it, untyped
+    /,
+    *,
+    invalid: str,
+) -> Decoded:
     # never echoes the token: it is caller input
     if not isinstance(token, str):  # a token of another store
-        raise ValueError("Invalid job pagination token")
+        raise ValueError(invalid)
 
     try:
-        match loads(b64decode(token, altchars=b"-_", validate=True)):
-            case {"created": str() as created, "identifier": str() as identifier, **rest} if (
-                not rest
-            ):
-                position: datetime = datetime.fromisoformat(created)
-                if position.tzinfo is None:
-                    raise ValueError("no time zone")
-
-                return position, UUID(identifier)
-
-            case _:
-                raise ValueError("unexpected shape")
+        return decoding(loads(b64decode(token, altchars=b"-_", validate=True)))
 
     # RecursionError: a nesting too deep for the stack of the decoder
     except (ValueError, TypeError, RecursionError) as exc:
-        raise ValueError("Invalid job pagination token") from exc
+        raise ValueError(invalid) from exc
+
+
+def _keyset(payload: Any) -> tuple[datetime, UUID]:
+    match payload:
+        case {"created": str() as created, "identifier": str() as identifier, **rest} if not rest:
+            position: datetime = datetime.fromisoformat(created)
+            if position.tzinfo is None:
+                raise ValueError("no time zone")
+
+            return position, UUID(identifier)
+
+        case _:
+            raise ValueError("unexpected shape")
 
 
 def _encode_key_token(key: str) -> str:
     return urlsafe_b64encode(dumps({"key": key}).encode()).decode()
 
 
-def _decode_key_token(token: PaginationToken) -> str:
-    # never echoes the token: it is caller input
-    if not isinstance(token, str):  # a token of another store
-        raise ValueError("Invalid job schedule pagination token")
+def _schedule_key(payload: Any) -> str:
+    match payload:
+        # a key with NUL is none this store handed out: PostgreSQL TEXT cannot hold it
+        case {"key": str() as key, **rest} if key and "\x00" not in key and not rest:
+            return key
 
-    try:
-        match loads(b64decode(token, altchars=b"-_", validate=True)):
-            # a key with NUL is none this store handed out: PostgreSQL TEXT cannot hold it
-            case {"key": str() as key, **rest} if key and "\x00" not in key and not rest:
-                return key
-
-            case _:
-                raise ValueError("unexpected shape")
-
-    # RecursionError: a nesting too deep for the stack of the decoder
-    except (ValueError, TypeError, RecursionError) as exc:
-        raise ValueError("Invalid job schedule pagination token") from exc
+        case _:
+            raise ValueError("unexpected shape")
 
 
 def _unexpected(
@@ -387,6 +385,19 @@ def _rejecting(name: str) -> Generator[None]:
         raise JobContentRejected(f"Job store {name} cannot hold the content given") from None
 
 
+async def _chained(
+    connection: PostgresConnection,
+    changed: Sequence[PostgresRow],
+    identifier: UUID,
+) -> Sequence[PostgresRow]:
+    # the jobs changed and the successor the chain records, in the transaction of the settling,
+    # when the statement finds the job settled and still the occurrence of its schedule
+    return (
+        *changed,
+        *await connection.fetch(JOB_SCHEDULE_CHAIN_STATEMENT, identifier, uuid7()),
+    )
+
+
 async def _notify(
     connection: PostgresConnection,
     changed: Sequence[PostgresRow],
@@ -416,14 +427,19 @@ async def _notify(
 # read - the settling of its job, or one which does not parse, which anyone can send, so it is
 # read by the pacing - or a job of its names is claimable sooner, from the loop time given
 type _Woken = Literal["read", "due", "notified"] | float
+# what a waiter holds: what woke it, or the closing of its session, which it keeps from then on
+type _Wake = _Woken | Literal["closed"]
 
 
 def _merged(
-    earlier: _Woken,
-    later: _Woken,
-) -> _Woken:
-    # a read covers every other cause, a job due now a read by the pacing - the claim made then
-    # reads the store - and a read by the pacing any job due later
+    earlier: _Wake,
+    later: _Wake,
+) -> _Wake:
+    # the closing covers every other cause, a read any but it, a job due now a read by the pacing
+    # - the claim made then reads the store - and a read by the pacing any job due later
+    if "closed" in (earlier, later):
+        return "closed"
+
     if "read" in (earlier, later):
         return "read"
 
@@ -441,12 +457,8 @@ def _resolve(future: Future[None]) -> None:
         future.set_result(None)
 
 
-def _until(
-    loop: AbstractEventLoop,
-    deadline: float | None,
-) -> float | None:
-    # seconds until a loop time, None for no deadline
-    return None if deadline is None else deadline - loop.time()
+def _closed() -> PostgresException:
+    return PostgresException("Job store session is closed")
 
 
 @final
@@ -456,12 +468,12 @@ class _Waiter:
     __slots__ = ("_waiting", "_woken")
 
     def __init__(self) -> None:
-        self._woken: _Woken | None = None  # None when nothing woke it since it last looked
+        self._woken: _Wake | None = None  # None when nothing woke it since it last looked
         self._waiting: Future[None] | None = None  # set while it waits
 
     def wake(
         self,
-        woken: _Woken,
+        woken: _Wake,
         /,
     ) -> None:
         self._woken = woken if self._woken is None else _merged(self._woken, woken)
@@ -474,7 +486,7 @@ class _Waiter:
         /,
     ) -> _Woken | None:
         # what woke it since it last looked, waited for when nothing did yet - None once `after`
-        # seconds passed first, when given
+        # seconds passed first, when given - raising once its session closed
         if self._woken is None:
             loop = get_running_loop()
             waiting: Future[None] = loop.create_future()
@@ -488,9 +500,13 @@ class _Waiter:
                 if timer is not None:
                     timer.cancel()
 
-        woken: _Woken | None = self._woken
-        self._woken = None
-        return woken
+        match self._woken:
+            case "closed":
+                raise _closed()
+
+            case woken:
+                self._woken = None
+                return woken
 
 
 @final
@@ -518,7 +534,6 @@ class _Pacing:
 
 
 async def _paused(
-    wakes: _Wakes,
     waiter: _Waiter,
     until: float,
     /,
@@ -528,7 +543,6 @@ async def _paused(
     loop = get_running_loop()
     while (left := until - loop.time()) > 0:
         await waiter.woken(left)
-        wakes.check_open()
 
 
 async def _claimable_woken(
@@ -551,8 +565,7 @@ async def _claimable_woken(
             ending = reading
             ended = "read"
 
-        woken: _Woken | None = await waiter.woken(_until(loop, ending))
-        wakes.check_open()
+        woken: _Woken | None = await waiter.woken(None if ending is None else ending - loop.time())
         match woken:
             case None:
                 return ended
@@ -668,6 +681,99 @@ class _Supervised:
         )
 
 
+def _claimable_notified(notified: str, /) -> tuple[str, _Woken] | None:
+    # the name and the wake of a notification of a job claimable, None when the delay or the
+    # name does not parse
+    milliseconds, separator, name = notified.partition(" ")
+    try:
+        delay: int = int(milliseconds)
+        woken: _Woken = "due" if delay <= 0 else get_running_loop().time() + delay / 1000
+
+    except ValueError, OverflowError:  # not a number, or none a float holds
+        return None
+
+    if not separator:
+        return None
+
+    return name, woken
+
+
+def _settled_notified(notified: str, /) -> tuple[UUID, _Woken] | None:
+    # the job of a notification of a settling, None when the identifier does not parse
+    try:
+        return UUID(notified), "notified"
+
+    except ValueError:
+        return None
+
+
+@final
+class _Channeled[Key]:
+    # the waits of a session woken by the notifications of one channel, under the key its
+    # payloads name, and how a payload names it
+    __slots__ = ("_parsed", "_unparsed", "channel", "waiters")
+
+    def __init__(
+        self,
+        channel: _Channel,
+        parsed: Callable[[str], tuple[Key, _Woken] | None],
+    ) -> None:
+        self.channel: _Channel = channel
+        self._parsed: Callable[[str], tuple[Key, _Woken] | None] = parsed
+        # kept in step by the registration of a wait
+        self.waiters: dict[Key, set[_Waiter]] = {}
+        # whether its waits are to be woken by a notification which did not parse, once for
+        # every one received until they are
+        self._unparsed: bool = False
+
+    def add(
+        self,
+        waiter: _Waiter,
+        keys: Collection[Key],
+    ) -> None:
+        for key in keys:
+            self.waiters.setdefault(key, set()).add(waiter)
+
+    def discard(
+        self,
+        waiter: _Waiter,
+        keys: Collection[Key],
+    ) -> None:
+        for key in keys:
+            registered: set[_Waiter] = self.waiters[key]
+            registered.discard(waiter)
+            if not registered:
+                del self.waiters[key]
+
+    def notified(
+        self,
+        notified: str,
+        /,
+    ) -> None:
+        match self._parsed(notified):
+            case None:
+                self.wake_unparsed()
+
+            case (key, woken):
+                for waiter in self.waiters.get(key, ()):
+                    waiter.wake(woken)
+
+    def wake_unparsed(self) -> None:
+        # once for all of the notifications which do not parse received until the waits are
+        # woken: each one costs no more than a lookup
+        if self._unparsed:
+            return
+
+        self._unparsed = True
+        get_running_loop().call_soon(self._wake_all)
+
+    def _wake_all(self) -> None:
+        self._unparsed = False
+        for registered in self.waiters.values():
+            for waiter in registered:
+                waiter.wake("notified")
+
+
 # how the waits of the store learn about changes: notifications on a connection listening to the
 # channels of the schema, or reading the store again after a backoff alone
 type _Waking = Literal["notifications", "polling"]
@@ -681,14 +787,13 @@ type _WakingState = Literal["polling", "unstarted", "closed"] | _Supervised
 class _Wakes:
     # the waits of a session in progress and what wakes them, used on the loop of the session only
     __slots__ = (
-        "_claim_waiters",
+        "_claimable",
         "_context",
-        "_outcome_waiters",
         "_pool",
         "_relation",
+        "_settled",
         "_spread",
         "_state",
-        "_unparsed",
         "_waiters",
         "claim_pacing",
     )
@@ -706,16 +811,20 @@ class _Wakes:
         self._relation: int = relation
         # the context of the opening of the session, where the supervisor runs and logs
         self._context: Context = context
-        self._state: _WakingState = "polling" if waking == "polling" else "unstarted"
+        self._state: _WakingState
+        match waking:
+            case "polling":
+                self._state = "polling"
+
+            case "notifications":
+                self._state = "unstarted"
+
         # every wait in progress, and the waits for claimable jobs under each name, cut as the
         # notifications cut it, and the waits for an outcome under its job - kept in step by
         # the registration of a wait
         self._waiters: set[_Waiter] = set()
-        self._claim_waiters: dict[str, set[_Waiter]] = {}
-        self._outcome_waiters: dict[UUID, set[_Waiter]] = {}
-        # the channels whose waits are to be woken by a notification which did not parse, once
-        # for every one received until they are
-        self._unparsed: set[_Channel] = set()
+        self._claimable: _Channeled[str] = _Channeled(JOBS_CLAIMABLE_CHANNEL, _claimable_notified)
+        self._settled: _Channeled[UUID] = _Channeled(JOBS_SETTLED_CHANNEL, _settled_notified)
         self._spread: float = 0.0
         # the reads of the waits for claimable jobs, kept from one wait to the next: the runtime
         # waits again after a bound of its own
@@ -749,10 +858,6 @@ class _Wakes:
         if self.listening(JOBS_CLAIMABLE_CHANNEL):
             self.claim_pacing.found()
 
-    def check_open(self) -> None:
-        if self._state == "closed":
-            raise PostgresException("Job store session is closed")
-
     def listening(
         self,
         channel: _Channel,
@@ -767,9 +872,8 @@ class _Wakes:
         /,
     ) -> Generator[_Waiter]:
         with self._waiting(
-            self._claim_waiters,
+            self._claimable,
             {name[:JOBS_NOTIFIED_NAME_LENGTH] for name in names},
-            JOBS_CLAIMABLE_CHANNEL,
         ) as waiter:
             yield waiter
 
@@ -779,38 +883,30 @@ class _Wakes:
         identifier: UUID,
         /,
     ) -> Generator[_Waiter]:
-        with self._waiting(
-            self._outcome_waiters,
-            (identifier,),
-            JOBS_SETTLED_CHANNEL,
-        ) as waiter:
+        with self._waiting(self._settled, (identifier,)) as waiter:
             yield waiter
 
     @contextmanager
     def _waiting[Key](
         self,
-        waiters: dict[Key, set[_Waiter]],
+        channeled: _Channeled[Key],
         keys: Collection[Key],
-        channel: _Channel,
     ) -> Generator[_Waiter]:
+        if self._state == "closed":
+            raise _closed()
+
         waiter: _Waiter = _Waiter()
         self._waiters.add(waiter)
-        for key in keys:
-            waiters.setdefault(key, set()).add(waiter)
-
+        channeled.add(waiter, keys)
         if keys:
-            self._need(channel)
+            self._need(channeled.channel)
 
         try:
             yield waiter
 
         finally:
             self._waiters.discard(waiter)
-            for key in keys:
-                registered: set[_Waiter] = waiters[key]
-                registered.discard(waiter)
-                if not registered:
-                    del waiters[key]
+            channeled.discard(waiter, keys)
 
     def _need(
         self,
@@ -840,7 +936,9 @@ class _Wakes:
     async def close(self) -> None:
         state: _WakingState = self._state
         self._state = "closed"
-        self._wake_every()
+        for waiter in self._waiters:  # each one raises from now on
+            waiter.wake("closed")
+
         if not isinstance(state, _Supervised):
             return
 
@@ -1005,78 +1103,14 @@ class _Wakes:
         if relation is not None and relation != self._relation:
             return  # of another table
 
-        if channel == JOBS_SETTLED_CHANNEL:
-            if relation is None or not self._settled(notified):
-                self._wake_unparsed(JOBS_SETTLED_CHANNEL)
+        for channeled in (self._claimable, self._settled):
+            if channeled.channel == channel:
+                match relation:
+                    case None:
+                        channeled.wake_unparsed()
 
-        elif channel == JOBS_CLAIMABLE_CHANNEL:
-            if relation is None or not self._claimable(notified):
-                self._wake_unparsed(JOBS_CLAIMABLE_CHANNEL)
-
-    def _settled(
-        self,
-        notified: str,
-        /,
-    ) -> bool:
-        # False when the identifier does not parse
-        try:
-            identifier: UUID = UUID(notified)
-
-        except ValueError:
-            return False
-
-        for waiter in self._outcome_waiters.get(identifier, ()):
-            waiter.wake("notified")
-
-        return True
-
-    def _claimable(
-        self,
-        notified: str,
-        /,
-    ) -> bool:
-        # False when the delay or the name does not parse
-        milliseconds, separator, name = notified.partition(" ")
-        try:
-            delay: int = int(milliseconds)
-            woken: _Woken = "due" if delay <= 0 else get_running_loop().time() + delay / 1000
-
-        except ValueError, OverflowError:  # not a number, or none a float holds
-            return False
-
-        if not separator:
-            return False
-
-        for waiter in self._claim_waiters.get(name, ()):
-            waiter.wake(woken)
-
-        return True
-
-    def _wake_unparsed(
-        self,
-        channel: _Channel,
-        /,
-    ) -> None:
-        # once for all of the notifications which do not parse received until the waits are
-        # woken: each one costs no more than a lookup
-        if channel in self._unparsed:
-            return
-
-        self._unparsed.add(channel)
-        get_running_loop().call_soon(self._wake_channel, channel)
-
-    def _wake_channel(
-        self,
-        channel: _Channel,
-        /,
-    ) -> None:
-        self._unparsed.discard(channel)
-        waiters: Mapping[str, set[_Waiter]] | Mapping[UUID, set[_Waiter]] = (
-            self._claim_waiters if channel == JOBS_CLAIMABLE_CHANNEL else self._outcome_waiters
-        )
-        for registered in waiters.values():
-            for waiter in registered:
-                waiter.wake("notified")
+                    case int():
+                        channeled.notified(notified)
 
 
 @final
@@ -1408,8 +1442,9 @@ class _PostgresJobs:
                         # bound on, the first job of another name
                         claimable, identifier = bound
 
-                    # otherwise taken between the candidate query and the lock: looked for again
-                    # from the same keyset, which no longer finds it
+                    # otherwise not ready on the recheck, which the lock checked already on what
+                    # was committed - only a clock of the server going back leads here: looked for
+                    # again from the same keyset, which no longer finds it
 
                 if lost:
                     # every candidate was taken by another claim: the waits of this session
@@ -1431,13 +1466,11 @@ class _PostgresJobs:
         with wakes.claim_waiting(names) as waiter:
             # while polling, the first read by the pacing as well, as a claim finding nothing
             # counts as a read - sooner once a change of the listening wakes the wait
-            wakes.check_open()
             pause: float = pacing.ready - loop.time()
             if pause > 0 and not wakes.listening(JOBS_CLAIMABLE_CHANNEL):
                 await waiter.woken(pause)
 
             while True:
-                wakes.check_open()
                 if not names:  # matches nothing, no statement needed: until the session closes
                     await waiter.woken(None)
                     continue
@@ -1473,7 +1506,6 @@ class _PostgresJobs:
                     return
 
                 await _paused(
-                    wakes,
                     waiter,
                     max(loop.time() + SystemRandom().uniform(0.0, spread), pacing.ready),
                 )
@@ -1507,7 +1539,6 @@ class _PostgresJobs:
         # registered before the first read: a settling committed after it wakes the wait
         with wakes.outcome_waiting(identifier) as waiter:
             while True:
-                wakes.check_open()
                 # terminated when cancelled, as the read of a wait for claimable jobs: the runtime
                 # cancels a wait after its bound, and a caller whenever it likes
                 outcome: JobFetchOutcome = await self._outcome_of(
@@ -1526,8 +1557,7 @@ class _PostgresJobs:
                 elif await waiter.woken(None) == "notified":
                     # its settling, or a notification which does not parse: the first read at
                     # once, the next by the pacing - a change of the listening reads at once
-                    wakes.check_open()
-                    await _paused(wakes, waiter, pacing.ready)
+                    await _paused(waiter, pacing.ready)
                     pacing.missed()
 
     async def _release(
@@ -1570,14 +1600,7 @@ class _PostgresJobs:
                     if locked[0].get_str("schedule") is not None and isinstance(
                         release.outcome, JobFinish | JobFail
                     ):
-                        changed = (
-                            *changed,
-                            *await connection.fetch(
-                                JOB_SCHEDULE_CHAIN_STATEMENT,
-                                release.identifier,
-                                uuid7(),
-                            ),
-                        )
+                        changed = await _chained(connection, changed, release.identifier)
 
                 await _notify(connection, changed)
 
@@ -1595,14 +1618,7 @@ class _PostgresJobs:
                     )
                     # cancelled now, by this statement, and recorded by a schedule
                     if changed and changed[0].get_str("schedule") is not None:
-                        changed = (
-                            *changed,
-                            *await connection.fetch(
-                                JOB_SCHEDULE_CHAIN_STATEMENT,
-                                identifier,
-                                uuid7(),
-                            ),
-                        )
+                        changed = await _chained(connection, changed, identifier)
 
                 await _notify(connection, changed)
 
@@ -1629,7 +1645,9 @@ class _PostgresJobs:
         limit: int = int.__index__(pagination.limit)
         check_page_limit(limit)
         after: tuple[datetime, UUID] | None = (
-            None if pagination.token is None else _decode_token(pagination.token)
+            None
+            if pagination.token is None
+            else _decoded(pagination.token, _keyset, invalid="Invalid job pagination token")
         )
         if any(
             matching is not None and not matching for matching in (identifiers, names, statuses)
@@ -1784,7 +1802,13 @@ class _PostgresJobs:
         limit: int = int.__index__(pagination.limit)
         check_page_limit(limit)
         after: str | None = (
-            None if pagination.token is None else _decode_key_token(pagination.token)
+            None
+            if pagination.token is None
+            else _decoded(
+                pagination.token,
+                _schedule_key,
+                invalid="Invalid job schedule pagination token",
+            )
         )
         if keys is not None and not keys:
             return Paginated((), pagination=pagination.with_token(None))

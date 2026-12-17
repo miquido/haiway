@@ -1119,6 +1119,24 @@ async def test_outcome_wait_reads_the_job_again_backing_off_until_it_is_settled(
 
 
 @pytest.mark.asyncio
+async def test_waits_made_once_the_session_closed_raise_without_a_statement(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"due": 0.0}]
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+
+    with raises(PostgresException, match=r"^Job store session is closed$"):
+        await session.await_claimable(JobClaimWait(names={"job"}))
+
+    with raises(PostgresException, match=r"^Job store session is closed$"):
+        await session.await_outcome(JobOutcomeWait(identifier=IDENTIFIER))
+
+    assert len(pool.connection.calls) == before
+
+
+@pytest.mark.asyncio
 async def test_outcome_wait_of_an_unknown_job_is_missing_at_once(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -2133,13 +2151,13 @@ async def test_waits_ended_or_cancelled_leave_no_registration(
 
     task = asyncio.create_task(waiting())
     await asyncio.sleep(0)
-    assert wakes._claim_waiters and wakes._outcome_waiters and wakes._waiters
+    assert wakes._claimable.waiters and wakes._settled.waiters and wakes._waiters
     task.cancel()
     with raises(asyncio.CancelledError):
         await task
 
-    assert wakes._claim_waiters == {}
-    assert wakes._outcome_waiters == {}
+    assert wakes._claimable.waiters == {}
+    assert wakes._settled.waiters == {}
     assert wakes._waiters == set()
     await wakes.close()
 
@@ -2153,12 +2171,19 @@ async def test_closing_wakes_every_wait_and_stops_the_listening(
         supervisor = wakes._state.supervisor
         await asyncio.sleep(0)
         await wakes.close()
-        assert await _woken(claim) == "read"
-        assert await _woken(outcome) == "read"
+        for waiter in (claim, outcome, claim):  # and keeps raising
+            with raises(PostgresException, match=r"^Job store session is closed$"):
+                await _woken(waiter)
+
+        # a wake after the closing does not cover it
+        claim.wake("read")
+        with raises(PostgresException, match=r"^Job store session is closed$"):
+            await _woken(claim)
 
     assert supervisor.cancelled()
     with raises(PostgresException, match=r"^Job store session is closed$"):
-        wakes.check_open()
+        with wakes.claim_waiting(["a"]):
+            pass
 
 
 class _Listening:
