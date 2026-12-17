@@ -2,6 +2,18 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.74.1
+
+### Fixed
+
+- Documentation: `PostgresConnectionPool.acquire_listening_connection()` states that a
+  cancellation arriving while a connection already listening to nothing is returned to the pool
+  leaves the release to finish, as for every connection of the pool.
+- Documentation: the 60 seconds bound of the reads of the waits is the one of the jobs runtime,
+  not of waits called on a store session directly, and scheduled, delayed, retried and
+  deadline-expired jobs start at their due time except for the up to 2 seconds of claim backoff of
+  a worker whose recent claims found nothing.
+
 ## 0.74.0
 
 ### Added
@@ -20,15 +32,18 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - Store-owned waits replace the polling of Jobs. After an empty claim a worker waits on the store
   until a job of its registered names may be claimable, so scheduled, delayed, retried and
   deadline-expired jobs start at their due time and a spawned job within milliseconds with the
-  notifications; idle workers read the store again at least every 60 seconds. `Job.wait()` waits
-  through the store and returns once the job settles, instead of reading it every `interval`.
+  notifications; a worker whose recent claims found nothing may start a job up to 2 seconds late,
+  as claims are paced. The runtime reads the store again at least every 60 seconds in the waits of
+  idle workers and of `Job.wait()`. `Job.wait()` waits through the store and returns once the job
+  settles, instead of reading it every `interval`.
 - `PostgresJobStore(pool, waking="notifications" | "polling")`: by default each open store
   session listens to the channels `haiway_jobs_claimable` and `haiway_jobs_settled`, which every
   store notifies itself, with either `waking`, in a statement of its own after each of its writes
   committed (never inside the writing transaction, which would serialize every notifying commit of
   the cluster). A crash or a lost connection between the commit and the notification, and a write
   made to the tables with SQL outside of a store, notify nobody and are noticed by listening waits
-  at their next read, at the latest after 60 seconds; a failed notification is logged and not
+  at their next read, at the latest after the 60 seconds the runtime bounds its waits to (a wait
+  called on the store session directly has no such bound); a failed notification is logged and not
   raised. A session that waits listens on one connection held from its pool, kept alive by a probe,
   replaced by another one of the pool when lost and returned to it listening to nothing when the
   session closes, so the pool of a listening store needs a `connection_limit` of at least 2

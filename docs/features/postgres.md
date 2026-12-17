@@ -562,9 +562,11 @@ database.
 A notification sent inside the writing transaction would serialize every notifying commit of the
 cluster on one lock held through the flush of the log, which caps the write throughput; sent after
 the commit, it does not. A crash or a lost connection between the commit and the notification, and a
-write made to the tables with SQL outside of a store, notify nobody, and the waits notice such a
-change at their read of at least every 60 seconds. A notification which fails is logged, by the type
-of its error only, and not raised, as the write committed already.
+write made to the tables with SQL outside of a store, notify nobody. The waits of the jobs runtime,
+those of its workers and `Job.wait()`, are bound to read the store at least every 60 seconds, and
+notice such a change then; a wait called on the store session directly has no such bound. A
+notification which fails is logged, by the type of its error only, and not raised, as the write
+committed already.
 
 The channels are shared by every schema of the database, so each session drops the notifications of
 a table other than its own: stores in separate schemas of one database never wake each other.
