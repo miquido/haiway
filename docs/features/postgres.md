@@ -176,6 +176,12 @@ saves one round trip per use. Choose it only for a pool whose users leave no ses
 such as the pool of the [job store](#the-pool). The pool exposes the resolved `connection_limit` as
 a read-only property.
 
+`acquire_listening_connection()` lends the `asyncpg` connection of the pool itself, for `LISTEN`
+with its `add_listener`, which a released connection loses. It counts against `connection_limit` and
+waits at most `acquire_timeout` like any acquisition. Leaving it normally runs `UNLISTEN *` and
+returns the connection to the pool; leaving it by an exception or a cancellation, or with the
+connection lost, terminates it, and the pool replaces it.
+
 ### Connection pooling proxies
 
 `asyncpg` names and caches every prepared statement per connection, which is server-side session
@@ -460,8 +466,9 @@ database holding any of its tables.
 Size the pool for its users: a worker needs about `concurrency_limit` plus a couple of connections,
 since each running job releases through the pool, and claims and the reads of `Job.result()` and
 `Job.wait()` share it. A process which only spawns and reads needs enough for its concurrent spawns
-and reads. With the notifications, each open store session that waits holds one more connection
-outside of the pool, see [Waiting and Notifications](#waiting-and-notifications).
+and reads. With the notifications, each open store session that waits holds one connection of the
+pool for listening, so the pool needs a `connection_limit` of at least 2 - count one connection more
+for it, see [Waiting and Notifications](#waiting-and-notifications).
 
 Every runtime opened on the store runs the jobs registered in its process, except one with
 `concurrency_limit=0`, which only spawns, see
@@ -570,12 +577,15 @@ which found nothing, see [The Runtime](../guides/jobs.md#the-runtime). The runti
 again at least every 60 seconds whatever happens, so a change which no notification told of is
 noticed by then.
 
-Each open store session that waits uses one dedicated connection outside of the pool, as a pool
-clears listeners on release: a process uses the pool limit plus one connection for each such
-session. The connection is probed with `SELECT 1` every 15 seconds, and a probe which takes more
-than 5 seconds replaces it. A lost connection is made again automatically, after a pause growing
-from 0.1 to 5 seconds. While it is down the waits poll the store, 0.05 seconds at first, doubling up
-to 2 seconds, and still start due jobs on time. After it listens again every wait reads the store.
+Each open store session that waits holds one connection of its pool from its first wait until it
+closes, as a pool clears listeners on release, so a process never uses more connections than the
+pool limit. `PostgresJobStore` raises `ValueError` for a listening store whose pool has a
+`connection_limit` below 2, which would leave no connection for its other operations: use a larger
+pool, or `waking="polling"`. The connection is probed with `SELECT 1` every 15 seconds, and a probe
+which takes more than 5 seconds replaces it. A lost connection is terminated and replaced by another
+one of the pool automatically, after a pause growing from 0.1 to 5 seconds. While it is down the
+waits poll the store, 0.05 seconds at first, doubling up to 2 seconds, and still start due jobs on
+time. After it listens again every wait reads the store.
 
 `waking="polling"` keeps no connection and uses only the polling. Use it behind a pooler which does
 not support `LISTEN`, see [Connection pooling proxies](#connection-pooling-proxies), where the

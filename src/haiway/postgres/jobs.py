@@ -117,6 +117,9 @@ _PROBE_STATEMENT: Final[str] = "SELECT 1"
 # doubled after every failure and back to the least once a probe answered
 _RECONNECT_DELAY_MIN: Final[float] = 0.1
 _RECONNECT_DELAY_MAX: Final[float] = 5.0
+# the least connections of the pool of a listening store: one held by the listening of a session,
+# one at least for its other operations, which would wait for the held one otherwise
+_LISTENING_CONNECTION_LIMIT_MIN: Final[int] = 2
 # seconds over which a wait spreads the read of a job due now once claims of its session lost a
 # job to other sessions: none while its claims win, at least the least once one lost, doubled
 # after each one lost up to the most - every session woken for one job reads at once otherwise,
@@ -586,8 +589,6 @@ class _ListeningConnection(Protocol):
         /,
     ) -> str: ...
 
-    def terminate(self) -> None: ...
-
 
 @final
 class _Reconnection:
@@ -825,7 +826,7 @@ class _Wakes:
         self._state = "closed"
         self._wake_every()
         if isinstance(state, _Supervised):
-            # a connection made meanwhile is terminated by the supervisor as it ends
+            # the cancellation terminates the connection of the supervisor, the pool replaces it
             state.supervisor.cancel()
             await wait((state.supervisor,))
 
@@ -852,21 +853,18 @@ class _Wakes:
     ) -> None:
         reconnection: _Reconnection = _Reconnection()
         while True:  # until cancelled by the closing
-            connection: _ListeningConnection | None = None
             try:
-                # assigned in the step the connection is made, so the cancellation of the closing
-                # terminates it below - asyncpg closes one it was making
-                connection = await self._connect()
-                await self._listen(supervised, connection, reconnection)
+                # a connection of the pool, kept while it listens: terminated when it is left by
+                # a failure or the cancellation of the closing, so the pool replaces it
+                async with self._pool.acquire_listening_connection() as connection:
+                    await self._listen(supervised, connection, reconnection)
+
                 reconnection.failed("connection closed")
 
             except Exception as exc:
                 reconnection.failed(exc.__class__.__qualname__)
 
             finally:
-                if connection is not None:
-                    connection.terminate()
-
                 if supervised.listening:
                     # the waits read the store periodically until it listens again
                     supervised.listening = frozenset()
@@ -921,10 +919,6 @@ class _Wakes:
 
             reconnection.answered()
             probing = loop.time() + _PROBE_INTERVAL
-
-    async def _connect(self) -> _ListeningConnection:
-        # typed as the supervisor uses it: asyncpg does not annotate its connection
-        return await self._pool._connect()  # pyright: ignore[reportPrivateUsage]
 
     def _notified(
         self,
@@ -1804,9 +1798,10 @@ def PostgresJobStore(
     a listening wait notices such a change when it reads again for another reason, at the latest
     at the bound of 60 seconds of the runtime, a polling one at its next read. A notification
     which fails is logged, by the type of its error only, and not raised, as the write committed
-    already. With ``waking="notifications"`` each session listens on one
-    connection of its own outside the pool, probed for liveness and reconnected when lost, and
-    every wait reads again after a reconnect. While that connection is down, and with
+    already. With ``waking="notifications"`` each session holds one connection of its pool from
+    its first wait until it closes, listening on it, probed for liveness and replaced by another
+    one of the pool when lost, and every wait reads again after a reconnect - so a listening
+    store's pool needs a ``connection_limit`` of at least 2. While that connection is down, and with
     ``waking="polling"``, a wait reads again after 0.05 seconds, doubling up to 2 seconds, or at
     the claimable time when it comes sooner, so a job recorded or given back meanwhile is noticed
     up to 2 seconds late. A wait for an outcome reads the job once, then again on its notification,
@@ -1825,8 +1820,8 @@ def PostgresJobStore(
     pool : PostgresConnectionPool
         The pool of the store.
     waking : Literal["notifications", "polling"], default "notifications"
-        How waits learn about changes: through ``LISTEN`` on a connection of their own, or by
-        reading again after a backoff, for a pooler which does not support ``LISTEN`` such as
+        How waits learn about changes: through ``LISTEN`` on a connection held from the pool, or
+        by reading again after a backoff, for a pooler which does not support ``LISTEN`` such as
         PgBouncer in transaction mode.
 
     Returns
@@ -1837,7 +1832,10 @@ def PostgresJobStore(
     Raises
     ------
     ValueError
-        From the operations of its session: for a time limit which is not finite, above 0 and
+        When ``waking`` is ``"notifications"`` and the ``connection_limit`` of ``pool`` is below
+        2: the connection held for listening would leave none for the operations of the store.
+        Use a larger pool, or ``waking="polling"``, which works with a single connection. Also
+        from the operations of its session: for a time limit which is not finite, above 0 and
         at most ``MAXIMUM_TIME_LIMIT`` (365 days) in ``claim``, for a retry delay which is not
         finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, for a limit
         outside 1 to 1000 or a malformed pagination token in ``query`` and ``schedules``, and
@@ -1851,6 +1849,20 @@ def PostgresJobStore(
         missing, from every operation when a statement fails or no connection is acquired in
         time, and from a value of a column the store does not know.
     """
+    match waking:
+        case "notifications":
+            # a policy of the store: the pool raises nothing, its acquisitions only wait
+            if pool.connection_limit < _LISTENING_CONNECTION_LIMIT_MIN:
+                raise ValueError(
+                    "PostgresJobStore with waking='notifications' needs a pool with a"
+                    f" connection_limit of at least {_LISTENING_CONNECTION_LIMIT_MIN}, one of them"
+                    f" listening, got {pool.connection_limit} - use a larger pool or"
+                    " waking='polling'"
+                )
+
+        case "polling":
+            pass
+
     return JobsStore(opening=_PostgresJobs(pool, waking=waking).open)
 
 

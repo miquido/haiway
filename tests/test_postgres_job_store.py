@@ -2,7 +2,8 @@ import asyncio
 import contextvars
 import re
 from base64 import urlsafe_b64encode
-from collections.abc import Generator, Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from json import dumps
 from types import TracebackType
@@ -1897,14 +1898,16 @@ async def test_schedule_of_content_the_database_cannot_hold_is_rejected_without_
 
 
 def _wakes(monkeypatch: MonkeyPatch) -> Any:
-    # the wakes of a session whose listening connection is never made: its notifications are
-    # given by hand
-    async def connect(**_: Any) -> Any:
+    # the wakes of a session whose listening connection is never acquired: its notifications
+    # are given by hand
+    @asynccontextmanager
+    async def never_acquired(_: PostgresConnectionPool) -> AsyncGenerator[Any]:
         await asyncio.Event().wait()
+        yield
 
-    monkeypatch.setattr(client_module, "connect", connect)
+    monkeypatch.setattr(PostgresConnectionPool, "acquire_listening_connection", never_acquired)
     return jobs_module._Wakes(
-        PostgresConnectionPool(connection_limit=1),
+        PostgresConnectionPool(connection_limit=2),
         "notifications",
         RELATION,
         contextvars.copy_context(),
