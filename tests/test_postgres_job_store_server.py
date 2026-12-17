@@ -2809,6 +2809,18 @@ def backed_off(session: JobsStoreSession) -> None:
 
 
 @pytest.mark.asyncio
+async def test_wait_of_a_closed_polling_session_backed_off_raises_at_once(
+    database: Database,
+) -> None:
+    async with database.store(waking="polling").open() as session:
+        backed_off(session)
+
+    async with asyncio.timeout(0.5):  # not after the backoff of 0.8 seconds
+        with pytest.raises(PostgresException, match=r"^Job store session is closed$"):
+            await session.await_claimable(JobClaimWait(names={"job"}))
+
+
+@pytest.mark.asyncio
 async def test_wait_seeing_a_job_due_which_its_claim_loses_keeps_the_backoff_of_its_reads(
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
@@ -2846,8 +2858,9 @@ async def test_claim_getting_a_job_resets_the_backoff_of_the_reads_of_the_waits(
         reads: list[str] = counted_reads(monkeypatch)
         assert await claim(session) is not None
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
-        await asyncio.sleep(0.5)
-        # the claim, then reads at once and 0.05, 0.15 and 0.35 seconds after
+        await asyncio.sleep(0.7)
+        # the claim, then reads at once and 0.05, 0.15 and 0.35 seconds after - backed off, the
+        # next read would come 1.6 seconds on
         assert len(reads) >= 4
         assert not waiting.done()
         waiting.cancel()

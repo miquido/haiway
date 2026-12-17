@@ -27,8 +27,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   store notifies itself, with either `waking`, in a statement of its own after each of its writes
   committed (never inside the writing transaction, which would serialize every notifying commit of
   the cluster). A crash or a lost connection between the commit and the notification, and a write
-  made to the tables with SQL outside of a store, notify nobody and are noticed by waits at their
-  60 second read; a failed notification is logged and not raised. A session that waits listens
+  made to the tables with SQL outside of a store, notify nobody and are noticed by listening waits
+  at their next read, at the latest after 60 seconds; a failed notification is logged and not raised. A session that waits listens
   through one dedicated connection outside of the pool, kept alive by a probe and made again when
   lost. Behind a pooler which does not support `LISTEN`, such as PgBouncer in transaction mode,
   pass `waking="polling"`.

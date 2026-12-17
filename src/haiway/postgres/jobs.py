@@ -718,6 +718,20 @@ class _Wakes:
     def contended(self) -> None:
         self._spread = min(max(self._spread * 2, _SPREAD_MIN), _SPREAD_MAX)
 
+    def unclaimed(self) -> None:
+        # a claim which got no job
+        if not self.listening(JOBS_CLAIMABLE_CHANNEL):
+            # while polling, counted as a read of the waits finding nothing: the read after it by
+            # the pacing, not at once
+            self.claim_pacing.missed()
+
+    def due(self) -> None:
+        # a read of a wait found a job due: while listening, the read was asked for by a
+        # notification and the reads are back to the least - while polling, a claim getting a
+        # job resets them
+        if self.listening(JOBS_CLAIMABLE_CHANNEL):
+            self.claim_pacing.found()
+
     def check_open(self) -> None:
         if self._state == "closed":
             raise PostgresException("Job store session is closed")
@@ -1071,8 +1085,8 @@ async def migrate_postgres_jobs(
 
     The schema holds no trigger: the stores send the notifications their waits listen to
     themselves, after the commit of each write, so a write made to the tables by SQL outside of a
-    store notifies nobody, and the waits of the runtime notice it only when they read again at
-    their bound of 60 seconds.
+    store notifies nobody: a listening wait notices it when it reads again for another reason,
+    at the latest at the bound of 60 seconds of the runtime.
 
     Parameters
     ----------
@@ -1287,11 +1301,7 @@ class _PostgresJobs:
                             # session spread their reads of jobs due now
                             wakes.contended()
 
-                        if not wakes.listening(JOBS_CLAIMABLE_CHANNEL):
-                            # while polling, counted as a read of the waits finding nothing: the
-                            # read after it by the pacing, not at once
-                            wakes.claim_pacing.missed()
-
+                        wakes.unclaimed()
                         return None
 
                     candidate: PostgresRow = candidates[0]
@@ -1339,6 +1349,7 @@ class _PostgresJobs:
         with wakes.claim_waiting(names) as waiter:
             # while polling, the first read by the pacing as well, as a claim finding nothing
             # counts as a read - sooner once a change of the listening wakes the wait
+            wakes.check_open()
             pause: float = pacing.ready - loop.time()
             if pause > 0 and not wakes.listening(JOBS_CLAIMABLE_CHANNEL):
                 await waiter.woken(pause)
@@ -1352,10 +1363,7 @@ class _PostgresJobs:
                 # seconds by the clock of the server, None when no job of the names is pending
                 due: float | None = await self._claimable_delay(names)
                 if due is not None and due <= 0:
-                    if wakes.listening(JOBS_CLAIMABLE_CHANNEL):
-                        # read when notified - while polling, a claim getting a job resets it
-                        pacing.found()
-
+                    wakes.due()
                     return
 
                 pacing.missed()
@@ -1791,11 +1799,12 @@ def PostgresJobStore(
     when it records a pending job or makes one claimable sooner, and ``haiway_jobs_settled`` when
     it settles a job, in a statement of its own on the connection of the write once the write
     committed - a notification sent inside the writing transaction would serialize the commits of
-    every notifying transaction of the database. A crash or a lost connection between the commit
+    every notifying transaction of the cluster. A crash or a lost connection between the commit
     and the notification, and a write made to the tables by SQL outside of a store, notify nobody:
-    the waits of the runtime notice such a change only when they read again at their bound of 60
-    seconds. A notification which fails is logged, by the type of its error only, and not raised,
-    as the write committed already. With ``waking="notifications"`` each session listens on one
+    a listening wait notices such a change when it reads again for another reason, at the latest
+    at the bound of 60 seconds of the runtime, a polling one at its next read. A notification
+    which fails is logged, by the type of its error only, and not raised, as the write committed
+    already. With ``waking="notifications"`` each session listens on one
     connection of its own outside the pool, probed for liveness and reconnected when lost, and
     every wait reads again after a reconnect. While that connection is down, and with
     ``waking="polling"``, a wait reads again after 0.05 seconds, doubling up to 2 seconds, or at
@@ -1954,7 +1963,7 @@ FROM f;\
 
 # the notifications the waits of the stores listen to, sent by every store after the commit of
 # each write which changed a job the waits are told of, in a statement of its own: a NOTIFY in the
-# writing transaction holds a lock of the database through the flush of its commit, which
+# writing transaction holds a lock of the cluster through the flush of its commit, which
 # serializes the commits of every notifying transaction. Each write statement returns the jobs it
 # recorded pending, made claimable sooner or settled, as $1 identifiers, $2 names and $3 claimable
 # times, NULL for a job which settled. Each payload starts with the oid of the table, as the
