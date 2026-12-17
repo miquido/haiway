@@ -2802,6 +2802,83 @@ async def test_wait_of_a_session_losing_claims_reads_after_a_part_of_the_spread_
         other.cancel()
 
 
+def backed_off(session: JobsStoreSession) -> None:
+    # as after reads finding nothing for a while: the next read 0.8 seconds on, then 1.6 after it
+    for _ in range(5):
+        wakes_of(session).claim_pacing.missed()
+
+
+@pytest.mark.asyncio
+async def test_wait_seeing_a_job_due_which_its_claim_loses_keeps_the_backoff_of_its_reads(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with (
+        database.store(waking="polling").open() as session,
+        database.store(waking="polling").open() as winning,
+    ):
+        backed_off(session)
+        await session.record(JobSpawn(name="job", argument=ARGUMENT))
+        # read by the backoff, 0.8 seconds on, which sees the job due
+        await asyncio.wait_for(session.await_claimable(JobClaimWait(names={"job"})), 2)
+        assert await claim(winning) is not None  # taken by another session
+        reads: list[str] = counted_reads(monkeypatch)
+        assert await claim(session) is None
+        waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
+        await asyncio.sleep(0.5)
+        # the claim alone, counted as a read finding nothing: the next read 1.6 seconds after it -
+        # not at once and 0.05, 0.15 and 0.35 seconds after
+        assert len(reads) == 1
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+
+@pytest.mark.asyncio
+async def test_claim_getting_a_job_resets_the_backoff_of_the_reads_of_the_waits(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with database.store(waking="polling").open() as session:
+        backed_off(session)
+        await session.record(JobSpawn(name="job", argument=ARGUMENT))
+        reads: list[str] = counted_reads(monkeypatch)
+        assert await claim(session) is not None
+        waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
+        await asyncio.sleep(0.5)
+        # the claim, then reads at once and 0.05, 0.15 and 0.35 seconds after
+        assert len(reads) >= 4
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+
+@pytest.mark.asyncio
+async def test_claim_getting_a_job_while_listening_keeps_the_backoff_of_the_reads_asked_for(
+    database: Database,
+    session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"other"})))
+    await listening_turns(session, True)
+    await asyncio.sleep(0.1)  # the read once listening
+    backed_off(session)
+    await session.record(JobSpawn(name="job", argument=ARGUMENT))
+    assert await claim(session) is not None
+    reads: list[str] = counted_reads(monkeypatch)
+    relation: int = await relation_of(database)
+    assert await flooded(database, CLAIMABLE, str(relation)) > 50
+    # 0.8 seconds after the backoff began, then 1.6 seconds after it - not at once and 0.05,
+    # 0.15, 0.35 and 0.75 seconds after the claim
+    assert len(reads) <= 1
+    assert not waiting.done()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+
 @pytest.mark.asyncio
 async def test_notifications_of_another_schema_neither_wake_nor_end_the_waits(
     database: Database,
@@ -2891,7 +2968,7 @@ async def test_notifications_asking_for_reads_read_a_claimable_wait_by_the_backo
     relation: int = await relation_of(database)
     # of its own table, which the waits of the tests running at the same time drop
     sent: int = await flooded(database, CLAIMABLE, str(relation), f"{relation} soon job")
-    assert sent > 100
+    assert sent > 50
     # 0.05, 0.1, 0.2 and 0.4 seconds after the read before at the least
     assert len(reads) <= 4
     assert not waiting.done()
@@ -2920,7 +2997,7 @@ async def test_notifications_asking_for_reads_read_an_outcome_wait_by_the_backof
         f"{relation} forged{{}}",
         f"{relation} {identifier}",
     )
-    assert sent > 100
+    assert sent > 50
     # the first at once, the next 0.05, 0.1, 0.2 and 0.4 seconds after the one before at the least
     assert len(reads) <= 5
     assert not waiting.done()

@@ -493,8 +493,8 @@ class _Waiter:
 @final
 class _Pacing:
     # the reads of the store by waits which found nothing they wait for: the next one no sooner
-    # than the delay after the last, doubled after every one, back to the least once a read finds
-    # it - however often notifications, forged ones included, wake the waits
+    # than the delay after the last, doubled after every one, back to the least once it is found
+    # - however often notifications, forged ones included, wake the waits
     __slots__ = ("_delay", "_ready")
 
     def __init__(self) -> None:
@@ -710,6 +710,10 @@ class _Wakes:
 
     def claimed(self) -> None:
         self._spread = 0.0
+        if not self.listening(JOBS_CLAIMABLE_CHANNEL):
+            # while polling, the reads are back to the least once a claim gets a job, not once a
+            # read finds one due: every session polling reads the same job, all but one lose it
+            self.claim_pacing.found()
 
     def contended(self) -> None:
         self._spread = min(max(self._spread * 2, _SPREAD_MIN), _SPREAD_MAX)
@@ -1283,6 +1287,11 @@ class _PostgresJobs:
                             # session spread their reads of jobs due now
                             wakes.contended()
 
+                        if not wakes.listening(JOBS_CLAIMABLE_CHANNEL):
+                            # while polling, counted as a read of the waits finding nothing: the
+                            # read after it by the pacing, not at once
+                            wakes.claim_pacing.missed()
+
                         return None
 
                     candidate: PostgresRow = candidates[0]
@@ -1328,6 +1337,12 @@ class _PostgresJobs:
         pacing: _Pacing = wakes.claim_pacing
         # registered before the first read: a change committed after it wakes the wait
         with wakes.claim_waiting(names) as waiter:
+            # while polling, the first read by the pacing as well, as a claim finding nothing
+            # counts as a read - sooner once a change of the listening wakes the wait
+            pause: float = pacing.ready - loop.time()
+            if pause > 0 and not wakes.listening(JOBS_CLAIMABLE_CHANNEL):
+                await waiter.woken(pause)
+
             while True:
                 wakes.check_open()
                 if not names:  # matches nothing, no statement needed: until the session closes
@@ -1337,7 +1352,10 @@ class _PostgresJobs:
                 # seconds by the clock of the server, None when no job of the names is pending
                 due: float | None = await self._claimable_delay(names)
                 if due is not None and due <= 0:
-                    pacing.found()
+                    if wakes.listening(JOBS_CLAIMABLE_CHANNEL):
+                        # read when notified - while polling, a claim getting a job resets it
+                        pacing.found()
+
                     return
 
                 pacing.missed()
