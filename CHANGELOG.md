@@ -29,10 +29,11 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   the cluster). A crash or a lost connection between the commit and the notification, and a write
   made to the tables with SQL outside of a store, notify nobody and are noticed by listening waits
   at their next read, at the latest after 60 seconds; a failed notification is logged and not
-  raised. A session that waits listens on one connection held from its pool, kept alive by a probe
-  and replaced by another one of the pool when lost, so the pool of a listening store needs a
-  `connection_limit` of at least 2 (`ValueError` otherwise). Behind a pooler which does not support
-  `LISTEN`, such as PgBouncer in transaction mode, pass `waking="polling"`.
+  raised. A session that waits listens on one connection held from its pool, kept alive by a probe,
+  replaced by another one of the pool when lost and returned to it listening to nothing when the
+  session closes, so the pool of a listening store needs a `connection_limit` of at least 2
+  (`ValueError` otherwise). Behind a pooler which does not support `LISTEN`, such as PgBouncer in
+  transaction mode, pass `waking="polling"`.
 - `PostgresConnectionPool.acquire_connection(cancelled_fetch="terminate")` closes the connection
   at once when a `fetch` outside of a transaction block is cancelled, instead of returning it to
   the pool, which waits for the server to acknowledge the cancellation. The default `"release"`

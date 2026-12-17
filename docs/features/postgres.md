@@ -579,13 +579,15 @@ noticed by then.
 
 Each open store session that waits holds one connection of its pool from its first wait until it
 closes, as a pool clears listeners on release, so a process never uses more connections than the
-pool limit. `PostgresJobStore` raises `ValueError` for a listening store whose pool has a
-`connection_limit` below 2, which would leave no connection for its other operations: use a larger
-pool, or `waking="polling"`. The connection is probed with `SELECT 1` every 15 seconds, and a probe
-which takes more than 5 seconds replaces it. A lost connection is terminated and replaced by another
-one of the pool automatically, after a pause growing from 0.1 to 5 seconds. While it is down the
-waits poll the store, 0.05 seconds at first, doubling up to 2 seconds, and still start due jobs on
-time. After it listens again every wait reads the store.
+pool limit. Closing the session returns it to the pool listening to nothing; it is terminated
+instead, and replaced by the pool, when that fails or the closing is cancelled. `PostgresJobStore`
+raises `ValueError` for a listening store whose pool has a `connection_limit` below 2, which would
+leave no connection for its other operations: use a larger pool, or `waking="polling"`. The
+connection is probed with `SELECT 1` every 15 seconds, and a probe which takes more than 5 seconds
+replaces it. A lost connection is terminated and replaced by another one of the pool automatically,
+after a pause growing from 0.1 to 5 seconds. While it is down the waits poll the store, 0.05 seconds
+at first, doubling up to 2 seconds, and still start due jobs on time. After it listens again every
+wait reads the store.
 
 `waking="polling"` keeps no connection and uses only the polling. Use it behind a pooler which does
 not support `LISTEN`, see [Connection pooling proxies](#connection-pooling-proxies), where the

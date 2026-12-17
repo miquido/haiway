@@ -576,7 +576,20 @@ class _ListeningConnection(Protocol):
         /,
     ) -> None: ...
 
+    def remove_termination_listener(
+        self,
+        callback: Callable[[object], None],
+        /,
+    ) -> None: ...
+
     async def add_listener(
+        self,
+        channel: str,
+        callback: Callable[[object, int, str, str], None],
+        /,
+    ) -> None: ...
+
+    async def remove_listener(
         self,
         channel: str,
         callback: Callable[[object, int, str, str], None],
@@ -633,7 +646,7 @@ class _Reconnection:
 class _Supervised:
     # the task keeping the listening connection of a session, the channels its waits need and the
     # channels the connection listens to now - none while it is not connected
-    __slots__ = ("listening", "needed", "needing", "supervisor")
+    __slots__ = ("closing", "listening", "needed", "needing", "supervisor")
 
     def __init__(
         self,
@@ -646,6 +659,9 @@ class _Supervised:
         # set while the supervisor waits, resolved once a channel is needed which it does not
         # listen to
         self.needing: Future[None] | None = None
+        # set while the supervisor holds a connection, resolved by the closing of the session to
+        # have it return the connection to the pool - with none held, the closing cancels it
+        self.closing: Future[None] | None = None
         self.supervisor: Task[None] = get_running_loop().create_task(
             supervising(self),
             context=context,
@@ -825,19 +841,33 @@ class _Wakes:
         state: _WakingState = self._state
         self._state = "closed"
         self._wake_every()
-        if isinstance(state, _Supervised):
-            # the cancellation terminates the connection of the supervisor, the pool replaces it
+        if not isinstance(state, _Supervised):
+            return
+
+        match state.closing:
+            case None:  # acquiring a connection or pausing before it: none to return
+                state.supervisor.cancel()
+
+            case closing:  # it stops listening and returns its connection to the pool
+                _resolve(closing)
+
+        try:
+            await wait((state.supervisor,))
+
+        except CancelledError:
+            # the cancellation terminates the connection instead, the pool replaces it
             state.supervisor.cancel()
             await wait((state.supervisor,))
+            raise
 
     def _stopped(
         self,
         supervised: _Supervised,
         supervisor: Task[None],
     ) -> None:
-        # it ends only cancelled by the closing - anything else leaves the waits reading the
-        # store periodically
-        if supervisor.cancelled():
+        # it ends only by the closing, returning or cancelled - anything else leaves the waits
+        # reading the store periodically
+        if supervisor.cancelled() or supervisor.exception() is None:
             return
 
         ctx.log_error(
@@ -851,20 +881,36 @@ class _Wakes:
         self,
         supervised: _Supervised,
     ) -> None:
+        loop = get_running_loop()
         reconnection: _Reconnection = _Reconnection()
-        while True:  # until cancelled by the closing
+        while True:  # until the closing
+            closing: Future[None] = loop.create_future()
             try:
-                # a connection of the pool, kept while it listens: terminated when it is left by
-                # a failure or the cancellation of the closing, so the pool replaces it
+                # a connection of the pool, kept while it listens: returned to it listening to
+                # nothing once the closing asks for it, terminated when it is left by a failure
+                # or a cancellation, so the pool replaces it
                 async with self._pool.acquire_listening_connection() as connection:
-                    await self._listen(supervised, connection, reconnection)
+                    supervised.closing = closing
+                    await self._listen(supervised, connection, reconnection, closing)
+
+                if closing.done():
+                    return
 
                 reconnection.failed("connection closed")
 
             except Exception as exc:
+                if closing.done():
+                    ctx.log_warning(
+                        "Job store failed to stop listening on closing: %s, terminated the"
+                        " connection instead",
+                        exc.__class__.__qualname__,
+                    )
+                    return
+
                 reconnection.failed(exc.__class__.__qualname__)
 
             finally:
+                supervised.closing = None
                 if supervised.listening:
                     # the waits read the store periodically until it listens again
                     supervised.listening = frozenset()
@@ -877,14 +923,30 @@ class _Wakes:
         supervised: _Supervised,
         connection: _ListeningConnection,
         reconnection: _Reconnection,
+        closing: Future[None],
     ) -> None:
-        # listens to the channels needed and probes the connection until it closes, raises when
-        # a statement fails or a probe is not answered in time
+        # listens to the channels needed and probes the connection until it closes or the
+        # closing, which leaves it listening to nothing, raises when a statement fails or a probe
+        # is not answered in time
         loop = get_running_loop()
         lost: Future[None] = loop.create_future()
-        connection.add_termination_listener(lambda _connection: _resolve(lost))
+
+        def terminated(_connection: object) -> None:
+            _resolve(lost)
+
+        connection.add_termination_listener(terminated)
         probing: float = loop.time() + _PROBE_INTERVAL
         while not lost.done():
+            if closing.done():
+                # asyncpg keeps the callbacks of a connection returned to the pool, for its next
+                # holder - bounded as a probe, as the listening is
+                async with timeout(_PROBE_TIMEOUT):
+                    for channel in sorted(supervised.listening):
+                        await connection.remove_listener(channel, self._notified)
+
+                connection.remove_termination_listener(terminated)
+                return
+
             if supervised.needed - supervised.listening:
                 for channel in sorted(supervised.needed - supervised.listening):
                     # bounded as a probe: a connection dropped silently does not answer it either
@@ -903,7 +965,7 @@ class _Wakes:
             supervised.needing = needing
             try:
                 await wait(
-                    (lost, needing),
+                    (lost, needing, closing),
                     timeout=probing - loop.time(),
                     return_when=FIRST_COMPLETED,
                 )
@@ -911,7 +973,7 @@ class _Wakes:
             finally:
                 supervised.needing = None
 
-            if lost.done() or needing.done():
+            if lost.done() or needing.done() or closing.done():
                 continue
 
             async with timeout(_PROBE_TIMEOUT):
@@ -1800,7 +1862,8 @@ def PostgresJobStore(
     which fails is logged, by the type of its error only, and not raised, as the write committed
     already. With ``waking="notifications"`` each session holds one connection of its pool from
     its first wait until it closes, listening on it, probed for liveness and replaced by another
-    one of the pool when lost, and every wait reads again after a reconnect - so a listening
+    one of the pool when lost, returned to it listening to nothing on closing (terminated when that
+    fails or is cancelled), and every wait reads again after a reconnect - so a listening
     store's pool needs a ``connection_limit`` of at least 2. While that connection is down, and with
     ``waking="polling"``, a wait reads again after 0.05 seconds, doubling up to 2 seconds, or at
     the claimable time when it comes sooner, so a job recorded or given back meanwhile is noticed

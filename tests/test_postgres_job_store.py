@@ -2160,6 +2160,146 @@ async def test_closing_wakes_every_wait_and_stops_the_listening(
         wakes.check_open()
 
 
+class _Listening:
+    """A listening connection lent by a context which records how it was left."""
+
+    def __init__(self) -> None:
+        self.channels: set[str] = set()
+        self.termination: set[Any] = set()
+        self.unlistening: asyncio.Event = asyncio.Event()
+        self.unlistened: asyncio.Event = asyncio.Event()  # released to end UNLISTEN
+        self.unlistened.set()
+        self.left: list[type[BaseException] | None] = []
+
+    def add_termination_listener(self, callback: Any) -> None:
+        self.termination.add(callback)
+
+    def remove_termination_listener(self, callback: Any) -> None:
+        self.termination.discard(callback)
+
+    async def add_listener(self, channel: str, callback: Any) -> None:
+        self.channels.add(channel)
+
+    async def remove_listener(self, channel: str, callback: Any) -> None:
+        self.unlistening.set()
+        await self.unlistened.wait()
+        self.channels.discard(channel)
+
+    async def execute(self, query: str) -> str:
+        return "SELECT 1"
+
+
+def _listened(monkeypatch: MonkeyPatch, connection: _Listening) -> Any:
+    # the wakes of a session whose listening connection is the one given
+    @asynccontextmanager
+    async def lent(_: PostgresConnectionPool) -> AsyncGenerator[_Listening]:
+        try:
+            yield connection
+
+        except BaseException as exc:
+            connection.left.append(type(exc))
+            raise
+
+        connection.left.append(None)
+
+    monkeypatch.setattr(PostgresConnectionPool, "acquire_listening_connection", lent)
+    return jobs_module._Wakes(
+        PostgresConnectionPool(connection_limit=2),
+        "notifications",
+        RELATION,
+        contextvars.copy_context(),
+    )
+
+
+async def _listening_to(wakes: Any, channel: str) -> None:
+    async with asyncio.timeout(1):
+        while not wakes.listening(channel):
+            await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_closing_returns_the_listening_connection_listening_to_nothing(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _Listening()
+    wakes = _listened(monkeypatch, connection)
+    with wakes.claim_waiting(["a"]), wakes.outcome_waiting(IDENTIFIER):
+        await _listening_to(wakes, jobs_module.JOBS_SETTLED_CHANNEL)
+        supervisor = wakes._state.supervisor
+        assert connection.channels == {
+            jobs_module.JOBS_CLAIMABLE_CHANNEL,
+            jobs_module.JOBS_SETTLED_CHANNEL,
+        }
+        assert len(connection.termination) == 1
+        await wakes.close()
+
+    assert connection.left == [None]  # left normally, which runs UNLISTEN * on a real one
+    assert connection.channels == set()
+    assert connection.termination == set()
+    assert not supervisor.cancelled()
+    assert supervisor.exception() is None
+
+
+@pytest.mark.asyncio
+async def test_closing_cancelled_terminates_the_listening_connection(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _Listening()
+    connection.unlistened.clear()  # UNLISTEN is never answered
+    wakes = _listened(monkeypatch, connection)
+    with wakes.claim_waiting(["a"]):
+        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        supervisor = wakes._state.supervisor
+        closing = asyncio.create_task(wakes.close())
+        await asyncio.wait_for(connection.unlistening.wait(), 1)
+        closing.cancel()
+        with raises(asyncio.CancelledError):
+            await closing
+
+    assert connection.left == [asyncio.CancelledError]  # what terminates a real one
+    assert supervisor.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_listening_cancelled_from_outside_terminates_the_listening_connection(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _Listening()
+    wakes = _listened(monkeypatch, connection)
+    with wakes.claim_waiting(["a"]):
+        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        supervisor = wakes._state.supervisor
+        supervisor.cancel()
+        await asyncio.wait((supervisor,))
+        assert connection.left == [asyncio.CancelledError]
+        assert not wakes.listening(jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        await wakes.close()
+
+    assert connection.left == [asyncio.CancelledError]
+
+
+@pytest.mark.asyncio
+async def test_closing_while_pausing_before_another_connection_cancels_the_listening(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = _Listening()
+    wakes = _listened(monkeypatch, connection)
+    with wakes.claim_waiting(["a"]):
+        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        supervisor = wakes._state.supervisor
+        for callback in tuple(connection.termination):
+            callback(connection)  # lost: left, then a pause before the next one
+
+        async with asyncio.timeout(1):
+            while connection.left != [None]:
+                await asyncio.sleep(0)
+
+        await wakes.close()
+
+    assert supervisor.cancelled()
+    assert connection.left == [None]
+
+
 def test_spread_grows_with_each_claim_lost_and_ends_with_a_claim_won(
     monkeypatch: MonkeyPatch,
 ) -> None:

@@ -2556,6 +2556,136 @@ async def test_listening_connection_returns_to_the_pool_listening_to_nothing(
     assert row["channels"] == []
 
 
+def terminations(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    # the backends of the connections terminated from now on, rather than closed gracefully
+    terminated: list[int] = []
+    terminating: Any = asyncpg.Connection.terminate
+
+    def terminate(self: Any) -> None:
+        terminated.append(self.get_server_pid())
+        terminating(self)
+
+    monkeypatch.setattr(asyncpg.Connection, "terminate", terminate)
+    return terminated
+
+
+@pytest.mark.asyncio
+async def test_closing_a_session_returns_its_listening_connection_listening_to_nothing(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    # what the server last ran on the listening connection once its context was left normally
+    returned: list[asyncpg.Record] = []
+    acquiring: Any = PostgresConnectionPool.acquire_listening_connection
+
+    @asynccontextmanager
+    async def acquire(self: PostgresConnectionPool) -> AsyncGenerator[Any]:
+        async with acquiring(self) as connection:
+            pid: int = connection.get_server_pid()
+            yield connection
+
+        returned.append(
+            await database.admin.fetchrow(
+                "SELECT pid, state, query FROM pg_stat_activity WHERE pid = $1", pid
+            )
+        )
+
+    monkeypatch.setattr(PostgresConnectionPool, "acquire_listening_connection", acquire)
+    terminated = terminations(monkeypatch)
+    async with database.store().open() as session:
+        identifier = await session.record(JobSpawn(name="other", argument=ARGUMENT))
+        claiming = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
+        waiting = asyncio.create_task(session.await_outcome(JobOutcomeWait(identifier=identifier)))
+        await listening_turns(session, True)
+        await listening_turns(session, True, channel=SETTLED)
+        (pid,) = await listener_pids(database)
+        for task in (claiming, waiting):
+            task.cancel()
+
+        await asyncio.gather(claiming, waiting, return_exceptions=True)
+
+    # alive and idle after UNLISTEN *, then closed with the pool: a terminated backend is gone
+    assert [(row["pid"], row["state"], row["query"]) for row in returned] == [
+        (pid, "idle", "UNLISTEN *")
+    ]
+    assert pid not in terminated
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert not [warning for warning in recwarn if "listener" in str(warning.message)]
+
+
+@pytest.mark.asyncio
+async def test_closing_a_session_cancelled_terminates_its_listening_connection(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unlistening = asyncio.Event()
+
+    class _Unanswered:
+        """A listening connection whose UNLISTEN of a channel is never answered."""
+
+        def __init__(self, connection: Any) -> None:
+            self.connection: Any = connection
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.connection, name)
+
+        async def remove_listener(self, channel: str, callback: Any) -> None:
+            unlistening.set()
+            await asyncio.Event().wait()
+
+    acquiring: Any = PostgresConnectionPool.acquire_listening_connection
+
+    @asynccontextmanager
+    async def acquire(self: PostgresConnectionPool) -> AsyncGenerator[Any]:
+        async with acquiring(self) as connection:
+            yield _Unanswered(connection)
+
+    monkeypatch.setattr(PostgresConnectionPool, "acquire_listening_connection", acquire)
+    terminated = terminations(monkeypatch)
+    listening: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    ending = asyncio.Event()
+
+    async def opened() -> None:
+        async with database.store().open() as session:
+            claiming = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
+            await listening_turns(session, True)
+            (pid,) = await listener_pids(database)
+            claiming.cancel()
+            await asyncio.gather(claiming, return_exceptions=True)
+            listening.set_result(pid)
+            await ending.wait()
+
+    running = asyncio.create_task(opened())
+    pid = await listening
+    ending.set()
+    await asyncio.wait_for(unlistening.wait(), 5)  # the session closing
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    assert pid in terminated
+
+
+@pytest.mark.asyncio
+async def test_listening_cancelled_from_outside_terminates_its_connection(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminated = terminations(monkeypatch)
+    async with database.store().open() as session:
+        claiming = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
+        await listening_turns(session, True)
+        (pid,) = await listener_pids(database)
+        supervisor = wakes_of(session)._state.supervisor
+        supervisor.cancel()
+        await asyncio.wait((supervisor,))
+        assert pid in terminated
+        claiming.cancel()
+        await asyncio.gather(claiming, return_exceptions=True)
+
+
 class _Proxy:
     """Forwards connections to the database, and stops forwarding those listening when frozen."""
 
