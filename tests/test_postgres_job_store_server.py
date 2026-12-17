@@ -2942,13 +2942,13 @@ async def test_notifications_of_another_schema_neither_wake_nor_end_the_waits(
 def counted_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     # the connections acquired for a read of a wait, a claim or another operation
     reads: list[str] = []
-    acquiring: Any = PostgresConnectionPool._acquire_connection
+    acquiring: Any = PostgresConnectionPool.acquire_connection
 
-    def acquire(self: Any, cancelled: str, /) -> Any:
-        reads.append(cancelled)
-        return acquiring(self, cancelled)
+    def acquire(self: Any, *, cancelled_fetch: str = "release") -> Any:
+        reads.append(cancelled_fetch)
+        return acquiring(self, cancelled_fetch=cancelled_fetch)
 
-    monkeypatch.setattr(PostgresConnectionPool, "_acquire_connection", acquire)
+    monkeypatch.setattr(PostgresConnectionPool, "acquire_connection", acquire)
     return reads
 
 

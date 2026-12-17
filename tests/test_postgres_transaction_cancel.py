@@ -480,6 +480,34 @@ async def test_cancelled_plain_fetch_releases_without_terminating(
 
 
 @mark.asyncio
+@mark.parametrize(
+    ("cancelled_fetch", "events"),
+    (
+        ("terminate", ["fetch", "terminate", "release"]),
+        ("release", ["fetch", "release"]),
+    ),
+)
+async def test_pool_acquisition_chooses_what_a_cancelled_fetch_does_with_its_connection(
+    monkeypatch: MonkeyPatch,
+    cancelled_fetch: Literal["release", "terminate"],
+    events: list[str],
+) -> None:
+    connection = _DriverConnection(stalled=cancelled_fetch == "terminate", hanging="SELECT 1")
+    pool: PostgresConnectionPool = _connection_pool(monkeypatch, connection)
+
+    async def cancelled_call() -> None:
+        async with pool:
+            async with pool.acquire_connection(cancelled_fetch=cancelled_fetch) as postgres:
+                await postgres.fetch("SELECT 1")
+
+    async with ctx.scope("test"):
+        task = await _finished(cancelled_call(), cancel_when=connection.hanging_entered)
+
+    assert task.cancelled()
+    assert connection.events == events
+
+
+@mark.asyncio
 async def test_failed_fetch_termination_does_not_replace_the_cancellation() -> None:
     class _BrokenConnection(_DriverConnection):
         def terminate(self) -> None:

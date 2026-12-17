@@ -479,8 +479,24 @@ class PostgresConnectionPool:
                 exception=exc,
             )
 
-    def acquire_connection(self) -> PostgresConnectionContext:
+    def acquire_connection(
+        self,
+        *,
+        cancelled_fetch: _CancelledFetch = "release",
+    ) -> PostgresConnectionContext:
         """Return a connection-acquiring context bound to this pool.
+
+        Parameters
+        ----------
+        cancelled_fetch : Literal["release", "terminate"], default="release"
+            What a ``fetch`` cancelled outside of a transaction block does with the
+            connection. ``"release"`` returns it to the pool as usual, which waits for
+            the server to acknowledge the cancelled statement - up to
+            ``acquire_timeout``, unbounded when it is disabled, on a connection the
+            server no longer answers. ``"terminate"`` closes it at once and the pool
+            replaces it, for a statement whose cancellation must not wait on the
+            server. A statement cancelled inside a transaction block terminates the
+            connection either way, by the exit of the block.
 
         Returns
         -------
@@ -499,15 +515,6 @@ class PostgresConnectionPool:
         from the pool and handed over as is, so acquiring costs no round trip
         and ``acquire_timeout`` bounds the whole call.
         """
-        return self._acquire_connection("release")
-
-    def _acquire_connection(
-        self,
-        cancelled_fetch: _CancelledFetch,
-        /,
-    ) -> PostgresConnectionContext:
-        # "terminate" only for the candidate query of a claim and the read of a wait of the job
-        # store, which run outside of a transaction block
         pool: Pool | None = self._pool
         if pool is None:
             raise PostgresException(

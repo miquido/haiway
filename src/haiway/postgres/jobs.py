@@ -1282,7 +1282,7 @@ class _PostgresJobs:
             connection: PostgresConnection
             # the candidate query runs outside of a transaction block, so nothing else bounds
             # its cancellation on a connection the server no longer answers
-            async with self._pool._acquire_connection("terminate") as connection:  # pyright: ignore[reportPrivateUsage]
+            async with self._pool.acquire_connection(cancelled_fetch="terminate") as connection:
                 # the keyset of the last candidate looked at, in the order of the claim index
                 claimable: datetime | None = None
                 identifier: UUID | None = None
@@ -1405,7 +1405,7 @@ class _PostgresJobs:
             # outside of a transaction block, as the candidate query of a claim: nothing else
             # bounds the cancellation of a wait - by the runtime and the shutdown - on a
             # connection the server no longer answers
-            async with self._pool._acquire_connection("terminate") as connection:  # pyright: ignore[reportPrivateUsage]
+            async with self._pool.acquire_connection(cancelled_fetch="terminate") as connection:
                 rows: Sequence[PostgresRow] = await connection.fetch(
                     JOB_CLAIMABLE_DELAY_STATEMENT,
                     names,
@@ -1742,7 +1742,7 @@ class _PostgresJobs:
         rows: Sequence[PostgresRow]
         with _operation(operation):
             connection: PostgresConnection
-            async with self._pool._acquire_connection(cancelled) as connection:  # pyright: ignore[reportPrivateUsage]
+            async with self._pool.acquire_connection(cancelled_fetch=cancelled) as connection:
                 rows = await connection.fetch(JOB_RESULT_STATEMENT, identifier)
 
         if not rows:
