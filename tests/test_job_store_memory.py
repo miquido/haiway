@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncGenerator, Set
+from collections.abc import AsyncGenerator, Coroutine, Set
 from datetime import UTC, datetime, timedelta
 from math import inf, nan
 from typing import Any
@@ -838,8 +838,8 @@ def no_waiters(jobs: memory_module._InMemoryJobs) -> bool:
     return not jobs._claim_waiters and not jobs._outcome_waiters
 
 
-async def started(awaitable: Any) -> asyncio.Task[Any]:
-    waiting: asyncio.Task[Any] = asyncio.create_task(awaitable)
+async def started[T](awaitable: Coroutine[None, None, T]) -> asyncio.Task[T]:
+    waiting: asyncio.Task[T] = asyncio.create_task(awaitable)
     await asyncio.sleep(0.01)
     assert not waiting.done()
     return waiting
@@ -900,7 +900,7 @@ async def test_await_claimable_cancelled_leaves_no_waiter_and_no_timer(
         await session.record(JobSpawn(name="a", argument="{}"))
         await claimed(session)  # claimable again at its deadline, a timer waits for it
         waiting = await started(session.await_claimable(JobClaimWait(names={"a", "b"})))
-        timers: list[Any] = [
+        timers: list[asyncio.TimerHandle] = [
             timer for timer in asyncio.get_running_loop()._scheduled if not timer.cancelled()
         ]
         waiting.cancel()

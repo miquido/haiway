@@ -55,6 +55,7 @@ from haiway.context.jobs.types import (
     JobScheduleDrop,
     JobSchedulePut,
     JobSchedulesQuery,
+    JobSettledOutcome,
     JobSpawn,
     JobStatus,
     JobSummary,
@@ -2918,8 +2919,8 @@ async def waiting_for_claimable(
 async def waiting_for_outcome(
     session: JobsStoreSession,
     identifier: UUID,
-) -> asyncio.Task[Any]:
-    waiting: asyncio.Task[Any] = asyncio.create_task(
+) -> asyncio.Task[JobSettledOutcome]:
+    waiting: asyncio.Task[JobSettledOutcome] = asyncio.create_task(
         session.await_outcome(JobOutcomeWait(identifier=identifier))
     )
     await asyncio.sleep(0.05)
@@ -3061,7 +3062,9 @@ async def test_await_outcome_is_missing_for_an_unknown_job(session: JobsStoreSes
 async def test_await_outcome_returns_once_the_job_finishes(session: JobsStoreSession) -> None:
     runner: UUID = uuid4()
     request: JobRequest = await claimed(session, runner)
-    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, request.identifier)
+    waiting: asyncio.Task[JobSettledOutcome] = await waiting_for_outcome(
+        session, request.identifier
+    )
     await session.release(
         JobRelease(runner=runner, identifier=request.identifier, outcome=JobFinish(content=CONTENT))
     )
@@ -3076,7 +3079,9 @@ async def test_await_outcome_returns_once_the_job_finishes(session: JobsStoreSes
 async def test_await_outcome_returns_once_the_job_fails(session: JobsStoreSession) -> None:
     runner: UUID = uuid4()
     request: JobRequest = await claimed(session, runner)
-    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, request.identifier)
+    waiting: asyncio.Task[JobSettledOutcome] = await waiting_for_outcome(
+        session, request.identifier
+    )
     await session.release(
         JobRelease(
             runner=runner,
@@ -3097,7 +3102,7 @@ async def test_await_outcome_returns_once_the_job_is_cancelled(
     session: JobsStoreSession,
 ) -> None:
     identifier: UUID = await record(session)
-    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, identifier)
+    waiting: asyncio.Task[JobSettledOutcome] = await waiting_for_outcome(session, identifier)
     await session.cancel(JobCancel(identifier=identifier))
 
     assert await asyncio.wait_for(waiting, WOKEN) == JobCancelled(name=NAME, identifier=identifier)
@@ -3109,7 +3114,9 @@ async def test_await_outcome_returns_once_a_late_result_finishes_the_job(
 ) -> None:
     runner: UUID = uuid4()
     request: JobRequest = await expired(session, runner)
-    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, request.identifier)
+    waiting: asyncio.Task[JobSettledOutcome] = await waiting_for_outcome(
+        session, request.identifier
+    )
     await session.release(
         JobRelease(runner=runner, identifier=request.identifier, outcome=JobFinish(content=CONTENT))
     )
@@ -3124,7 +3131,9 @@ async def test_await_outcome_waits_through_a_retry_and_a_return(
 ) -> None:
     runner: UUID = uuid4()
     request: JobRequest = await claimed(session, runner)
-    waiting: asyncio.Task[Any] = await waiting_for_outcome(session, request.identifier)
+    waiting: asyncio.Task[JobSettledOutcome] = await waiting_for_outcome(
+        session, request.identifier
+    )
     await session.release(
         JobRelease(runner=runner, identifier=request.identifier, outcome=JobRetry(delay=0.0))
     )
@@ -3160,7 +3169,7 @@ async def test_closing_the_session_ends_its_waits_at_once(kind: Kind) -> None:
     async with opened() as session:
         # claimable again at its deadline only
         request: JobRequest = await claimed(session, uuid4())
-        waits: list[asyncio.Task[Any]] = [
+        waits: list[asyncio.Task[None] | asyncio.Task[JobSettledOutcome]] = [
             await waiting_for_claimable(session),
             await waiting_for_claimable(session, frozenset()),
             await waiting_for_outcome(session, request.identifier),

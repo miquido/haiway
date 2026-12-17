@@ -2161,6 +2161,25 @@ async def listening_turns(
             await asyncio.sleep(0.005)
 
 
+def completed_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    session: JobsStoreSession,
+) -> dict[bool, asyncio.Event]:
+    # set once a read of a wait for claimable jobs has completed, by whether the session listened
+    # as it began: a change recorded after it is not seen until a wake asks for a read
+    completed: dict[bool, asyncio.Event] = {True: asyncio.Event(), False: asyncio.Event()}
+    reading: Any = jobs_module._PostgresJobs._claimable_delay
+
+    async def read(self: Any, names: Sequence[str]) -> float | None:
+        listening: bool = wakes_of(session).listening(CLAIMABLE)
+        due: float | None = await reading(self, names)
+        completed[listening].set()
+        return due
+
+    monkeypatch.setattr(jobs_module._PostgresJobs, "_claimable_delay", read)
+    return completed
+
+
 async def listener_pids(database: Database) -> list[int]:
     return [
         row["pid"]
@@ -2440,11 +2459,17 @@ async def test_wait_reads_again_once_listening_again_and_finds_a_job_recorded_me
     monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.5)
     async with database.store().open() as session:
+        reads = completed_reads(monkeypatch, session)
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
+        await asyncio.wait_for(reads[True].wait(), 5)
+        reads[False].clear()  # the first read, before it listened
         (pid,) = await listener_pids(database)
         assert await database.admin.fetchval("SELECT pg_terminate_backend($1)", pid)
         await listening_turns(session, False)
+        # the read the loss asks for is over: the job recorded after it is found by the one once
+        # it listens again only
+        await asyncio.wait_for(reads[False].wait(), 5)
         identifier = await database.admin.fetchval(
             "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
             " VALUES ($1, 'job', '{}', 'pending', now(), now()) RETURNING identifier",
@@ -2485,7 +2510,10 @@ async def exhausted(pool: PostgresConnectionPool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_listening_connection_is_one_of_the_pool(database: Database) -> None:
+async def test_listening_connection_is_one_of_the_pool(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pool = PostgresConnectionPool.of(
         database.dsn,
         connection_limit=2,
@@ -2493,9 +2521,10 @@ async def test_listening_connection_is_one_of_the_pool(database: Database) -> No
         connection_reset="minimal",
     )
     async with PostgresJobStore(pool).open() as session:
+        reads = completed_reads(monkeypatch, session)
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
-        await asyncio.sleep(0.1)  # the read of the wait once it listens is over
+        await asyncio.wait_for(reads[True].wait(), 5)  # the read of the wait once it listens
         await exhausted(pool)
         assert len(await listener_pids(database)) == 1
         assert await connections_of(database) <= 2
@@ -2519,13 +2548,16 @@ async def test_listening_connection_lost_is_replaced_by_one_of_the_pool(
         connection_reset="minimal",
     )
     async with PostgresJobStore(pool).open() as session:
+        reads = completed_reads(monkeypatch, session)
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
+        await asyncio.wait_for(reads[True].wait(), 5)
+        reads[True].clear()
         (pid,) = await listener_pids(database)
         assert await database.admin.fetchval("SELECT pg_terminate_backend($1)", pid)
         await listening_turns(session, False)
         await listening_turns(session, True)
-        await asyncio.sleep(0.1)  # the read of the wait once it listens again is over
+        await asyncio.wait_for(reads[True].wait(), 5)  # the read once it listens again
         assert await listener_pids(database) != [pid]
         await exhausted(pool)
         assert await connections_of(database) <= 2
@@ -2658,12 +2690,23 @@ async def test_closing_a_session_cancelled_terminates_its_listening_connection(
             await ending.wait()
 
     running = asyncio.create_task(opened())
-    pid = await listening
-    ending.set()
-    await asyncio.wait_for(unlistening.wait(), 5)  # the session closing
-    running.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await running
+    try:
+        async with asyncio.timeout(10):
+            await asyncio.wait((listening, running), return_when=asyncio.FIRST_COMPLETED)
+
+        if running.done():  # ended before it listened: its exception, not a wait
+            running.result()
+
+        pid: int = listening.result()
+        ending.set()
+        await asyncio.wait_for(unlistening.wait(), 5)  # the session closing
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
 
     assert pid in terminated
 
@@ -2689,17 +2732,21 @@ async def test_listening_cancelled_from_outside_terminates_its_connection(
 class _Proxy:
     """Forwards connections to the database, and stops forwarding those listening when frozen."""
 
-    def __init__(self, port: int) -> None:
-        self.port: int = port
+    def __init__(self, database: Database) -> None:
+        self.database: Database = database
+        # the proxy is plain TCP, transparent to the protocol: whatever host the tests run against
+        parts = urlsplit(database.dsn)
+        self.host: str = parts.hostname or "localhost"
+        self.port: int = parts.port or 5432
         self.listening: list[asyncio.Event] = []  # the freezes of the connections which listen
         self.tasks: set[asyncio.Task[None]] = set()
         self.writers: list[asyncio.StreamWriter] = []
 
-    async def started(self, database: Database) -> str:
+    async def started(self) -> str:
         # the dsn of the database through the proxy
         self.server = await asyncio.start_server(self.connected, "127.0.0.1", 0)
         port: int = self.server.sockets[0].getsockname()[1]
-        parts = urlsplit(database.dsn)
+        parts = urlsplit(self.database.dsn)
         query = [*parse_qsl(parts.query), ("sslmode", "disable")]  # what the proxy reads
         return urlunsplit(
             parts._replace(
@@ -2709,7 +2756,7 @@ class _Proxy:
         )
 
     async def connected(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        upstream_reader, upstream_writer = await asyncio.open_connection("127.0.0.1", self.port)
+        upstream_reader, upstream_writer = await asyncio.open_connection(self.host, self.port)
         self.writers.extend((writer, upstream_writer))
         frozen = asyncio.Event()
         for source, target, watching in (
@@ -2765,8 +2812,8 @@ async def test_listening_connection_dropped_silently_is_replaced_once_a_probe_ti
     monkeypatch.setattr(jobs_module, "_PROBE_INTERVAL", 0.2)
     monkeypatch.setattr(jobs_module, "_PROBE_TIMEOUT", 0.2)
     monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.05)
-    proxy = _Proxy(urlsplit(database.dsn).port or 5432)
-    dsn = await proxy.started(database)
+    proxy = _Proxy(database)
+    dsn = await proxy.started()
     try:
         async with PostgresJobStore(PostgresConnectionPool.of(dsn, connection_limit=2)).open() as (
             session
@@ -2807,8 +2854,8 @@ async def test_listening_connection_dropped_silently_while_it_listens_is_replace
     monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     monkeypatch.setattr(jobs_module, "_PROBE_TIMEOUT", 0.2)
     monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.05)
-    proxy = _Proxy(urlsplit(database.dsn).port or 5432)
-    dsn = await proxy.started(database)
+    proxy = _Proxy(database)
+    dsn = await proxy.started()
     try:
         async with PostgresJobStore(PostgresConnectionPool.of(dsn, connection_limit=2)).open() as (
             session
@@ -2837,10 +2884,13 @@ async def test_listening_connection_dropped_silently_while_it_listens_is_replace
 async def test_notification_which_does_not_parse_wakes_a_wait_to_read(
     database: Database,
     session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # listening: the store is read again only once a notification asks for it
+    reads = completed_reads(monkeypatch, session)
     waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
     await listening_turns(session, True)
+    await asyncio.wait_for(reads[True].wait(), 5)  # the read once it listens is over
     # recorded by SQL outside of a store, which notifies nobody: only a forged notification tells
     await database.admin.execute(
         "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
@@ -2894,17 +2944,19 @@ async def test_polling_store_never_listens(database: Database) -> None:
         assert not wakes_of(session).listening(CLAIMABLE)
 
 
+@pytest.mark.parametrize("delay", [0.001 * step for step in range(20)])
 @pytest.mark.asyncio
 async def test_closing_the_session_while_connecting_leaves_no_connection(
     database: Database,
+    delay: float,
 ) -> None:
-    for _ in range(20):  # closed at every point of the connecting, one of them each time
-        async with database.store().open() as session:
-            waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
-            await asyncio.sleep(0.001 * _)
+    # closed at a point of the connecting: the delay of the case
+    async with database.store().open() as session:
+        waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
+        await asyncio.sleep(delay)
 
-        with pytest.raises(PostgresException, match=r"^Job store session is closed$"):
-            await waiting
+    with pytest.raises(PostgresException, match=r"^Job store session is closed$"):
+        await waiting
 
     async with asyncio.timeout(5):
         while await database.admin.fetchval(
@@ -2980,10 +3032,11 @@ async def test_wait_of_a_session_losing_claims_reads_after_a_part_of_the_spread(
     random = _FixedRandom()
     monkeypatch.setattr(jobs_module, "SystemRandom", lambda: random)
     async with database.store().open() as session, database.store().open() as winning:
+        reads = completed_reads(monkeypatch, session)
         wakes_of(session).contended()
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
-        await asyncio.sleep(0.1)  # the read of the wait once it listens is over
+        await asyncio.wait_for(reads[True].wait(), 5)  # the read of the wait once it listens
 
         # taken by another session before the read: the wait goes on - recorded by SQL, which
         # notifies nobody, and told of once claimed, so the claim comes first however long it takes
