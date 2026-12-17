@@ -65,7 +65,9 @@ from haiway.postgres import (
     PostgresJobStore,
     migrate_postgres_jobs,
 )
+from haiway.postgres.jobs import statements as statements_module
 from haiway.postgres.jobs import store as store_module
+from haiway.postgres.jobs import waking as waking_module
 from haiway.types import Missing
 from tests.job_helpers import PostgresSchema, postgres_schema
 
@@ -194,8 +196,10 @@ async def elsewhere() -> AsyncGenerator[Database]:
 def slow_polling(monkeypatch: pytest.MonkeyPatch) -> None:
     # reads by the backoff of the waits which do not listen a minute apart: within a test, only
     # notifications and changes of the listening wake them
-    monkeypatch.setattr(store_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(store_module, "_POLL_DELAY_MAX", 60.0)
+    monkeypatch.setattr(waking_module, "POLL_DELAY_MIN", 60.0)
+    monkeypatch.setattr(store_module, "POLL_DELAY_MIN", 60.0)
+    monkeypatch.setattr(waking_module, "POLL_DELAY_MAX", 60.0)
+    monkeypatch.setattr(store_module, "POLL_DELAY_MAX", 60.0)
 
 
 @pytest_asyncio.fixture
@@ -657,7 +661,7 @@ def counted_claim_round_trips(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     opening: Any = asyncpg.Connection.transaction
 
     async def fetch(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
-        if query == store_module.JOB_CLAIM_CANDIDATE_STATEMENT:
+        if query == statements_module.JOB_CLAIM_CANDIDATE_STATEMENT:
             counted.append("candidates")
 
         return await fetching(self, query, *args, **kwargs)
@@ -735,7 +739,7 @@ async def test_claim_never_takes_a_job_taken_after_its_candidate_query(
 
     async def fetch(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
         rows = await fetching(self, query, *args, **kwargs)
-        if query == store_module.JOB_CLAIM_CANDIDATE_STATEMENT and not taken:
+        if query == statements_module.JOB_CLAIM_CANDIDATE_STATEMENT and not taken:
             # claimed by another session and committed before the lock of this claim
             taken.append(rows[0]["identifier"])
             await database.admin.execute(
@@ -2057,7 +2061,7 @@ async def test_due_expression_is_exact_one_microsecond_around_grid_points(
     # due as the chain computes it, for a time given instead of the time of the statement
     statement: str = (
         "SELECT "
-        + store_module.JOB_SCHEDULE_DUE_EXPRESSION.replace(
+        + statements_module.JOB_SCHEDULE_DUE_EXPRESSION.replace(
             "statement_timestamp()", "$1::TIMESTAMPTZ"
         )
         + " AS due FROM (VALUES ($2::TIMESTAMPTZ, $3::DOUBLE PRECISION)) AS s (following, period)"
@@ -2552,7 +2556,7 @@ async def test_wait_reads_again_once_listening_again_and_finds_a_job_recorded_me
     caplog.set_level(logging.INFO)
     # reads only when woken: a job recorded while the connection is lost notifies nobody, and
     # nothing is replayed once it listens again
-    monkeypatch.setattr(store_module, "_RECONNECT_DELAY_MIN", 0.5)
+    monkeypatch.setattr(waking_module, "_RECONNECT_DELAY_MIN", 0.5)
     async with database.store().open() as session:
         reads = completed_reads(monkeypatch, session)
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
@@ -2634,7 +2638,7 @@ async def test_listening_connection_lost_is_replaced_by_one_of_the_pool(
     monkeypatch: pytest.MonkeyPatch,
     slow_polling: None,
 ) -> None:
-    monkeypatch.setattr(store_module, "_RECONNECT_DELAY_MIN", 0.05)
+    monkeypatch.setattr(waking_module, "_RECONNECT_DELAY_MIN", 0.05)
     pool = PostgresConnectionPool.of(
         database.dsn,
         connection_limit=2,
@@ -2902,9 +2906,9 @@ async def test_listening_connection_dropped_silently_is_replaced_once_a_probe_ti
     slow_polling: None,
 ) -> None:
     caplog.set_level(logging.INFO)
-    monkeypatch.setattr(store_module, "_PROBE_INTERVAL", 0.2)
-    monkeypatch.setattr(store_module, "_PROBE_TIMEOUT", 0.2)
-    monkeypatch.setattr(store_module, "_RECONNECT_DELAY_MIN", 0.05)
+    monkeypatch.setattr(waking_module, "_PROBE_INTERVAL", 0.2)
+    monkeypatch.setattr(waking_module, "_PROBE_TIMEOUT", 0.2)
+    monkeypatch.setattr(waking_module, "_RECONNECT_DELAY_MIN", 0.05)
     proxy = _Proxy(database)
     dsn = await proxy.started()
     try:
@@ -2944,8 +2948,8 @@ async def test_listening_connection_dropped_silently_while_it_listens_is_replace
     slow_polling: None,
 ) -> None:
     # a LISTEN which is never answered holds up no probe: bounded as a probe is
-    monkeypatch.setattr(store_module, "_PROBE_TIMEOUT", 0.2)
-    monkeypatch.setattr(store_module, "_RECONNECT_DELAY_MIN", 0.05)
+    monkeypatch.setattr(waking_module, "_PROBE_TIMEOUT", 0.2)
+    monkeypatch.setattr(waking_module, "_RECONNECT_DELAY_MIN", 0.05)
     proxy = _Proxy(database)
     dsn = await proxy.started()
     try:
@@ -3280,16 +3284,16 @@ async def test_notifications_of_another_schema_neither_wake_nor_end_the_waits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     woken: list[Any] = []
-    waking: Any = store_module._Waiter.wake
+    waking: Any = waking_module._Waiter.wake
 
     def wake(self: Any, cause: Any, /) -> None:
         woken.append(cause)
         waking(self, cause)
 
-    monkeypatch.setattr(store_module._Waiter, "wake", wake)
+    monkeypatch.setattr(waking_module._Waiter, "wake", wake)
     # the notifications of runs of the tests in other schemas which do not parse, which wake
     # every wait - those of other tables, which parse, are what this test is about
-    monkeypatch.setattr(store_module._Channeled, "wake_unparsed", lambda self: None)
+    monkeypatch.setattr(waking_module._Channeled, "wake_unparsed", lambda self: None)
     async with database.store().open() as session, elsewhere.store().open() as other:
         identifier = await session.record(JobSpawn(name="other", argument=ARGUMENT))
         claiming = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))

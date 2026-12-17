@@ -26,7 +26,7 @@ from haiway.postgres import client as client_module
 from haiway.postgres.client import (
     _ConnectionContext,  # pyright: ignore[reportPrivateUsage]
 )
-from haiway.postgres.jobs import store as store_module
+from haiway.postgres.jobs import statements as statements_module
 
 
 class _DriverConnection(_ConnectionProxy):
@@ -355,8 +355,10 @@ async def test_failed_termination_does_not_replace_the_cancellation() -> None:
 
 # the schema check of the store finds the schema, and the claim finds one candidate
 _STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
-    store_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"missing": None, "blank": False, "relation": 1},),
-    store_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
+    statements_module.JOBS_SCHEMA_CHECK_STATEMENT: (
+        {"missing": None, "blank": False, "relation": 1},
+    ),
+    statements_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
         {
             "identifier": UUID(int=2),
             "name": "job",
@@ -382,7 +384,7 @@ async def test_cancelled_claim_terminates_the_candidate_query(
     # would wait for the server to acknowledge the cancelled statement
     connection = _DriverConnection(
         stalled=True,
-        hanging=store_module.JOB_CLAIM_CANDIDATE_STATEMENT,
+        hanging=statements_module.JOB_CLAIM_CANDIDATE_STATEMENT,
         rows=_STORE_ROWS,
     )
 
@@ -404,7 +406,7 @@ async def test_cancelled_claimable_wait_terminates_its_read(
     # a wait is cancelled often - by the bound of the runtime and by the shutdown
     connection = _DriverConnection(
         stalled=True,
-        hanging=store_module.JOB_CLAIMABLE_DELAY_STATEMENT,
+        hanging=statements_module.JOB_CLAIMABLE_DELAY_STATEMENT,
         rows=_STORE_ROWS,
     )
 
@@ -431,7 +433,7 @@ async def test_cancelled_outcome_wait_terminates_its_read(
     # it after its bound, and a caller whenever it likes
     connection = _DriverConnection(
         stalled=True,
-        hanging=store_module.JOB_RESULT_STATEMENT,
+        hanging=statements_module.JOB_RESULT_STATEMENT,
         rows=_STORE_ROWS,
     )
 
@@ -456,7 +458,7 @@ async def test_cancelled_claim_in_its_transaction_terminates_only_once(
     # a statement within the transaction block is terminated by the block alone
     connection = _DriverConnection(
         stalled=True,
-        hanging=store_module.JOB_CLAIM_LOCK_STATEMENT,
+        hanging=statements_module.JOB_CLAIM_LOCK_STATEMENT,
         rows=_STORE_ROWS,
     )
 

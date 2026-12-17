@@ -6,6 +6,16 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 ### Fixed
 
+- `PostgresJobStore`: a claim skips the jobs other claims hold within one transaction
+  (`FOR UPDATE SKIP LOCKED` over the jobs of its candidate's name), instead of one transaction for
+  each candidate another worker took already. Workers woken at once by a notification paid one
+  wasted transaction for every other worker: with 32 workers a burst of jobs cost about 50 claim
+  transactions per job, now about 2.
+- `Jobs.scope` no longer hangs on exit when a custom store's `claim_awaiting` turns the
+  cancellation of the shutdown into another exception.
+- `PostgresConnectionPool.acquire_listening_connection()`: with `acquire_timeout` disabled, the
+  `UNLISTEN *` of a normal exit is bounded by 5 seconds, after which the connection is terminated,
+  instead of waiting forever for a server which stopped answering.
 - Documentation: `PostgresConnectionPool.acquire_listening_connection()` states that a
   cancellation arriving while a connection already listening to nothing is returned to the pool
   leaves the release to finish, as for every connection of the pool.
@@ -13,6 +23,19 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   not of waits called on a store session directly, and scheduled, delayed, retried and
   deadline-expired jobs start at their due time except for the up to 2 seconds of claim backoff of
   a worker whose recent claims found nothing.
+- Documentation: `Job.result()` and `Job.wait()` state that errors of the store, such as
+  `PostgresException` while the database cannot be reached, pass through; `Jobs.schedule` states
+  that a runtime stopping mid-run gives the run back at once and only a crash delays it until its
+  deadline; the jobs guide gives custom stores the schedule repair rule and the rule that waits end
+  when their session closes, and counts the listening connection in pool sizing; the Postgres page
+  describes what the caller of `acquire_listening_connection()` must do and when the connection is
+  terminated, which jobs notify `haiway_jobs_claimable`, and that a forged notification can delay a
+  wake-up by up to 2 seconds; the skill recipe no longer says `Job.wait()` reads every second.
+
+### Changed
+
+- Internal: `haiway.postgres.jobs` is a package of focused modules (statements, schema, waking,
+  store) with the same two exports, and the waking of its sessions has one owner per channel.
 
 ## 0.74.0
 
