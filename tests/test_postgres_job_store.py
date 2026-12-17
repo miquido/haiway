@@ -449,7 +449,8 @@ async def test_claim_locks_rechecks_and_attempts_a_candidate_in_one_transaction(
     assert pool.connection.calls[before:] == [
         (jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT, (["job"], None, None)),
         ("BEGIN", ()),
-        (jobs_module.JOB_CLAIM_LOCK_STATEMENT, (IDENTIFIER,)),
+        # from the candidate, with no bound: no other name has a job claimable
+        (jobs_module.JOB_CLAIM_LOCK_STATEMENT, ("job", NOW, IDENTIFIER, None, None)),
         (jobs_module.JOB_CLAIM_RECHECK_STATEMENT, (IDENTIFIER,)),
         (jobs_module.JOB_CLAIM_ATTEMPT_STATEMENT, (IDENTIFIER, 2, RUNNER, 5.0)),
         ("COMMIT", ()),

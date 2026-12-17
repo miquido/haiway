@@ -1442,6 +1442,47 @@ async def test_store_raising_a_cancellation_from_a_wait_is_backed_off_like_a_fai
     assert "Jobs executor" not in caplog.text  # still running
 
 
+class FailingOnCancellation(MemoryStore):
+    """A store whose wait ends the cancellation of the shutdown with another failure."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting: asyncio.Event = asyncio.Event()
+        self.calls: int = 0
+
+    async def await_claimable(self, wait: JobClaimWait) -> None:
+        self.calls += 1
+        if self.calls > 1:
+            # waiting again after the shutdown, which would wait for it forever - ended here, so
+            # the test fails instead of hanging
+            raise asyncio.CancelledError()
+
+        self.waiting.set()
+        try:
+            await asyncio.Event().wait()
+
+        except asyncio.CancelledError:
+            raise ConnectionError("closed while waiting") from None
+
+
+@mark.asyncio
+async def test_shutdown_ends_a_wait_the_store_ends_with_another_failure(
+    caplog: LogCaptureFixture,
+) -> None:
+    @Jobs.register(name="executor_wait_failing_on_cancellation")  # something to wait for
+    async def job(request: Request) -> Output:
+        return Output()
+
+    store: FailingOnCancellation = FailingOnCancellation()
+    with caplog.at_level(logging.ERROR):
+        async with asyncio.timeout(5):
+            async with Jobs.scope(store=JobsStore(opening=store.open), concurrency_limit=1):
+                await asyncio.wait_for(store.waiting.wait(), 5)
+
+    assert store.calls == 1  # the claimer stopped instead of waiting again
+    assert "Jobs executor" not in caplog.text  # ended by the shutdown, as it should
+
+
 class CancellingClaim(MemoryStore):
     def __init__(self, cancellations: int) -> None:
         super().__init__()

@@ -666,14 +666,20 @@ async def test_listening_connection_failing_to_stop_listening_is_terminated(
 
 
 @mark.asyncio
+@mark.parametrize("acquire_timeout", (0.01, 0.0))
 async def test_listening_connection_not_answering_its_unlisten_is_terminated(
     monkeypatch: MonkeyPatch,
+    acquire_timeout: float,
 ) -> None:
-    # bounded by the acquire timeout, as the release of the pool is
+    # bounded by the acquire timeout, as the release of the pool is, or when it is disabled
+    # by a bound of its own
+    monkeypatch.setattr(client_module, "_UNLISTEN_TIMEOUT", 0.01)
     connection = _DriverConnection(stalled=True, hanging="UNLISTEN *")
 
     async with ctx.scope("test"):
-        task = await _finished(_listened(connection, acquire_timeout=0.01, monkeypatch=monkeypatch))
+        task = await _finished(
+            _listened(connection, acquire_timeout=acquire_timeout, monkeypatch=monkeypatch)
+        )
 
     assert task.result() is None
     assert connection.events == ["UNLISTEN *", "terminate", "release"]

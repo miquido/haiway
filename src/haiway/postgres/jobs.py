@@ -1339,12 +1339,13 @@ class _PostgresJobs:
             # the candidate query runs outside of a transaction block, so nothing else bounds
             # its cancellation on a connection the server no longer answers
             async with self._pool.acquire_connection(cancelled_fetch="terminate") as connection:
-                # the keyset of the last candidate looked at, in the order of the claim index
+                # the keyset of the first job looked at, in the order of the claim index
                 claimable: datetime | None = None
                 identifier: UUID | None = None
+                lost: bool = False  # whether a candidate was taken by another claim
                 while True:
                     # the candidate query locks nothing, so it runs on its own: a claim finding
-                    # nothing opens no transaction. The recheck under the lock decides
+                    # nothing opens no transaction. The lock and the recheck under it decide
                     candidates: Sequence[PostgresRow] = await connection.fetch(
                         JOB_CLAIM_CANDIDATE_STATEMENT,
                         names,
@@ -1352,46 +1353,71 @@ class _PostgresJobs:
                         identifier,
                     )
                     if not candidates:
-                        if identifier is not None:
-                            # every candidate was taken by another claim: the waits of this
-                            # session spread their reads of jobs due now
-                            wakes.contended()
-
-                        wakes.unclaimed()
-                        return None
+                        break
 
                     candidate: PostgresRow = candidates[0]
-                    claimable = candidate.get_datetime("claimable", required=True)
-                    identifier = candidate.get_uuid("identifier", required=True)
-                    # one transaction for each candidate: a candidate which is skipped does not
-                    # keep its lock while the next ones are looked at
+                    name: str = candidate.get_str("name", required=True)
+                    # the first job of another name: no job of the name of the candidate from the
+                    # bound on is claimed before it, which keeps the order across the names
+                    bound: tuple[datetime, UUID] | None = (
+                        (
+                            candidates[1].get_datetime("claimable", required=True),
+                            candidates[1].get_uuid("identifier", required=True),
+                        )
+                        if len(candidates) > 1
+                        else None
+                    )
+                    # every claim woken at once has the same candidate: the lock skips the jobs
+                    # other claims hold, and locks the one it claims only
                     async with connection.transaction(isolation="read_committed"):
-                        if not await connection.fetch(JOB_CLAIM_LOCK_STATEMENT, identifier):
-                            continue  # held by another claim or a release
-
-                        state: PostgresRow = (
-                            await connection.fetch(JOB_CLAIM_RECHECK_STATEMENT, identifier)
-                        )[0]
-                        if not state.get_bool("ready", required=True):
-                            # taken between the candidate query and the lock
-                            continue
-
-                        name: str = candidate.get_str("name", required=True)
-                        await connection.execute(
-                            JOB_CLAIM_ATTEMPT_STATEMENT,
-                            identifier,
-                            state.get_int("attempts", required=True) + 1,
-                            runner,
-                            limits[name],
+                        locked: Sequence[PostgresRow] = await connection.fetch(
+                            JOB_CLAIM_LOCK_STATEMENT,
+                            name,
+                            candidate.get_datetime("claimable", required=True),
+                            candidate.get_uuid("identifier", required=True),
+                            *((None, None) if bound is None else bound),
                         )
-                        wakes.claimed()
-                        return JobRequest(
-                            name=name,
-                            identifier=identifier,
-                            content=state.get_str("argument", required=True),
-                            attempt=state.get_int("tries", required=True) + 1,
-                            origin=_origin(identifier, state.get_str("origin")),
-                        )
+                        if locked:
+                            claimed: UUID = locked[0].get_uuid("identifier", required=True)
+                            state: PostgresRow = (
+                                await connection.fetch(JOB_CLAIM_RECHECK_STATEMENT, claimed)
+                            )[0]
+                            if state.get_bool("ready", required=True):
+                                await connection.execute(
+                                    JOB_CLAIM_ATTEMPT_STATEMENT,
+                                    claimed,
+                                    state.get_int("attempts", required=True) + 1,
+                                    runner,
+                                    limits[name],
+                                )
+                                wakes.claimed()
+                                return JobRequest(
+                                    name=name,
+                                    identifier=claimed,
+                                    content=state.get_str("argument", required=True),
+                                    attempt=state.get_int("tries", required=True) + 1,
+                                    origin=_origin(claimed, state.get_str("origin")),
+                                )
+
+                    lost = True
+                    if not locked:
+                        if bound is None:
+                            break  # every job of the name is held, no other name has one
+
+                        # every job of the name before the bound is held: looked for from the
+                        # bound on, the first job of another name
+                        claimable, identifier = bound
+
+                    # otherwise taken between the candidate query and the lock: looked for again
+                    # from the same keyset, which no longer finds it
+
+                if lost:
+                    # every candidate was taken by another claim: the waits of this session
+                    # spread their reads of jobs due now
+                    wakes.contended()
+
+                wakes.unclaimed()
+                return None
 
     async def _await_claimable(
         self,
@@ -2090,10 +2116,11 @@ JOB_TRIES_EXPRESSION: Final[str] = """\
 )\
 """
 
-# the pending job of any of the names claimable the longest after the keyset, the smallest
-# identifier first among equal times. The first of each name is looked up on its own, each by an
-# ordered scan of the claim index, and the first of them is taken. Nothing is locked yet.
-# $1 names, $2 claimable and $3 identifier of the last candidate looked at, NULL for none
+# the pending jobs claimable now of the two names whose first one from the keyset is claimable the
+# longest, the first of each, the smallest identifier first among equal times: the first is the
+# candidate, the second bounds the jobs of its name the lock looks at. The first of each name is
+# looked up on its own, each by an ordered scan of the claim index. Nothing is locked.
+# $1 names, $2 claimable and $3 identifier of the first job looked at, NULL for any
 JOB_CLAIM_CANDIDATE_STATEMENT: Final[str] = """\
 SELECT c.identifier, c.name, c.claimable
 FROM unnest($1::TEXT[]) AS n (name)
@@ -2103,7 +2130,7 @@ CROSS JOIN LATERAL (
     WHERE j.status = 'pending'
       AND j.name = n.name
       AND j.claimable <= statement_timestamp()
-      AND (j.claimable, j.identifier) > (
+      AND (j.claimable, j.identifier) >= (
           COALESCE($2::TIMESTAMPTZ, '-infinity'),
           COALESCE($3::UUID, '00000000-0000-0000-0000-000000000000')
       )
@@ -2111,7 +2138,7 @@ CROSS JOIN LATERAL (
     LIMIT 1
 ) AS c
 ORDER BY c.claimable, c.identifier
-LIMIT 1;\
+LIMIT 2;\
 """
 
 # seconds until the pending job of any of the names claimable the soonest is claimable, by the
@@ -2129,10 +2156,25 @@ CROSS JOIN LATERAL (
 ) AS c;\
 """
 
-# locks a candidate unless another claim or release holds it. $1 identifier
+# locks the first pending job of the name claimable now from the candidate and before the bound
+# which no other claim, release, cancellation or change of a schedule holds, by an ordered scan of
+# the claim index: the jobs held are skipped without a wait, and only the job returned is locked -
+# but for a job changed by a commit since the statement began, which is locked and left once the
+# conditions are checked again on what was committed. $1 name, $2 claimable and $3 identifier of
+# the candidate, $4 claimable and $5 identifier of the bound, NULL for none
 JOB_CLAIM_LOCK_STATEMENT: Final[str] = """\
-SELECT identifier FROM haiway_jobs
-WHERE identifier = $1::UUID
+SELECT j.identifier
+FROM haiway_jobs AS j
+WHERE j.status = 'pending'
+  AND j.name = $1::TEXT
+  AND j.claimable <= statement_timestamp()
+  AND (j.claimable, j.identifier) >= ($2::TIMESTAMPTZ, $3::UUID)
+  AND (j.claimable, j.identifier) < (
+      COALESCE($4::TIMESTAMPTZ, 'infinity'),
+      COALESCE($5::UUID, 'ffffffff-ffff-ffff-ffff-ffffffffffff')
+  )
+ORDER BY j.claimable, j.identifier
+LIMIT 1
 FOR UPDATE SKIP LOCKED;\
 """
 

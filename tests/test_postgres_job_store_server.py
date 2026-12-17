@@ -657,6 +657,111 @@ async def test_concurrent_claims_across_names_never_hand_out_a_job_twice(
     assert {request.name for request in results if request is not None} == {"a", "b"}
 
 
+def counted_claim_round_trips(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    # the candidate queries of the claims and the transaction blocks they open, in order
+    counted: list[str] = []
+    fetching: Any = asyncpg.Connection.fetch
+    opening: Any = asyncpg.Connection.transaction
+
+    async def fetch(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+        if query == jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT:
+            counted.append("candidates")
+
+        return await fetching(self, query, *args, **kwargs)
+
+    def transaction(self: Any, **options: Any) -> Any:
+        counted.append("transaction")
+        return opening(self, **options)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", fetch)
+    monkeypatch.setattr(asyncpg.Connection, "transaction", transaction)
+    return counted
+
+
+async def held(database: Database, *identifiers: UUID) -> None:
+    # locked as a claim of another session locks them, until the transaction of the admin ends
+    await database.admin.execute(
+        "SELECT 1 FROM haiway_jobs WHERE identifier = ANY($1::UUID[]) FOR UPDATE",
+        list(identifiers),
+    )
+
+
+@pytest.mark.asyncio
+async def test_claim_skips_the_jobs_other_claims_hold_within_one_transaction(
+    database: Database,
+    session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = [await session.record(JobSpawn(name="job", argument=ARGUMENT)) for _ in range(4)]
+    async with database.admin.transaction():
+        await held(database, *recorded[:3])
+        counted = counted_claim_round_trips(monkeypatch)
+        request = await claim(session)
+
+    assert request is not None
+    assert request.identifier == recorded[3]
+    # every claim at once gets the same first candidate: the rows held are skipped by the lock
+    # of the one transaction, not one transaction and candidate query after another
+    assert counted == ["candidates", "transaction"]
+    for identifier in recorded[:3]:
+        assert await database.attempts(identifier) == []
+
+
+@pytest.mark.asyncio
+async def test_claim_skipping_the_jobs_other_claims_hold_keeps_the_order_across_names(
+    database: Database,
+    session: JobsStoreSession,
+) -> None:
+    a1 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    b1 = await session.record(JobSpawn(name="b", argument=ARGUMENT))
+    a2 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    a3 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    limits = {"a": 60.0, "b": 60.0}
+    async with database.admin.transaction():
+        await held(database, a1, a2)
+        requests = [await session.claim(JobClaim(runner=RUNNER, limits=limits)) for _ in range(3)]
+        # every job claimable is held or claimed: the claim lost to other claims
+        assert wakes_of(session).spread == 0.01
+
+    assert [request.identifier if request else None for request in requests] == [b1, a3, None]
+    request = await session.claim(JobClaim(runner=RUNNER, limits=limits))
+    assert request is not None
+    assert request.identifier == a1
+
+
+@pytest.mark.asyncio
+async def test_claim_never_takes_a_job_taken_after_its_candidate_query(
+    database: Database,
+    session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = await session.record(JobSpawn(name="job", argument=ARGUMENT))
+    second = await session.record(JobSpawn(name="job", argument=ARGUMENT))
+    fetching: Any = asyncpg.Connection.fetch
+    taken: list[UUID] = []
+
+    async def fetch(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+        rows = await fetching(self, query, *args, **kwargs)
+        if query == jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT and not taken:
+            # claimed by another session and committed before the lock of this claim
+            taken.append(rows[0]["identifier"])
+            await database.admin.execute(
+                "UPDATE haiway_jobs SET claimable = statement_timestamp() + interval '1 hour'"
+                " WHERE identifier = $1",
+                taken[0],
+            )
+
+        return rows
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", fetch)
+    request = await claim(session)
+
+    assert taken == [first]
+    assert request is not None
+    assert request.identifier == second
+    assert await database.attempts(first) == []
+
+
 @pytest.mark.asyncio
 async def test_request_counts_every_claim_of_the_job(
     database: Database,
