@@ -2866,6 +2866,8 @@ async def test_schedule_of_an_argument_the_store_cannot_hold_is_rejected(
 
 # seconds a wait may take to notice a change: the Postgres store reads again at least every 2
 WOKEN = 2.5
+# how much earlier than the job is claimable a wait may return
+EARLY = 0.5
 
 
 async def waiting_for_claimable(
@@ -2879,6 +2881,16 @@ async def waiting_for_claimable(
     await asyncio.sleep(0.05)
     assert not waiting.done()
     return waiting
+
+
+async def claim_due(session: JobsStoreSession) -> JobRequest | None:
+    # a wait may return a little before the job is claimable, by a clock other than the one of
+    # the store: the claims after it find the job shortly
+    async with asyncio.timeout(EARLY):
+        while (request := await claim(session)) is None:
+            await asyncio.sleep(0.01)
+
+    return request
 
 
 async def waiting_for_outcome(
@@ -2957,7 +2969,7 @@ async def test_await_claimable_returns_once_a_retry_is_due(session: JobsStoreSes
     )
 
     await asyncio.wait_for(waiting, SHORT + WOKEN)
-    assert await claim(session) is not None
+    assert await claim_due(session) is not None
 
 
 @pytest.mark.asyncio
@@ -2968,7 +2980,7 @@ async def test_await_claimable_returns_once_a_claim_passes_its_deadline(
     waiting: asyncio.Task[None] = await waiting_for_claimable(session)
 
     await asyncio.wait_for(waiting, SHORT + WOKEN)
-    assert await claim(session) is not None
+    assert await claim_due(session) is not None
 
 
 @pytest.mark.asyncio
@@ -2979,7 +2991,7 @@ async def test_await_claimable_returns_once_a_delayed_schedule_is_due(
     waiting: asyncio.Task[None] = await waiting_for_claimable(session)
 
     await asyncio.wait_for(waiting, SHORT + WOKEN)
-    assert await claim(session) is not None
+    assert await claim_due(session) is not None
 
 
 @pytest.mark.asyncio
