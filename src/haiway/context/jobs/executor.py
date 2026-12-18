@@ -805,6 +805,7 @@ async def _attempt(
                 kind="consumer",
                 links=() if request.origin is Missing else (request.origin,),
             ):
+                ctx.record_info(attributes={"job.id": str(request.identifier)})
                 return await job._run_validated(argument)  # pyright: ignore[reportPrivateUsage]
 
     except (KeyboardInterrupt, SystemExit) as signal:
