@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from itertools import pairwise
 from logging import getLogger
@@ -10,7 +10,15 @@ from uuid import UUID, uuid4
 
 from pytest import LogCaptureFixture, MonkeyPatch, approx, mark, raises
 
-from haiway import LoggerObservability, Observability, ObservabilityLink, State, ctx
+from haiway import (
+    LoggerObservability,
+    Observability,
+    ObservabilityAttribute,
+    ObservabilityLevel,
+    ObservabilityLink,
+    State,
+    ctx,
+)
 from haiway.context import ContextIdentifier, ScopeKind
 from haiway.context.jobs import (
     MAXIMUM_TIME_LIMIT,
@@ -545,6 +553,46 @@ async def test_try_of_a_job_records_through_the_prepared_observability() -> None
     (link,) = links
     assert link.scope_id == spawner.scope_id
     assert link.trace_id.hex == traces["request"]
+
+
+@mark.asyncio
+async def test_try_of_a_job_records_the_identifier_of_the_job_as_an_attribute() -> None:
+    recorded: list[tuple[str, Mapping[str, Any]]] = []
+
+    def observability() -> Observability:
+        base: Observability = LoggerObservability(getLogger("tests.job_executor"))
+
+        def attributes_recording(
+            scope: ContextIdentifier,
+            /,
+            level: ObservabilityLevel,
+            attributes: Mapping[str, ObservabilityAttribute],
+        ) -> None:
+            recorded.append((scope.name, attributes))
+
+        return Observability(
+            trace_identifying=base.trace_identifying,
+            log_recording=base.log_recording,
+            event_recording=base.event_recording,
+            metric_recording=base.metric_recording,
+            attributes_recording=attributes_recording,
+            scope_entering=base.scope_entering,
+            scope_exiting=base.scope_exiting,
+            trace_context_encoding=base.trace_context_encoding,
+            level_checking=base.level_checking,
+        )
+
+    @Jobs.register(name="executor_identified")
+    async def identified(request: Request) -> Output:
+        return Output()
+
+    store: MemoryStore = MemoryStore()
+    async with Jobs.scope(store=JobsStore(opening=store.open), observability=observability):
+        spawned = await Jobs.spawn(identified, Request())
+        outcome = await settled(store, spawned.identifier)
+
+    assert isinstance(outcome, JobResult)
+    assert recorded == [("executor_identified", {"job.id": str(spawned.identifier)})]
 
 
 @mark.asyncio

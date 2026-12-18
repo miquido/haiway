@@ -1088,7 +1088,8 @@ The scope of each try logs what the job raised like any `ctx.scope`, with its me
 through the observability of its context. `Jobs.spawn(...)` inside a scope records a link to that
 scope as the origin of the job, none when called outside any scope, and each try runs in a new trace
 linked to the spawning scope, see [Linked Scopes](#linked-scopes). No argument or result goes into a
-link or a log record. The records of the runtime itself - a failed claim or release, a failed
+link or a log record. Each try records the identifier of the job as its `job.id` attribute. The
+records of the runtime itself - a failed claim or release, a failed
 settling of a job - carry the type of the exception only, never an argument, a result or an
 exception message.
 
