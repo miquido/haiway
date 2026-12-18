@@ -1,5 +1,10 @@
 from haiway.context.jobs.access import Jobs
-from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT, MINIMUM_SCHEDULE_PERIOD
+from haiway.context.jobs.checks import (
+    MAXIMUM_PAGE_LIMIT,
+    MAXIMUM_TIME_LIMIT,
+    MINIMUM_PAGE_LIMIT,
+    MINIMUM_SCHEDULE_PERIOD,
+)
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.registration import JobFunction
 from haiway.context.jobs.runtime import Job, JobsBinding
@@ -64,7 +69,9 @@ from haiway.context.types import (
 )
 
 __all__ = (
+    "MAXIMUM_PAGE_LIMIT",
     "MAXIMUM_TIME_LIMIT",
+    "MINIMUM_PAGE_LIMIT",
     "MINIMUM_SCHEDULE_PERIOD",
     "InMemoryJobsStore",
     "Job",

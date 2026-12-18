@@ -121,8 +121,8 @@ in the current context, as a plain call: nothing is stored, and no retry or time
 `Jobs.spawn(...)` runs it as a job.
 
 A `time_limit` which is not finite, above 0 and at most `MAXIMUM_TIME_LIMIT` (365 days, `31_536_000`
-seconds, from `haiway.context.jobs`), a `retry_delay` number which is not finite, at least 0 and at
-most the same maximum, or a negative `retry_limit`, raises `ValueError` at registration.
+seconds, exported by `haiway`), a `retry_delay` number which is not finite, at least 0 and at most
+the same maximum, or a negative `retry_limit`, raises `ValueError` at registration.
 
 ### Names and the Registry
 
@@ -325,9 +325,9 @@ identifier of the job which is its next or running run. `Jobs.unschedule(key)` r
 and returns it, `Missing` when the store does not hold the key.
 `Jobs.schedules(*, keys=None, pagination)` lists the schedules ordered by key, a page at a time,
 like `Jobs.query`: `None` does not filter, an empty collection matches nothing, a single `str`
-instead of a collection raises `TypeError`, and the limit of a page is from 1 to 1000. All three
-work wherever `Jobs.spawn` does, and raise `JobsMissing` outside of it. `JobSchedule` is exported by
-`haiway`.
+instead of a collection raises `TypeError`, and the limit of a page is from 1 to 1000
+(`MINIMUM_PAGE_LIMIT` to `MAXIMUM_PAGE_LIMIT`, exported by `haiway`). All three work wherever
+`Jobs.spawn` does, and raise `JobsMissing` outside of it. `JobSchedule` is exported by `haiway`.
 
 ```python
 from haiway import InMemoryJobsStore, Jobs, Pagination, State, ctx
@@ -365,12 +365,12 @@ async def main() -> None:
         await Jobs.unschedule("cleanup")
 ```
 
-Limits: the `period` is from 1 second to 365 days and the `delay` from 0 to 365 days, both finite,
-and the `key` is not empty. The store raises `ValueError` for anything else, and nothing is stored.
-As for `Jobs.spawn`, `Jobs.schedule` raises `ValueError` for a function which is not the one
-registered under its name, `ValidationError` for an argument the job refuses and
-`JobContentRejected` for one the store cannot hold, before anything is stored. The argument is
-stored as JSON, as the argument of a job, see [Stores](#stores).
+Limits: the `period` is from 1 second (`MINIMUM_SCHEDULE_PERIOD`) to 365 days (`MAXIMUM_TIME_LIMIT`)
+and the `delay` from 0 to 365 days, both finite, and the `key` is not empty. The store raises
+`ValueError` for anything else, and nothing is stored. As for `Jobs.spawn`, `Jobs.schedule` raises
+`ValueError` for a function which is not the one registered under its name, `ValidationError` for an
+argument the job refuses and `JobContentRejected` for one the store cannot hold, before anything is
+stored. The argument is stored as JSON, as the argument of a job, see [Stores](#stores).
 
 ### Timing
 
@@ -526,9 +526,9 @@ async def log_pending() -> None:
 - `identifiers`, `names` and `statuses` keep the jobs matching any of the given values; several
   given, all of them have to match. `None` does not filter and an empty collection matches nothing.
   A single `str` instead of a collection raises `TypeError`.
-- The limit of a page is from 1 to 1000. A limit outside it, or a token the store did not make,
-  raises `ValueError`. Tokens are opaque; the pagination of a page holds a token only for a full
-  page.
+- The limit of a page is from 1 (`MINIMUM_PAGE_LIMIT`) to 1000 (`MAXIMUM_PAGE_LIMIT`). A limit
+  outside it, or a token the store did not make, raises `ValueError`. Tokens are opaque; the
+  pagination of a page holds a token only for a full page.
 
 ## Execution
 
