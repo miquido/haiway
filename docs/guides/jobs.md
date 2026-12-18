@@ -1089,9 +1089,8 @@ through the observability of its context. `Jobs.spawn(...)` inside a scope recor
 scope as the origin of the job, none when called outside any scope, and each try runs in a new trace
 linked to the spawning scope, see [Linked Scopes](#linked-scopes). No argument or result goes into a
 link or a log record. Each try records the identifier of the job as its `job.id` attribute. The
-records of the runtime itself - a failed claim or release, a failed
-settling of a job - carry the type of the exception only, never an argument, a result or an
-exception message.
+records of the runtime itself - a failed claim or release, a failed settling of a job - carry the
+type of the exception only, never an argument, a result or an exception message.
 
 A try records through the backend of the context `Jobs.scope(...)` was entered in, or through
 logging named after the job when there is none. `observability=` takes a `JobObservabilityPreparing`
