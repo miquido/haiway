@@ -74,8 +74,9 @@ async with Subprocess.running(
 - `environment` is the complete environment of the process. Nothing is inherited implicitly; pass
   `dict(os.environ)` to inherit the current one. It is copied when `running()` is called, later
   changes of the mapping have no effect.
-- On Linux the variable `HAIWAY_SUBPROCESS` is added to the environment and overrides a value of
-  that name given by the caller. It is used to find descendants at shutdown (see [Marker](#marker)).
+- On Linux and macOS the variable `HAIWAY_SUBPROCESS` is added to the environment and overrides a
+  value of that name given by the caller. It is used to find descendants at shutdown (see
+  [Marker](#marker)).
 - `marker` is the `SubprocessMarker` of this call. When it is not given, each start of the manager
   uses a fresh value of its own.
 - `descriptors` lists the only file descriptors inherited by the process besides the standard
@@ -128,7 +129,7 @@ ones did, and each wait is bounded by `grace`.
    ends as soon as it is empty or the process has been reaped, it is not a fixed delay.
 1. If the process is still not reaped and the group survived, snapshot the descendants once more and
    send SIGKILL to the group.
-1. On Linux, find the processes carrying the `HAIWAY_SUBPROCESS` marker of this scope.
+1. On Linux and macOS, find the processes carrying the `HAIWAY_SUBPROCESS` marker of this scope.
 1. Send SIGKILL to the discovered and recorded descendants and marked processes. Descendants still
    in the group of the program already received the group SIGTERM while the program was running;
    those outside the group, and the marked processes, receive SIGKILL alone. A discovered descendant
@@ -144,26 +145,31 @@ Once the launched program has been reaped, its process group is never signalled 
 SIGKILL or signal 0 - because its process id may be reused by an unrelated process group. From then
 on only processes proven to belong to its tree are killed: those found by a snapshot taken while it
 was still running, including those recorded by `snapshot()`, and their verified descendants, and on
-Linux the processes carrying the marker. While the program runs, the group is signalled as described
-above. When the program is already reaped and nothing was found, the snapshots read no process
-table; the Linux marker sweep still reads `/proc` on every stop.
+Linux and macOS the processes carrying the marker. While the program runs, the group is signalled as
+described above. When the program is already reaped and nothing was found, the snapshots read no
+process table; the marker sweep still reads it on every stop.
 
-The consequence: on macOS, children still in the group of a program which already exited, and not
-found by an earlier snapshot, may survive. So may a descendant in a session of its own which is
-orphaned before the exit inspects it - also on Linux when it removed the marker - unless
-`snapshot()` recorded it. On other POSIX systems, which have no process table, any group member left
-after the program exits survives.
+The consequence: a descendant still in the group of a program which already exited, or in a session
+of its own, which is orphaned before the exit inspects it survives when the marker does not find it,
+unless `snapshot()` recorded it. That is a descendant which removed the marker, and on macOS one
+running an Apple system binary (such as `/bin/sh`, `/bin/zsh`, `/bin/sleep` or `/usr/bin/env`):
+macOS does not reveal the environment of those, so the sweep never sees their marker. On macOS the
+sweep also misses a descendant which rewrote its arguments in place (as the process title of Node.js
+does) or was started with an empty first argument, since the environment is found after the
+arguments. Call `snapshot()` before such a descendant is orphaned, or make the program run it in the
+foreground. On other POSIX systems, which have no process table, any group member left after the
+program exits survives.
 
 Discovery and the verified kill normally run on one dedicated worker thread, not on the default
 executor of the application, and each wait for a read is bounded by `grace`. Stops which request a
 read before it starts share it, so many scopes stopping at once do not wait behind each other. A
 read stuck in the kernel makes the reads of later stops time out and delays interpreter exit.
 
-The worst case is eight `grace` periods on Linux (three snapshots, the wait for the process, the
-wait for the group, the marker sweep, the verified kill and the final wait), seven on macOS and
-three on other POSIX systems, which have no discovery. Usually the process exits in step 2 and the
-rest is skipped or immediate. Finally, the stdin buffer is discarded and the pipes are closed, even
-if a surviving child still holds them.
+The worst case is eight `grace` periods on Linux and macOS (three snapshots, the wait for the
+process, the wait for the group, the marker sweep, the verified kill and the final wait) and three
+on other POSIX systems, which have no discovery. Usually the process exits in step 2 and the rest is
+skipped or immediate. Finally, the stdin buffer is discarded and the pipes are closed, even if a
+surviving child still holds them.
 
 ### Recording descendants
 
@@ -191,20 +197,20 @@ It is best effort like the discovery of the exit: a failed or timed-out read is 
 `Subprocess <pid> snapshot was incomplete: ...` with the notes listed under [Errors](#errors), and
 never raised. It has no effect on systems without a process table (other POSIX systems), and none
 once the scope has begun exiting or has exited. A call still reading when the exit begins records
-what it finds before the exit kills whenever the exit reads the process table after it: always on
-Linux, where the marker sweep reads it, and on macOS unless the exit finds the process reaped and
-nothing recorded - then it reads nothing more, and what such a call finds is not killed. Concurrent
-calls each add what they find, and a cancelled call records nothing. The recorded set only grows
-until the scope exits. Call it on the event loop of the scope which entered the process; it is not
-thread-safe.
+what it finds before the exit kills: the marker sweep of the exit reads the process table after it.
+Concurrent calls each add what they find, and a cancelled call records nothing. The recorded set
+only grows until the scope exits. Call it on the event loop of the scope which entered the process;
+it is not thread-safe.
 
 ### Marker
 
-On Linux every process carrying the `HAIWAY_SUBPROCESS` value of the scope is killed at exit, which
-finds descendants orphaned outside the tree. Descendants inherit the variable, but a program which
-starts its commands with an environment it builds itself (for example only the variables listed in
-its configuration) drops it. Issue the marker before the start with `SubprocessMarker.fresh()`, copy
-`marker.environment` into that configuration and pass the marker to `running()`:
+On Linux and macOS every process carrying the `HAIWAY_SUBPROCESS` value of the scope is killed at
+exit, which finds descendants orphaned outside the tree. On macOS, Apple system binaries reveal no
+environment and are never found this way (see [Shutdown](#shutdown)). Descendants inherit the
+variable, but a program which starts its commands with an environment it builds itself (for example
+only the variables listed in its configuration) drops it. Issue the marker before the start with
+`SubprocessMarker.fresh()`, copy `marker.environment` into that configuration and pass the marker to
+`running()`:
 
 ```python
 marker = SubprocessMarker.fresh()
@@ -225,13 +231,14 @@ async with ctx.scope(
     ...
 ```
 
-`marker.environment` holds the single entry `HAIWAY_SUBPROCESS` on Linux and is empty on every other
-platform, where passing a marker changes nothing. haiway chooses the value; a marker is single use:
-the first `running()` call it is passed to uses it, whether its manager is entered or not, and every
-later call raises `SubprocessException` (`Subprocess marker was already used`) - the sweep of one
-scope would otherwise kill what the other left. A call refused for another reason (Windows, an
-invalid `grace`) leaves the marker unused. Copies of a marker are the marker itself, and pickling
-one raises `TypeError`: an unpickled marker would be a second, unused one with the same value.
+`marker.environment` holds the single entry `HAIWAY_SUBPROCESS` on Linux and macOS and is empty on
+every other platform, where passing a marker changes nothing. haiway chooses the value; a marker is
+single use: the first `running()` call it is passed to uses it, whether its manager is entered or
+not, and every later call raises `SubprocessException` (`Subprocess marker was already used`) - the
+sweep of one scope would otherwise kill what the other left. A call refused for another reason
+(Windows, an invalid `grace`) leaves the marker unused. Copies of a marker are the marker itself,
+and pickling one raises `TypeError`: an unpickled marker would be a second, unused one with the same
+value.
 
 A marker is bound to the process which issued it, whose identifier `marker.issuer` holds, on every
 platform. A child of `os.fork()` inherits the markers of its parent but may not use them:
@@ -321,22 +328,22 @@ is logged as an error with its traceback and the cleanup goes on.
 | Platform    | Descendants discovery | Marker sweep | Kill through pidfd  | Process group |
 | ----------- | --------------------- | ------------ | ------------------- | ------------- |
 | Linux       | yes                   | yes          | yes, when available | yes           |
-| macOS       | yes                   | no           | no                  | yes           |
+| macOS       | yes                   | yes          | no                  | yes           |
 | other POSIX | no                    | no           | no                  | yes           |
 | Windows     | not supported         | -            | -                   | -             |
 
 The helper manages cooperative programs and is not a sandbox for hostile ones. Limits:
 
-- A child that escapes its group and is orphaned before a snapshot on macOS, or a descendant that
-  drops the marker on Linux, can survive unless `snapshot()` recorded it before.
-- The Linux marker sweep runs once, so a descendant forking between the sweep and its kill can
-  survive.
+- A descendant which drops the marker, or on macOS runs an Apple system binary, rewrites its
+  arguments in place or starts with an empty first argument, can survive once orphaned unless
+  `snapshot()` recorded it before.
+- The marker sweep runs once, so a descendant forking between the sweep and its kill can survive.
 - A launched program which itself uses `Subprocess`, or otherwise sets `HAIWAY_SUBPROCESS`, replaces
   the outer marker for its children, so the outer sweep cannot find them.
-- The launched program learns the marker, and on Linux any process carrying it is killed at scope
-  exit. When the host runs as root over a less privileged child, that child can get processes it
-  starts with the marker killed by root.
+- The launched program learns the marker, and on Linux and macOS any process carrying it is killed
+  at scope exit. When the host runs as root over a less privileged child, that child can get
+  processes it starts with the marker killed by root.
 - Hosts which reap children themselves (SIGCHLD ignored, a foreign `waitpid(-1)`) are not supported.
-- The Linux scan of process environments is memory-bounded, but a process with a huge environment
-  area slows the shared read.
+- The scan of process environments is memory-bounded (on macOS by the argument area limit
+  `ARG_MAX`), but a process with a huge environment area slows the shared read.
 - If the host process itself dies without running cleanup, children in their own session survive.

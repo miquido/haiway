@@ -202,7 +202,7 @@ async def test_group_of_exited_program_is_stopped_through_the_marker_only() -> N
             async with asyncio.timeout(5):
                 assert await process.wait() == 0  # reaped before the cleanup inspects anything
 
-        if sys.platform == "linux":
+        if sys.platform in ("darwin", "linux"):
             assert await gone(child)
 
         else:
@@ -1249,7 +1249,7 @@ time.sleep(60)
             kill(int(record.read_text()))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="no marker")
 @pytest.mark.asyncio
 async def test_orphaned_child_in_own_session_is_found_by_marker() -> None:
     child: int | None = None
@@ -1268,22 +1268,22 @@ async def test_orphaned_child_in_own_session_is_found_by_marker() -> None:
 
 
 @pytest.mark.asyncio
-async def test_marker_is_passed_on_linux_only() -> None:
+async def test_marker_is_passed_on_linux_and_macos_only() -> None:
     code = "import os; print(os.environ.get('HAIWAY_SUBPROCESS') is not None)"
     async with python(code, grace=GRACE) as process:
         marked = (await process.stdout.read()).strip()
 
-    assert marked == str(sys.platform == "linux").encode()
+    assert marked == str(sys.platform in ("darwin", "linux")).encode()
 
 
-def test_fresh_markers_differ_and_expose_the_linux_entry_only() -> None:
+def test_fresh_markers_differ_and_expose_the_entry_on_linux_and_macos_only() -> None:
     first = SubprocessMarker.fresh()
     second = SubprocessMarker.fresh()
     assert first._value != second._value
     for marker in (first, second):
         assert marker.issuer == os.getpid()
         assert marker.environment == (
-            {"HAIWAY_SUBPROCESS": marker._value} if sys.platform == "linux" else {}
+            {"HAIWAY_SUBPROCESS": marker._value} if sys.platform in ("darwin", "linux") else {}
         )
 
 
@@ -1294,7 +1294,7 @@ async def test_passed_marker_is_the_one_the_child_gets() -> None:
     async with python(code, grace=GRACE, marker=marker) as process:
         received = (await process.stdout.read()).strip()
 
-    # on macOS nothing is added
+    # on systems other than Linux and macOS nothing is added
     assert received == repr(marker.environment.get("HAIWAY_SUBPROCESS")).encode()
 
 
@@ -1311,7 +1311,7 @@ print(child.pid, flush=True)
 """
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="no marker")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("passed", [True, False], ids=["passed", "not passed"])
 async def test_orphan_given_the_marker_by_a_rebuilt_environment_is_stopped(passed: bool) -> None:
@@ -1331,6 +1331,166 @@ async def test_orphan_given_the_marker_by_a_rebuilt_environment_is_stopped(passe
     finally:
         if child is not None:
             kill(child)
+
+
+# the program daemonizes a descendant as git does for its automatic gc - fork, a new session,
+# fork again and exit the intermediate - then exits itself: the daemon is orphaned at once
+DAEMONIZING = """
+import os, sys, time
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        print(os.getpid(), flush=True)
+        quiet = os.open(os.devnull, os.O_RDWR)
+        for descriptor in (0, 1, 2):
+            os.dup2(quiet, descriptor)
+        time.sleep(60)
+    os._exit(0)
+os.wait()
+"""
+
+
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="no marker")
+@pytest.mark.asyncio
+async def test_orphaned_daemon_is_found_by_marker() -> None:
+    daemon: int | None = None
+    try:
+        # the program exits first: the grace bounds only the reads, slow under the sanitizers
+        async with python(DAEMONIZING, grace=5) as process:
+            daemon = int(await process.stdout.readline())
+            async with asyncio.timeout(5):
+                assert await process.wait() == 0  # orphaned before any inspection
+
+            assert alive(daemon)
+
+        assert await gone(daemon)
+
+    finally:
+        if daemon is not None:
+            kill(daemon)
+
+
+def started_area(argc: int, *strings: bytes) -> bytes:
+    # the area KERN_PROCARGS2 returns: argc, then the strings, each terminated by NUL
+    return argc.to_bytes(ctypes.sizeof(ctypes.c_int), sys.byteorder, signed=True) + b"".join(
+        string + b"\0" for string in strings
+    )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
+@pytest.mark.parametrize(
+    ("area", "environment"),
+    [
+        (
+            started_area(2, b"/path", b"", b"", b"prog", b"A=1", b"B=2", b"C=3", b"", b"apple=1"),
+            [b"B=2", b"C=3"],
+        ),
+        # padding skipped, an empty argument counted
+        (started_area(3, b"/path", b"", b"prog", b"", b"A=1", b"E=1", b""), [b"E=1"]),
+        # as Apple system binaries return it: the area ends after the arguments
+        (started_area(2, b"/path", b"", b"prog", b"A=1"), []),
+        (started_area(0, b"/path", b"E=1", b""), [b"E=1"]),
+    ],
+)
+def test_started_environment_skips_the_arguments(area: bytes, environment: list[bytes]) -> None:
+    assert processes_module._started_environment(area) == environment
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
+@pytest.mark.parametrize(
+    "area",
+    [
+        b"",
+        b"\0\0\0",
+        started_area(-1, b"/path", b"E=1", b""),
+        # fewer arguments than counted
+        started_area(3, b"/path", b"prog", b"A=1"),
+        # no terminated executable path
+        started_area(0) + b"/path",
+        # an entry cut off
+        started_area(1, b"/path", b"prog", b"E=1") + b"F=",
+    ],
+)
+def test_started_environment_refuses_a_malformed_area(area: bytes) -> None:
+    with pytest.raises(ValueError, match="Unexpected arguments area"):
+        processes_module._started_environment(area)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
+@pytest.mark.parametrize("carried", [True, False], ids=["environment", "argument"])
+def test_marker_is_read_from_the_environment_only(carried: bool) -> None:
+    entry = f"HAIWAY_SUBPROCESS={uuid4().hex}"
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; print(flush=True); time.sleep(60)", entry],
+        env={**ENVIRONMENT, **({"HAIWAY_SUBPROCESS": entry.partition("=")[2]} if carried else {})},
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout is not None
+        child.stdout.readline()  # started, its arguments final
+        found = processes_module._environment_reader({entry.encode()})(child.pid)
+        assert found == ({entry.encode()} if carried else set())
+
+    finally:
+        child.kill()
+        child.wait()
+        if child.stdout is not None:
+            child.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
+@pytest.mark.parametrize(
+    ("code", "refused", "unreadable"),
+    [(errno.EINVAL, 1, 0), (errno.EIO, 0, 1)],
+    ids=["EINVAL", "EIO"],
+)
+def test_failed_environment_read_is_counted(
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    refused: int,
+    unreadable: int,
+) -> None:
+    # EINVAL is how the kernel refuses a process which is gone, exiting or setuid
+    library = processes_module._libproc()
+
+    class Failing:
+        proc_pidinfo = library.proc_pidinfo
+
+        @staticmethod
+        def sysctl(*args: Any) -> int:
+            ctypes.set_errno(code)
+            return -1
+
+    monkeypatch.setattr(processes_module, "_libproc", Failing)
+    monkeypatch.setattr(processes_module, "_pids", lambda: (os.getpid(),))
+    found = processes_module._table(frozenset({uuid4().hex}))
+    assert os.getpid() in found.entries
+    assert found.marked == {}
+    assert (found.refused, found.unreadable) == (refused, unreadable)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
+def test_environment_area_filling_the_buffer_is_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the kernel fills a buffer too small for the area with its end: not taken as the area
+    library = processes_module._libproc()
+    marker = uuid4().hex
+
+    class Filling:
+        proc_pidinfo = library.proc_pidinfo
+
+        @staticmethod
+        def sysctl(name: Any, length: int, buffer: Any, size: Any, *args: Any) -> int:
+            area = started_area(0, b"/path", f"HAIWAY_SUBPROCESS={marker}".encode())
+            capacity: int = size._obj.value
+            ctypes.memmove(buffer, area.ljust(capacity, b"\0"), capacity)
+            size._obj.value = capacity
+            return 0
+
+    monkeypatch.setattr(processes_module, "_libproc", Filling)
+    monkeypatch.setattr(processes_module, "_pids", lambda: (os.getpid(),))
+    found = processes_module._table(frozenset({marker}))
+    assert found.marked == {}
+    assert (found.refused, found.unreadable) == (0, 1)
 
 
 @pytest.mark.asyncio
@@ -1796,7 +1956,7 @@ async def test_one_marker_pass_answers_each_marker_and_counts_refusals(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # the environment of each process, as /proc would give it on Linux
+    # the environment of each process, as the platform reader would give it
     environments: dict[int, Any] = {
         10: {needle("a")},
         11: {needle("a"), needle("b")},
@@ -1806,13 +1966,16 @@ async def test_one_marker_pass_answers_each_marker_and_counts_refusals(
         15: set(),
     }
 
-    def carried(path: str, entries: Any) -> set[bytes]:
-        match environments[int(path.split("/")[2])]:
-            case BaseException() as error:
-                raise error
+    def reader(entries: Any) -> Callable[[int], set[bytes]]:
+        def carried(pid: int) -> set[bytes]:
+            match environments[pid]:
+                case BaseException() as error:
+                    raise error
 
-            case found:
-                return found & set(entries)
+                case found:
+                    return found & set(entries)
+
+        return carried
 
     monkeypatch.setattr(processes_module, "_pids", lambda: tuple(environments))
     monkeypatch.setattr(
@@ -1820,16 +1983,16 @@ async def test_one_marker_pass_answers_each_marker_and_counts_refusals(
         "_entry",
         lambda pid: processes_module._Entry(ppid=1, identity=identity(pid), zombie=False),
     )
-    monkeypatch.setattr(processes_module, "_carried", carried)
+    monkeypatch.setattr(processes_module, "_environment_reader", reader)
     read = processes_module._table(frozenset({"a", "b", "c"}))
     assert read.marked == {"a": [identity(10), identity(11)], "b": [identity(11)]}
     assert sorted(read.entries) == sorted(environments)
     assert (read.refused, read.unreadable) == (1, 1)
     # nothing asked, no environment read
-    monkeypatch.setattr(processes_module, "_carried", None)
+    monkeypatch.setattr(processes_module, "_environment_reader", None)
     assert processes_module._table(frozenset()).marked == {}
 
-    monkeypatch.setattr(processes_module, "_carried", carried)
+    monkeypatch.setattr(processes_module, "_environment_reader", reader)
     issues: list[str] = []
     with caplog.at_level(logging.DEBUG):
         discovered = await processes_module._discovered("a", 1.0, issues)
@@ -2087,10 +2250,10 @@ async def test_clean_stop_reads_the_table_only_while_something_can_be_found(
 
     assert process.returncode == 0
     # before closing stdin only, and only while the program runs: once it is reaped with
-    # nothing found before, nothing is left to start from. the Linux marker sweep reads the
-    # table on every stop
+    # nothing found before, nothing is left to start from. the marker sweep reads the table on
+    # every stop
     snapshots = 0 if reaped or sys.platform not in ("darwin", "linux") else 1
-    expected = snapshots + (1 if sys.platform == "linux" else 0)
+    expected = snapshots + (1 if sys.platform in ("darwin", "linux") else 0)
     assert len(reads) == expected
 
 
@@ -2428,7 +2591,7 @@ def test_manager_given_a_marker_is_entered_only_in_the_issuing_process() -> None
     assert asyncio.run(entered()) == 0
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="the marker is Linux only")
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="no marker")
 def test_manager_without_marker_entered_on_both_sides_of_fork_uses_two_markers() -> None:
     scope = python("import os; print(os.environ['HAIWAY_SUBPROCESS'])", grace=GRACE)
 
