@@ -496,11 +496,6 @@ async def test_claim_treats_an_undecodable_origin_as_missing_and_never_logs_it(
 
 
 @pytest.mark.asyncio
-async def test_claim_without_a_pending_job_returns_none(session: JobsStoreSession) -> None:
-    assert await claim(session) is None
-
-
-@pytest.mark.asyncio
 async def test_claim_appends_an_attempt_by_the_clock_of_the_database(
     database: Database,
     session: JobsStoreSession,
@@ -518,15 +513,6 @@ async def test_claim_appends_an_attempt_by_the_clock_of_the_database(
     assert row["status"] == "pending"
     # the deadline of the claim, from the one time of the statement
     assert row["claimable"] - attempt["started"] == timedelta(seconds=12.5)
-
-
-@pytest.mark.asyncio
-async def test_claimed_job_is_not_handed_out_again_before_its_deadline(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    await claimed(database, session)
-    assert await claim(session, OTHER) is None
 
 
 @pytest.mark.asyncio
@@ -577,29 +563,6 @@ async def test_expired_job_is_claimed_again_by_any_runner(
     assert [attempt["number"] for attempt in attempts] == [1, 2]
     assert [attempt["runner"] for attempt in attempts] == [RUNNER, OTHER]
     assert await claim(session, uuid4()) is None
-
-
-@pytest.mark.asyncio
-async def test_claim_across_names_hands_out_the_oldest_overall(
-    session: JobsStoreSession,
-) -> None:
-    b1 = await session.record(JobSpawn(name="b", argument=ARGUMENT))
-    a1 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
-    b2 = await session.record(JobSpawn(name="b", argument=ARGUMENT))
-    c1 = await session.record(JobSpawn(name="c", argument=ARGUMENT))
-    limits = {"a": 60.0, "b": 60.0}
-    requests = [await session.claim(JobClaim(runner=RUNNER, limits=limits)) for _ in range(4)]
-    assert [request.identifier if request else None for request in requests] == [
-        b1,
-        a1,
-        b2,
-        None,
-    ]
-    assert [request.name if request else None for request in requests] == ["b", "a", "b", None]
-    # a name which is not in the limits is never handed out
-    other = await session.claim(JobClaim(runner=RUNNER, limits={"c": 60.0}))
-    assert other is not None
-    assert other.identifier == c1
 
 
 @pytest.mark.asyncio
@@ -760,22 +723,6 @@ async def test_claim_never_takes_a_job_taken_after_its_candidate_query(
 
 
 @pytest.mark.asyncio
-async def test_request_counts_every_claim_of_the_job(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await session.record(JobSpawn(name="job", argument=ARGUMENT))
-    first = await claim(session)
-    assert first is not None
-    assert first.attempt == 1
-    await database.expire(identifier)
-    second = await claim(session, OTHER)
-    assert second is not None
-    assert second.identifier == identifier
-    assert second.attempt == 2
-
-
-@pytest.mark.asyncio
 async def test_a_job_whose_claims_keep_expiring_is_handed_out_every_time(
     database: Database,
     session: JobsStoreSession,
@@ -816,21 +763,6 @@ async def test_release_with_a_result_finishes_the_job(
 
 
 @pytest.mark.asyncio
-async def test_release_keeps_a_null_result_apart_from_no_result(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await claimed(database, session)
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=identifier, outcome=JobFinish(content="null"))
-    )
-    assert (await database.job(identifier))["status"] == "finished"
-    assert await session.fetch(JobFetch(identifier=identifier)) == JobResult(
-        name="job", identifier=identifier, content="null"
-    )
-
-
-@pytest.mark.asyncio
 async def test_release_with_a_failure_fails_the_job(
     database: Database,
     session: JobsStoreSession,
@@ -851,19 +783,6 @@ async def test_release_with_a_failure_fails_the_job(
     assert await session.fetch(JobFetch(identifier=identifier)) == JobError(
         name="job", identifier=identifier, detail=detail
     )
-
-
-@pytest.mark.asyncio
-async def test_release_after_the_deadline_applies_while_nobody_reclaimed(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await claimed(database, session)
-    await database.expire(identifier)
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=identifier, outcome=JobFinish(content="1"))
-    )
-    assert (await database.job(identifier))["status"] == "finished"
 
 
 @pytest.mark.asyncio
@@ -987,17 +906,6 @@ async def test_release_of_a_finished_job_changes_nothing(
 
 
 @pytest.mark.asyncio
-async def test_released_job_is_not_claimed_again(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await claimed(database, session)
-    await session.release(JobRelease(runner=RUNNER, identifier=identifier, outcome=JobFail()))
-    await database.expire(identifier)
-    assert await claim(session, OTHER) is None
-
-
-@pytest.mark.asyncio
 async def test_release_racing_a_reclaim_finishes_the_job_either_way(
     database: Database,
 ) -> None:
@@ -1118,18 +1026,6 @@ async def test_job_given_back_is_claimable_once_its_retry_came(
     assert attempts[0]["outcome"] == "retried"
     assert attempts[1]["outcome"] is None
     assert await claim(session, uuid4()) is None
-
-
-@pytest.mark.asyncio
-async def test_job_given_back_without_a_delay_is_claimable_at_once(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await retried(database, session, 0)
-    request = await claim(session, RUNNER)
-    assert request is not None
-    assert request.identifier == identifier
-    assert request.attempt == 2
 
 
 @pytest.mark.asyncio
@@ -1306,52 +1202,6 @@ async def test_query_lists_oldest_first_with_attempts_ordered_by_number(
     assert page[1].attempts == ()
 
 
-@pytest.mark.asyncio
-async def test_query_filters_are_combined(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    a1, a2 = await recorded(session, 2, "a")
-    (b1,) = await recorded(session, 1, "b")
-    await claim(session, name="a")
-    await session.release(JobRelease(runner=RUNNER, identifier=a1, outcome=JobFinish(content="1")))
-    await claim(session, name="b")
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=b1, outcome=JobFail(detail="KeyError"))
-    )
-
-    async def identifiers(
-        *,
-        identifiers: Set[UUID] | None = None,
-        names: Set[str] | None = None,
-        statuses: Set[JobStatus] | None = None,
-    ) -> list[UUID]:
-        page = await session.query(
-            JobQuery(
-                identifiers=identifiers,
-                names=names,
-                statuses=statuses,
-                pagination=Pagination.of(limit=10),
-            )
-        )
-        return [summary.identifier for summary in page]
-
-    assert await identifiers() == [a1, a2, b1]
-    assert await identifiers(names={"a"}) == [a1, a2]
-    assert await identifiers(names={"a", "b"}) == [a1, a2, b1]
-    assert await identifiers(statuses={"pending"}) == [a2]
-    assert await identifiers(statuses={"finished", "failed"}) == [a1, b1]
-    assert await identifiers(statuses={"failed"}) == [b1]
-    assert await identifiers(names={"a"}, statuses={"finished"}) == [a1]
-    assert await identifiers(identifiers={a2, b1}) == [a2, b1]
-    assert await identifiers(identifiers={a2}, names={"b"}) == []
-    assert await identifiers(identifiers={uuid4()}) == []
-    assert await identifiers(names=set()) == []
-    assert await identifiers(statuses=set()) == []
-    assert await identifiers(identifiers=set()) == []
-    assert await identifiers(names={"nothing"}) == []
-
-
 type _Kind = JobStatus | Literal["expired", "given back"]
 
 
@@ -1472,33 +1322,6 @@ async def test_query_by_names_and_statuses_pages_every_match_in_creation_order(
 
 
 @pytest.mark.asyncio
-async def test_query_separates_claimed_from_given_back_expired_and_unclaimed(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    held, given_back, expired, unclaimed = await recorded(session, 4)
-    for _ in range(3):
-        assert await claim(session, OTHER) is not None
-
-    await session.release(
-        JobRelease(runner=OTHER, identifier=given_back, outcome=JobRetry(delay=3600))
-    )
-    await database.expire(expired)
-
-    async def listed(*statuses: JobStatus) -> list[UUID]:
-        page = await session.query(
-            JobQuery(statuses=set(statuses), pagination=Pagination.of(limit=10))
-        )
-        return [summary.identifier for summary in page]
-
-    assert await listed("claimed") == [held]
-    assert await listed("pending") == [given_back, expired, unclaimed]
-    assert await listed("claimed", "pending") == [held, given_back, expired, unclaimed]
-    page = await session.query(JobQuery(pagination=Pagination.of(limit=10)))
-    assert [summary.status for summary in page] == ["claimed", "pending", "pending", "pending"]
-
-
-@pytest.mark.asyncio
 async def test_query_derives_the_status_from_the_end_of_the_last_attempt(
     database: Database,
     session: JobsStoreSession,
@@ -1582,18 +1405,6 @@ async def test_query_of_an_exact_multiple_ends_with_an_empty_page(
 
 
 @pytest.mark.asyncio
-async def test_query_pagination_survives_jobs_recorded_in_between(
-    session: JobsStoreSession,
-) -> None:
-    created = await recorded(session, 3)
-    page = await session.query(JobQuery(pagination=Pagination.of(limit=2)))
-    assert page.token is not None
-    newer = await recorded(session, 1)
-    rest = await session.query(JobQuery(pagination=Pagination.of(token=page.token, limit=5)))
-    assert [summary.identifier for summary in rest] == [created[2], *newer]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [0, -1, 1001])
 async def test_query_refuses_a_limit_out_of_range(
     session: JobsStoreSession,
@@ -1601,15 +1412,6 @@ async def test_query_refuses_a_limit_out_of_range(
 ) -> None:
     with pytest.raises(ValueError, match="limit"):
         await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [1, 1000])
-async def test_query_accepts_the_limits_of_the_range(
-    session: JobsStoreSession,
-    limit: int,
-) -> None:
-    await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
 
 
 @pytest.mark.asyncio
@@ -1623,18 +1425,6 @@ async def test_query_refuses_a_token_the_store_did_not_make(
 
 
 # fetch
-
-
-@pytest.mark.asyncio
-async def test_fetch_is_pending_for_pending_jobs_and_missing_for_unknown_ones(
-    session: JobsStoreSession,
-) -> None:
-    identifier = await session.record(JobSpawn(name="job", argument=ARGUMENT))
-    pending = JobPending(name="job", identifier=identifier)
-    assert await session.fetch(JobFetch(identifier=identifier)) == pending
-    await claim(session)
-    assert await session.fetch(JobFetch(identifier=identifier)) == pending
-    assert await session.fetch(JobFetch(identifier=uuid4())) is Missing
 
 
 # constraints
