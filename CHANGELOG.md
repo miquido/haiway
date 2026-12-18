@@ -2,6 +2,42 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.74.3
+
+### Added
+
+- `haiway` exports the limits of jobs, `MAXIMUM_TIME_LIMIT`, `MINIMUM_SCHEDULE_PERIOD`,
+  `MINIMUM_PAGE_LIMIT` and `MAXIMUM_PAGE_LIMIT` (also from `haiway.context` and
+  `haiway.context.jobs`), the `ObservabilityMetricKind` of `ctx.record_*` metrics and the
+  `MQMessageSource` of `MQMessage.source`.
+- `haiway.context` exports `ContextPresetsStatePreparing`, `ContextPresetsDisposablePreparing` and
+  `DisposableStatePreparing`, the protocols of the functions `ContextPresets.of` and
+  `DisposableState.of` take.
+
+### Changed
+
+- `Subprocess` on macOS: the scope exit finds orphaned descendants through the environment marker
+  `HAIWAY_SUBPROCESS`, as on Linux, read from the environment area of each process of the user. A
+  descendant which daemonized (forked, left its parent and called `setsid`) before the exit
+  inspected it, such as the automatic `git gc` of git, is now killed instead of surviving. The
+  marker is added to the environment of the launched program and `SubprocessMarker.environment`
+  returns it on macOS too. macOS does not reveal the environment of Apple system binaries (such as
+  `/bin/sh` or `/bin/sleep`), and the sweep misses a process which rewrote its arguments in place
+  (as the process title of Node.js does); `snapshot()` or a foreground mode covers those.
+- Documentation: the jobs guide names the exported limits, and the docstrings of `haiway.postgres`
+  refer to its public import paths.
+
+## 0.74.2
+
+### Added
+
+- Jobs: each try records the identifier of its job as the `job.id` attribute of its scope.
+
+### Changed
+
+- Development: uv 0.14.0 (`required-version` accepts `>=0.13.5,<0.15`), ruff 0.17.8 and other
+  development dependencies updated.
+
 ## 0.74.1
 
 ### Fixed
