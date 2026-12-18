@@ -593,9 +593,10 @@ class Jobs:
         cancelled with ``Jobs.cancel`` while running is settled at once and its next run is
         recorded, while the cancelled try is not interrupted and can overlap it. A run which
         fails, retries used up, does not stop the schedule. A runtime which stops in the middle
-        of a run gives the try back, and the run is claimed again at once; one which crashes
-        delays the next run until the deadline of the run passes: give scheduled jobs a
-        ``time_limit`` in proportion to their period.
+        of a run gives the try back, and the run is claimed again at once; one which crashes,
+        or stops while the store does not take the try back, delays the next run until the
+        deadline of the run passes: give scheduled jobs a ``time_limit`` in proportion to their
+        period.
 
         Parameters
         ----------

@@ -508,6 +508,7 @@ class _PostgresJobs:
                         locked: Sequence[PostgresRow] = await connection.fetch(
                             JOB_CLAIM_LOCK_STATEMENT,
                             name,
+                            candidate.get_datetime("cutoff", required=True),
                             candidate.get_datetime("claimable", required=True),
                             candidate.get_uuid("identifier", required=True),
                             *((None, None) if bound is None else bound),
@@ -537,7 +538,9 @@ class _PostgresJobs:
                     lost = True
                     if not locked:
                         if bound is None:
-                            break  # every job of the name is held, no other name has one
+                            # every job of the name claimable by the cutoff is held, no other name
+                            # had one: a job claimable since is left to the next claim
+                            break
 
                         # every job of the name before the bound is held: looked for from the
                         # bound on, the first job of another name

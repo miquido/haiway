@@ -723,6 +723,57 @@ async def test_claim_never_takes_a_job_taken_after_its_candidate_query(
 
 
 @pytest.mark.asyncio
+async def test_claim_never_takes_a_job_claimable_after_its_candidate_query_ahead_of_another_name(
+    database: Database,
+    session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a0 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    b = await session.record(JobSpawn(name="b", argument=ARGUMENT))
+    a1 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    await database.admin.execute(
+        "UPDATE haiway_jobs SET claimable = statement_timestamp() + interval '1 hour'"
+        " WHERE identifier = ANY($1::UUID[])",
+        [b, a1],
+    )
+    fetching: Any = asyncpg.Connection.fetch
+    seen: list[list[UUID]] = []
+    other: Any = await asyncpg.connect(database.dsn)
+
+    async def fetch(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+        rows = await fetching(self, query, *args, **kwargs)
+        if query == statements_module.JOB_CLAIM_CANDIDATE_STATEMENT and not seen:
+            seen.append([row["identifier"] for row in rows])
+            # claimable once the candidate query ran and before the lock of this claim, the job
+            # of the other name first
+            for identifier in (b, a1):
+                await other.execute(
+                    "UPDATE haiway_jobs SET claimable = statement_timestamp()"
+                    " WHERE identifier = $1",
+                    identifier,
+                )
+
+        return rows
+
+    limits = {"a": 60.0, "b": 60.0}
+    try:
+        async with database.admin.transaction():
+            await held(database, a0)
+            monkeypatch.setattr(asyncpg.Connection, "fetch", fetch)
+            requests = [
+                await session.claim(JobClaim(runner=RUNNER, limits=limits)) for _ in range(3)
+            ]
+
+    finally:
+        await other.close()
+
+    assert seen == [[a0]]
+    # the job of the name of the candidate claimable after the candidate query is left to the next
+    # claim, which hands out the job of the other name claimable before it first
+    assert [request.identifier if request else None for request in requests] == [None, b, a1]
+
+
+@pytest.mark.asyncio
 async def test_a_job_whose_claims_keep_expiring_is_handed_out_every_time(
     database: Database,
     session: JobsStoreSession,
@@ -2346,7 +2397,15 @@ async def test_wait_reads_again_once_listening_again_and_finds_a_job_recorded_me
     caplog.set_level(logging.INFO)
     # reads only when woken: a job recorded while the connection is lost notifies nobody, and
     # nothing is replayed once it listens again
-    monkeypatch.setattr(waking_module, "_RECONNECT_DELAY_MIN", 0.5)
+    reconnecting = asyncio.Event()
+    pausing: Any = waking_module._Reconnection.paused
+
+    async def paused(self: Any) -> None:
+        # connects again once the job is recorded, however long the read while lost takes
+        await pausing(self)
+        await reconnecting.wait()
+
+    monkeypatch.setattr(waking_module._Reconnection, "paused", paused)
     async with database.store().open() as session:
         reads = completed_reads(monkeypatch, session)
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
@@ -2367,6 +2426,7 @@ async def test_wait_reads_again_once_listening_again_and_finds_a_job_recorded_me
         await asyncio.sleep(0.1)
         assert not waiting.done()
 
+        reconnecting.set()
         await asyncio.wait_for(waiting, 5)
         assert wakes_of(session).listening(CLAIMABLE)
         assert await listener_pids(database) != [pid]

@@ -363,6 +363,7 @@ _STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
             "identifier": UUID(int=2),
             "name": "job",
             "claimable": datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
+            "cutoff": datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
         },
     ),
 }

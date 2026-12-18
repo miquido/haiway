@@ -429,12 +429,14 @@ async def test_claim_locks_rechecks_and_attempts_a_candidate_in_one_transaction(
     store, pool = _store(monkeypatch)
     # the recheck decides on ready alone: a claimable time is held exactly by a pending job
     assert "status" not in statements_module.JOB_CLAIM_RECHECK_STATEMENT
+    cutoff = datetime(2026, 12, 2, 12, 1, tzinfo=UTC)
     # every statement of the claim answers from this one row
     pool.connection.rows = [
         {
             "identifier": IDENTIFIER,
             "name": "job",
             "claimable": NOW,
+            "cutoff": cutoff,
             "ready": True,
             "attempts": 1,
             "tries": 0,
@@ -452,8 +454,9 @@ async def test_claim_locks_rechecks_and_attempts_a_candidate_in_one_transaction(
     assert pool.connection.calls[before:] == [
         (statements_module.JOB_CLAIM_CANDIDATE_STATEMENT, (["job"], None, None)),
         ("BEGIN", ()),
-        # from the candidate, with no bound: no other name has a job claimable
-        (statements_module.JOB_CLAIM_LOCK_STATEMENT, ("job", NOW, IDENTIFIER, None, None)),
+        # by the cutoff of the candidate query, from the candidate, with no bound: no other name
+        # has a job claimable
+        (statements_module.JOB_CLAIM_LOCK_STATEMENT, ("job", cutoff, NOW, IDENTIFIER, None, None)),
         (statements_module.JOB_CLAIM_RECHECK_STATEMENT, (IDENTIFIER,)),
         (statements_module.JOB_CLAIM_ATTEMPT_STATEMENT, (IDENTIFIER, 2, RUNNER, 5.0)),
         ("COMMIT", ()),

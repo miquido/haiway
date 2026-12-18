@@ -10,7 +10,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   (`FOR UPDATE SKIP LOCKED` over the jobs of its candidate's name), instead of one transaction for
   each candidate another worker took already. Workers woken at once by a notification paid one
   wasted transaction for every other worker: with 32 workers a burst of jobs cost about 50 claim
-  transactions per job, now about 2.
+  transactions per job, now about 2. A job which becomes claimable while a claim runs is no longer
+  taken ahead of one of another name which became claimable before it.
 - `Jobs.scope` no longer hangs on exit when a custom store's `claim_awaiting` turns the
   cancellation of the shutdown into another exception.
 - `PostgresConnectionPool.acquire_listening_connection()`: with `acquire_timeout` disabled, the
@@ -23,10 +24,11 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   not of waits called on a store session directly, and scheduled, delayed, retried and
   deadline-expired jobs start at their due time except for the up to 2 seconds of claim backoff of
   a worker whose recent claims found nothing.
-- Documentation: `Job.result()` and `Job.wait()` state that errors of the store, such as
+- Documentation: `Job.result()` and `Job.wait()` state that they raise `JobsMissing` once their
+  `Jobs.scope` ended, also during a wait, and that other errors of the store, such as
   `PostgresException` while the database cannot be reached, pass through; `Jobs.schedule` states
-  that a runtime stopping mid-run gives the run back at once and only a crash delays it until its
-  deadline; the jobs guide gives custom stores the schedule repair rule and the rule that waits end
+  that a runtime stopping mid-run gives the run back at once and only a crash, or a stop whose
+  return of the run the store does not take, delays it until its deadline; the jobs guide gives custom stores the schedule repair rule and the rule that waits end
   when their session closes, and counts the listening connection in pool sizing; the Postgres page
   describes what the caller of `acquire_listening_connection()` must do and when the connection is
   terminated, which jobs notify `haiway_jobs_claimable`, and that a forged notification can delay a

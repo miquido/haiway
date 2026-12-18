@@ -212,10 +212,13 @@ JOB_TRIES_EXPRESSION: Final[str] = """\
 # the pending jobs claimable now of the two names whose first one from the keyset is claimable the
 # longest, the first of each, the smallest identifier first among equal times: the first is the
 # candidate, the second bounds the jobs of its name the lock looks at. The first of each name is
-# looked up on its own, each by an ordered scan of the claim index. Nothing is locked.
-# $1 names, $2 claimable and $3 identifier of the first job looked at, NULL for any
+# looked up on its own, each by an ordered scan of the claim index. Nothing is locked. The cutoff
+# is the time of the statement, which the lock looks at the jobs claimable by: a job of the name
+# of the candidate claimable after it is not taken ahead of a job of another name claimable
+# before it, which this statement did not see. $1 names, $2 claimable and $3 identifier of the
+# first job looked at, NULL for any
 JOB_CLAIM_CANDIDATE_STATEMENT: Final[str] = """\
-SELECT c.identifier, c.name, c.claimable
+SELECT c.identifier, c.name, c.claimable, statement_timestamp() AS cutoff
 FROM unnest($1::TEXT[]) AS n (name)
 CROSS JOIN LATERAL (
     SELECT j.identifier, j.name, j.claimable
@@ -249,22 +252,23 @@ CROSS JOIN LATERAL (
 ) AS c;\
 """
 
-# locks the first pending job of the name claimable now from the candidate and before the bound
-# which no other claim, release, cancellation or change of a schedule holds, by an ordered scan of
-# the claim index: the jobs held are skipped without a wait, and only the job returned is locked -
-# but for a job changed by a commit since the statement began, which is locked and left once the
-# conditions are checked again on what was committed. $1 name, $2 claimable and $3 identifier of
-# the candidate, $4 claimable and $5 identifier of the bound, NULL for none
+# locks the first pending job of the name claimable by the cutoff of the candidate query from the
+# candidate and before the bound which no other claim, release, cancellation or change of a
+# schedule holds, by an ordered scan of the claim index: the jobs held are skipped without a wait,
+# and only the job returned is locked - but for a job changed by a commit since the statement
+# began, which is locked and left once the conditions are checked again on what was committed.
+# $1 name, $2 cutoff, $3 claimable and $4 identifier of the candidate, $5 claimable and
+# $6 identifier of the bound, NULL for none
 JOB_CLAIM_LOCK_STATEMENT: Final[str] = """\
 SELECT j.identifier
 FROM haiway_jobs AS j
 WHERE j.status = 'pending'
   AND j.name = $1::TEXT
-  AND j.claimable <= statement_timestamp()
-  AND (j.claimable, j.identifier) >= ($2::TIMESTAMPTZ, $3::UUID)
+  AND j.claimable <= $2::TIMESTAMPTZ
+  AND (j.claimable, j.identifier) >= ($3::TIMESTAMPTZ, $4::UUID)
   AND (j.claimable, j.identifier) < (
-      COALESCE($4::TIMESTAMPTZ, 'infinity'),
-      COALESCE($5::UUID, 'ffffffff-ffff-ffff-ffff-ffffffffffff')
+      COALESCE($5::TIMESTAMPTZ, 'infinity'),
+      COALESCE($6::UUID, 'ffffffff-ffff-ffff-ffff-ffffffffffff')
   )
 ORDER BY j.claimable, j.identifier
 LIMIT 1
