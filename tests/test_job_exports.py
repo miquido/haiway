@@ -8,6 +8,10 @@ import haiway.context
 import haiway.context.jobs
 
 INTERFACE_NAMES = (
+    "MAXIMUM_PAGE_LIMIT",
+    "MAXIMUM_TIME_LIMIT",
+    "MINIMUM_PAGE_LIMIT",
+    "MINIMUM_SCHEDULE_PERIOD",
     "InMemoryJobsStore",
     "Job",
     "JobAttempt",
@@ -69,8 +73,6 @@ STORE_NAMES = (
     "JobsStoreOpening",
     "JobUnscheduling",
     "JobsStoreSession",
-    "MAXIMUM_TIME_LIMIT",
-    "MINIMUM_SCHEDULE_PERIOD",
 )
 
 REMOVED_NAMES = (

@@ -63,7 +63,7 @@ class PostgresConnectionPool:
     The pool is intended to be installed into a Haiway scope via
     ``ctx.scope(..., disposables=(PostgresConnectionPool(),))``. Entering the
     disposable creates an ``asyncpg`` pool and exposes a contextual
-    :class:`haiway.postgres.state.Postgres` state that can acquire individual
+    :class:`haiway.postgres.Postgres` state that can acquire individual
     connections on demand.
 
     Parameters
@@ -498,7 +498,7 @@ class PostgresConnectionPool:
         -------
         PostgresConnectionContext
             Async context manager yielding a contextual
-            :class:`haiway.postgres.state.PostgresConnection`.
+            :class:`haiway.postgres.PostgresConnection`.
 
         Raises
         ------

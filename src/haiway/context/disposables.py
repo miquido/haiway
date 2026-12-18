@@ -14,6 +14,7 @@ __all__ = (
     "ContextDisposables",
     "Disposable",
     "DisposableState",
+    "DisposableStatePreparing",
     "Disposables",
 )
 

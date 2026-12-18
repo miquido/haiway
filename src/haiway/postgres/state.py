@@ -158,7 +158,7 @@ async def _executed[Result](
 class PostgresConnection(State):
     """Contextual API bound to a single acquired Postgres connection.
 
-    Instances are produced by :class:`haiway.postgres.client.PostgresConnectionPool`
+    Instances are produced by :class:`haiway.postgres.PostgresConnectionPool`
     and installed into the current Haiway scope while a connection is checked
     out from the underlying pool. The ``@statemethod`` descriptor allows the
     methods to be called either on the instance itself or on the class when the
@@ -347,7 +347,7 @@ class PostgresConnection(State):
         own, so ``readonly`` and ``deferrable`` apply to the outermost
         transaction only, and a mismatching ``isolation`` is rejected.
 
-        With :class:`haiway.postgres.client.PostgresConnectionPool`, a
+        With :class:`haiway.postgres.PostgresConnectionPool`, a
         cancellation leaving the block - including one raised by an expiring
         ``asyncio.timeout`` around it - terminates the connection rather than
         rolling back, and the server rolls the transaction back when the

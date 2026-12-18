@@ -23,7 +23,7 @@ from asyncio import (
 )
 from asyncio import Future as AsyncFuture
 from asyncio.subprocess import PIPE, Process
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, suppress
 from functools import cache, partial
@@ -69,10 +69,12 @@ class SubprocessException(Exception):
 class SubprocessMarker:
     """Single-use marker of the processes started by one `Subprocess.running` call.
 
-    On Linux the scope exit finds orphaned descendants by the environment
-    variable HAIWAY_SUBPROCESS carrying this value. Launchers which build the
-    environments of descendants themselves copy `environment` into them, so
-    the sweep still finds those descendants.
+    On Linux and macOS the scope exit finds orphaned descendants by the
+    environment variable HAIWAY_SUBPROCESS carrying this value. Launchers
+    which build the environments of descendants themselves copy
+    `environment` into them, so the sweep still finds those descendants.
+    On macOS the system does not reveal the environment of Apple system
+    binaries (such as /bin/sh or /bin/sleep), which the sweep never finds.
 
     A marker is used by the first `Subprocess.running` call it is passed to,
     whether its scope is entered or not; every later call refuses it. It is
@@ -136,10 +138,10 @@ class SubprocessMarker:
         Returns
         -------
         Mapping[str, str]
-            On Linux the single entry HAIWAY_SUBPROCESS with the value of the
-            marker, empty on every other platform.
+            On Linux and macOS the single entry HAIWAY_SUBPROCESS with the
+            value of the marker, empty on every other platform.
         """
-        if sys.platform == "linux":
+        if sys.platform == "linux" or sys.platform == "darwin":
             return {_MARKER: self._value}
 
         return {}
@@ -148,9 +150,9 @@ class SubprocessMarker:
 # POSIX only - `Subprocess.running` refuses Windows. Every platform rule is a literal
 # `sys.platform` comparison the type checker narrows: the process table is read through libproc
 # on macOS and /proc on Linux, other systems stop the process group alone (see `_rescanned`);
-# the environment marker is Linux only.
+# the environment marker is Linux and macOS only.
 if sys.platform != "win32":
-    if sys.platform == "linux":
+    if sys.platform == "linux" or sys.platform == "darwin":
         type _Marker = str
 
     else:
@@ -231,6 +233,8 @@ if sys.platform != "win32":
     if sys.platform == "darwin":
         _PROC_PIDTBSDINFO: Final[int] = 3  # <sys/proc_info.h>
         _SZOMB: Final[int] = 5  # <sys/proc.h>
+        _CTL_KERN: Final[int] = 1  # <sys/sysctl.h>
+        _KERN_PROCARGS2: Final[int] = 49  # <sys/sysctl.h>
 
         class _ProcBsdInfo(ctypes.Structure):
             # struct proc_bsdinfo of <sys/proc_info.h>, PROC_PIDTBSDINFO
@@ -275,6 +279,15 @@ if sys.platform != "win32":
             library.proc_pidinfo.restype = ctypes.c_int
             library.proc_listallpids.argtypes = (ctypes.c_void_p, ctypes.c_int)
             library.proc_listallpids.restype = ctypes.c_int
+            library.sysctl.argtypes = (
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            )
+            library.sysctl.restype = ctypes.c_int
             return library
 
         def _libproc_error() -> OSError:
@@ -333,6 +346,77 @@ if sys.platform != "win32":
 
                 capacity *= 2  # a full buffer may have left some out
 
+        def _started_environment(
+            area: bytes,
+            /,
+        ) -> list[bytes]:
+            # The environment in the area KERN_PROCARGS2 returns: argc, the executable path,
+            # padding, argc arguments, the environment up to an empty string, then strings of
+            # the system. Parsed strictly, so an argument is never taken for an entry. Apple
+            # system binaries end the area after their arguments: none of their environment.
+            count: int = ctypes.sizeof(ctypes.c_int)
+            if len(area) < count:
+                raise ValueError("Unexpected arguments area of a process")
+
+            arguments: int = ctypes.c_int.from_buffer_copy(area).value
+            path_end: int = area.find(b"\0", count)
+            if path_end < 0:
+                raise ValueError("Unexpected arguments area of a process")
+
+            # past the executable path and its padding; the last field follows the last NUL:
+            # empty unless an entry was cut off
+            fields: list[bytes] = area[path_end:].lstrip(b"\0").split(b"\0")
+            last: int = len(fields) - 1
+            index: int = arguments
+            if arguments < 0 or index > last:
+                raise ValueError("Unexpected arguments area of a process")
+
+            environment: list[bytes] = fields[index:last]
+            if b"" in environment:
+                return environment[: environment.index(b"")]
+
+            if fields[last]:
+                raise ValueError("Unexpected arguments area of a process")
+
+            return environment
+
+        def _carried_at_start(
+            buffer: ctypes.Array[ctypes.c_char],
+            entries: Collection[bytes],
+            pid: int,
+            /,
+        ) -> set[bytes]:
+            # The given entries found in the environment area of the process.
+            name = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
+            # the size of the buffer on every call: the kernel replaces it with the size read
+            size = ctypes.c_size_t(len(buffer))
+            if _libproc().sysctl(name, len(name), buffer, ctypes.byref(size), None, 0) != 0:
+                if ctypes.get_errno() == errno.EINVAL:
+                    # gone, exiting or not dumpable (setuid) - the kernel does not tell which
+                    raise PermissionError(errno.EINVAL, os.strerror(errno.EINVAL))
+
+                raise _libproc_error()
+
+            if size.value >= len(buffer):
+                # an area filling the buffer may be the end of a larger one
+                raise ValueError("Unexpected arguments area of a process")
+
+            return {
+                entry
+                for entry in _started_environment(ctypes.string_at(buffer, size.value))
+                if entry in entries
+            }
+
+        def _environment_reader(
+            entries: Collection[bytes],
+            /,
+        ) -> Callable[[int], set[bytes]]:
+            # one buffer for a pass over the process table, of exactly ARG_MAX: the kernel refuses
+            # a larger one and fills a smaller one with the end of the area only
+            return partial(
+                _carried_at_start, ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX")), entries
+            )
+
     elif sys.platform == "linux":
 
         def _entry(
@@ -387,6 +471,12 @@ if sys.platform != "win32":
                 raise _ForeignProcessTable()
 
             return tuple(int(name) for name in os.listdir("/proc") if name.isdigit())
+
+        def _environment_reader(
+            entries: Collection[bytes],
+            /,
+        ) -> Callable[[int], set[bytes]]:
+            return lambda pid: _carried(f"/proc/{pid}/environ", entries)
 
     def _ancestors() -> set[int]:
         # everything which must never be signalled: this process, its group and its ancestors,
@@ -444,6 +534,9 @@ if sys.platform != "win32":
         # read after the process, so one which replaced a marked process in between is not taken
         # for it - its start time differs and the kill skips it.
         needles: dict[bytes, str] = {f"{_MARKER}={marker}".encode(): marker for marker in markers}
+        carried: Callable[[int], set[bytes]] | None = (
+            _environment_reader(needles) if needles else None
+        )
         entries: dict[int, _Entry] = {}
         marked: dict[str, list[_ProcessIdentity]] = {}
         unreadable: int = 0
@@ -453,7 +546,7 @@ if sys.platform != "win32":
                 match _entry(pid):
                     case _Entry() as entry:
                         entries[pid] = entry
-                        for needle in _carried(f"/proc/{pid}/environ", needles) if needles else ():
+                        for needle in carried(pid) if carried is not None else ():
                             marked.setdefault(needles[needle], []).append(entry.identity)
 
                     case "denied":
@@ -462,12 +555,15 @@ if sys.platform != "win32":
                     case "gone":
                         pass
 
-            # what reading an environment raises, as _entry reports it for its own reads
+            # what reading an environment raises, as _entry reports it for its own reads - on
+            # macOS the kernel refuses with EINVAL whatever the reason, reported as PermissionError
             except FileNotFoundError, ProcessLookupError:
                 pass  # gone
 
             except PermissionError:
-                refused += 1  # of another user, or not dumpable (setuid, or made so on purpose)
+                # of another user, or not dumpable (setuid, or made so on purpose), or on macOS
+                # gone or exiting as well
+                refused += 1
 
             except OSError, ValueError:
                 unreadable += 1
@@ -1045,7 +1141,7 @@ if sys.platform != "win32":
             signalled: signal.Signals | None = await _terminated(
                 subprocess, recorded, grace, issues
             )
-            if sys.platform == "linux":
+            if sys.platform == "linux" or sys.platform == "darwin":
                 swept: _Table | None = await _discovered(running.marker, grace, issues)
                 if swept is not None:
                     marked = tuple(swept.marked.get(running.marker, ()))
@@ -1146,7 +1242,7 @@ if sys.platform != "win32":
         write_ends: list[int] = []
         failure: SubprocessException
         marker: _Marker
-        if sys.platform == "linux":
+        if sys.platform == "linux" or sys.platform == "darwin":
             marker = uuid4().hex if launch.marker is None else launch.marker.environment[_MARKER]
 
         else:
@@ -1168,7 +1264,7 @@ if sys.platform != "win32":
                     stderr=write_ends[1],
                     cwd=launch.directory,
                     env={**launch.environment, _MARKER: marker}
-                    if sys.platform == "linux"
+                    if sys.platform == "linux" or sys.platform == "darwin"
                     else launch.environment,
                     start_new_session=True,
                     pass_fds=launch.descriptors,
@@ -1408,19 +1504,23 @@ class Subprocess(State):
         Linux and macOS inspect descendants at shutdown; a process which may
         not be read by this user is skipped and only counted in a debug log,
         one which fails to be read otherwise is skipped with a logged
-        warning. Linux also finds orphaned
-        descendants through an inherited environment marker: the variable
-        HAIWAY_SUBPROCESS is added to the environment on Linux only and
-        overrides a value of the same name. A program which starts its
-        descendants with an environment of its own passes them the marker
-        when the launcher copies `marker.environment` into it. On macOS and
-        other POSIX systems, processes left in the group of a program which
-        exited before they were inspected may survive, as may a child that
-        escapes its group and is orphaned before inspection; on Linux, one
-        which removes the marker may. On Linux and macOS, `snapshot` records descendants
-        before an action which may orphan them, so the exit kills them even
-        then. This is resource management, not a sandbox for hostile
-        programs.
+        warning. Both also find orphaned descendants through an inherited
+        environment marker: the variable HAIWAY_SUBPROCESS is added to the
+        environment on Linux and macOS only and overrides a value of the same
+        name. A program which starts its descendants with an environment of
+        its own passes them the marker when the launcher copies
+        `marker.environment` into it. A descendant which removes the marker
+        may survive once orphaned before inspection, and so may on macOS one
+        running an Apple system binary (such as /bin/sh or /bin/sleep), whose
+        environment the system does not reveal, or one which rewrote its
+        arguments in place (as the process title of Node.js does) or was
+        started with an empty first argument. On other POSIX
+        systems, processes left in the group of a program which exited before
+        they were inspected may survive, as may a child that escapes its
+        group and is orphaned before inspection. On Linux and macOS,
+        `snapshot` records descendants before an action which may orphan
+        them, so the exit kills them even then. This is resource management,
+        not a sandbox for hostile programs.
         """
         if sys.platform == "win32":
             # Windows ignores start_new_session - the process would start in no group of its
@@ -1511,10 +1611,8 @@ class Subprocess(State):
         Has no effect on systems without an inspectable process table
         (other than Linux and macOS), and once the scope has begun exiting
         or has exited. A snapshot still reading when the exit begins records
-        what it finds before the exit kills whenever the exit reads the
-        process table after it: always on Linux, and on macOS unless the exit
-        finds the process reaped and nothing recorded - it reads nothing more
-        then, and what such a snapshot finds is not killed.
+        what it finds before the exit kills: the exit reads the process table
+        after it.
 
         Raises
         ------
