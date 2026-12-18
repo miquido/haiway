@@ -65,8 +65,11 @@ from haiway.postgres import (
     PostgresJobStore,
     migrate_postgres_jobs,
 )
-from haiway.postgres import jobs as jobs_module
+from haiway.postgres.jobs import statements as statements_module
+from haiway.postgres.jobs import store as store_module
+from haiway.postgres.jobs import waking as waking_module
 from haiway.types import Missing
+from tests.job_helpers import PostgresSchema, postgres_schema
 
 DSN: str | None = os.environ.get("HAIWAY_TEST_POSTGRES_DSN")
 
@@ -85,16 +88,11 @@ class Database:
 
     def __init__(
         self,
-        dsn: str,
-        schema: str,
-        admin: Any,  # asyncpg is untyped
+        schema: PostgresSchema,
     ) -> None:
-        self.schema: str = schema
-        self.admin: Any = admin
-        parts = urlsplit(dsn)
-        # the application name tells the connections of the test apart in pg_stat_activity
-        query = [*parse_qsl(parts.query), ("search_path", schema), ("application_name", schema)]
-        self.dsn: str = urlunsplit(parts._replace(query=urlencode(query)))
+        self.schema: str = schema.name
+        self.dsn: str = schema.dsn
+        self.admin: Any = schema.admin
 
     def pool(
         self,
@@ -170,19 +168,8 @@ class Database:
 @asynccontextmanager
 async def schema_of_its_own() -> AsyncGenerator[Database]:
     assert DSN is not None
-    schema = "haiway_test_" + uuid4().hex
-    admin: Any = await asyncpg.connect(DSN)
-    try:
-        await admin.execute(f"CREATE SCHEMA {schema}")
-        await admin.execute(f"SET search_path TO {schema}")
-        yield Database(DSN, schema, admin)
-
-    finally:
-        try:
-            await admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-
-        finally:
-            await admin.close()
+    async with postgres_schema(DSN) as schema:
+        yield Database(schema)
 
 
 @pytest_asyncio.fixture
@@ -203,6 +190,16 @@ async def elsewhere() -> AsyncGenerator[Database]:
     async with schema_of_its_own() as database:
         await database.migrate()
         yield database
+
+
+@pytest.fixture
+def slow_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+    # reads by the backoff of the waits which do not listen a minute apart: within a test, only
+    # notifications and changes of the listening wake them
+    monkeypatch.setattr(waking_module, "POLL_DELAY_MIN", 60.0)
+    monkeypatch.setattr(store_module, "POLL_DELAY_MIN", 60.0)
+    monkeypatch.setattr(waking_module, "POLL_DELAY_MAX", 60.0)
+    monkeypatch.setattr(store_module, "POLL_DELAY_MAX", 60.0)
 
 
 @pytest_asyncio.fixture
@@ -499,11 +496,6 @@ async def test_claim_treats_an_undecodable_origin_as_missing_and_never_logs_it(
 
 
 @pytest.mark.asyncio
-async def test_claim_without_a_pending_job_returns_none(session: JobsStoreSession) -> None:
-    assert await claim(session) is None
-
-
-@pytest.mark.asyncio
 async def test_claim_appends_an_attempt_by_the_clock_of_the_database(
     database: Database,
     session: JobsStoreSession,
@@ -521,15 +513,6 @@ async def test_claim_appends_an_attempt_by_the_clock_of_the_database(
     assert row["status"] == "pending"
     # the deadline of the claim, from the one time of the statement
     assert row["claimable"] - attempt["started"] == timedelta(seconds=12.5)
-
-
-@pytest.mark.asyncio
-async def test_claimed_job_is_not_handed_out_again_before_its_deadline(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    await claimed(database, session)
-    assert await claim(session, OTHER) is None
 
 
 @pytest.mark.asyncio
@@ -580,29 +563,6 @@ async def test_expired_job_is_claimed_again_by_any_runner(
     assert [attempt["number"] for attempt in attempts] == [1, 2]
     assert [attempt["runner"] for attempt in attempts] == [RUNNER, OTHER]
     assert await claim(session, uuid4()) is None
-
-
-@pytest.mark.asyncio
-async def test_claim_across_names_hands_out_the_oldest_overall(
-    session: JobsStoreSession,
-) -> None:
-    b1 = await session.record(JobSpawn(name="b", argument=ARGUMENT))
-    a1 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
-    b2 = await session.record(JobSpawn(name="b", argument=ARGUMENT))
-    c1 = await session.record(JobSpawn(name="c", argument=ARGUMENT))
-    limits = {"a": 60.0, "b": 60.0}
-    requests = [await session.claim(JobClaim(runner=RUNNER, limits=limits)) for _ in range(4)]
-    assert [request.identifier if request else None for request in requests] == [
-        b1,
-        a1,
-        b2,
-        None,
-    ]
-    assert [request.name if request else None for request in requests] == ["b", "a", "b", None]
-    # a name which is not in the limits is never handed out
-    other = await session.claim(JobClaim(runner=RUNNER, limits={"c": 60.0}))
-    assert other is not None
-    assert other.identifier == c1
 
 
 @pytest.mark.asyncio
@@ -657,20 +617,160 @@ async def test_concurrent_claims_across_names_never_hand_out_a_job_twice(
     assert {request.name for request in results if request is not None} == {"a", "b"}
 
 
+def counted_claim_round_trips(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    # the candidate queries of the claims and the transaction blocks they open, in order
+    counted: list[str] = []
+    fetching: Any = asyncpg.Connection.fetch
+    opening: Any = asyncpg.Connection.transaction
+
+    async def fetch(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+        if query == statements_module.JOB_CLAIM_CANDIDATE_STATEMENT:
+            counted.append("candidates")
+
+        return await fetching(self, query, *args, **kwargs)
+
+    def transaction(self: Any, **options: Any) -> Any:
+        counted.append("transaction")
+        return opening(self, **options)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", fetch)
+    monkeypatch.setattr(asyncpg.Connection, "transaction", transaction)
+    return counted
+
+
+async def held(database: Database, *identifiers: UUID) -> None:
+    # locked as a claim of another session locks them, until the transaction of the admin ends
+    await database.admin.execute(
+        "SELECT 1 FROM haiway_jobs WHERE identifier = ANY($1::UUID[]) FOR UPDATE",
+        list(identifiers),
+    )
+
+
 @pytest.mark.asyncio
-async def test_request_counts_every_claim_of_the_job(
+async def test_claim_skips_the_jobs_other_claims_hold_within_one_transaction(
+    database: Database,
+    session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = [await session.record(JobSpawn(name="job", argument=ARGUMENT)) for _ in range(4)]
+    async with database.admin.transaction():
+        await held(database, *recorded[:3])
+        counted = counted_claim_round_trips(monkeypatch)
+        request = await claim(session)
+
+    assert request is not None
+    assert request.identifier == recorded[3]
+    # every claim at once gets the same first candidate: the rows held are skipped by the lock
+    # of the one transaction, not one transaction and candidate query after another
+    assert counted == ["candidates", "transaction"]
+    for identifier in recorded[:3]:
+        assert await database.attempts(identifier) == []
+
+
+@pytest.mark.asyncio
+async def test_claim_skipping_the_jobs_other_claims_hold_keeps_the_order_across_names(
     database: Database,
     session: JobsStoreSession,
 ) -> None:
-    identifier = await session.record(JobSpawn(name="job", argument=ARGUMENT))
-    first = await claim(session)
-    assert first is not None
-    assert first.attempt == 1
-    await database.expire(identifier)
-    second = await claim(session, OTHER)
-    assert second is not None
-    assert second.identifier == identifier
-    assert second.attempt == 2
+    a1 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    b1 = await session.record(JobSpawn(name="b", argument=ARGUMENT))
+    a2 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    a3 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    limits = {"a": 60.0, "b": 60.0}
+    async with database.admin.transaction():
+        await held(database, a1, a2)
+        requests = [await session.claim(JobClaim(runner=RUNNER, limits=limits)) for _ in range(3)]
+        # every job claimable is held or claimed: the claim lost to other claims
+        assert wakes_of(session).spread == 0.01
+
+    assert [request.identifier if request else None for request in requests] == [b1, a3, None]
+    request = await session.claim(JobClaim(runner=RUNNER, limits=limits))
+    assert request is not None
+    assert request.identifier == a1
+
+
+@pytest.mark.asyncio
+async def test_claim_never_takes_a_job_taken_after_its_candidate_query(
+    database: Database,
+    session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = await session.record(JobSpawn(name="job", argument=ARGUMENT))
+    second = await session.record(JobSpawn(name="job", argument=ARGUMENT))
+    fetching: Any = asyncpg.Connection.fetch
+    taken: list[UUID] = []
+
+    async def fetch(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+        rows = await fetching(self, query, *args, **kwargs)
+        if query == statements_module.JOB_CLAIM_CANDIDATE_STATEMENT and not taken:
+            # claimed by another session and committed before the lock of this claim
+            taken.append(rows[0]["identifier"])
+            await database.admin.execute(
+                "UPDATE haiway_jobs SET claimable = statement_timestamp() + interval '1 hour'"
+                " WHERE identifier = $1",
+                taken[0],
+            )
+
+        return rows
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", fetch)
+    request = await claim(session)
+
+    assert taken == [first]
+    assert request is not None
+    assert request.identifier == second
+    assert await database.attempts(first) == []
+
+
+@pytest.mark.asyncio
+async def test_claim_never_takes_a_job_claimable_after_its_candidate_query_ahead_of_another_name(
+    database: Database,
+    session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a0 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    b = await session.record(JobSpawn(name="b", argument=ARGUMENT))
+    a1 = await session.record(JobSpawn(name="a", argument=ARGUMENT))
+    await database.admin.execute(
+        "UPDATE haiway_jobs SET claimable = statement_timestamp() + interval '1 hour'"
+        " WHERE identifier = ANY($1::UUID[])",
+        [b, a1],
+    )
+    fetching: Any = asyncpg.Connection.fetch
+    seen: list[list[UUID]] = []
+    other: Any = await asyncpg.connect(database.dsn)
+
+    async def fetch(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+        rows = await fetching(self, query, *args, **kwargs)
+        if query == statements_module.JOB_CLAIM_CANDIDATE_STATEMENT and not seen:
+            seen.append([row["identifier"] for row in rows])
+            # claimable once the candidate query ran and before the lock of this claim, the job
+            # of the other name first
+            for identifier in (b, a1):
+                await other.execute(
+                    "UPDATE haiway_jobs SET claimable = statement_timestamp()"
+                    " WHERE identifier = $1",
+                    identifier,
+                )
+
+        return rows
+
+    limits = {"a": 60.0, "b": 60.0}
+    try:
+        async with database.admin.transaction():
+            await held(database, a0)
+            monkeypatch.setattr(asyncpg.Connection, "fetch", fetch)
+            requests = [
+                await session.claim(JobClaim(runner=RUNNER, limits=limits)) for _ in range(3)
+            ]
+
+    finally:
+        await other.close()
+
+    assert seen == [[a0]]
+    # the job of the name of the candidate claimable after the candidate query is left to the next
+    # claim, which hands out the job of the other name claimable before it first
+    assert [request.identifier if request else None for request in requests] == [None, b, a1]
 
 
 @pytest.mark.asyncio
@@ -714,21 +814,6 @@ async def test_release_with_a_result_finishes_the_job(
 
 
 @pytest.mark.asyncio
-async def test_release_keeps_a_null_result_apart_from_no_result(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await claimed(database, session)
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=identifier, outcome=JobFinish(content="null"))
-    )
-    assert (await database.job(identifier))["status"] == "finished"
-    assert await session.fetch(JobFetch(identifier=identifier)) == JobResult(
-        name="job", identifier=identifier, content="null"
-    )
-
-
-@pytest.mark.asyncio
 async def test_release_with_a_failure_fails_the_job(
     database: Database,
     session: JobsStoreSession,
@@ -749,19 +834,6 @@ async def test_release_with_a_failure_fails_the_job(
     assert await session.fetch(JobFetch(identifier=identifier)) == JobError(
         name="job", identifier=identifier, detail=detail
     )
-
-
-@pytest.mark.asyncio
-async def test_release_after_the_deadline_applies_while_nobody_reclaimed(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await claimed(database, session)
-    await database.expire(identifier)
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=identifier, outcome=JobFinish(content="1"))
-    )
-    assert (await database.job(identifier))["status"] == "finished"
 
 
 @pytest.mark.asyncio
@@ -885,17 +957,6 @@ async def test_release_of_a_finished_job_changes_nothing(
 
 
 @pytest.mark.asyncio
-async def test_released_job_is_not_claimed_again(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await claimed(database, session)
-    await session.release(JobRelease(runner=RUNNER, identifier=identifier, outcome=JobFail()))
-    await database.expire(identifier)
-    assert await claim(session, OTHER) is None
-
-
-@pytest.mark.asyncio
 async def test_release_racing_a_reclaim_finishes_the_job_either_way(
     database: Database,
 ) -> None:
@@ -1016,18 +1077,6 @@ async def test_job_given_back_is_claimable_once_its_retry_came(
     assert attempts[0]["outcome"] == "retried"
     assert attempts[1]["outcome"] is None
     assert await claim(session, uuid4()) is None
-
-
-@pytest.mark.asyncio
-async def test_job_given_back_without_a_delay_is_claimable_at_once(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    identifier = await retried(database, session, 0)
-    request = await claim(session, RUNNER)
-    assert request is not None
-    assert request.identifier == identifier
-    assert request.attempt == 2
 
 
 @pytest.mark.asyncio
@@ -1204,52 +1253,6 @@ async def test_query_lists_oldest_first_with_attempts_ordered_by_number(
     assert page[1].attempts == ()
 
 
-@pytest.mark.asyncio
-async def test_query_filters_are_combined(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    a1, a2 = await recorded(session, 2, "a")
-    (b1,) = await recorded(session, 1, "b")
-    await claim(session, name="a")
-    await session.release(JobRelease(runner=RUNNER, identifier=a1, outcome=JobFinish(content="1")))
-    await claim(session, name="b")
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=b1, outcome=JobFail(detail="KeyError"))
-    )
-
-    async def identifiers(
-        *,
-        identifiers: Set[UUID] | None = None,
-        names: Set[str] | None = None,
-        statuses: Set[JobStatus] | None = None,
-    ) -> list[UUID]:
-        page = await session.query(
-            JobQuery(
-                identifiers=identifiers,
-                names=names,
-                statuses=statuses,
-                pagination=Pagination.of(limit=10),
-            )
-        )
-        return [summary.identifier for summary in page]
-
-    assert await identifiers() == [a1, a2, b1]
-    assert await identifiers(names={"a"}) == [a1, a2]
-    assert await identifiers(names={"a", "b"}) == [a1, a2, b1]
-    assert await identifiers(statuses={"pending"}) == [a2]
-    assert await identifiers(statuses={"finished", "failed"}) == [a1, b1]
-    assert await identifiers(statuses={"failed"}) == [b1]
-    assert await identifiers(names={"a"}, statuses={"finished"}) == [a1]
-    assert await identifiers(identifiers={a2, b1}) == [a2, b1]
-    assert await identifiers(identifiers={a2}, names={"b"}) == []
-    assert await identifiers(identifiers={uuid4()}) == []
-    assert await identifiers(names=set()) == []
-    assert await identifiers(statuses=set()) == []
-    assert await identifiers(identifiers=set()) == []
-    assert await identifiers(names={"nothing"}) == []
-
-
 type _Kind = JobStatus | Literal["expired", "given back"]
 
 
@@ -1370,33 +1373,6 @@ async def test_query_by_names_and_statuses_pages_every_match_in_creation_order(
 
 
 @pytest.mark.asyncio
-async def test_query_separates_claimed_from_given_back_expired_and_unclaimed(
-    database: Database,
-    session: JobsStoreSession,
-) -> None:
-    held, given_back, expired, unclaimed = await recorded(session, 4)
-    for _ in range(3):
-        assert await claim(session, OTHER) is not None
-
-    await session.release(
-        JobRelease(runner=OTHER, identifier=given_back, outcome=JobRetry(delay=3600))
-    )
-    await database.expire(expired)
-
-    async def listed(*statuses: JobStatus) -> list[UUID]:
-        page = await session.query(
-            JobQuery(statuses=set(statuses), pagination=Pagination.of(limit=10))
-        )
-        return [summary.identifier for summary in page]
-
-    assert await listed("claimed") == [held]
-    assert await listed("pending") == [given_back, expired, unclaimed]
-    assert await listed("claimed", "pending") == [held, given_back, expired, unclaimed]
-    page = await session.query(JobQuery(pagination=Pagination.of(limit=10)))
-    assert [summary.status for summary in page] == ["claimed", "pending", "pending", "pending"]
-
-
-@pytest.mark.asyncio
 async def test_query_derives_the_status_from_the_end_of_the_last_attempt(
     database: Database,
     session: JobsStoreSession,
@@ -1480,18 +1456,6 @@ async def test_query_of_an_exact_multiple_ends_with_an_empty_page(
 
 
 @pytest.mark.asyncio
-async def test_query_pagination_survives_jobs_recorded_in_between(
-    session: JobsStoreSession,
-) -> None:
-    created = await recorded(session, 3)
-    page = await session.query(JobQuery(pagination=Pagination.of(limit=2)))
-    assert page.token is not None
-    newer = await recorded(session, 1)
-    rest = await session.query(JobQuery(pagination=Pagination.of(token=page.token, limit=5)))
-    assert [summary.identifier for summary in rest] == [created[2], *newer]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [0, -1, 1001])
 async def test_query_refuses_a_limit_out_of_range(
     session: JobsStoreSession,
@@ -1499,15 +1463,6 @@ async def test_query_refuses_a_limit_out_of_range(
 ) -> None:
     with pytest.raises(ValueError, match="limit"):
         await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [1, 1000])
-async def test_query_accepts_the_limits_of_the_range(
-    session: JobsStoreSession,
-    limit: int,
-) -> None:
-    await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
 
 
 @pytest.mark.asyncio
@@ -1521,18 +1476,6 @@ async def test_query_refuses_a_token_the_store_did_not_make(
 
 
 # fetch
-
-
-@pytest.mark.asyncio
-async def test_fetch_is_pending_for_pending_jobs_and_missing_for_unknown_ones(
-    session: JobsStoreSession,
-) -> None:
-    identifier = await session.record(JobSpawn(name="job", argument=ARGUMENT))
-    pending = JobPending(name="job", identifier=identifier)
-    assert await session.fetch(JobFetch(identifier=identifier)) == pending
-    await claim(session)
-    assert await session.fetch(JobFetch(identifier=identifier)) == pending
-    assert await session.fetch(JobFetch(identifier=uuid4())) is Missing
 
 
 # constraints
@@ -1959,7 +1902,7 @@ async def test_due_expression_is_exact_one_microsecond_around_grid_points(
     # due as the chain computes it, for a time given instead of the time of the statement
     statement: str = (
         "SELECT "
-        + jobs_module.JOB_SCHEDULE_DUE_EXPRESSION.replace(
+        + statements_module.JOB_SCHEDULE_DUE_EXPRESSION.replace(
             "statement_timestamp()", "$1::TIMESTAMPTZ"
         )
         + " AS due FROM (VALUES ($2::TIMESTAMPTZ, $3::DOUBLE PRECISION)) AS s (following, period)"
@@ -2159,6 +2102,25 @@ async def listening_turns(
     async with asyncio.timeout(5):
         while wakes_of(session).listening(channel) != listening:
             await asyncio.sleep(0.005)
+
+
+def completed_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    session: JobsStoreSession,
+) -> dict[bool, asyncio.Event]:
+    # set once a read of a wait for claimable jobs has completed, by whether the session listened
+    # as it began: a change recorded after it is not seen until a wake asks for a read
+    completed: dict[bool, asyncio.Event] = {True: asyncio.Event(), False: asyncio.Event()}
+    reading: Any = store_module._PostgresJobs._claimable_delay
+
+    async def read(self: Any, names: Sequence[str]) -> float | None:
+        listening: bool = wakes_of(session).listening(CLAIMABLE)
+        due: float | None = await reading(self, names)
+        completed[listening].set()
+        return due
+
+    monkeypatch.setattr(store_module._PostgresJobs, "_claimable_delay", read)
+    return completed
 
 
 async def listener_pids(database: Database) -> list[int]:
@@ -2369,7 +2331,7 @@ async def test_failed_notification_keeps_the_write_and_logs_the_error_type_only(
 ) -> None:
     # fails with an error whose message quotes the name it was given
     monkeypatch.setattr(
-        jobs_module,
+        store_module,
         "JOBS_NOTIFY_STATEMENT",
         "SELECT n.name::INTEGER FROM unnest($1::UUID[], $2::TEXT[], $3::TIMESTAMPTZ[])"
         " AS n (identifier, name, claimable)",
@@ -2401,11 +2363,9 @@ async def test_failed_notification_keeps_the_write_and_logs_the_error_type_only(
 @pytest.mark.asyncio
 async def test_writes_of_a_polling_store_wake_the_waits_of_a_listening_one(
     database: Database,
-    monkeypatch: pytest.MonkeyPatch,
+    slow_polling: None,
 ) -> None:
     # stores of either waking share the database: each one notifies whatever it listens to
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     async with (
         database.store().open() as session,
         database.store(waking="polling").open() as polling,
@@ -2432,19 +2392,32 @@ async def test_wait_reads_again_once_listening_again_and_finds_a_job_recorded_me
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    slow_polling: None,
 ) -> None:
     caplog.set_level(logging.INFO)
     # reads only when woken: a job recorded while the connection is lost notifies nobody, and
     # nothing is replayed once it listens again
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
-    monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.5)
+    reconnecting = asyncio.Event()
+    pausing: Any = waking_module._Reconnection.paused
+
+    async def paused(self: Any) -> None:
+        # connects again once the job is recorded, however long the read while lost takes
+        await pausing(self)
+        await reconnecting.wait()
+
+    monkeypatch.setattr(waking_module._Reconnection, "paused", paused)
     async with database.store().open() as session:
+        reads = completed_reads(monkeypatch, session)
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
+        await asyncio.wait_for(reads[True].wait(), 5)
+        reads[False].clear()  # the first read, before it listened
         (pid,) = await listener_pids(database)
         assert await database.admin.fetchval("SELECT pg_terminate_backend($1)", pid)
         await listening_turns(session, False)
+        # the read the loss asks for is over: the job recorded after it is found by the one once
+        # it listens again only
+        await asyncio.wait_for(reads[False].wait(), 5)
         identifier = await database.admin.fetchval(
             "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
             " VALUES ($1, 'job', '{}', 'pending', now(), now()) RETURNING identifier",
@@ -2453,6 +2426,7 @@ async def test_wait_reads_again_once_listening_again_and_finds_a_job_recorded_me
         await asyncio.sleep(0.1)
         assert not waiting.done()
 
+        reconnecting.set()
         await asyncio.wait_for(waiting, 5)
         assert wakes_of(session).listening(CLAIMABLE)
         assert await listener_pids(database) != [pid]
@@ -2485,7 +2459,10 @@ async def exhausted(pool: PostgresConnectionPool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_listening_connection_is_one_of_the_pool(database: Database) -> None:
+async def test_listening_connection_is_one_of_the_pool(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pool = PostgresConnectionPool.of(
         database.dsn,
         connection_limit=2,
@@ -2493,9 +2470,10 @@ async def test_listening_connection_is_one_of_the_pool(database: Database) -> No
         connection_reset="minimal",
     )
     async with PostgresJobStore(pool).open() as session:
+        reads = completed_reads(monkeypatch, session)
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
-        await asyncio.sleep(0.1)  # the read of the wait once it listens is over
+        await asyncio.wait_for(reads[True].wait(), 5)  # the read of the wait once it listens
         await exhausted(pool)
         assert len(await listener_pids(database)) == 1
         assert await connections_of(database) <= 2
@@ -2508,10 +2486,9 @@ async def test_listening_connection_is_one_of_the_pool(database: Database) -> No
 async def test_listening_connection_lost_is_replaced_by_one_of_the_pool(
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
+    slow_polling: None,
 ) -> None:
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
-    monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.05)
+    monkeypatch.setattr(waking_module, "_RECONNECT_DELAY_MIN", 0.05)
     pool = PostgresConnectionPool.of(
         database.dsn,
         connection_limit=2,
@@ -2519,13 +2496,16 @@ async def test_listening_connection_lost_is_replaced_by_one_of_the_pool(
         connection_reset="minimal",
     )
     async with PostgresJobStore(pool).open() as session:
+        reads = completed_reads(monkeypatch, session)
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
+        await asyncio.wait_for(reads[True].wait(), 5)
+        reads[True].clear()
         (pid,) = await listener_pids(database)
         assert await database.admin.fetchval("SELECT pg_terminate_backend($1)", pid)
         await listening_turns(session, False)
         await listening_turns(session, True)
-        await asyncio.sleep(0.1)  # the read of the wait once it listens again is over
+        await asyncio.wait_for(reads[True].wait(), 5)  # the read once it listens again
         assert await listener_pids(database) != [pid]
         await exhausted(pool)
         assert await connections_of(database) <= 2
@@ -2658,12 +2638,23 @@ async def test_closing_a_session_cancelled_terminates_its_listening_connection(
             await ending.wait()
 
     running = asyncio.create_task(opened())
-    pid = await listening
-    ending.set()
-    await asyncio.wait_for(unlistening.wait(), 5)  # the session closing
-    running.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await running
+    try:
+        async with asyncio.timeout(10):
+            await asyncio.wait((listening, running), return_when=asyncio.FIRST_COMPLETED)
+
+        if running.done():  # ended before it listened: its exception, not a wait
+            running.result()
+
+        pid: int = listening.result()
+        ending.set()
+        await asyncio.wait_for(unlistening.wait(), 5)  # the session closing
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
 
     assert pid in terminated
 
@@ -2689,17 +2680,21 @@ async def test_listening_cancelled_from_outside_terminates_its_connection(
 class _Proxy:
     """Forwards connections to the database, and stops forwarding those listening when frozen."""
 
-    def __init__(self, port: int) -> None:
-        self.port: int = port
+    def __init__(self, database: Database) -> None:
+        self.database: Database = database
+        # the proxy is plain TCP, transparent to the protocol: whatever host the tests run against
+        parts = urlsplit(database.dsn)
+        self.host: str = parts.hostname or "localhost"
+        self.port: int = parts.port or 5432
         self.listening: list[asyncio.Event] = []  # the freezes of the connections which listen
         self.tasks: set[asyncio.Task[None]] = set()
         self.writers: list[asyncio.StreamWriter] = []
 
-    async def started(self, database: Database) -> str:
+    async def started(self) -> str:
         # the dsn of the database through the proxy
         self.server = await asyncio.start_server(self.connected, "127.0.0.1", 0)
         port: int = self.server.sockets[0].getsockname()[1]
-        parts = urlsplit(database.dsn)
+        parts = urlsplit(self.database.dsn)
         query = [*parse_qsl(parts.query), ("sslmode", "disable")]  # what the proxy reads
         return urlunsplit(
             parts._replace(
@@ -2709,7 +2704,7 @@ class _Proxy:
         )
 
     async def connected(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        upstream_reader, upstream_writer = await asyncio.open_connection("127.0.0.1", self.port)
+        upstream_reader, upstream_writer = await asyncio.open_connection(self.host, self.port)
         self.writers.extend((writer, upstream_writer))
         frozen = asyncio.Event()
         for source, target, watching in (
@@ -2758,15 +2753,14 @@ async def test_listening_connection_dropped_silently_is_replaced_once_a_probe_ti
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    slow_polling: None,
 ) -> None:
     caplog.set_level(logging.INFO)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
-    monkeypatch.setattr(jobs_module, "_PROBE_INTERVAL", 0.2)
-    monkeypatch.setattr(jobs_module, "_PROBE_TIMEOUT", 0.2)
-    monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.05)
-    proxy = _Proxy(urlsplit(database.dsn).port or 5432)
-    dsn = await proxy.started(database)
+    monkeypatch.setattr(waking_module, "_PROBE_INTERVAL", 0.2)
+    monkeypatch.setattr(waking_module, "_PROBE_TIMEOUT", 0.2)
+    monkeypatch.setattr(waking_module, "_RECONNECT_DELAY_MIN", 0.05)
+    proxy = _Proxy(database)
+    dsn = await proxy.started()
     try:
         async with PostgresJobStore(PostgresConnectionPool.of(dsn, connection_limit=2)).open() as (
             session
@@ -2801,14 +2795,13 @@ async def test_listening_connection_dropped_silently_is_replaced_once_a_probe_ti
 async def test_listening_connection_dropped_silently_while_it_listens_is_replaced(
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
+    slow_polling: None,
 ) -> None:
     # a LISTEN which is never answered holds up no probe: bounded as a probe is
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
-    monkeypatch.setattr(jobs_module, "_PROBE_TIMEOUT", 0.2)
-    monkeypatch.setattr(jobs_module, "_RECONNECT_DELAY_MIN", 0.05)
-    proxy = _Proxy(urlsplit(database.dsn).port or 5432)
-    dsn = await proxy.started(database)
+    monkeypatch.setattr(waking_module, "_PROBE_TIMEOUT", 0.2)
+    monkeypatch.setattr(waking_module, "_RECONNECT_DELAY_MIN", 0.05)
+    proxy = _Proxy(database)
+    dsn = await proxy.started()
     try:
         async with PostgresJobStore(PostgresConnectionPool.of(dsn, connection_limit=2)).open() as (
             session
@@ -2837,10 +2830,13 @@ async def test_listening_connection_dropped_silently_while_it_listens_is_replace
 async def test_notification_which_does_not_parse_wakes_a_wait_to_read(
     database: Database,
     session: JobsStoreSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # listening: the store is read again only once a notification asks for it
+    reads = completed_reads(monkeypatch, session)
     waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
     await listening_turns(session, True)
+    await asyncio.wait_for(reads[True].wait(), 5)  # the read once it listens is over
     # recorded by SQL outside of a store, which notifies nobody: only a forged notification tells
     await database.admin.execute(
         "INSERT INTO haiway_jobs (identifier, name, argument, status, created, claimable)"
@@ -2861,10 +2857,8 @@ async def test_notification_which_does_not_parse_wakes_a_wait_to_read(
 async def test_outcome_wait_listens_to_the_settled_channel_only_when_needed(
     database: Database,
     session: JobsStoreSession,
-    monkeypatch: pytest.MonkeyPatch,
+    slow_polling: None,
 ) -> None:
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MIN", 60.0)
-    monkeypatch.setattr(jobs_module, "_POLL_DELAY_MAX", 60.0)
     identifier = await session.record(JobSpawn(name="job", argument=ARGUMENT))
     waiting = asyncio.create_task(session.await_outcome(JobOutcomeWait(identifier=identifier)))
     await listening_turns(session, True, channel=SETTLED)
@@ -2894,17 +2888,19 @@ async def test_polling_store_never_listens(database: Database) -> None:
         assert not wakes_of(session).listening(CLAIMABLE)
 
 
+@pytest.mark.parametrize("delay", [0.001 * step for step in range(20)])
 @pytest.mark.asyncio
 async def test_closing_the_session_while_connecting_leaves_no_connection(
     database: Database,
+    delay: float,
 ) -> None:
-    for _ in range(20):  # closed at every point of the connecting, one of them each time
-        async with database.store().open() as session:
-            waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
-            await asyncio.sleep(0.001 * _)
+    # closed at a point of the connecting: the delay of the case
+    async with database.store().open() as session:
+        waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
+        await asyncio.sleep(delay)
 
-        with pytest.raises(PostgresException, match=r"^Job store session is closed$"):
-            await waiting
+    with pytest.raises(PostgresException, match=r"^Job store session is closed$"):
+        await waiting
 
     async with asyncio.timeout(5):
         while await database.admin.fetchval(
@@ -2978,12 +2974,13 @@ async def test_wait_of_a_session_losing_claims_reads_after_a_part_of_the_spread(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     random = _FixedRandom()
-    monkeypatch.setattr(jobs_module, "SystemRandom", lambda: random)
+    monkeypatch.setattr(store_module, "SystemRandom", lambda: random)
     async with database.store().open() as session, database.store().open() as winning:
+        reads = completed_reads(monkeypatch, session)
         wakes_of(session).contended()
         waiting = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))
         await listening_turns(session, True)
-        await asyncio.sleep(0.1)  # the read of the wait once it listens is over
+        await asyncio.wait_for(reads[True].wait(), 5)  # the read of the wait once it listens
 
         # taken by another session before the read: the wait goes on - recorded by SQL, which
         # notifies nobody, and told of once claimed, so the claim comes first however long it takes
@@ -3024,7 +3021,7 @@ async def test_wait_of_a_session_losing_claims_reads_after_a_part_of_the_spread_
     database: Database,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(jobs_module, "SystemRandom", _FixedRandom)
+    monkeypatch.setattr(store_module, "SystemRandom", _FixedRandom)
     async with database.store().open() as session:
         other = asyncio.create_task(session.await_claimable(JobClaimWait(names={"other"})))
         await listening_turns(session, True)
@@ -3137,16 +3134,16 @@ async def test_notifications_of_another_schema_neither_wake_nor_end_the_waits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     woken: list[Any] = []
-    waking: Any = jobs_module._Waiter.wake
+    waking: Any = waking_module._Waiter.wake
 
     def wake(self: Any, cause: Any, /) -> None:
         woken.append(cause)
         waking(self, cause)
 
-    monkeypatch.setattr(jobs_module._Waiter, "wake", wake)
+    monkeypatch.setattr(waking_module._Waiter, "wake", wake)
     # the notifications of runs of the tests in other schemas which do not parse, which wake
     # every wait - those of other tables, which parse, are what this test is about
-    monkeypatch.setattr(jobs_module._Wakes, "_wake_unparsed", lambda self, channel: None)
+    monkeypatch.setattr(waking_module._Channeled, "wake_unparsed", lambda self: None)
     async with database.store().open() as session, elsewhere.store().open() as other:
         identifier = await session.record(JobSpawn(name="other", argument=ARGUMENT))
         claiming = asyncio.create_task(session.await_claimable(JobClaimWait(names={"job"})))

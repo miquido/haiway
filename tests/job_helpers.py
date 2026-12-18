@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import asynccontextmanager
 from typing import Any, final
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from haiway import ObservabilityLink, State
@@ -259,3 +260,43 @@ async def wait_for(
 ) -> Any:
     async with asyncio.timeout(timeout):
         return await awaitable
+
+
+@final
+class PostgresSchema:
+    """A schema of its own in a PostgreSQL database, with an admin connection for direct SQL."""
+
+    def __init__(
+        self,
+        name: str,
+        dsn: str,
+        admin: Any,  # asyncpg is untyped
+    ) -> None:
+        self.name: str = name
+        # points every connection at the schema through search_path, and tells the connections
+        # of the test apart by the application name in pg_stat_activity
+        self.dsn: str = dsn
+        self.admin: Any = admin
+
+
+@asynccontextmanager
+async def postgres_schema(dsn: str) -> AsyncGenerator[PostgresSchema]:
+    # created in the database of the DSN and dropped at the end, with all it holds
+    # imported here so the suites using these helpers run without the postgres extra
+    import asyncpg  # noqa: PLC0415
+
+    name: str = "haiway_test_" + uuid4().hex
+    admin: Any = await asyncpg.connect(dsn)
+    try:
+        await admin.execute(f"CREATE SCHEMA {name}")
+        await admin.execute(f"SET search_path TO {name}")
+        parts = urlsplit(dsn)
+        query = [*parse_qsl(parts.query), ("search_path", name), ("application_name", name)]
+        yield PostgresSchema(name, urlunsplit(parts._replace(query=urlencode(query))), admin)
+
+    finally:
+        try:
+            await admin.execute(f"DROP SCHEMA IF EXISTS {name} CASCADE")
+
+        finally:
+            await admin.close()

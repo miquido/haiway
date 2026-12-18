@@ -179,8 +179,11 @@ a read-only property.
 `acquire_listening_connection()` lends the `asyncpg` connection of the pool itself, for `LISTEN`
 with its `add_listener`, which a released connection loses. It counts against `connection_limit` and
 waits at most `acquire_timeout` like any acquisition. Leaving it normally runs `UNLISTEN *` and
-returns the connection to the pool; leaving it by an exception or a cancellation, or with the
-connection lost, terminates it, and the pool replaces it.
+returns the connection to the pool, once the caller removed its own callbacks. The connection is
+terminated instead, and replaced by the pool, when the context is left by an exception or a
+cancellation, when the connection is lost, when `UNLISTEN *` fails or times out and when a
+transaction is left open. A cancellation arriving after `UNLISTEN *` succeeded lets the return
+finish and does not terminate it.
 
 ### Connection pooling proxies
 
@@ -493,7 +496,7 @@ pool of an open store. `timeout` is the seconds any statement may wait for a loc
 `0` to disable the bound. It does not use the `migrations` table of `Postgres.execute_migrations`.
 
 The `command_timeout` of the pool given to `migrate_postgres_jobs` bounds the schema script as well,
-sent as one statement. Give that pool a generous `command_timeout`, or none (`0`, the default unless
+sent as one script. Give that pool a generous `command_timeout`, or none (`0`, the default unless
 `POSTGRES_COMMAND_TIMEOUT` sets one), rather than the short one of the store's pool.
 
 A runtime opening a store on a database whose schema was never set up raises `PostgresException` -
@@ -553,18 +556,21 @@ notifies the channels the waits listen to: each write sends its notifications it
 of its own after the write committed. Because of that, polling and listening stores can share a
 database.
 
-- `haiway_jobs_claimable` - a pending job became claimable or claimable sooner. The payload holds
-  the OID of the `haiway_jobs` table, the milliseconds until the job is claimable and the first 1000
-  characters of its name. A claim never notifies, as it makes a job claimable later.
+- `haiway_jobs_claimable` - a pending job was recorded or became claimable sooner, also one which
+  becomes claimable later, such as a delayed, retried or scheduled one. The payload holds the OID of
+  the `haiway_jobs` table, the milliseconds until the job is claimable and the first 1000 characters
+  of its name. A claim never notifies, as it makes a job claimable later.
 - `haiway_jobs_settled` - a job settled. The payload holds the OID of the `haiway_jobs` table and
   the job identifier.
 
 A notification sent inside the writing transaction would serialize every notifying commit of the
 cluster on one lock held through the flush of the log, which caps the write throughput; sent after
 the commit, it does not. A crash or a lost connection between the commit and the notification, and a
-write made to the tables with SQL outside of a store, notify nobody, and the waits notice such a
-change at their read of at least every 60 seconds. A notification which fails is logged, by the type
-of its error only, and not raised, as the write committed already.
+write made to the tables with SQL outside of a store, notify nobody. The waits of the jobs runtime,
+those of its workers and `Job.wait()`, are bound to read the store at least every 60 seconds, and
+notice such a change then; a wait called on the store session directly has no such bound. A
+notification which fails is logged, by the type of its error only, and not raised, as the write
+committed already.
 
 The channels are shared by every schema of the database, so each session drops the notifications of
 a table other than its own: stores in separate schemas of one database never wake each other.
@@ -580,26 +586,29 @@ noticed by then.
 Each open store session that waits holds one connection of its pool from its first wait until it
 closes, as a pool clears listeners on release, so a process never uses more connections than the
 pool limit. Closing the session returns it to the pool listening to nothing; it is terminated
-instead, and replaced by the pool, when that fails or the closing is cancelled. `PostgresJobStore`
-raises `ValueError` for a listening store whose pool has a `connection_limit` below 2, which would
-leave no connection for its other operations: use a larger pool, or `waking="polling"`. The
-connection is probed with `SELECT 1` every 15 seconds, and a probe which takes more than 5 seconds
-replaces it. A lost connection is terminated and replaced by another one of the pool automatically,
-after a pause growing from 0.1 to 5 seconds. While it is down the waits poll the store, 0.05 seconds
-at first, doubling up to 2 seconds, and still start due jobs on time. After it listens again every
-wait reads the store.
+instead, and replaced by the pool, when that fails or a cancellation interrupts it, while a
+cancellation arriving after `UNLISTEN *` succeeded lets the return finish. `PostgresJobStore` raises
+`ValueError` for a listening store whose pool has a `connection_limit` below 2, which would leave no
+connection for its other operations: use a larger pool, or `waking="polling"`. The connection is
+probed with `SELECT 1` every 15 seconds, and a probe which takes more than 5 seconds replaces it. A
+lost connection is terminated and replaced by another one of the pool automatically, after a pause
+growing from 0.1 to 5 seconds. While it is down the waits poll the store, 0.05 seconds at first,
+doubling up to 2 seconds, and still start due jobs on time. After it listens again every wait reads
+the store.
 
 `waking="polling"` keeps no connection and uses only the polling. Use it behind a pooler which does
 not support `LISTEN`, see [Connection pooling proxies](#connection-pooling-proxies), where the
 notifications fail silently, and for a very high rate of jobs with many worker processes: on
-PostgreSQL 17 and earlier every listening connection adds work to the writers. The store still sends
-its notifications, for the stores which listen.
+PostgreSQL 17, where this was measured, every listening connection of the same database adds work to
+the NOTIFY of each writer. The store still sends its notifications, for the stores which listen.
 
 Any database role able to `LISTEN` can see the names and the identifiers of jobs on the channels,
-never their arguments or results. A forged notification only causes an extra read of the store: the
-reads notifications ask for follow one another 0.05 seconds apart at first, doubling up to 2 seconds
-\- for each wait for an outcome, and for the waits for claimable jobs of a session together - and a
-burst of notifications which do not parse wakes each wait once.
+never their arguments or results. Any role connected to the database can send notifications on these
+channels. A forged one causes an extra read of the store and can delay a real wake-up of a session
+listening by up to 2 seconds, the bound of the pacing. The reads notifications ask for follow one
+another 0.05 seconds apart at first, doubling up to 2 seconds - for each wait for an outcome, and
+for the waits for claimable jobs of a session together - and a burst of notifications which do not
+parse wakes each wait once.
 
 ### Listing
 

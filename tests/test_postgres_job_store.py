@@ -59,7 +59,10 @@ from haiway.postgres import (
     migrate_postgres_jobs,
 )
 from haiway.postgres import client as client_module
-from haiway.postgres import jobs as jobs_module
+from haiway.postgres import state as state_module
+from haiway.postgres.jobs import statements as statements_module
+from haiway.postgres.jobs import store as store_module
+from haiway.postgres.jobs import waking as waking_module
 from haiway.types import Missing
 
 # every POSTGRES_* variable resolves when a pool is constructed
@@ -146,7 +149,7 @@ class _Connection:
     async def fetch(self, statement: str, *args: Any) -> list[_Record]:
         # the schema check of opening names every table: neither scripted errors nor the hold
         # are meant for it
-        if statement == jobs_module.JOBS_SCHEMA_CHECK_STATEMENT:
+        if statement == statements_module.JOBS_SCHEMA_CHECK_STATEMENT:
             self.calls.append((statement, args))
             return [_Record(row) for row in self.schema_rows]
 
@@ -403,7 +406,7 @@ async def test_claim_looks_up_the_names_sorted(monkeypatch: MonkeyPatch) -> None
         assert await session.claim(JobClaim(runner=RUNNER, limits={"b": 1.0, "a": 2.0})) is None
 
     statement, args = pool.connection.calls[-1]
-    assert statement == jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT
+    assert statement == statements_module.JOB_CLAIM_CANDIDATE_STATEMENT
     assert args == (["a", "b"], None, None)
 
 
@@ -415,7 +418,7 @@ async def test_claim_without_a_candidate_opens_no_transaction(monkeypatch: Monke
         assert await session.claim(JobClaim(runner=RUNNER, limits={"job": 1.0})) is None
 
     assert [statement for statement, _ in pool.connection.calls[before:]] == [
-        jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT
+        statements_module.JOB_CLAIM_CANDIDATE_STATEMENT
     ]
 
 
@@ -425,13 +428,15 @@ async def test_claim_locks_rechecks_and_attempts_a_candidate_in_one_transaction(
 ) -> None:
     store, pool = _store(monkeypatch)
     # the recheck decides on ready alone: a claimable time is held exactly by a pending job
-    assert "status" not in jobs_module.JOB_CLAIM_RECHECK_STATEMENT
+    assert "status" not in statements_module.JOB_CLAIM_RECHECK_STATEMENT
+    cutoff = datetime(2026, 12, 2, 12, 1, tzinfo=UTC)
     # every statement of the claim answers from this one row
     pool.connection.rows = [
         {
             "identifier": IDENTIFIER,
             "name": "job",
             "claimable": NOW,
+            "cutoff": cutoff,
             "ready": True,
             "attempts": 1,
             "tries": 0,
@@ -447,11 +452,13 @@ async def test_claim_locks_rechecks_and_attempts_a_candidate_in_one_transaction(
     assert request.identifier == IDENTIFIER
     assert request.attempt == 1
     assert pool.connection.calls[before:] == [
-        (jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT, (["job"], None, None)),
+        (statements_module.JOB_CLAIM_CANDIDATE_STATEMENT, (["job"], None, None)),
         ("BEGIN", ()),
-        (jobs_module.JOB_CLAIM_LOCK_STATEMENT, (IDENTIFIER,)),
-        (jobs_module.JOB_CLAIM_RECHECK_STATEMENT, (IDENTIFIER,)),
-        (jobs_module.JOB_CLAIM_ATTEMPT_STATEMENT, (IDENTIFIER, 2, RUNNER, 5.0)),
+        # by the cutoff of the candidate query, from the candidate, with no bound: no other name
+        # has a job claimable
+        (statements_module.JOB_CLAIM_LOCK_STATEMENT, ("job", cutoff, NOW, IDENTIFIER, None, None)),
+        (statements_module.JOB_CLAIM_RECHECK_STATEMENT, (IDENTIFIER,)),
+        (statements_module.JOB_CLAIM_ATTEMPT_STATEMENT, (IDENTIFIER, 2, RUNNER, 5.0)),
         ("COMMIT", ()),
     ]
 
@@ -526,7 +533,7 @@ def _conditions(statement: str) -> list[str]:
     return where[: where.index("\n    ORDER BY")].split("\n      AND ")
 
 
-_DERIVED: str = f"({jobs_module.JOB_STATUS_EXPRESSION}) = $2::TEXT"
+_DERIVED: str = f"({statements_module.JOB_STATUS_EXPRESSION}) = $2::TEXT"
 
 
 @pytest.mark.asyncio
@@ -625,7 +632,7 @@ async def test_query_by_status_keeps_the_keyset_and_the_order_of_the_page(
     statement, arguments = pool.connection.calls[-1]
     assert _conditions(statement) == [
         "j.status = ANY($1::TEXT[])",
-        f"(j.status <> 'pending' OR ({jobs_module.JOB_STATUS_EXPRESSION}) = $2::TEXT)",
+        f"(j.status <> 'pending' OR ({statements_module.JOB_STATUS_EXPRESSION}) = $2::TEXT)",
         "(j.created, j.identifier) > ($3::TIMESTAMPTZ, $4::UUID)",
     ]
     assert "    ORDER BY j.created, j.identifier\n    LIMIT 5\n" in statement
@@ -637,7 +644,7 @@ async def test_query_by_status_keeps_the_keyset_and_the_order_of_the_page(
 def _branches(statement: str) -> list[tuple[str, str, list[str], str]]:
     page: str = statement[: statement.index("\n        ORDER BY created, identifier\n")]
     branches: list[tuple[str, str, list[str], str]] = []
-    for branch in page.removeprefix(jobs_module.JOB_QUERY_NAMES_HEAD + "\n").split(
+    for branch in page.removeprefix(statements_module.JOB_QUERY_NAMES_HEAD + "\n").split(
         "\n        UNION ALL\n"
     ):
         names, _, rest = branch.partition("\n        CROSS JOIN LATERAL (\n")
@@ -665,7 +672,7 @@ _BRANCH_TAIL: str = (
 )
 _STATUSES_JOIN: str = "\n        CROSS JOIN unnest($2::TEXT[]) AS s (status)"
 _LAST_ATTEMPT_JOIN: str = "\n" + "\n".join(
-    "        " + line for line in jobs_module.JOB_QUERY_LAST_ATTEMPT_JOIN.split("\n")
+    "        " + line for line in statements_module.JOB_QUERY_LAST_ATTEMPT_JOIN.split("\n")
 )
 
 
@@ -698,7 +705,7 @@ _LAST_ATTEMPT_JOIN: str = "\n" + "\n".join(
                     [
                         "j.name = n.name",
                         "j.status = 'pending'",
-                        f"({jobs_module.JOB_STATUS_EXPRESSION}) = $2::TEXT",
+                        f"({statements_module.JOB_STATUS_EXPRESSION}) = $2::TEXT",
                     ],
                     _BRANCH_TAIL,
                 )
@@ -715,7 +722,7 @@ _LAST_ATTEMPT_JOIN: str = "\n" + "\n".join(
                     [
                         "j.name = n.name",
                         "j.status = 'pending'",
-                        f"({jobs_module.JOB_STATUS_EXPRESSION}) = $3::TEXT",
+                        f"({statements_module.JOB_STATUS_EXPRESSION}) = $3::TEXT",
                     ],
                     _BRANCH_TAIL,
                 ),
@@ -741,9 +748,9 @@ async def test_query_by_names_reads_each_name_and_stored_status_on_its_own(
     assert _branches(statement) == branches
     assert statement.endswith(
         "\n        ORDER BY created, identifier\n        LIMIT 5\n"
-        + jobs_module.JOB_QUERY_NAMES_PAGE_JOIN
+        + statements_module.JOB_QUERY_NAMES_PAGE_JOIN
         + "\n"
-        + jobs_module.JOB_QUERY_TAIL
+        + statements_module.JOB_QUERY_TAIL
     )
     assert arguments == args
 
@@ -778,7 +785,7 @@ async def test_query_by_names_keeps_the_keyset_in_every_branch(
             [
                 "j.name = n.name",
                 "j.status = 'pending'",
-                f"({jobs_module.JOB_STATUS_EXPRESSION}) = $5::TEXT",
+                f"({statements_module.JOB_STATUS_EXPRESSION}) = $5::TEXT",
                 keyset,
             ],
             _BRANCH_TAIL,
@@ -920,7 +927,7 @@ async def test_release_locks_the_job_whatever_its_status_and_ends_the_attempt_in
 ) -> None:
     store, pool = _store(monkeypatch)
     # a settled job is locked as well: a late release still ends its attempt
-    assert "status" not in jobs_module.JOB_RELEASE_LOCK_STATEMENT
+    assert "status" not in statements_module.JOB_RELEASE_LOCK_STATEMENT
     pool.connection.rows = [{"identifier": IDENTIFIER, "name": "job", "claimable": None}]
     async with store.open() as session:
         before = len(pool.connection.calls)
@@ -941,10 +948,10 @@ async def test_release_locks_the_job_whatever_its_status_and_ends_the_attempt_in
 
     assert pool.connection.calls[before:] == [
         ("BEGIN", ()),
-        (jobs_module.JOB_RELEASE_LOCK_STATEMENT, (IDENTIFIER,)),
-        (jobs_module.JOB_RELEASE_STATEMENT, (RUNNER, IDENTIFIER, *arguments)),
+        (statements_module.JOB_RELEASE_LOCK_STATEMENT, (IDENTIFIER,)),
+        (statements_module.JOB_RELEASE_STATEMENT, (RUNNER, IDENTIFIER, *arguments)),
         ("COMMIT", ()),
-        (jobs_module.JOBS_NOTIFY_STATEMENT, ([IDENTIFIER], ["job"], [None])),
+        (statements_module.JOBS_NOTIFY_STATEMENT, ([IDENTIFIER], ["job"], [None])),
     ]
 
 
@@ -961,7 +968,7 @@ async def test_release_of_a_job_the_store_does_not_hold_ends_after_the_lock(
 
     assert [statement for statement, _ in pool.connection.calls[before:]] == [
         "BEGIN",
-        jobs_module.JOB_RELEASE_LOCK_STATEMENT,
+        statements_module.JOB_RELEASE_LOCK_STATEMENT,
         "COMMIT",
     ]
 
@@ -969,12 +976,12 @@ async def test_release_of_a_job_the_store_does_not_hold_ends_after_the_lock(
 def test_schema_indexes_jobs_by_stored_status_in_creation_order() -> None:
     assert (
         "CREATE INDEX IF NOT EXISTS haiway_jobs_statuses ON haiway_jobs"
-        " (status, created, identifier);" in jobs_module.JOBS_SCHEMA
+        " (status, created, identifier);" in statements_module.JOBS_SCHEMA
     )
 
 
 def test_schema_indexes_jobs_by_name_and_stored_status_in_creation_order() -> None:
-    schema: str = jobs_module.JOBS_SCHEMA
+    schema: str = statements_module.JOBS_SCHEMA
     assert (
         "CREATE INDEX IF NOT EXISTS haiway_jobs_name_statuses\n"
         "    ON haiway_jobs (name, status, created, identifier);" in schema
@@ -986,7 +993,7 @@ def test_schema_indexes_jobs_by_name_and_stored_status_in_creation_order() -> No
 def test_schema_samples_the_stored_status_finely_enough_to_see_pending_jobs() -> None:
     assert (
         "ALTER TABLE haiway_jobs ALTER COLUMN status SET STATISTICS 1000;"
-        in jobs_module.JOBS_SCHEMA
+        in statements_module.JOBS_SCHEMA
     )
 
 
@@ -1029,7 +1036,7 @@ def recording_waits(
         if len(delays) == after:
             pool.connection.rows = [answered]
 
-    monkeypatch.setattr(jobs_module._Waiter, "woken", woken)
+    monkeypatch.setattr(waking_module._Waiter, "woken", woken)
     return delays
 
 
@@ -1044,7 +1051,7 @@ async def test_claimable_wait_reads_the_delay_of_the_names_sorted_and_returns_on
         await session.await_claimable(JobClaimWait(names={"b", "a"}))
 
     assert pool.connection.calls[before:] == [
-        (jobs_module.JOB_CLAIMABLE_DELAY_STATEMENT, (["a", "b"],))
+        (statements_module.JOB_CLAIMABLE_DELAY_STATEMENT, (["a", "b"],))
     ]
 
 
@@ -1111,10 +1118,28 @@ async def test_outcome_wait_reads_the_job_again_backing_off_until_it_is_settled(
     assert (
         pool.connection.calls[before:]
         == [
-            (jobs_module.JOB_RESULT_STATEMENT, (IDENTIFIER,)),
+            (statements_module.JOB_RESULT_STATEMENT, (IDENTIFIER,)),
         ]
         * 4
     )
+
+
+@pytest.mark.asyncio
+async def test_waits_made_once_the_session_closed_raise_without_a_statement(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    store, pool = _store(monkeypatch)
+    pool.connection.rows = [{"due": 0.0}]
+    async with store.open() as session:
+        before = len(pool.connection.calls)
+
+    with raises(PostgresException, match=r"^Job store session is closed$"):
+        await session.await_claimable(JobClaimWait(names={"job"}))
+
+    with raises(PostgresException, match=r"^Job store session is closed$"):
+        await session.await_outcome(JobOutcomeWait(identifier=IDENTIFIER))
+
+    assert len(pool.connection.calls) == before
 
 
 @pytest.mark.asyncio
@@ -1245,7 +1270,7 @@ async def test_query_groups_attempts_and_hands_a_token_for_a_full_page_only(
         page = await session.query(JobQuery(pagination=Pagination.of(limit=2)))
         assert [summary.identifier for summary in page] == [IDENTIFIER, other]
         assert [len(summary.attempts) for summary in page] == [2, 0]
-        assert page.token == jobs_module._encode_token(NOW, other)  # pyright: ignore[reportPrivateUsage]
+        assert page.token == store_module._encode_token(NOW, other)  # pyright: ignore[reportPrivateUsage]
 
         page = await session.query(JobQuery(pagination=Pagination.of(limit=3)))
         assert page.token is None
@@ -1301,13 +1326,13 @@ async def test_open_refuses_an_incomplete_schema_naming_what_it_lacks(
 
 
 def test_schema_check_looks_for_every_part_through_the_search_path() -> None:
-    check: str = jobs_module.JOBS_SCHEMA_CHECK_STATEMENT
+    check: str = statements_module.JOBS_SCHEMA_CHECK_STATEMENT
     for table in ("haiway_jobs", "haiway_job_attempts", "haiway_job_schedules"):
         assert f"to_regclass('{table}')" in check
-        assert f"CREATE TABLE IF NOT EXISTS {table} (" in jobs_module.JOBS_SCHEMA
+        assert f"CREATE TABLE IF NOT EXISTS {table} (" in statements_module.JOBS_SCHEMA
     # the stores notify after their commits: the schema holds no trigger
     for part in ("TRIGGER", "FUNCTION", "NOTIFY", "notify"):
-        assert part not in jobs_module.JOBS_SCHEMA
+        assert part not in statements_module.JOBS_SCHEMA
         assert part not in check
     for part in SCHEMA_PARTS:
         assert f"'{part}'" in check
@@ -1331,8 +1356,8 @@ async def test_migrate_of_an_incomplete_schema_raises_naming_what_it_lacks_and_c
         await migrate_postgres_jobs(connection_pool)
 
     statements = [statement.strip() for statement, _ in pool.connection.calls]
-    assert jobs_module.JOBS_SCHEMA.strip() not in statements
-    assert jobs_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
+    assert statements_module.JOBS_SCHEMA.strip() not in statements
+    assert state_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
     assert pool.closed == 1
 
 
@@ -1345,21 +1370,21 @@ async def test_migrate_runs_the_schema_in_one_transaction_under_a_lock(
     connection_pool, pool = _pool(monkeypatch, schema_present=schema_present)
     await migrate_postgres_jobs(connection_pool, timeout=7)
     assert [(statement.strip(), args) for statement, args in pool.connection.calls] == [
-        (jobs_module.MIGRATIONS_LOCK_TIMEOUT_STATEMENT.strip(), ("7000ms",)),
+        (state_module.MIGRATIONS_LOCK_TIMEOUT_STATEMENT.strip(), ("7000ms",)),
         (
-            jobs_module.MIGRATIONS_ADVISORY_LOCK_STATEMENT.strip(),
-            (jobs_module.JOBS_SCHEMA_ADVISORY_LOCK_KEY,),
+            state_module.MIGRATIONS_ADVISORY_LOCK_STATEMENT.strip(),
+            (statements_module.JOBS_SCHEMA_ADVISORY_LOCK_KEY,),
         ),
         ("BEGIN", ()),
-        (jobs_module.JOBS_SCHEMA_CHECK_STATEMENT.strip(), ()),
+        (statements_module.JOBS_SCHEMA_CHECK_STATEMENT.strip(), ()),
         # a schema set up already is not run again
-        *(() if schema_present else ((jobs_module.JOBS_SCHEMA.strip(), ()),)),
+        *(() if schema_present else ((statements_module.JOBS_SCHEMA.strip(), ()),)),
         ("COMMIT", ()),
         (
-            jobs_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip(),
-            (jobs_module.JOBS_SCHEMA_ADVISORY_LOCK_KEY,),
+            state_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip(),
+            (statements_module.JOBS_SCHEMA_ADVISORY_LOCK_KEY,),
         ),
-        (jobs_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip(), ()),
+        (state_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip(), ()),
     ]
     assert pool.closed == 1
 
@@ -1405,7 +1430,7 @@ async def test_migrate_releases_lock_and_pool_when_the_schema_fails(
 
     statements = [statement.strip() for statement, _ in pool.connection.calls]
     assert "ROLLBACK" in statements
-    assert jobs_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
+    assert state_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
     assert pool.closed == 1
 
 
@@ -1419,26 +1444,26 @@ async def test_migrate_awaits_nothing_more_when_cancelled_in_the_schema(
         await migrate_postgres_jobs(connection_pool)
 
     statements = [statement.strip() for statement, _ in pool.connection.calls]
-    assert jobs_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() not in statements
-    assert jobs_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip() not in statements
+    assert state_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() not in statements
+    assert state_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip() not in statements
     assert pool.closed == 1
 
 
 def test_schema_holds_the_columns_and_indexes_of_jobs_and_attempts() -> None:
     for index in ("haiway_jobs_claim", "haiway_jobs_created", "haiway_jobs_name_statuses"):
-        assert index in jobs_module.JOBS_SCHEMA
-    assert "failure_reason" not in jobs_module.JOBS_SCHEMA
+        assert index in statements_module.JOBS_SCHEMA
+    assert "failure_reason" not in statements_module.JOBS_SCHEMA
     for dropped in ("failure_detail", "updated"):
-        assert dropped not in jobs_module.JOBS_SCHEMA
+        assert dropped not in statements_module.JOBS_SCHEMA
     for column in ("ended TIMESTAMPTZ", "outcome TEXT", "detail TEXT", "claimable TIMESTAMPTZ"):
-        assert column in jobs_module.JOBS_SCHEMA
+        assert column in statements_module.JOBS_SCHEMA
     # the deadline of a claim and the time of a retry are the claimable time of the job only
     for dropped in ("deadline TIMESTAMPTZ", "retry TIMESTAMPTZ"):
-        assert dropped not in jobs_module.JOBS_SCHEMA
+        assert dropped not in statements_module.JOBS_SCHEMA
 
 
 def test_schema_claims_by_the_claimable_time_and_clears_it_exactly_when_settled() -> None:
-    schema: str = jobs_module.JOBS_SCHEMA
+    schema: str = statements_module.JOBS_SCHEMA
     assert (
         "CREATE INDEX IF NOT EXISTS haiway_jobs_claim"
         " ON haiway_jobs (name, claimable, identifier)\n"
@@ -1448,9 +1473,9 @@ def test_schema_claims_by_the_claimable_time_and_clears_it_exactly_when_settled(
         "CONSTRAINT haiway_jobs_claimable_check"
         " CHECK ((status = 'pending') = (claimable IS NOT NULL))" in schema
     )
-    assert "claimable = NULL" in jobs_module.JOB_CANCEL_STATEMENT
+    assert "claimable = NULL" in statements_module.JOB_CANCEL_STATEMENT
     assert "statement_timestamp(),\n    statement_timestamp()\n" in (
-        jobs_module.JOB_INSERT_STATEMENT
+        statements_module.JOB_INSERT_STATEMENT
     )
 
 
@@ -1468,9 +1493,9 @@ async def test_record_generates_a_uuid7_identifier(monkeypatch: MonkeyPatch) -> 
 
 
 def test_schema_holds_the_cancelled_status_and_time() -> None:
-    assert "cancelled TIMESTAMPTZ" in jobs_module.JOBS_SCHEMA
-    assert "'cancelled'" in jobs_module.JOBS_SCHEMA
-    assert "haiway_jobs_cancelled_check" in jobs_module.JOBS_SCHEMA
+    assert "cancelled TIMESTAMPTZ" in statements_module.JOBS_SCHEMA
+    assert "'cancelled'" in statements_module.JOBS_SCHEMA
+    assert "haiway_jobs_cancelled_check" in statements_module.JOBS_SCHEMA
 
 
 @pytest.mark.asyncio
@@ -1576,10 +1601,10 @@ async def _write(store: JobsStore, operation: str) -> None:
 @pytest.mark.parametrize(
     ("operation", "written"),
     (
-        ("record", jobs_module.JOB_INSERT_STATEMENT),
+        ("record", statements_module.JOB_INSERT_STATEMENT),
         ("release", "COMMIT"),
         ("cancel", "COMMIT"),
-        ("create", jobs_module.JOB_SCHEDULE_CREATE_STATEMENT),
+        ("create", statements_module.JOB_SCHEDULE_CREATE_STATEMENT),
         ("replace", "COMMIT"),
         ("unschedule", "COMMIT"),
     ),
@@ -1592,12 +1617,12 @@ async def test_writes_notify_their_changes_after_the_commit_in_a_statement_of_th
     store, pool = _store(monkeypatch)
     pool.connection.rows = [_CHANGED]
     if operation == "create":
-        pool.connection.answers = {jobs_module.JOB_SCHEDULE_READ_STATEMENT: []}
+        pool.connection.answers = {statements_module.JOB_SCHEDULE_READ_STATEMENT: []}
 
     await _write(store, operation)
     statements = [statement for statement, _ in pool.connection.calls]
-    assert statements.count(jobs_module.JOBS_NOTIFY_STATEMENT) == 1
-    notified: int = statements.index(jobs_module.JOBS_NOTIFY_STATEMENT)
+    assert statements.count(statements_module.JOBS_NOTIFY_STATEMENT) == 1
+    notified: int = statements.index(statements_module.JOBS_NOTIFY_STATEMENT)
     # a write outside of a transaction block is committed once it returns
     assert statements[notified - 1] == written
     assert pool.connection.calls[notified][1] == ([IDENTIFIER], ["job"], [None])
@@ -1607,9 +1632,9 @@ async def test_writes_notify_their_changes_after_the_commit_in_a_statement_of_th
 @pytest.mark.parametrize(
     ("operation", "answers"),
     (
-        ("cancel", {jobs_module.JOB_CANCEL_STATEMENT: []}),
-        ("release", {jobs_module.JOB_RELEASE_STATEMENT: []}),
-        ("unschedule", {jobs_module.JOB_SCHEDULE_DROP_STATEMENT: []}),
+        ("cancel", {statements_module.JOB_CANCEL_STATEMENT: []}),
+        ("release", {statements_module.JOB_RELEASE_STATEMENT: []}),
+        ("unschedule", {statements_module.JOB_SCHEDULE_DROP_STATEMENT: []}),
     ),
     ids=("cancelled-already", "claimable-later", "started"),
 )
@@ -1622,7 +1647,7 @@ async def test_write_which_changes_nothing_waited_for_sends_no_notification(
     pool.connection.rows = [_CHANGED]
     pool.connection.answers = answers
     await _write(store, operation)
-    assert jobs_module.JOBS_NOTIFY_STATEMENT not in [
+    assert statements_module.JOBS_NOTIFY_STATEMENT not in [
         statement for statement, _ in pool.connection.calls
     ]
 
@@ -1638,9 +1663,9 @@ async def test_cancellation_during_the_notification_is_raised_after_the_write(
         await _write(store, "release")
 
     assert [statement for statement, _ in pool.connection.calls][-3:] == [
-        jobs_module.JOB_RELEASE_STATEMENT,
+        statements_module.JOB_RELEASE_STATEMENT,
         "COMMIT",
-        jobs_module.JOBS_NOTIFY_STATEMENT,
+        statements_module.JOBS_NOTIFY_STATEMENT,
     ]
 
 
@@ -1674,11 +1699,11 @@ async def test_release_of_a_job_of_a_schedule_chains_in_its_transaction_when_it_
     calls = pool.connection.calls[before:]
     assert [statement for statement, _ in calls] == [
         "BEGIN",
-        jobs_module.JOB_RELEASE_LOCK_STATEMENT,
-        jobs_module.JOB_RELEASE_STATEMENT,
-        *((jobs_module.JOB_SCHEDULE_CHAIN_STATEMENT,) if chained else ()),
+        statements_module.JOB_RELEASE_LOCK_STATEMENT,
+        statements_module.JOB_RELEASE_STATEMENT,
+        *((statements_module.JOB_SCHEDULE_CHAIN_STATEMENT,) if chained else ()),
         "COMMIT",
-        jobs_module.JOBS_NOTIFY_STATEMENT,
+        statements_module.JOBS_NOTIFY_STATEMENT,
     ]
     if chained:
         identifier, successor = calls[3][1]
@@ -1710,11 +1735,11 @@ async def test_cancel_chains_in_its_transaction_only_a_job_of_a_schedule_it_canc
     statements = [statement for statement, _ in pool.connection.calls[before:]]
     assert statements[:3] == [
         "BEGIN",
-        jobs_module.JOB_CANCEL_STATEMENT,
-        *((jobs_module.JOB_SCHEDULE_CHAIN_STATEMENT,) if chained else ("COMMIT",)),
+        statements_module.JOB_CANCEL_STATEMENT,
+        *((statements_module.JOB_SCHEDULE_CHAIN_STATEMENT,) if chained else ("COMMIT",)),
     ]
     assert statements[3 if chained else 2] == "COMMIT"
-    assert "RETURNING schedule" in jobs_module.JOB_CANCEL_STATEMENT
+    assert "RETURNING schedule" in statements_module.JOB_CANCEL_STATEMENT
 
 
 @pytest.mark.asyncio
@@ -1799,7 +1824,7 @@ async def test_schedules_token_of_a_full_page_is_read_back_as_its_key(
     assert len(empty) == 0
     assert empty.token is None
     statement, arguments = pool.connection.calls[-1]
-    assert statement == jobs_module.JOB_SCHEDULES_PAGE_STATEMENT
+    assert statement == statements_module.JOB_SCHEDULES_PAGE_STATEMENT
     assert arguments == (["a", "b"], "b", 1)
 
 
@@ -1824,7 +1849,7 @@ async def test_schedules_bind_the_int_a_subclass_holds_as_its_limit(
 
 
 def test_schema_keeps_a_schedule_and_its_occurrence() -> None:
-    schema: str = jobs_module.JOBS_SCHEMA
+    schema: str = statements_module.JOBS_SCHEMA
     schedules: str = schema[schema.index("CREATE TABLE IF NOT EXISTS haiway_job_schedules (") :]
     assert "    schedule TEXT,\n" in schema
     assert "CHECK (make_interval(secs => period) > INTERVAL '0')" in schedules
@@ -1833,7 +1858,7 @@ def test_schema_keeps_a_schedule_and_its_occurrence() -> None:
 
 
 def test_schema_creates_only_what_does_not_exist() -> None:
-    schema: str = jobs_module.JOBS_SCHEMA
+    schema: str = statements_module.JOBS_SCHEMA
     assert "CREATE TABLE IF NOT EXISTS" in schema
     assert "CREATE INDEX IF NOT EXISTS" in schema
     assert "CREATE TABLE haiway" not in schema
@@ -1906,7 +1931,7 @@ def _wakes(monkeypatch: MonkeyPatch) -> Any:
         yield
 
     monkeypatch.setattr(PostgresConnectionPool, "acquire_listening_connection", never_acquired)
-    return jobs_module._Wakes(
+    return waking_module.Wakes(
         PostgresConnectionPool(connection_limit=2),
         "notifications",
         RELATION,
@@ -1924,11 +1949,11 @@ RELATION = 16384
 
 
 def _claimable(wakes: Any, payload: str, relation: int = RELATION) -> None:
-    wakes._notified(None, 1, jobs_module.JOBS_CLAIMABLE_CHANNEL, f"{relation} {payload}")
+    wakes._notified(None, 1, statements_module.JOBS_CLAIMABLE_CHANNEL, f"{relation} {payload}")
 
 
 def _settled(wakes: Any, payload: str, relation: int = RELATION) -> None:
-    wakes._notified(None, 1, jobs_module.JOBS_SETTLED_CHANNEL, f"{relation} {payload}")
+    wakes._notified(None, 1, statements_module.JOBS_SETTLED_CHANNEL, f"{relation} {payload}")
 
 
 @pytest.mark.asyncio
@@ -2017,11 +2042,11 @@ async def test_notification_without_the_oid_of_a_table_wakes_every_wait_of_its_c
 ) -> None:
     wakes = _wakes(monkeypatch)
     with wakes.claim_waiting(["a"]) as claim, wakes.outcome_waiting(IDENTIFIER) as outcome:
-        wakes._notified(None, 1, jobs_module.JOBS_CLAIMABLE_CHANNEL, payload)
+        wakes._notified(None, 1, statements_module.JOBS_CLAIMABLE_CHANNEL, payload)
         assert await _woken(claim) == "notified"
         assert await _woken(outcome) is None
 
-        wakes._notified(None, 1, jobs_module.JOBS_SETTLED_CHANNEL, payload)
+        wakes._notified(None, 1, statements_module.JOBS_SETTLED_CHANNEL, payload)
         assert await _woken(outcome) == "notified"
         assert await _woken(claim) is None
 
@@ -2053,13 +2078,13 @@ async def test_notifications_which_do_not_parse_wake_each_wait_once_for_all_rece
 ) -> None:
     wakes = _wakes(monkeypatch)
     woken: list[Any] = []
-    waking: Any = jobs_module._Waiter.wake
+    waking: Any = waking_module._Waiter.wake
 
     def wake(self: Any, cause: Any, /) -> None:
         woken.append(cause)
         waking(self, cause)
 
-    monkeypatch.setattr(jobs_module._Waiter, "wake", wake)
+    monkeypatch.setattr(waking_module._Waiter, "wake", wake)
     identifiers = [UUID(int=number) for number in range(3)]
     with (
         wakes.outcome_waiting(identifiers[0]),
@@ -2086,7 +2111,7 @@ async def test_claimable_notification_names_a_long_name_by_its_first_characters(
     wakes = _wakes(monkeypatch)
     name = "é" * 1500
     with wakes.claim_waiting([name]) as waiter:
-        _claimable(wakes, "0 " + name[: jobs_module.JOBS_NOTIFIED_NAME_LENGTH])
+        _claimable(wakes, "0 " + name[: statements_module.JOBS_NOTIFIED_NAME_LENGTH])
         assert await _woken(waiter) == "due"
 
     await wakes.close()
@@ -2132,13 +2157,13 @@ async def test_waits_ended_or_cancelled_leave_no_registration(
 
     task = asyncio.create_task(waiting())
     await asyncio.sleep(0)
-    assert wakes._claim_waiters and wakes._outcome_waiters and wakes._waiters
+    assert wakes._claimable.waiters and wakes._settled.waiters and wakes._waiters
     task.cancel()
     with raises(asyncio.CancelledError):
         await task
 
-    assert wakes._claim_waiters == {}
-    assert wakes._outcome_waiters == {}
+    assert wakes._claimable.waiters == {}
+    assert wakes._settled.waiters == {}
     assert wakes._waiters == set()
     await wakes.close()
 
@@ -2152,12 +2177,19 @@ async def test_closing_wakes_every_wait_and_stops_the_listening(
         supervisor = wakes._state.supervisor
         await asyncio.sleep(0)
         await wakes.close()
-        assert await _woken(claim) == "read"
-        assert await _woken(outcome) == "read"
+        for waiter in (claim, outcome, claim):  # and keeps raising
+            with raises(PostgresException, match=r"^Job store session is closed$"):
+                await _woken(waiter)
+
+        # a wake after the closing does not cover it
+        claim.wake("read")
+        with raises(PostgresException, match=r"^Job store session is closed$"):
+            await _woken(claim)
 
     assert supervisor.cancelled()
     with raises(PostgresException, match=r"^Job store session is closed$"):
-        wakes.check_open()
+        with wakes.claim_waiting(["a"]):
+            pass
 
 
 class _Listening:
@@ -2203,7 +2235,7 @@ def _listened(monkeypatch: MonkeyPatch, connection: _Listening) -> Any:
         connection.left.append(None)
 
     monkeypatch.setattr(PostgresConnectionPool, "acquire_listening_connection", lent)
-    return jobs_module._Wakes(
+    return waking_module.Wakes(
         PostgresConnectionPool(connection_limit=2),
         "notifications",
         RELATION,
@@ -2224,11 +2256,11 @@ async def test_closing_returns_the_listening_connection_listening_to_nothing(
     connection = _Listening()
     wakes = _listened(monkeypatch, connection)
     with wakes.claim_waiting(["a"]), wakes.outcome_waiting(IDENTIFIER):
-        await _listening_to(wakes, jobs_module.JOBS_SETTLED_CHANNEL)
+        await _listening_to(wakes, statements_module.JOBS_SETTLED_CHANNEL)
         supervisor = wakes._state.supervisor
         assert connection.channels == {
-            jobs_module.JOBS_CLAIMABLE_CHANNEL,
-            jobs_module.JOBS_SETTLED_CHANNEL,
+            statements_module.JOBS_CLAIMABLE_CHANNEL,
+            statements_module.JOBS_SETTLED_CHANNEL,
         }
         assert len(connection.termination) == 1
         await wakes.close()
@@ -2248,7 +2280,7 @@ async def test_closing_cancelled_terminates_the_listening_connection(
     connection.unlistened.clear()  # UNLISTEN is never answered
     wakes = _listened(monkeypatch, connection)
     with wakes.claim_waiting(["a"]):
-        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        await _listening_to(wakes, statements_module.JOBS_CLAIMABLE_CHANNEL)
         supervisor = wakes._state.supervisor
         closing = asyncio.create_task(wakes.close())
         await asyncio.wait_for(connection.unlistening.wait(), 1)
@@ -2267,12 +2299,12 @@ async def test_listening_cancelled_from_outside_terminates_the_listening_connect
     connection = _Listening()
     wakes = _listened(monkeypatch, connection)
     with wakes.claim_waiting(["a"]):
-        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        await _listening_to(wakes, statements_module.JOBS_CLAIMABLE_CHANNEL)
         supervisor = wakes._state.supervisor
         supervisor.cancel()
         await asyncio.wait((supervisor,))
         assert connection.left == [asyncio.CancelledError]
-        assert not wakes.listening(jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        assert not wakes.listening(statements_module.JOBS_CLAIMABLE_CHANNEL)
         await wakes.close()
 
     assert connection.left == [asyncio.CancelledError]
@@ -2285,7 +2317,7 @@ async def test_closing_while_pausing_before_another_connection_cancels_the_liste
     connection = _Listening()
     wakes = _listened(monkeypatch, connection)
     with wakes.claim_waiting(["a"]):
-        await _listening_to(wakes, jobs_module.JOBS_CLAIMABLE_CHANNEL)
+        await _listening_to(wakes, statements_module.JOBS_CLAIMABLE_CHANNEL)
         supervisor = wakes._state.supervisor
         for callback in tuple(connection.termination):
             callback(connection)  # lost: left, then a pause before the next one

@@ -559,12 +559,12 @@ class _InMemoryJobs:
             ).described(key)
 
         retimed: bool = held.period != period or held.delay != delay
+        # pending: the settling of an occurrence records its successor in the same step
         occurrence: _Job = self._jobs[held.occurrence]
-        pending: bool = isinstance(occurrence.state, datetime)
-        if pending and not retimed and held.name == put.name and held.argument == put.argument:
+        if not retimed and held.name == put.name and held.argument == put.argument:
             return held.described(key)
 
-        if pending and occurrence.attempts:  # started: it ends with what it was started with
+        if occurrence.attempts:  # started: it ends with what it was started with
             redefined: _Schedule = _Schedule(
                 put.name,
                 put.argument,
@@ -580,14 +580,10 @@ class _InMemoryJobs:
         if retimed:
             due = now + timedelta(seconds=delay)
 
-        elif pending:  # replaced from its own time
+        else:  # replaced from its own time
             due = held.following - timedelta(seconds=held.period)
 
-        else:  # settled by a store which records no successor: followed as the chain does
-            due = _due(held.following, timedelta(seconds=held.period), now)
-
-        # replaced before an old one pending is cancelled, which then is no occurrence to chain,
-        # and a settled one is left as it is
+        # replaced before the old one is cancelled, which then is no occurrence to chain
         replaced: _Schedule = self._occur(
             key=key,
             name=put.name,
@@ -597,9 +593,7 @@ class _InMemoryJobs:
             due=due,
             now=now,
         )
-        if pending:
-            self._change(held.occurrence, occurrence, _Cancelled(now), now)
-
+        self._change(held.occurrence, occurrence, _Cancelled(now), now)
         return replaced.described(key)
 
     async def _unschedule(

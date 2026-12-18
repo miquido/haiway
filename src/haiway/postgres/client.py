@@ -4,7 +4,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from ssl import SSLContext
 from time import monotonic
 from types import TracebackType
-from typing import Any, Literal, Self, final
+from typing import Any, Final, Literal, Self, final
 
 from asyncpg import (
     Connection,
@@ -51,6 +51,9 @@ __all__ = ("PostgresConnectionPool",)
 # what a fetch cancelled outside a transaction block does with its connection: release it as
 # usual, which waits for the server to acknowledge the cancelled statement, or terminate it
 type _CancelledFetch = Literal["release", "terminate"]
+# seconds the UNLISTEN of a listening connection left normally may take when the acquire timeout
+# is disabled: a connection which does not answer it in time is terminated instead
+_UNLISTEN_TIMEOUT: Final[float] = 5.0
 
 
 @final
@@ -542,15 +545,19 @@ class PostgresConnectionPool:
         Notes
         -----
         No listening outlives the context. Leaving it normally runs ``UNLISTEN *``,
-        bounded by ``acquire_timeout`` as the release of every connection is, and
-        returns the connection to the pool: ``connection_reset="minimal"`` skips
+        bounded by ``acquire_timeout`` as the release of every connection is, or by
+        five seconds when it is disabled, and returns the connection to the pool:
+        ``connection_reset="minimal"`` skips
         the reset query which would otherwise remove ``LISTEN`` registrations.
         The connection is terminated instead, and replaced by the pool, when the
         context is left by an exception or a cancellation, when it is closed or
         lost already, when ``UNLISTEN *`` fails or times out, and when a
         transaction is left open, whose rollback on release would undo
         ``UNLISTEN``. A failed ``UNLISTEN`` on a connection still open is logged
-        and not raised, as nothing the caller did is lost.
+        and not raised, as nothing the caller did is lost. Once ``UNLISTEN *``
+        succeeded, the connection listens to nothing: a cancellation arriving
+        while it is returned leaves the release to finish as the release of
+        every connection of the pool does, bounded by ``acquire_timeout``.
 
         The callbacks registered on the connection are the caller's to remove
         before leaving normally: ``asyncpg`` warns about notification and log
@@ -974,8 +981,9 @@ async def _stop_listening(
             _terminate(connection)
             return
 
-        # bounded as the release is, which would run the reset query of the pool
-        async with timeout(acquire_timeout):
+        # bounded as the release is, which would run the reset query of the pool, and also when
+        # the acquire timeout is disabled: a server which stops answering would hold it forever
+        async with timeout(acquire_timeout or _UNLISTEN_TIMEOUT):
             await connection.execute("UNLISTEN *")
 
     except InterfaceError:

@@ -446,6 +446,11 @@ class Job[Result: State = State](State, serializable=False):
             the result type changed.
         RuntimeError
             When no job is registered under its name in this process.
+        JobsMissing
+            When the ``Jobs.scope`` of the runtime which created the handle ended.
+        Exception
+            Other errors of the store pass through unchanged, for example
+            ``PostgresException`` when the database cannot be reached.
         """
         outcome: JobFetchOutcome = await self._runtime.fetch(self.identifier)
         if isinstance(outcome, JobPending):
@@ -480,6 +485,12 @@ class Job[Result: State = State](State, serializable=False):
             When the stored result does not decode as the result type.
         RuntimeError
             When no job is registered under its name in this process.
+        JobsMissing
+            When the ``Jobs.scope`` of the runtime which created the handle ended, or ends
+            during the wait - its store closing ends the wait.
+        Exception
+            Other errors of the store pass through unchanged, for example
+            ``PostgresException`` when the database cannot be reached during the wait.
         """
         return self._settled(await self._runtime.outcome(self.identifier))
 

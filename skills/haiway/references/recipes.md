@@ -85,7 +85,7 @@ async with ctx.scope("app"), Jobs.scope(store=InMemoryJobsStore()):
     job = await Jobs.spawn(build_report, ReportRequest(month="2026-11"))
     try:
         async with asyncio.timeout(30):  # the wait has no limit of its own
-            report = await job.wait()  # reads the store every second until settled
+            report = await job.wait()  # returns once the store sees it settled
 
     except JobException as error: ...  # error.detail is the exception type name, never the message
 ```

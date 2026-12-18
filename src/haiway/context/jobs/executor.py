@@ -364,8 +364,15 @@ class JobsExecutor:
             if isinstance(exc, TimeoutError) and limit.expired():
                 return True  # claimed after a while in any case
 
-            if isinstance(exc, CancelledError) and _requested("waiting for claimable jobs"):
-                raise  # stopped by the shutdown
+            if isinstance(exc, CancelledError):
+                if _requested("waiting for claimable jobs"):
+                    raise  # stopped by the shutdown
+
+            elif (waiting := current_task()) is not None and waiting.cancelling():
+                # stopped by the shutdown, and the store ended the cancelled wait with another
+                # failure: the cancellation was taken by the wait, and the claimer would never
+                # stop otherwise
+                raise CancelledError() from exc
 
             self._wait_failures.failed(exc)
             return False

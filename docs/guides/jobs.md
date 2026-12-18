@@ -66,10 +66,11 @@ async def main() -> None:
 `Jobs.scope(...)` returns an async context manager which yields `None`: write
 `async with Jobs.scope(store=...):`, with no `as` target. Entering it opens the store and starts the
 runtime, binding it for the body; leaving it closes the runtime, see [Closing](#closing). Inside the
-block, `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)` and `Jobs.cancel(...)` work from any
-scope at any depth, and from inside a job. `Jobs` is not part of the state of a context: the runtime
-binds it through a context variable of its own, so `ctx.state(...)` and `ctx.updating(...)` neither
-carry nor hide it. Outside a block they raise `JobsMissing`.
+block, `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)`, `Jobs.cancel(...)` and the schedule
+calls `Jobs.schedule(...)`, `Jobs.unschedule(...)` and `Jobs.schedules(...)` work from any scope at
+any depth, and from inside a job. `Jobs` is not part of the state of a context: the runtime binds it
+through a context variable of its own, so `ctx.state(...)` and `ctx.updating(...)` neither carry nor
+hide it. Outside a block they raise `JobsMissing`.
 
 ## Registering Jobs
 
@@ -449,11 +450,12 @@ FastAPI integration already binds it around every request, see
 is for servers and tasks outside that integration - the lowlevel handlers of an MCP server, a stdio
 loop - which run outside of the context of the scope. It returns a `JobsBinding` of the open
 runtime, an opaque object used as a synchronous context manager: inside `with binding:` the runtime
-is bound to the current context and `Jobs.spawn`, `Jobs.handle`, `Jobs.query` and `Jobs.cancel`
-work. It can be entered any number of times, nested and by many tasks at once, each use restores
-what it replaced. Entering it once the scope which made it began to exit raises `JobsMissing`. A use
-entered before keeps working until the shutdown completes, and the jobs operations refuse the closed
-runtime after it. Exit it in the context it was entered in, or it raises `RuntimeError`.
+is bound to the current context and `Jobs.spawn`, `Jobs.handle`, `Jobs.query`, `Jobs.cancel` and the
+schedule calls work. It can be entered any number of times, nested and by many tasks at once, each
+use restores what it replaced. Entering it once the scope which made it began to exit raises
+`JobsMissing`. A use entered before keeps working until the shutdown completes, and the jobs
+operations refuse the closed runtime after it. Exit it in the context it was entered in, or it
+raises `RuntimeError`.
 
 ```python
 import asyncio
@@ -617,10 +619,11 @@ own: a release of another runner, or of a job the store does not hold, is ignore
 
 Leaving the block closes the runtime:
 
-1. The binding is reset, so `Jobs.spawn`, `Jobs.handle`, `Jobs.query` and `Jobs.cancel` raise
-   `JobsMissing` in the code which entered the block. Entering a `JobsBinding` of the runtime raises
-   `JobsMissing` from here on. The running jobs and the bindings entered before keep using the
-   runtime until the shutdown completes, and the jobs operations refuse it after that.
+1. The binding is reset, so `Jobs.spawn`, `Jobs.handle`, `Jobs.query`, `Jobs.cancel` and the
+   schedule calls raise `JobsMissing` in the code which entered the block. Entering a `JobsBinding`
+   of the runtime raises `JobsMissing` from here on. The running jobs and the bindings entered
+   before keep using the runtime until the shutdown completes, and the jobs operations refuse it
+   after that.
 1. Claiming stops and the running tries are cancelled at once. A try which ends without a result
    before the deadline of its claim is given back to the store with a return: its attempt ends as
    returned, the claim is not counted as a try, and any runtime sharing the store can claim the job
@@ -772,7 +775,9 @@ run(migrate())
 
 The pool needs connections for the processes using it. A worker needs about `concurrency_limit` plus
 a couple of connections: each running job releases through the pool, and claims and the reads of
-`result()` and `wait()` share it. A web process needs enough for its concurrent spawns and reads.
+`result()` and `wait()` share it. A store waking by notifications holds one more connection of the
+pool for listening, see [Postgres](../features/postgres.md#waiting-and-notifications). A web process
+needs enough for its concurrent spawns and reads.
 
 Leaving `Jobs.scope(...)` on a signal cancels the running jobs at once and gives them back to the
 store, so the workers which replace the process run them again, see [Closing](#closing). The exit
@@ -787,7 +792,8 @@ runs the runtime in the lifespan, after the disposables are prepared, and closes
 released; `jobs_concurrency_limit=0` makes it spawn only. The presets of the context are applied
 around the runtime, so a preset named after a job prepares the scope of each of its tries - a try
 runs in `ctx.scope(...)` named after the job. Routes call `Jobs.spawn(...)`, `Jobs.handle(...)`,
-`Jobs.query(...)` and `Jobs.cancel(...)`, see [Starlette](../features/starlette.md#jobs) and
+`Jobs.query(...)`, `Jobs.cancel(...)`, `Jobs.schedule(...)`, `Jobs.unschedule(...)` and
+`Jobs.schedules(...)`, see [Starlette](../features/starlette.md#jobs) and
 [FastAPI](../features/fastapi.md).
 
 ## Stores
@@ -901,6 +907,10 @@ knows and accepts the ones it does not. Every time a store records or compares i
   not missed. It changes nothing and can be cancelled at any point, which never affects the job. The
   runtime bounds each wait by 60 seconds and waits again, so a store may miss a job removed while
   pending for as long.
+
+A wait still in progress when its session closes - `claim_awaiting` or `outcome_awaiting` - ends at
+once by raising, as does one made after.
+
 - `cancelling=` (`JobCancelling`) takes a `JobCancel` with the `identifier`, cancels a job which is
   not settled - recording the time by its own clock, in one atomic step with that check - and
   returns the `JobSummary` of the job after the operation, `Missing` when it does not hold the job.
@@ -917,14 +927,15 @@ knows and accepts the ones it does not. Every time a store records or compares i
   as JSON text, the `period` and the `delay` - stores the schedule and returns the `JobSchedule`.
   For a new key it records the first occurrence: a pending job of that name and argument, with the
   key as its `schedule` and no origin, claimable from the delay added to the time of the operation.
-  For a key it holds with an equal definition it changes nothing. For a changed one it stores the
-  new definition: an occurrence without attempts is replaced by a new pending job, due at the same
-  time when the period and the delay are unchanged and otherwise from the delay added to the time of
-  the operation, and the old one is cancelled without a successor; an occurrence with an attempt
-  runs to its end with what it started with, and when the period or the delay changed its successor
-  starts the new grid. It raises `ValueError` for an empty key, a period outside 1 second to
-  `MAXIMUM_TIME_LIMIT` or a delay outside 0 to `MAXIMUM_TIME_LIMIT`, and `JobContentRejected` when
-  it cannot hold the argument.
+  For a key it holds with an equal definition it changes nothing while the current occurrence is not
+  settled; when it is settled - the chain broke - it records a new occurrence at the next grid
+  point. For a changed one it stores the new definition: an occurrence without attempts is replaced
+  by a new pending job, due at the same time when the period and the delay are unchanged and
+  otherwise from the delay added to the time of the operation, and the old one is cancelled without
+  a successor; an occurrence with an attempt runs to its end with what it started with, and when the
+  period or the delay changed its successor starts the new grid. It raises `ValueError` for an empty
+  key, a period outside 1 second to `MAXIMUM_TIME_LIMIT` or a delay outside 0 to
+  `MAXIMUM_TIME_LIMIT`, and `JobContentRejected` when it cannot hold the argument.
 - `unscheduling=` (`JobUnscheduling`) takes a `JobScheduleDrop` with the `key`, removes the schedule
   and returns it, `Missing` when it does not hold the key. It cancels the occurrence when it has no
   attempt; one with an attempt runs to its end, retries included, keeps its `schedule` and has no

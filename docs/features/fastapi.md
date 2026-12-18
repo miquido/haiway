@@ -87,10 +87,11 @@ the application factory differs:
 
 `ServerContext(jobs_store=...)` works here as it does for Starlette, see [Jobs](starlette.md#jobs):
 the lifespan runs the jobs runtime, with an `InMemoryJobsStore` unless a store is given, and
-requests use `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)` and `Jobs.cancel(...)`. The
-in-memory store keeps every pending job and the 256 which settled last: a persistent store is needed
-to keep settled jobs beyond that limit, across restarts, or across processes. Start the job from a
-`POST` endpoint and report it from a `GET` one:
+requests use `Jobs.spawn(...)`, `Jobs.handle(...)`, `Jobs.query(...)`, `Jobs.cancel(...)`,
+`Jobs.schedule(...)`, `Jobs.unschedule(...)` and `Jobs.schedules(...)`. The in-memory store keeps
+every pending job and the 256 which settled last: a persistent store is needed to keep settled jobs
+beyond that limit, across restarts, or across processes. Start the job from a `POST` endpoint and
+report it from a `GET` one:
 
 ```python
 from uuid import UUID
@@ -162,6 +163,11 @@ In a test, `TestClient` runs the lifespan: entering it with `with TestClient(app
 the runtime, and leaving the client closes it, cancelling the running jobs and giving them back to
 the store, see [Closing](../guides/jobs.md#closing).
 
+`middleware` and `debug` work exactly as in the Starlette factory - `debug` included its default of
+`__debug__`, see [Starlette](starlette.md#request-handling) - and `ContextMiddleware` is installed
+around the whole middleware stack of the application. There is no `max_body_size` here - FastAPI
+does not accept one, so passing it through would fail; a body limit takes a middleware of its own.
+
 To schedule a [periodic job](../guides/jobs.md#periodic-jobs) at every start of the application, in
 every replica, build the application by hand: the factory installs the lifespan of the context
 alone. Enter that lifespan within one of your own and call `Jobs.schedule(...)` inside it, where the
@@ -195,11 +201,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(ContextMiddleware, context=context)
 ```
-
-`middleware` and `debug` work exactly as in the Starlette factory - `debug` included its default of
-`__debug__`, see [Starlette](starlette.md#request-handling) - and `ContextMiddleware` is installed
-around the whole middleware stack of the application. There is no `max_body_size` here - FastAPI
-does not accept one, so passing it through would fail; a body limit takes a middleware of its own.
 
 ## Distributed Traces
 

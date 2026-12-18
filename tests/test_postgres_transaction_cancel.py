@@ -23,10 +23,10 @@ from haiway.postgres import (
     PostgresJobStore,
 )
 from haiway.postgres import client as client_module
-from haiway.postgres import jobs as jobs_module
 from haiway.postgres.client import (
     _ConnectionContext,  # pyright: ignore[reportPrivateUsage]
 )
+from haiway.postgres.jobs import statements as statements_module
 
 
 class _DriverConnection(_ConnectionProxy):
@@ -355,12 +355,15 @@ async def test_failed_termination_does_not_replace_the_cancellation() -> None:
 
 # the schema check of the store finds the schema, and the claim finds one candidate
 _STORE_ROWS: Mapping[str, Sequence[Mapping[str, Any]]] = {
-    jobs_module.JOBS_SCHEMA_CHECK_STATEMENT: ({"missing": None, "blank": False, "relation": 1},),
-    jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
+    statements_module.JOBS_SCHEMA_CHECK_STATEMENT: (
+        {"missing": None, "blank": False, "relation": 1},
+    ),
+    statements_module.JOB_CLAIM_CANDIDATE_STATEMENT: (
         {
             "identifier": UUID(int=2),
             "name": "job",
             "claimable": datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
+            "cutoff": datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
         },
     ),
 }
@@ -382,7 +385,7 @@ async def test_cancelled_claim_terminates_the_candidate_query(
     # would wait for the server to acknowledge the cancelled statement
     connection = _DriverConnection(
         stalled=True,
-        hanging=jobs_module.JOB_CLAIM_CANDIDATE_STATEMENT,
+        hanging=statements_module.JOB_CLAIM_CANDIDATE_STATEMENT,
         rows=_STORE_ROWS,
     )
 
@@ -404,7 +407,7 @@ async def test_cancelled_claimable_wait_terminates_its_read(
     # a wait is cancelled often - by the bound of the runtime and by the shutdown
     connection = _DriverConnection(
         stalled=True,
-        hanging=jobs_module.JOB_CLAIMABLE_DELAY_STATEMENT,
+        hanging=statements_module.JOB_CLAIMABLE_DELAY_STATEMENT,
         rows=_STORE_ROWS,
     )
 
@@ -431,7 +434,7 @@ async def test_cancelled_outcome_wait_terminates_its_read(
     # it after its bound, and a caller whenever it likes
     connection = _DriverConnection(
         stalled=True,
-        hanging=jobs_module.JOB_RESULT_STATEMENT,
+        hanging=statements_module.JOB_RESULT_STATEMENT,
         rows=_STORE_ROWS,
     )
 
@@ -456,7 +459,7 @@ async def test_cancelled_claim_in_its_transaction_terminates_only_once(
     # a statement within the transaction block is terminated by the block alone
     connection = _DriverConnection(
         stalled=True,
-        hanging=jobs_module.JOB_CLAIM_LOCK_STATEMENT,
+        hanging=statements_module.JOB_CLAIM_LOCK_STATEMENT,
         rows=_STORE_ROWS,
     )
 
@@ -666,14 +669,20 @@ async def test_listening_connection_failing_to_stop_listening_is_terminated(
 
 
 @mark.asyncio
+@mark.parametrize("acquire_timeout", (0.01, 0.0))
 async def test_listening_connection_not_answering_its_unlisten_is_terminated(
     monkeypatch: MonkeyPatch,
+    acquire_timeout: float,
 ) -> None:
-    # bounded by the acquire timeout, as the release of the pool is
+    # bounded by the acquire timeout, as the release of the pool is, or when it is disabled
+    # by a bound of its own
+    monkeypatch.setattr(client_module, "_UNLISTEN_TIMEOUT", 0.01)
     connection = _DriverConnection(stalled=True, hanging="UNLISTEN *")
 
     async with ctx.scope("test"):
-        task = await _finished(_listened(connection, acquire_timeout=0.01, monkeypatch=monkeypatch))
+        task = await _finished(
+            _listened(connection, acquire_timeout=acquire_timeout, monkeypatch=monkeypatch)
+        )
 
     assert task.result() is None
     assert connection.events == ["UNLISTEN *", "terminate", "release"]

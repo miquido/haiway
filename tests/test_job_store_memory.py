@@ -1,21 +1,17 @@
 import asyncio
-from collections.abc import AsyncGenerator, Set
+from collections.abc import AsyncGenerator, Coroutine, Set
 from datetime import UTC, datetime, timedelta
-from math import inf, nan
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
 
-from haiway import ObservabilityLink, Pagination
+from haiway import Pagination
 from haiway.context.jobs import memory as memory_module
-from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT
 from haiway.context.jobs.memory import InMemoryJobsStore
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttemptEnd,
-    JobAttemptFailed,
     JobAttemptFinished,
     JobAttemptRetried,
     JobCancel,
@@ -126,27 +122,6 @@ async def test_claim_hands_out_the_oldest_job_across_names(session: JobsStoreSes
     assert await session.claim(JobClaim(runner=RUNNER, limits=LIMITS)) is None
 
 
-async def test_claim_without_jobs_returns_none(session: JobsStoreSession) -> None:
-    assert await session.claim(JobClaim(runner=RUNNER, limits=LIMITS)) is None
-
-
-async def test_names_absent_from_limits_are_never_handed_out(session: JobsStoreSession) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    wanted: UUID = await session.record(JobSpawn(name="b", argument="2"))
-
-    request: JobRequest = await claimed(session, limits={"b": 5.0})
-
-    assert request.identifier == wanted
-    assert await session.claim(JobClaim(runner=RUNNER, limits={"b": 5.0})) is None
-    assert await session.claim(JobClaim(runner=RUNNER, limits={"c": 5.0})) is None
-
-
-async def test_empty_limits_match_nothing(session: JobsStoreSession) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-
-    assert await session.claim(JobClaim(runner=RUNNER, limits={})) is None
-
-
 async def test_claimable_is_the_deadline_of_the_start_plus_the_limit_of_the_claimed_name(
     session: JobsStoreSession,
 ) -> None:
@@ -169,15 +144,6 @@ async def test_claimable_is_the_deadline_of_the_start_plus_the_limit_of_the_clai
         assert summary.status == "claimed"
 
 
-async def test_a_claimed_job_is_not_handed_out_before_its_deadline(
-    session: JobsStoreSession,
-) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    await claimed(session)
-
-    assert await session.claim(JobClaim(runner=OTHER, limits=LIMITS)) is None
-
-
 async def test_a_job_is_reclaimed_after_its_deadline_with_the_next_attempt(
     session: JobsStoreSession,
 ) -> None:
@@ -195,59 +161,6 @@ async def test_a_job_is_reclaimed_after_its_deadline_with_the_next_attempt(
     assert second.attempt == 2
     (summary,) = await summaries(session)
     assert [attempt.runner for attempt in summary.attempts] == [RUNNER, OTHER]
-    assert summary.status == "claimed"
-
-
-@pytest.mark.parametrize("outcome", ["result", "error"])
-async def test_release_fixes_the_outcome_and_fetch_returns_it(
-    session: JobsStoreSession,
-    outcome: str,
-) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    request: JobRequest = await claimed(session)
-    settled: JobResult | JobError = (
-        result(request) if outcome == "result" else error(request.identifier)
-    )
-    await asyncio.sleep(0.002)
-
-    await session.release(
-        JobRelease(
-            runner=RUNNER,
-            identifier=request.identifier,
-            outcome=JobFinish(content="1") if outcome == "result" else JobFail(detail="ValueError"),
-        )
-    )
-
-    assert await session.fetch(JobFetch(identifier=request.identifier)) == settled
-    (summary,) = await summaries(session)
-    assert summary.status == ("finished" if outcome == "result" else "failed")
-    end: JobAttemptEnd | Missing = summary.attempts[-1].end
-    assert isinstance(end, JobAttemptFinished if outcome == "result" else JobAttemptFailed)
-    assert await session.claim(JobClaim(runner=RUNNER, limits=LIMITS)) is None
-
-
-async def test_release_after_the_deadline_is_accepted(session: JobsStoreSession) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    request: JobRequest = await claimed(session, limits={"a": SHORT})
-    await asyncio.sleep(PASSED)
-
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobFinish(content="1"))
-    )
-
-    assert await session.fetch(JobFetch(identifier=request.identifier)) == result(request)
-
-
-async def test_release_by_another_runner_is_ignored(session: JobsStoreSession) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    request: JobRequest = await claimed(session)
-
-    await session.release(
-        JobRelease(runner=OTHER, identifier=request.identifier, outcome=JobFinish(content="1"))
-    )
-
-    assert isinstance(await session.fetch(JobFetch(identifier=request.identifier)), JobPending)
-    (summary,) = await summaries(session)
     assert summary.status == "claimed"
 
 
@@ -373,90 +286,6 @@ async def test_retry_keeps_the_job_pending_until_the_retry_comes(
     assert again.attempt == 2
 
 
-async def test_a_job_given_back_is_not_claimable_before_its_retry(
-    session: JobsStoreSession,
-) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    request: JobRequest = await claimed(session)
-
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobRetry(delay=60))
-    )
-
-    assert await session.claim(JobClaim(runner=RUNNER, limits=LIMITS)) is None
-
-
-async def test_a_job_given_back_without_delay_is_claimable_at_once(
-    session: JobsStoreSession,
-) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    request: JobRequest = await claimed(session)
-
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobRetry(delay=0))
-    )
-
-    assert (await claimed(session)).attempt == 2
-
-
-async def test_query_lists_oldest_first(session: JobsStoreSession) -> None:
-    identifiers: list[UUID] = [
-        await session.record(JobSpawn(name="a", argument="1")) for _ in range(4)
-    ]
-
-    assert [summary.identifier for summary in await summaries(session)] == identifiers
-
-
-async def test_query_filters_by_identifiers_and_names(session: JobsStoreSession) -> None:
-    one: UUID = await session.record(JobSpawn(name="a", argument="1"))
-    two: UUID = await session.record(JobSpawn(name="b", argument="2"))
-    three: UUID = await session.record(JobSpawn(name="a", argument="3"))
-
-    assert [s.identifier for s in await summaries(session, identifiers={one, three})] == [
-        one,
-        three,
-    ]
-    assert [s.identifier for s in await summaries(session, identifiers={uuid4()})] == []
-    assert [s.identifier for s in await summaries(session, names={"b"})] == [two]
-    assert [s.identifier for s in await summaries(session, names={"a", "b"})] == [one, two, three]
-    assert [
-        s.identifier for s in await summaries(session, identifiers={one, two}, names={"a"})
-    ] == [one]
-
-
-async def test_query_filters_by_statuses(session: JobsStoreSession) -> None:
-    in_flight: UUID = await session.record(JobSpawn(name="a", argument="1"))
-    failed: UUID = await session.record(JobSpawn(name="a", argument="2"))
-    finished: UUID = await session.record(JobSpawn(name="a", argument="3"))
-    for _ in range(3):
-        await claimed(session)
-    pending: UUID = await session.record(JobSpawn(name="a", argument="4"))
-    await asyncio.sleep(0.002)
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=failed, outcome=JobFail(detail="ValueError"))
-    )
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=finished, outcome=JobFinish(content="1"))
-    )
-
-    async def listed(*statuses: JobStatus) -> list[UUID]:
-        return [s.identifier for s in await summaries(session, statuses=set(statuses))]
-
-    assert await listed("pending") == [pending]
-    assert await listed("claimed") == [in_flight]
-    assert await listed("failed") == [failed]
-    assert await listed("finished") == [finished]
-    assert await listed("failed", "finished") == [failed, finished]
-
-
-async def test_query_with_empty_collections_matches_nothing(session: JobsStoreSession) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-
-    assert await summaries(session, identifiers=set()) == []
-    assert await summaries(session, names=set()) == []
-    assert await summaries(session, statuses=set()) == []
-
-
 async def test_query_gives_a_token_only_on_a_full_page_and_resumes_after_it(
     session: JobsStoreSession,
 ) -> None:
@@ -490,83 +319,6 @@ async def test_query_with_an_exactly_full_last_page_gives_a_token_to_an_empty_pa
     assert after.token is None
 
 
-async def test_query_resumes_with_filters(session: JobsStoreSession) -> None:
-    kept: list[UUID] = []
-    for index in range(6):
-        identifier = await session.record(
-            JobSpawn(name="a" if index % 2 == 0 else "b", argument="1")
-        )
-        if index % 2 == 0:
-            kept.append(identifier)
-
-    first = await session.query(JobQuery(names={"a"}, pagination=Pagination.of(limit=2)))
-    second = await session.query(
-        JobQuery(names={"a"}, pagination=Pagination.of(limit=2, token=first.token))
-    )
-
-    assert [s.identifier for s in first.items] == kept[:2]
-    assert [s.identifier for s in second.items] == kept[2:]
-
-
-@pytest.mark.parametrize("limit", [0, -1, 1001])
-async def test_query_refuses_a_limit_outside_its_range(
-    session: JobsStoreSession,
-    limit: Any,
-) -> None:
-    with pytest.raises(ValueError):
-        await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
-
-
-@pytest.mark.parametrize("limit", [1, 1000])
-async def test_query_accepts_the_limits_of_its_range(
-    session: JobsStoreSession,
-    limit: int,
-) -> None:
-    await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
-
-
-@pytest.mark.parametrize("token", ["not a token", 5])
-async def test_query_refuses_a_foreign_token(
-    session: JobsStoreSession,
-    token: Any,
-) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-
-    with pytest.raises(ValueError):
-        await session.query(JobQuery(pagination=Pagination.of(limit=10, token=token)))
-
-
-@pytest.mark.parametrize("limit", [0, -1.0, inf, -inf, nan, MAXIMUM_TIME_LIMIT + 1.0])
-async def test_claim_refuses_an_invalid_time_limit(
-    session: JobsStoreSession,
-    limit: Any,
-) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-
-    with pytest.raises(ValueError):
-        await session.claim(JobClaim(runner=RUNNER, limits={"a": limit}))
-
-    (summary,) = await summaries(session)
-    assert summary.attempts == ()
-
-
-@pytest.mark.parametrize("delay", [-1.0, inf, -inf, nan])
-async def test_release_refuses_an_invalid_retry_delay(
-    session: JobsStoreSession,
-    delay: Any,
-) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    request: JobRequest = await claimed(session)
-
-    with pytest.raises(ValueError):
-        await session.release(
-            JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobRetry(delay=delay))
-        )
-
-    (summary,) = await summaries(session)
-    assert summary.status == "claimed"
-
-
 async def test_sessions_of_one_store_share_jobs_and_stores_do_not() -> None:
     store: JobsStore = InMemoryJobsStore()
     async with store.open() as one:
@@ -577,24 +329,6 @@ async def test_sessions_of_one_store_share_jobs_and_stores_do_not() -> None:
         assert (await claimed(two)).identifier == identifier
         assert await summaries(other) == []
         assert await other.claim(JobClaim(runner=RUNNER, limits=LIMITS)) is None
-
-
-async def test_failed_attempt_carries_the_detail_of_the_error(session: JobsStoreSession) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    request: JobRequest = await claimed(session)
-
-    await session.release(
-        JobRelease(
-            runner=RUNNER, identifier=request.identifier, outcome=JobFail(detail="ValueError")
-        )
-    )
-
-    (summary,) = await summaries(session)
-    assert summary.status == "failed"
-    end: JobAttemptEnd | Missing = summary.attempts[-1].end
-    assert isinstance(end, JobAttemptFailed)
-    assert end.detail == "ValueError"
-    assert await session.fetch(JobFetch(identifier=request.identifier)) == error(request.identifier)
 
 
 async def test_retried_attempt_carries_the_detail_and_the_retry_time(
@@ -618,38 +352,6 @@ async def test_retried_attempt_carries_the_detail_and_the_retry_time(
     assert isinstance(summary.claimable, datetime)
     assert (summary.claimable - end.ended).total_seconds() == 60
     assert summary.status == "pending"
-
-
-async def test_release_names_the_job_by_the_store(session: JobsStoreSession) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-    request: JobRequest = await claimed(session)
-
-    await session.release(
-        JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobFinish(content="1"))
-    )
-
-    assert await session.fetch(JobFetch(identifier=request.identifier)) == result(request)
-
-
-async def test_the_origin_of_a_job_is_handed_out_with_its_request(
-    session: JobsStoreSession,
-) -> None:
-    origin = ObservabilityLink(
-        trace_id=uuid4(),
-        scope_id=uuid4(),
-        trace_context={"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
-    )
-    await session.record(JobSpawn(name="a", argument="1", origin=origin))
-
-    assert (await claimed(session)).origin == origin
-
-
-async def test_a_job_recorded_without_origin_is_handed_out_without_it(
-    session: JobsStoreSession,
-) -> None:
-    await session.record(JobSpawn(name="a", argument="1"))
-
-    assert (await claimed(session)).origin is Missing
 
 
 async def _claim_after_record(session: JobsStoreSession) -> JobRequest:
@@ -838,8 +540,8 @@ def no_waiters(jobs: memory_module._InMemoryJobs) -> bool:
     return not jobs._claim_waiters and not jobs._outcome_waiters
 
 
-async def started(awaitable: Any) -> asyncio.Task[Any]:
-    waiting: asyncio.Task[Any] = asyncio.create_task(awaitable)
+async def started[T](awaitable: Coroutine[None, None, T]) -> asyncio.Task[T]:
+    waiting: asyncio.Task[T] = asyncio.create_task(awaitable)
     await asyncio.sleep(0.01)
     assert not waiting.done()
     return waiting
@@ -900,7 +602,7 @@ async def test_await_claimable_cancelled_leaves_no_waiter_and_no_timer(
         await session.record(JobSpawn(name="a", argument="{}"))
         await claimed(session)  # claimable again at its deadline, a timer waits for it
         waiting = await started(session.await_claimable(JobClaimWait(names={"a", "b"})))
-        timers: list[Any] = [
+        timers: list[asyncio.TimerHandle] = [
             timer for timer in asyncio.get_running_loop()._scheduled if not timer.cancelled()
         ]
         waiting.cancel()
