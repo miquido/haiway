@@ -24,7 +24,7 @@ from haiway.attributes.annotations import (
 )
 from haiway.attributes.attribute import Attribute, declared_default
 from haiway.attributes.validation import ValidationError
-from haiway.types import DefaultValue, Missing
+from haiway.types import ComputedDefault, ConstantDefault, Missing
 
 __all__ = ("Function",)
 
@@ -109,7 +109,7 @@ class Function[**Args, Result]:
             include_extras=True,
         )
         for parameter in shape.parameters.values():
-            if isinstance(parameter.default, DefaultValue):
+            if isinstance(parameter.default, ConstantDefault | ComputedDefault):
                 self._deferred_defaults.add(parameter.name)
 
             match parameter.kind:

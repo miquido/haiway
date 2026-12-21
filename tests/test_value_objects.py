@@ -3,9 +3,17 @@ from typing import Any
 
 import pytest
 
-from haiway import Alias, Default, Description, Missing, Sensitive, Specification
+from haiway import (
+    Alias,
+    ComputedDefault,
+    ConstantDefault,
+    Default,
+    Description,
+    Missing,
+    Sensitive,
+    Specification,
+)
 from haiway.attributes.attribute import declared_default
-from haiway.types.default import DefaultValue
 
 
 def _objects() -> list[Any]:
@@ -13,7 +21,6 @@ def _objects() -> list[Any]:
         Alias("name"),
         Description("text"),
         Sensitive(),
-        Default(1),
         Specification({"type": "string"}),
         Missing,
     ]
@@ -28,6 +35,26 @@ def test_value_objects_reject_modification(instance: Any) -> None:
         del instance.attribute
 
 
+@pytest.mark.parametrize(
+    ("default", "field"),
+    [
+        (Default(1), "value"),
+        (Default(factory=list), "factory"),
+    ],
+    ids=["constant", "computed"],
+)
+def test_defaults_refuse_modification_of_their_fields(default: Any, field: str) -> None:
+    declared: Any = getattr(default, field)
+
+    with pytest.raises(AttributeError):
+        setattr(default, field, declared)
+
+    with pytest.raises(AttributeError):
+        delattr(default, field)
+
+    assert getattr(default, field) is declared
+
+
 def test_sensitive_rejects_empty_redaction() -> None:
     with pytest.raises(ValueError):
         Sensitive(redaction="")
@@ -38,26 +65,26 @@ def test_missing_renders_by_name() -> None:
     assert repr(Missing) == "Missing"
 
 
-def test_default_value_resolves_lazily_and_reports_constancy() -> None:
+def test_default_value_resolves_lazily_and_tells_its_variant() -> None:
     constant: Any = Default(5)
     factory: Any = Default(factory=list)
     unset: Any = Default(Missing)
 
+    assert isinstance(constant, ConstantDefault)
     assert constant() == 5
-    assert constant.constant is True
     assert declared_default(constant) is constant
+    assert isinstance(factory, ComputedDefault)
     assert factory() == []
-    assert factory.constant is False
     assert factory() is not factory()
-    assert unset.constant is True
+    assert isinstance(unset, ConstantDefault)
     assert declared_default(unset) is None
     assert unset() is Missing
 
 
-def test_default_helper_with_factory_builds_default_value() -> None:
+def test_default_helper_with_factory_builds_computed_default() -> None:
     marker: Any = Default(factory=lambda: 3)
 
-    assert isinstance(marker, DefaultValue)
+    assert isinstance(marker, ComputedDefault)
     assert marker() == 3
 
 

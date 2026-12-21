@@ -1,8 +1,12 @@
+from copy import copy, deepcopy
+from functools import partial
 from uuid import uuid4
 
 from pytest import MonkeyPatch, raises
 
 from haiway import (
+    ComputedDefault,
+    ConstantDefault,
     Default,
     DefaultEnv,
     DefaultFactory,
@@ -16,7 +20,8 @@ from haiway.attributes.attribute import declared_default
 def test_defaultvalue_resolves_a_literal() -> None:
     default_value = Default(123)
 
-    assert default_value.constant
+    assert isinstance(default_value, ConstantDefault)
+    assert default_value.value == 123
     assert default_value() == 123
 
 
@@ -30,7 +35,8 @@ def test_defaultvalue_resolves_a_factory_on_every_call() -> None:
 
     default_value = Default(factory=factory)
 
-    assert not default_value.constant
+    assert isinstance(default_value, ComputedDefault)
+    assert default_value.factory is factory
     assert default_value() == 1
     assert default_value() == 2
 
@@ -38,9 +44,40 @@ def test_defaultvalue_resolves_a_factory_on_every_call() -> None:
 def test_defaultvalue_without_a_source_declares_no_default() -> None:
     default_value = Default(Missing)
 
-    assert default_value.constant
+    assert isinstance(default_value, ConstantDefault)
     assert default_value() is Missing
     assert declared_default(default_value) is None
+
+
+def test_declared_default_makes_a_plain_value_a_constant_default() -> None:
+    declared = declared_default(5)
+
+    assert isinstance(declared, ConstantDefault)
+    assert declared.value == 5
+    assert declared_default(Missing) is None
+
+
+def test_default_factory_and_environment_make_computed_defaults() -> None:
+    with_arguments = DefaultFactory(tuple, ("a", "b"))
+    without_arguments = DefaultFactory(tuple)
+    environment = DefaultEnv("HAIWAY_TEST_DEFAULT", fallback=None)
+
+    assert isinstance(with_arguments, ComputedDefault)
+    assert isinstance(with_arguments.factory, partial)
+    assert with_arguments() == ("a", "b")
+    assert isinstance(without_arguments, ComputedDefault)
+    assert without_arguments.factory is tuple
+    assert isinstance(environment, ComputedDefault)
+
+
+def test_defaults_are_their_own_copies() -> None:
+    constant = Default([1])
+    computed = Default(factory=list)
+
+    assert copy(constant) is constant
+    assert deepcopy(constant) is constant
+    assert copy(computed) is computed
+    assert deepcopy(computed) is computed
 
 
 def test_default_resolves_a_literal() -> None:
@@ -215,12 +252,12 @@ def test_default_value_without_a_source_is_constant_and_declares_no_default() ->
     default_value = Default(Missing)
 
     assert default_value() is Missing
-    assert default_value.constant
+    assert isinstance(default_value, ConstantDefault)
     assert declared_default(default_value) is None
 
 
 def test_default_value_of_a_factory_is_not_constant() -> None:
     default_value = Default(factory=list)
 
-    assert not default_value.constant
+    assert isinstance(default_value, ComputedDefault)
     assert declared_default(default_value) is default_value

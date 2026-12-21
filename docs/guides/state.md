@@ -53,11 +53,12 @@ annotations. If a value fails validation, an exception will be raised.
 
 Use the `Default` helpers when a field needs to be computed lazily or resolved from the environment:
 `Default` takes a literal or a `factory`, `DefaultFactory` calls a function with arguments and
-`DefaultEnv` reads an environment variable. Each returns a `DefaultValue` container that the State
-runtime resolves while creating each instance. A plain default is one value shared by every
-instance, so a mutable one - a `list`, `dict`, `set` or `bytearray`, or a subclass of them, also
-given as `Default([])` - is refused when the class is created: use `DefaultFactory(list)` or
-`Default(factory=...)`, or an immutable value (`()`, `frozenset()`, `Map()`):
+`DefaultEnv` reads an environment variable. Each returns a `DefaultValue` - a `ConstantDefault`
+holding a literal, or a `ComputedDefault` holding a factory - that the State runtime resolves while
+creating each instance. A plain default is one value shared by every instance, so a mutable one - a
+`list`, `dict`, `set` or `bytearray`, or a subclass of them, also given as `Default([])` - is
+refused when the class is created: use `DefaultFactory(list)` or `Default(factory=...)`, or an
+immutable value (`()`, `frozenset()`, `Map()`):
 
 ```python
 from datetime import UTC, datetime

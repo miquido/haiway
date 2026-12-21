@@ -57,6 +57,7 @@ from haiway.attributes.attribute import Attribute, declared_default
 from haiway.attributes.generics import (
     Variance,
     VariancesCell,
+    annotated_member_subclass,
     argument_variances,
     bind_type_arguments,
     check_type_arguments,
@@ -69,6 +70,7 @@ from haiway.attributes.specification import object_specification, unique_anchors
 from haiway.attributes.validation import ValidationError
 from haiway.types import (
     BasicObject,
+    ConstantDefault,
     DefaultValue,
     Map,
     Meta,
@@ -813,7 +815,7 @@ def _refuse_mutable_default(
     /,
 ) -> None:
     # a `Default(value)` is the same plain default, only a factory makes one for each instance
-    plain: Any = value() if isinstance(value, DefaultValue) and value.constant else value
+    plain: Any = value.value if isinstance(value, ConstantDefault) else value
     kind: str = type(plain).__name__
     if isinstance(plain, _MUTABLE_DEFAULTS):
         raise TypeError(
@@ -866,7 +868,7 @@ def _annotated_subclass(
     # each alternative of a union has to fit one of the other - compared one by one, as
     # the language would relate a bool to `int | None` as a whole
     return all(
-        any(_annotated_member_subclass(member, base_member) for base_member in _members(base))
+        any(annotated_member_subclass(member, base_member) for base_member in _members(base))
         for member in _members(subclass)
     )
 
@@ -876,21 +878,6 @@ def _members(annotation: Any, /) -> Sequence[Any]:
         return get_args(annotation)
 
     return (annotation,)
-
-
-def _annotated_member_subclass(
-    subclass: Any,
-    base: Any,
-    /,
-) -> bool:
-    # a bool is an int and a datetime a date to the language, and neither is to an
-    # annotation - validation refuses them, so a variant holding one is no subclass
-    if (base is int and issubclass(subclass, bool)) or (
-        base is date and issubclass(subclass, datetime)
-    ):
-        return False
-
-    return issubclass(subclass, base)
 
 
 def _compatible_signatures(

@@ -3,9 +3,12 @@ from functools import partial
 from os import getenv as os_getenv
 from typing import Any, Literal, cast, final, overload
 
+from haiway.types.frozen import assign, refuse_assignment, refuse_deletion, same_copy, same_deepcopy
 from haiway.types.missing import Missing
 
 __all__ = (
+    "ComputedDefault",
+    "ConstantDefault",
     "Default",
     "DefaultEnv",
     "DefaultFactory",
@@ -14,29 +17,74 @@ __all__ = (
 
 
 @final
-class DefaultValue:
+class ConstantDefault:
     """
-    Resolver for field default values.
+    Default which is the very same value for every instance.
 
-    ``DefaultValue`` stores a prepared default source. The owning ``State`` type
-    calls the instance during object construction to resolve the effective value
-    for that field. It is made by ``Default``, ``DefaultFactory`` and ``DefaultEnv``
-    rather than constructed directly - what it holds is no default at all, a value which
-    is the very same each time, or a callable invoked every time it is resolved.
+    Made by ``Default(value)`` rather than constructed directly. The owning ``State``
+    type calls the instance to resolve the value of a field which was not given, the
+    value can then be validated once and kept by the class. ``ConstantDefault(Missing)``
+    declares no default at all. Instances are immutable.
+
+    Parameters
+    ----------
+    value : Any
+        Value given to every instance.
     """
 
-    __slots__ = (
-        "__call__",
-        "constant",
-    )
+    value: Any
+    __slots__ = ("value",)
 
     def __init__(
         self,
-        source: Callable[[], Any],
-        constant: bool,
+        value: Any,
     ) -> None:
-        self.__call__: Callable[[], Any] = source
-        self.constant: bool = constant
+        assign(self, "value", value)
+
+    def __call__(self) -> Any:
+        return self.value
+
+    __copy__ = same_copy
+    __deepcopy__ = same_deepcopy
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
+
+
+@final
+class ComputedDefault:
+    """
+    Default which is computed anew for every instance.
+
+    Made by ``Default(factory=...)``, ``DefaultFactory`` and ``DefaultEnv`` rather than
+    constructed directly. The owning ``State`` type calls the instance, which calls the
+    factory, every time it resolves the value of a field which was not given. Instances
+    are immutable.
+
+    Parameters
+    ----------
+    factory : Callable[[], Any]
+        Callable producing the value, called once for each resolution.
+    """
+
+    factory: Callable[[], Any]
+    __slots__ = ("factory",)
+
+    def __init__(
+        self,
+        factory: Callable[[], Any],
+    ) -> None:
+        assign(self, "factory", factory)
+
+    def __call__(self) -> Any:
+        return self.factory()
+
+    __copy__ = same_copy
+    __deepcopy__ = same_deepcopy
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
+
+
+type DefaultValue = ConstantDefault | ComputedDefault
 
 
 @overload
@@ -59,7 +107,8 @@ def Default[Value](
 ) -> Any:
     """Create a field default resolver for ``State`` types.
 
-    The returned object is a ``DefaultValue`` instance disguised as ``Value`` so
+    The returned object is a ``ConstantDefault`` or, with ``factory``, a
+    ``ComputedDefault``, disguised as ``Value`` so
     static type checkers treat the annotated field as its resolved runtime type.
     Haiway consumes it while constructing a ``State``
     subclass; it is not a descriptor and it does not defer resolution until
@@ -76,7 +125,7 @@ def Default[Value](
     Returns
     -------
     Value
-        A typed field marker wrapping an immutable ``DefaultValue`` resolver.
+        A typed field marker - the ``ConstantDefault`` or ``ComputedDefault``.
 
     Raises
     ------
@@ -86,10 +135,7 @@ def Default[Value](
     if factory is Missing:
         return cast(
             Value,
-            DefaultValue(
-                lambda: default,
-                constant=True,
-            ),
+            ConstantDefault(default),
         )
 
     else:
@@ -97,10 +143,7 @@ def Default[Value](
 
         return cast(
             Value,
-            DefaultValue(
-                factory,
-                constant=False,
-            ),
+            ComputedDefault(factory),
         )
 
 
@@ -128,7 +171,7 @@ def DefaultFactory[**Args, Value](
     Returns
     -------
     Value
-        A typed field marker wrapping an immutable ``DefaultValue`` resolver.
+        A typed field marker - the ``ComputedDefault``.
 
     Examples
     --------
@@ -136,10 +179,7 @@ def DefaultFactory[**Args, Value](
     """
     return cast(
         Value,
-        DefaultValue(
-            partial(factory, *args, **kwargs) if args or kwargs else factory,
-            constant=False,
-        ),
+        ComputedDefault(partial(factory, *args, **kwargs) if args or kwargs else factory),
     )
 
 
@@ -213,7 +253,7 @@ def DefaultEnv[Value = str, Fallback = None](
     Returns
     -------
     Any
-        A typed field marker wrapping an immutable ``DefaultValue`` resolver.
+        A typed field marker - the ``ComputedDefault``.
 
     Raises
     ------
@@ -249,8 +289,5 @@ def DefaultEnv[Value = str, Fallback = None](
 
     return cast(
         Value | Fallback,
-        DefaultValue(
-            resolve,
-            constant=False,
-        ),
+        ComputedDefault(resolve),
     )

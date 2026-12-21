@@ -53,7 +53,7 @@ from haiway.attributes.annotations import (
     ValidableAttribute,
 )
 from haiway.attributes.attribute import Attribute
-from haiway.types import Missing, same_copy, same_deepcopy
+from haiway.types import ComputedDefault, ConstantDefault, Missing, same_copy, same_deepcopy
 
 __all__ = (
     "ConversionHooks",
@@ -174,8 +174,21 @@ def describe(
     return _describe(annotation, active=set())
 
 
+def _description(
+    kind: Kind,
+    annotation: Any,
+    *,
+    base: Any = None,
+    validating: Any = None,
+    verifying: Any = None,
+    data: Any = None,
+    children: tuple[Description, ...] = (),
+) -> Description:
+    return (kind, annotation, base, validating, verifying, data, children)
+
+
 def _deferred(annotation: Any) -> Description:
-    return (Kind.ALIAS, annotation, None, None, None, None, ())
+    return _description(Kind.ALIAS, annotation)
 
 
 def _describe(
@@ -185,7 +198,7 @@ def _describe(
 ) -> Description:
     kind: Kind | None = _LEAVES.get(type(annotation))
     if kind is not None:
-        return (kind, annotation, None, None, _verifying(annotation), None, ())
+        return _description(kind, annotation, verifying=_verifying(annotation))
 
     if id(annotation) in active:
         return _deferred(annotation)  # described already, further out
@@ -208,69 +221,52 @@ def _describe_compound(  # noqa: C901, PLR0911, PLR0912
 
     match annotation:
         case FunctionAttribute():
-            return (
+            return _description(
                 Kind.FUNCTION,
                 annotation,
-                None,
-                None,
-                _verifying(annotation),
-                _signature_description(annotation),
-                (),
+                verifying=_verifying(annotation),
+                data=_signature_description(annotation),
             )
 
         case LiteralAttribute():
-            return (
+            return _description(
                 Kind.LITERAL,
                 annotation,
-                None,
-                None,
-                _verifying(annotation),
-                tuple(annotation.values),
-                (),
+                verifying=_verifying(annotation),
+                data=tuple(annotation.values),
             )
 
         case StrEnumAttribute():
-            return (
+            return _description(
                 Kind.STR_ENUM,
                 annotation,
-                annotation.base,
-                None,
-                _verifying(annotation),
-                None,
-                (),
+                base=annotation.base,
+                verifying=_verifying(annotation),
             )
 
         case IntEnumAttribute():
-            return (
+            return _description(
                 Kind.INT_ENUM,
                 annotation,
-                annotation.base,
-                None,
-                _verifying(annotation),
-                None,
-                (),
+                base=annotation.base,
+                verifying=_verifying(annotation),
             )
 
         case TupleAttribute():
-            return (
+            return _description(
                 Kind.TUPLE,
                 annotation,
-                None,
-                None,
-                _verifying(annotation),
-                None,
-                tuple(describe(element) for element in annotation.values),
+                verifying=_verifying(annotation),
+                children=tuple(describe(element) for element in annotation.values),
             )
 
         case OpenTupleAttribute():
-            return (
+            return _description(
                 Kind.OPEN_TUPLE,
                 annotation,
-                None,
-                None,
-                _verifying(annotation),
-                len(annotation.leading),
-                (
+                verifying=_verifying(annotation),
+                data=len(annotation.leading),
+                children=(
                     *(describe(element) for element in annotation.leading),
                     describe(annotation.variadic),
                     *(describe(element) for element in annotation.trailing),
@@ -278,94 +274,71 @@ def _describe_compound(  # noqa: C901, PLR0911, PLR0912
             )
 
         case SequenceAttribute():
-            return (
+            return _description(
                 Kind.SEQUENCE,
                 annotation,
-                None,
-                None,
-                _verifying(annotation),
-                None,
-                (describe(annotation.values),),
+                verifying=_verifying(annotation),
+                children=(describe(annotation.values),),
             )
 
         case SetAttribute():
-            return (
+            return _description(
                 Kind.SET,
                 annotation,
-                None,
-                None,
-                _verifying(annotation),
-                None,
-                (describe(annotation.values),),
+                verifying=_verifying(annotation),
+                children=(describe(annotation.values),),
             )
 
         case MappingAttribute():
-            return (
+            return _description(
                 Kind.MAPPING,
                 annotation,
-                None,
-                None,
-                _verifying(annotation),
-                None,
-                (describe(annotation.keys), describe(annotation.values)),
+                verifying=_verifying(annotation),
+                children=(describe(annotation.keys), describe(annotation.values)),
             )
 
         case TypedDictAttribute():
-            return (
+            return _description(
                 Kind.TYPED_DICT,
                 annotation,
-                annotation.base,
-                None,
-                _verifying(annotation),
-                tuple(
+                base=annotation.base,
+                verifying=_verifying(annotation),
+                data=tuple(
                     (key, attribute.required) for key, attribute in annotation.attributes.items()
                 ),
-                tuple(describe(attribute) for attribute in annotation.attributes.values()),
+                children=tuple(describe(attribute) for attribute in annotation.attributes.values()),
             )
 
         case ObjectAttribute():
-            base: Any = annotation.base
-            return (
-                Kind.STATE if is_plain_state(base) else Kind.CUSTOM_STATE,
+            return _description(
+                Kind.STATE if is_plain_state(annotation.base) else Kind.CUSTOM_STATE,
                 annotation,
-                base,
-                None,
-                _verifying(annotation),
-                None,
-                (),
+                base=annotation.base,
+                verifying=_verifying(annotation),
             )
 
         case CustomAttribute():
-            return (
+            return _description(
                 Kind.CUSTOM,
                 annotation,
-                annotation.base,
-                None,
-                _verifying(annotation),
-                None,
-                (),
+                base=annotation.base,
+                verifying=_verifying(annotation),
             )
 
         case UnionAttribute():
-            return (
+            return _description(
                 Kind.UNION,
                 annotation,
-                None,
-                None,
-                _verifying(annotation),
-                None,
-                tuple(describe(alternative) for alternative in annotation.alternatives),
+                verifying=_verifying(annotation),
+                children=tuple(describe(alternative) for alternative in annotation.alternatives),
             )
 
         case ValidableAttribute():
-            return (
+            return _description(
                 Kind.VALIDABLE,
                 annotation,
-                None,
-                annotation.validating,
-                None,
-                None,
-                (describe(annotation.attribute),),
+                validating=annotation.validating,
+                children=(describe(annotation.attribute),),
             )
 
         case AliasAttribute():
@@ -673,10 +646,15 @@ def _entry(field: Attribute) -> tuple[Any, ...]:
 def _declared_default(field: Attribute) -> Callable[[], Any] | None:
     # what gives the default as declared when it is the same every time, `None` when it
     # is computed - no default at all is the same `Missing` every time
-    if field.default is None:
-        return _no_default
+    match field.default:
+        case None:
+            return _no_default
 
-    return field.default if field.default.constant else None
+        case ConstantDefault():
+            return field.default
+
+        case ComputedDefault():
+            return None
 
 
 def _no_default() -> Any:

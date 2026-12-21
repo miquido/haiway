@@ -4,6 +4,7 @@ import threading
 import types
 import typing
 from collections.abc import Mapping, MutableMapping, Sequence
+from datetime import date, datetime
 from typing import (
     Any,
     Final,
@@ -22,6 +23,7 @@ __all__ = (
     "Variance",
     "VariancesCell",
     "alias_value",
+    "annotated_member_subclass",
     "argument_variances",
     "bind_type_arguments",
     "check_type_arguments",
@@ -1026,7 +1028,23 @@ def _satisfies(  # noqa: PLR0911
     target: Any = get_origin(argument) or argument
     limit: Any = get_origin(bound) or bound
     try:
-        return issubclass(target, limit)
+        return annotated_member_subclass(target, limit)
 
     except TypeError:
         return True  # not a relation which can be decided on classes alone
+
+
+def annotated_member_subclass(
+    subclass: Any,
+    base: Any,
+    /,
+) -> bool:
+    # a bool is an int and a datetime a date to the language, and neither is to an
+    # annotation - validation refuses them, so neither satisfies a bound, nor makes a
+    # variant a subclass of another
+    if (base is int and issubclass(subclass, bool)) or (
+        base is date and issubclass(subclass, datetime)
+    ):
+        return False
+
+    return issubclass(subclass, base)

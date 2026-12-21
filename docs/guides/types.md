@@ -11,6 +11,7 @@ The package groups into four areas:
 
 - JSON-like value aliases: `RawValue`, `BasicValue`, `BasicObject`, `FlatObject`
 - Sentinel and defaults: `Missing`, `Default`, `DefaultFactory`, `DefaultEnv`, `DefaultValue`
+  (`ConstantDefault | ComputedDefault`)
 - Immutable containers: `Map`, `Meta`
 - Annotation metadata: `Alias`, `Description`, `Specification`, `TypeSpecification`
 
@@ -186,6 +187,11 @@ Important behavior:
   `load_env()` applies regardless of import order
 - A `required=True` variable that is not set fails construction, naming the variable
 - `Default(...)` is a field specifier, not a runtime descriptor
+- A default is a `DefaultValue`, the union `ConstantDefault | ComputedDefault`: `Default(value)`
+  makes a `ConstantDefault` (its `value`), `Default(factory=...)`, `DefaultFactory` and `DefaultEnv`
+  make a `ComputedDefault` (its `factory`). Both are immutable, and calling either with no arguments
+  gives the value. Tell them apart with `match` or `isinstance` against one of the two classes -
+  `DefaultValue` is a type alias, not a class
 
 ## Frozen records
 

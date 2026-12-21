@@ -1,10 +1,11 @@
-from typing import Any, cast, final
+from typing import Any, final
 
 from haiway._native import nstruct
 from haiway.attributes.annotations import AttributeAnnotation, attribute_redaction
 from haiway.attributes.specification import type_specification
 from haiway.types import (
-    Default,
+    ComputedDefault,
+    ConstantDefault,
     DefaultValue,
     Missing,
     TypeSpecification,
@@ -123,7 +124,17 @@ class Attribute:
         return nstruct.validate(self.spec, value)
 
     def _validated_default(self) -> Any:
-        return self._validate(Missing if self.default is None else self.default())
+        # narrowed rather than matched or called - a class pattern, or the frame of calling
+        # the default, would cost more than the rest of resolving a computed default, which
+        # happens for every instance
+        default: DefaultValue | None = self.default
+        if default is None:
+            return self._validate(Missing)
+
+        if isinstance(default, ComputedDefault):
+            return self._validate(default.factory())
+
+        return self._validate(default.value)
 
     __copy__ = same_copy
     __deepcopy__ = same_deepcopy
@@ -136,10 +147,12 @@ def declared_default(
     /,
 ) -> DefaultValue | None:
     # `Missing`, `Default()` and `Default(Missing)` all declare no default at all
-    if isinstance(value, DefaultValue):
-        return None if value.constant and value() is Missing else value
+    match value:
+        case ConstantDefault(value=declared):
+            return None if declared is Missing else value
 
-    if value is Missing:
-        return None
+        case ComputedDefault():
+            return value
 
-    return cast(DefaultValue, Default(value))
+        case _:  # a plain value
+            return None if value is Missing else ConstantDefault(value)
