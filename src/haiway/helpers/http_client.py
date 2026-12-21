@@ -14,7 +14,7 @@ from typing import Any, NoReturn, Protocol, Self, cast, final, overload, runtime
 from haiway.attributes import State
 from haiway.context import ctx
 from haiway.helpers.statemethods import statemethod
-from haiway.types import Missing, assign
+from haiway.types import Missing, assign, refuse_assignment, refuse_deletion
 from haiway.utils.exceptions import thrown_exception
 
 __all__ = (
@@ -250,24 +250,8 @@ class HTTPResponse:
             body,
         )
 
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
 
     def __repr__(self) -> str:
         return f"HTTPResponse(status_code: {self.status_code}, headers: {self.headers})"

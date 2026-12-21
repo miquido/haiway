@@ -8,7 +8,6 @@ from typing import (
     Any,
     Final,
     Literal,
-    NoReturn,
     Protocol,
     Self,
     final,
@@ -19,7 +18,7 @@ from uuid import UUID
 
 from asyncpg import Record
 
-from haiway.types import assign
+from haiway.types import assign, refuse_assignment, refuse_deletion
 
 if TYPE_CHECKING:
     from haiway.postgres.state import PostgresConnection
@@ -256,11 +255,8 @@ class PostgresRow(Mapping[str, PostgresValue]):
         returned when the column does not exist or resolves to ``NULL``.
         """
 
-        value: PostgresValue = self._record.get(key, None)
+        value: PostgresValue = self._present(key, required, default)
         if value is None:
-            if required and default is None:
-                raise ValueError(f"Missing required value for '{key}'")
-
             return default
 
         if isinstance(value, UUID):
@@ -310,11 +306,8 @@ class PostgresRow(Mapping[str, PostgresValue]):
         is returned for missing or ``NULL`` entries.
         """
 
-        value: PostgresValue = self._record.get(key, None)
+        value: PostgresValue = self._present(key, required, default)
         if value is None:
-            if required and default is None:
-                raise ValueError(f"Missing required value for '{key}'")
-
             return default
 
         if isinstance(value, datetime):
@@ -363,11 +356,8 @@ class PostgresRow(Mapping[str, PostgresValue]):
         Values of any other type are rejected rather than stringified.
         """
 
-        value: PostgresValue = self._record.get(key, None)
+        value: PostgresValue = self._present(key, required, default)
         if value is None:
-            if required and default is None:
-                raise ValueError(f"Missing required value for '{key}'")
-
             return default
 
         if not isinstance(value, str):
@@ -411,11 +401,8 @@ class PostgresRow(Mapping[str, PostgresValue]):
         too, since narrowing it would be lossy - use :meth:`get_float`.
         """
 
-        value: PostgresValue = self._record.get(key, None)
+        value: PostgresValue = self._present(key, required, default)
         if value is None:
-            if required and default is None:
-                raise ValueError(f"Missing required value for '{key}'")
-
             return default
 
         # bool is a subclass of int, so accepting it here would silently turn
@@ -466,11 +453,8 @@ class PostgresRow(Mapping[str, PostgresValue]):
         larger values belongs to :meth:`get_int`.
         """
 
-        value: PostgresValue = self._record.get(key, None)
+        value: PostgresValue = self._present(key, required, default)
         if value is None:
-            if required and default is None:
-                raise ValueError(f"Missing required value for '{key}'")
-
             return default
 
         if isinstance(value, bool):
@@ -535,11 +519,8 @@ class PostgresRow(Mapping[str, PostgresValue]):
         unchanged rather than treated as missing.
         """
 
-        value: PostgresValue = self._record.get(key, None)
+        value: PostgresValue = self._present(key, required, default)
         if value is None:
-            if required and default is None:
-                raise ValueError(f"Missing required value for '{key}'")
-
             return default
 
         if isinstance(value, Decimal):
@@ -596,15 +577,24 @@ class PostgresRow(Mapping[str, PostgresValue]):
         Only a native ``bool`` is accepted - no truthiness coercion.
         """
 
-        value: PostgresValue = self._record.get(key, None)
+        value: PostgresValue = self._present(key, required, default)
         if value is None:
-            if required and default is None:
-                raise ValueError(f"Missing required value for '{key}'")
-
             return default
 
         if not isinstance(value, bool):
             raise TypeError(f"Unexpected value '{type(value).__name__}' for {key}, expected 'bool'")
+
+        return value
+
+    def _present(
+        self,
+        key: str,
+        required: bool,
+        default: object,
+    ) -> PostgresValue:
+        value: PostgresValue = self._record.get(key, None)
+        if value is None and required and default is None:
+            raise ValueError(f"Missing required value for '{key}'")
 
         return value
 
@@ -616,24 +606,8 @@ class PostgresRow(Mapping[str, PostgresValue]):
 
         return element in self._record
 
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
 
     def __getitem__(
         self,

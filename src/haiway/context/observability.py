@@ -16,7 +16,6 @@ from typing import (
     ClassVar,
     Final,
     Literal,
-    NoReturn,
     Protocol,
     Self,
     final,
@@ -28,7 +27,7 @@ from uuid import UUID
 from haiway.attributes import State, Verifier
 from haiway.context.identifier import ContextIdentifier, random_identifier
 from haiway.context.types import ContextMissing
-from haiway.types import Missing, assign
+from haiway.types import Missing, assign, refuse_assignment, refuse_deletion
 from haiway.utils.formatting import escape_controls, format_log_message, format_str
 
 __all__ = (
@@ -488,24 +487,8 @@ class Observability:  # avoiding State inheritance to prevent propagation as sco
             level_checking,
         )
 
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
 
 
 class ScopeStore:

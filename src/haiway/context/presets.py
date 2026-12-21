@@ -7,9 +7,7 @@ from collections.abc import (
 from contextvars import Context, ContextVar, Token
 from types import TracebackType
 from typing import (
-    Any,
     ClassVar,
-    NoReturn,
     Protocol,
     Self,
     TypeIs,
@@ -19,7 +17,7 @@ from typing import (
 
 from haiway.attributes import State
 from haiway.context.disposables import Disposable, Disposables, DisposableState
-from haiway.types import assign
+from haiway.types import assign, refuse_assignment, refuse_deletion
 
 __all__ = (
     "ContextPresets",
@@ -245,24 +243,8 @@ class ContextPresets:
         """
         return Disposables(factory() for factory in self._disposables)
 
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
 
 
 @final

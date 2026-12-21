@@ -1,12 +1,25 @@
 import json
 from collections.abc import Collection, Mapping
 from datetime import datetime
-from typing import Any, ClassVar, NoReturn, Self, TypeGuard, cast, final, overload
+from typing import Any, ClassVar, Self, TypeGuard, cast, final, overload
 from uuid import UUID
 
 from haiway.types.basic import BasicValue, basic_value
 from haiway.types.guards import is_mapping
-from haiway.types.mapping_base import MapBase, plain_repr
+from haiway.types.mapping_base import (
+    MapBase,
+    plain_repr,
+    refuse_attribute_assignment,
+    refuse_attribute_deletion,
+    refuse_clear,
+    refuse_in_place_union,
+    refuse_item_assignment,
+    refuse_item_deletion,
+    refuse_pop,
+    refuse_popitem,
+    refuse_setdefault,
+    refuse_update,
+)
 from haiway.types.strict_json import refused_constant
 
 __all__ = (
@@ -688,81 +701,15 @@ class Meta(MapBase[str, BasicValue]):
     ) -> Self:
         return self.merged_with(values)
 
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
-
-    def __setitem__(
-        self,
-        key: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" item - '{key}' cannot be modified"
-        )
-
-    def __delitem__(
-        self,
-        key: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__} item - '{key}' cannot be deleted"
-        )
-
-    def clear(self) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, clear is not supported"
-        )
-
-    def pop(
-        self,
-        key: str,
-        default: Any | None = None,
-        /,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, pop is not supported"
-        )
-
-    def popitem(self) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, popitem is not supported"
-        )
-
-    def setdefault(
-        self,
-        key: str,
-        default: BasicValue | None = None,
-        /,
-    ) -> Any:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, setdefault is not supported"
-        )
-
-    def update(
-        self,
-        *updates: Any,
-        **kwargs: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, update is not supported"
-        )
+    __setattr__ = refuse_attribute_assignment
+    __delattr__ = refuse_attribute_deletion
+    __setitem__ = refuse_item_assignment
+    __delitem__ = refuse_item_deletion
+    clear = refuse_clear
+    pop = refuse_pop
+    popitem = refuse_popitem
+    setdefault = refuse_setdefault
+    update = refuse_update
 
     def __or__(
         self,
@@ -792,13 +739,7 @@ class Meta(MapBase[str, BasicValue]):
             }
         )
 
-    def __ior__(
-        self,
-        other: Any,
-    ) -> Self:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, |= is not supported"
-        )
+    __ior__ = refuse_in_place_union
 
     def copy(self) -> Self:
         return self

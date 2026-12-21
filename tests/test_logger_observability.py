@@ -533,3 +533,13 @@ async def test_linked_nested_scope_starts_a_trace_and_keeps_the_logger(
     messages = _messages(records)
     assert len([m for m in messages if "Linked to" in m]) == 1
     assert any(m.endswith("inside") and not m.startswith(f"[{parent_trace}]") for m in messages)
+
+
+def test_observability_refuses_assignment_and_deletion() -> None:
+    observability = LoggerObservability(getLogger("immutability"))
+
+    with raises(AttributeError):
+        observability.level_checking = None
+
+    with raises(AttributeError):
+        del observability.level_checking
