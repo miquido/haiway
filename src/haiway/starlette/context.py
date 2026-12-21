@@ -6,7 +6,7 @@ from contextlib import (
     nullcontext,
 )
 from logging import Logger, getLogger
-from typing import Final, final
+from typing import Final, NamedTuple, final
 
 from starlette.applications import Starlette
 from starlette.types import Scope
@@ -40,32 +40,25 @@ DEFAULT_LOGGER: Final[Logger] = getLogger()
 
 
 @final
-class _Declared:
-    __slots__ = ()
+class _Declared(NamedTuple):
+    pass
 
 
 @final
-class _Serving:
-    __slots__ = ("binding", "state")
-
-    def __init__(
-        self,
-        state: Sequence[State],
-        binding: JobsBinding,
-    ) -> None:
-        self.state: Sequence[State] = state
-        self.binding: JobsBinding = binding
+class _Prepared(NamedTuple):
+    # the state is ready, the jobs runtime is being started
+    state: Sequence[State]
 
 
 @final
-class _Closed:
-    __slots__ = ("state",)
+class _Serving(NamedTuple):
+    state: Sequence[State]
+    binding: JobsBinding
 
-    def __init__(
-        self,
-        state: Sequence[State],
-    ) -> None:
-        self.state: Sequence[State] = state
+
+@final
+class _Closed(NamedTuple):
+    state: Sequence[State]
 
 
 @final
@@ -181,7 +174,7 @@ class ServerContext:
         self._observability: Observability | Logger | ObservabilityPreparing = observability
         self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
         self._jobs_concurrency_limit: int = jobs_concurrency_limit
-        self._phase: _Declared | _Serving | _Closed = _Declared()
+        self._phase: _Declared | _Prepared | _Serving | _Closed = _Declared()
 
     @property
     def state(self) -> Sequence[State]:
@@ -196,7 +189,7 @@ class ServerContext:
             case _Declared():
                 raise AttributeError("Server context state is not prepared")
 
-            case _Serving(state=state) | _Closed(state=state):
+            case _Prepared(state=state) | _Serving(state=state) | _Closed(state=state):
                 return state
 
     def lifespan(
@@ -250,6 +243,7 @@ class ServerContext:
                 # explicitly declared state goes last to take precedence
                 # over the state prepared by the disposables
                 state: Sequence[State] = (*disposable_state, *self._state)
+                self._phase = _Prepared(state)
                 try:
                     # the presets reach the jobs as they reach the requests - a preset named
                     # after a job prepares the scope of each of its tries
@@ -265,9 +259,13 @@ class ServerContext:
                                 yield  # suspend until shutdown
 
                             finally:
+                                # requests stop binding the runtime before it shuts down
                                 self._phase = _Closed(state)
 
                 finally:
+                    # reached by a failed start of the jobs runtime as well - the
+                    # disposables are released right after, so it can't be entered again
+                    self._phase = _Closed(state)
                     DEFAULT_LOGGER.info("...closing server...")
 
         finally:
@@ -287,8 +285,8 @@ class ServerContext:
         ------
         ContextMissing
             When the lifespan of the context did not prepare the state - either
-            it was not installed as the application lifespan, or the startup it
-            belongs to has not completed yet.
+            it was not installed as the application lifespan, or its startup has
+            not prepared the disposables yet.
 
         Notes
         -----
@@ -322,7 +320,7 @@ class ServerContext:
             case _Serving(binding=binding):
                 return binding
 
-            case _Declared() | _Closed():
+            case _Declared() | _Prepared() | _Closed():
                 return nullcontext()
 
     def request_observability(

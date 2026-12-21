@@ -1078,11 +1078,21 @@ elements_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built
         outcome = AS_IS_REFUSED;
     }
     PyObject *result = NULL;
-    for (Py_ssize_t i = 0; outcome > AS_IS_REFUSED && i < n; i++) {
+    /* made while every element is, then only checked from the first which is not - each in a loop
+     * of its own, which keeps checking each element of a long one short */
+    Py_ssize_t i = 0;
+    for (; outcome == AS_IS_BUILT && i < n; i++) {
         PyObject *checked;
-        outcome = validate_as_is(state, element_spec(spec, layout, i, n), PyTuple_GET_ITEM(tuple, i),
-                                 outcome == AS_IS_BUILT ? &checked : NULL);
+        outcome = validate_as_is(state, element_spec(spec, layout, i, n), PyTuple_GET_ITEM(tuple, i), &checked);
         if (outcome == AS_IS_BUILT && store_element(tuple, owned, &result, i, checked) < 0) outcome = AS_IS_FAILED;
+    }
+    if (layout == ELEMENTS_SAME) {
+        Spec *element = spec->children[0];  /* read once - read for each element, it costs about as much as checking an int */
+        for (; outcome == AS_IS_CHECKED && i < n; i++) outcome = validate_as_is(state, element, PyTuple_GET_ITEM(tuple, i), NULL);
+    } else {
+        for (; outcome == AS_IS_CHECKED && i < n; i++) {
+            outcome = validate_as_is(state, element_spec(spec, layout, i, n), PyTuple_GET_ITEM(tuple, i), NULL);
+        }
     }
     if (outcome == AS_IS_BUILT) *built = result == NULL || result == tuple ? Py_NewRef(tuple) : result;
     else if (result != NULL && result != tuple) Py_DECREF(result);
@@ -1112,14 +1122,15 @@ mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
     PyObject *result = source != value ? Py_NewRef(source) : NULL;  /* a private copy, or made when a value changes */
     AsIs outcome = built != NULL ? AS_IS_BUILT : AS_IS_CHECKED;
     position = 0;
-    while (outcome > AS_IS_REFUSED && PyDict_Next(source, &position, &key, &item)) {
+    /* made while every entry is, then only checked from the first which is not, see `elements_as_is` */
+    while (outcome == AS_IS_BUILT && PyDict_Next(source, &position, &key, &item)) {
         AsIs accepted = validate_as_is(state, spec->children[0], key, NULL);
         if (accepted <= AS_IS_REFUSED) {
             outcome = accepted;
             continue;
         }
         PyObject *checked;
-        outcome = validate_as_is(state, spec->children[1], item, outcome == AS_IS_BUILT ? &checked : NULL);
+        outcome = validate_as_is(state, spec->children[1], item, &checked);
         if (outcome != AS_IS_BUILT) continue;
         if (checked == item) {
             Py_DECREF(checked);
@@ -1132,6 +1143,10 @@ mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
         if (result == NULL || PyDict_SetItem(result, key, checked) < 0) outcome = AS_IS_FAILED;
         Py_DECREF(checked);
     }
+    while (outcome == AS_IS_CHECKED && PyDict_Next(source, &position, &key, &item)) {
+        outcome = validate_as_is(state, spec->children[0], key, NULL);
+        if (outcome == AS_IS_CHECKED) outcome = validate_as_is(state, spec->children[1], item, NULL);
+    }
     if (outcome == AS_IS_BUILT) {
         if (result != NULL) *built = PyObject_CallOneArg(state->map, result);
         else if (PyObject_TypeCheck(value, (PyTypeObject *)state->map)) *built = Py_NewRef(value);
@@ -1143,7 +1158,7 @@ mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
     return outcome;
 }
 
-static AsIs
+static inline Py_ALWAYS_INLINE AsIs
 validate_as_is_unbounded(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
     if (spec->validating != NULL || spec->verifying != NULL) built = NULL;
@@ -1260,14 +1275,29 @@ validate_as_is_unbounded(ModuleState *state, Spec *spec, PyObject *value, PyObje
     return AS_IS_BUILT;
 }
 
+/* the walk compiled twice, inlined into each: checking only, where every test of `built` folds
+ * away - which keeps checking each element of a long container as short as it was when checking
+ * was a walk of its own - and making what is accepted */
+static Py_NO_INLINE AsIs
+check_as_is(ModuleState *state, Spec *spec, PyObject *value)
+{
+    return validate_as_is_unbounded(state, spec, value, NULL);
+}
+
+static Py_NO_INLINE AsIs
+build_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
+{
+    return validate_as_is_unbounded(state, spec, value, built);
+}
+
 /* guarded against recursion where the spec validates other specs, or instances */
 static AsIs
 validate_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
-    if (!spec->nested) return validate_as_is_unbounded(state, spec, value, built);
-    if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
-    AsIs outcome = validate_as_is_unbounded(state, spec, value, built);
-    Py_LeaveRecursiveCall();
+    int guarded = spec->nested;
+    if (guarded && Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+    AsIs outcome = built == NULL ? check_as_is(state, spec, value) : build_as_is(state, spec, value, built);
+    if (guarded) Py_LeaveRecursiveCall();
     return outcome;
 }
 

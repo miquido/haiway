@@ -253,6 +253,42 @@ async def test_the_store_is_opened_by_the_lifespan_and_closed_with_it() -> None:
 
 
 @mark.asyncio
+async def test_a_store_failing_to_open_ends_the_lifespan_for_good() -> None:
+    log: MutableSequence[str] = []
+    failure = OSError("store unavailable")
+    context: ServerContext
+
+    @asynccontextmanager
+    async def opening() -> AsyncGenerator[JobsStoreSession]:
+        # the state of the disposables is prepared before the store is opened
+        log.append(f"{[type(element) for element in context.request_state]}")
+        assert isinstance(context.request_jobs_runtime, nullcontext)
+        raise failure
+        yield  # pragma: no cover
+
+    context = ServerContext(
+        Config(),
+        disposables=(Pool(log),),
+        jobs_store=JobsStore(opening=opening),
+    )
+
+    with pytest.raises(OSError) as failed:
+        async with context.lifespan():
+            pass  # pragma: no cover
+
+    assert failed.value is failure
+    assert log == ["pool enter", f"{[PoolState, Config]}", "pool exit"]
+    assert [type(element) for element in context.state] == [PoolState, Config]
+    assert isinstance(context.request_jobs_runtime, nullcontext)
+    # the disposables it was declared with are released - a single context serves one run
+    with pytest.raises(AssertionError):
+        async with context.lifespan():
+            pass  # pragma: no cover
+
+    assert log == ["pool enter", f"{[PoolState, Config]}", "pool exit"]
+
+
+@mark.asyncio
 async def test_the_request_jobs_runtime_of_an_unprepared_context_binds_nothing() -> None:
     context = ServerContext(jobs_store=JobsStore(opening=MemoryStore().open))
 

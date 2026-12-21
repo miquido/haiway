@@ -815,6 +815,42 @@ async def test_scope_join_cancelled(isolated: bool) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("releasing", ["scope", "disposables"])
+async def test_join_cancelled_and_exit_failure(releasing: str) -> None:
+    started = asyncio.Event()
+
+    async def waiting() -> None:
+        started.set()
+        await asyncio.sleep(10)
+
+    async def scenario() -> None:
+        # the cancellation of the join is raised, the failure of the disposal is logged
+        if releasing == "scope":
+            async with ctx.scope("joining", disposables=(Disposal(exiting=Failure),)):
+                ctx.spawn(waiting)
+
+        else:
+            async with ctx.scope("joining"), ctx.disposables(Disposal(exiting=Failure)):
+                ctx.spawn(waiting)
+
+    async with leaving_no_cycles():
+        running: asyncio.Task[None] = asyncio.create_task(scenario())
+        await started.wait()  # joining it
+        running.cancel()
+        try:
+            await running
+
+        except asyncio.CancelledError:
+            pass
+
+        else:
+            pytest.fail("CancelledError not raised")
+
+        finally:
+            del running
+
+
+@pytest.mark.asyncio
 async def test_context_disposables_task_failure() -> None:
     async def scenario() -> None:
         async with ctx.scope("spawning"):

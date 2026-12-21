@@ -7,7 +7,15 @@ from typing import Annotated, Any, Literal, TypedDict, cast
 import pytest
 from pytest import raises
 
-from haiway import Alias, AttributePath, Map, Missing, State, ValidationError, Verifier
+from haiway import (
+    Alias,
+    AttributePath,
+    Map,
+    Missing,
+    State,
+    ValidationError,
+    Verifier,
+)
 from haiway.attributes import annotations
 from haiway.attributes import path as path_module
 
@@ -929,3 +937,35 @@ def test_every_attribute_class_is_extended_or_refused() -> None:
 
             except TypeError, AttributeError:
                 pass  # refused when built
+
+
+class _Held[T](State):
+    value: T
+
+
+class _Counting(type):
+    checks: int = 0
+
+    def __instancecheck__(cls, instance: Any) -> bool:
+        _Counting.checks += 1
+        return super().__instancecheck__(instance)
+
+
+class _Counted(metaclass=_Counting):
+    pass
+
+
+class _CountedSub(_Counted):
+    pass
+
+
+def test_path_reads_do_not_validate_the_content_of_a_generic_subject() -> None:
+    held: _Held[Any] = _Held[Any](value=_CountedSub())
+    path = _Held[_Counted]._.value
+    _Counting.checks = 0
+
+    assert path(held) is held.value
+    assert path(held, _Counted()).value is not held.value
+    assert _Counting.checks == 0
+    with raises(TypeError):
+        path(_Item())

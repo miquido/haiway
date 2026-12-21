@@ -30,7 +30,8 @@ Migration notes follow each item.
   through a TypedDict, which built a path that failed when used, is refused when the path is
   built. A path continues through a union only when one alternative is left after `None` and
   `Missing`; other unions, items of a set and tuple positions out of range raise `TypeError` when
-  the path is built. Migration: catch `TypeError`/`AttributeError`, use `["key"]` for TypedDict
+  the path is built. Reaching a private name through a path raises `AttributeError` (was
+  `AssertionError`). Migration: catch `TypeError`/`AttributeError`, use `["key"]` for TypedDict
   members.
 - Generic `State` and type alias parameters: bounds and constraints are checked with the rule
   validation uses, so `bool` (also `Literal[True]`) no longer satisfies an `int` bound or
@@ -38,9 +39,12 @@ Migration notes follow each item.
   or `date`, or bind the parameter to `bool` or `datetime`.
 - `ctx.disposables(...)` exits as a scope does: when joining its tasks fails and the disposal fails
   too, both are raised together as an `ExceptionGroup("Disposables exit errors")` (one failure is
-  raised as it is), where only the disposal error was raised before. A failure while entering
-  exits the disposables already entered. Migration: handle `ExceptionGroup` (`except*`) where both
-  can fail.
+  raised as it is), where only the disposal error was raised before. A cancellation still wins, see
+  Fixed. A failure while entering exits the disposables already entered. The state the
+  disposables provide is restored before they are released, as in a scope, so a disposable no
+  longer reads its own state through `ctx.state` while it exits. Migration: handle
+  `ExceptionGroup` (`except*`) where both can fail; a disposable needing its state on exit keeps a
+  reference to it.
 - Jobs: `JobRetry`, `JobClaim`, `JobSchedulePut`, `JobQuery` and `JobSchedulesQuery` check their
   ranges (retry delay, claim time limits, schedule key, period and delay, page limit) when they
   are built and raise `ValidationError`, so `Jobs.schedule`, `Jobs.query` and `Jobs.schedules`
@@ -52,7 +56,8 @@ Migration notes follow each item.
   their range checks.
 - `OpenTelemetry.autoconfigure()` takes no arguments: `service`, `version` and `environment` could
   not change the identity of a pipeline installed by other code, and are removed together with
-  the `OpenTelemetryException` for an empty service. The write-only class attributes
+  the `OpenTelemetryException` `autoconfigure()` raised for an empty service (`configure()` keeps
+  its own check). The write-only class attributes
   `OpenTelemetry.service`, `.version` and `.environment` are removed. `configure()` is unchanged
   and writes the three values into the resource of the providers it builds. Migration: drop the
   arguments and set the identity on the providers you install, for example with
@@ -74,15 +79,23 @@ Migration notes follow each item.
   `{"x": 1}` gives the mapping with `1` instead of the TypedDict with `1.0`. This may change which
   union member wins for such values.
 - `DefaultValue` records are immutable; assigning `.constant` used to succeed.
+- A cancellation (or the expiry of `asyncio.timeout`) delivered while `ctx.scope` or
+  `ctx.disposables` exits is raised as the `CancelledError` itself, also when tasks or disposals
+  failed meanwhile, instead of a `BaseExceptionGroup` mixing them: the task ends cancelled and
+  `asyncio.timeout` raises `TimeoutError`. The failures are logged.
+- `ServerContext`: `state` and `request_state` are available as soon as the disposables are
+  prepared, also while the jobs store opens; when the jobs runtime fails to start, the state stays
+  readable and the context cannot be entered again.
 
 ### Changed
 
 - The JSON schema dispatch handles every attribute class explicitly: callables, custom classes
   and objects which are not serializable have no schema (as before), and an attribute class
   nobody handles raises `TypeError` instead of silently yielding no schema.
-- Immutable records (`Map`, `Meta`, `HTTPResponse`, `PostgresRow`, `ContextPresets`,
-  `Observability`, `AttributePath`) share their refusal guards; the message of the last ones
-  differs by a comma (`Can't modify immutable X, attribute - 'a' cannot be modified`).
+- Immutable records share their refusal guards. `Map` and `Meta` keep their messages;
+  `HTTPResponse`, `PostgresRow`, `ContextPresets`, `Observability`, `AttributePath` and
+  `AttributeRequirement` now say `Can't modify immutable X, attribute - 'a' cannot be modified`
+  (a comma more than before). The exception stays `AttributeError`.
 - `HTTPXClient.request` translates errors through the classifier streaming uses; messages are
   unchanged.
 - Documentation: `method` and `url` are optional on `HTTPClientError`; the OpenTelemetry page says
@@ -93,8 +106,7 @@ Migration notes follow each item.
   are built by one helper; the concurrency helpers share one bounded-spawn core and
   `ContextTaskGroup.run` is an instance method; `ctx.record_*` share one dispatch; the RabbitMQ
   client keeps its connection and settings as records and has no internal base class; the
-  Starlette and FastAPI factories share one middleware stack builder and `ServerContext` tracks
-  its lifecycle as a phase.
+  Starlette and FastAPI factories share one middleware stack builder.
 
 ## 0.74.4
 

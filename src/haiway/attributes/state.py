@@ -326,7 +326,8 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
         # `__origin__` and `__args__` reach a subclass of one through inheritance,
         # which would otherwise make it interchangeable with each of its siblings
         cls.__SPECIALIZED__ = bool(type_parameters)  # pyright: ignore[reportConstantRedefinition]
-        cls._ = AttributePath(cls, attribute=cls)  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+        self_path: AttributePath[Any, Any] = AttributePath(cls, attribute=self_attribute)
+        cls._ = self_path  # pyright: ignore[reportAttributeAccessIssue]
         if Generic in bases:
             # the variants of a generic, by their arguments - held by the class which
             # is specialized rather than by a registry of the module, which would keep

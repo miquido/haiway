@@ -1,7 +1,9 @@
 import sys
+from asyncio import CancelledError
 from collections.abc import Callable, Coroutine, MutableSequence
 from types import TracebackType
 
+from haiway.context.observability import ContextObservability, ObservabilityLevel
 from haiway.utils.exceptions import raise_collected
 
 __all__ = (
@@ -69,13 +71,45 @@ async def unwind(
             exc_val = exc
             exc_tb = exc.__traceback__
 
+    interruption: BaseException | None = None
+    failure: BaseException | None = None
     try:
+        if not collected:
+            return  # nothing of their own failed - the common exit, kept the cheapest
+
+        # a cancellation, or a `GeneratorExit` closing the generator the exits run in, is
+        # never grouped with failures - it would no longer be recognized as what it is, an
+        # enclosing timeout would not convert it and the task would not end as cancelled.
+        # The first one is raised as it is, the failures are logged instead of being lost
+        interruption = next(
+            (exc for exc in collected if isinstance(exc, CancelledError | GeneratorExit)),
+            None,
+        )
+        # an exit of the process (`SystemExit`, `KeyboardInterrupt`) is no failure to log
+        # either - with one collected, all are raised together as they always were
+        if interruption is None or any(
+            not isinstance(exc, Exception | CancelledError | GeneratorExit) for exc in collected
+        ):
+            raise_collected(
+                collected,
+                message=message,
+            )
+            return
+
+        for failure in collected:
+            if not isinstance(failure, CancelledError | GeneratorExit):
+                ContextObservability.record_log(
+                    ObservabilityLevel.ERROR,
+                    f"{message}: failure logged, raising {type(interruption).__name__} instead",
+                    exception=failure,
+                )
+
         raise_collected(
-            collected,
+            (interruption,),
             message=message,
         )
 
     finally:
         # what is raised holds this frame through its traceback, and so does an error an
         # element reraised - kept by a local or a parameter, it would keep itself
-        del collected, exc_val, exc_tb, frame_exception
+        del collected, interruption, failure, exc_val, exc_tb, frame_exception

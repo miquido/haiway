@@ -325,3 +325,69 @@ def test_mapping_accepted_as_it_is_with_a_key_which_changes() -> None:
     assert validated == {(Map({"a": 1}),): 1}
     ((key,),) = validated
     assert type(key) is Map
+
+
+# the first pass of a union makes the elements while each is, and checks the rest only from
+# the first which is checked only - through the spec of every element, or of each position
+@pytest.mark.parametrize(
+    ("annotation", "given", "expected"),
+    (
+        (Sequence[int | Point] | None, [1, Point(x=1, y=2), 2], (1, Point(x=1, y=2), 2)),
+        (tuple[int, Point, int] | None, [1, Point(x=1, y=2), 2], (1, Point(x=1, y=2), 2)),
+        (
+            tuple[int, *tuple[Point | int, ...]] | None,
+            [1, Point(x=1, y=2), 2],
+            (1, Point(x=1, y=2), 2),
+        ),
+        (
+            Mapping[str, int | Point] | None,
+            {"a": 1, "b": Point(x=1, y=2), "c": 2},
+            Map({"a": 1, "b": Point(x=1, y=2), "c": 2}),
+        ),
+    ),
+)
+def test_union_checks_the_rest_after_an_element_checked_only(
+    annotation: Any,
+    given: Any,
+    expected: Any,
+) -> None:
+    assert Holder[annotation](value=given).value == expected
+
+
+@pytest.mark.parametrize(
+    ("annotation", "given"),
+    (
+        (Sequence[int | Point] | None, [1, Point(x=1, y=2), "x"]),
+        (tuple[int, Point, int] | None, [1, Point(x=1, y=2), "x"]),
+        (Mapping[str, int | Point] | None, {"a": 1, "b": Point(x=1, y=2), "c": "x"}),
+        (Mapping[str, int | Point] | None, {"a": 1, "b": Point(x=1, y=2), 3: 2}),
+    ),
+)
+def test_union_checks_the_rest_after_an_element_checked_only_refused(
+    annotation: Any,
+    given: Any,
+) -> None:
+    with pytest.raises(ValidationError):
+        Holder[annotation](value=given)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "given", "accepted"),
+    (
+        (tuple[int, str], (1, "a"), True),
+        (tuple[int, str], (1, 2), False),
+        (tuple[int, *tuple[str, ...]], (1, "a", "b"), True),
+        (tuple[int, *tuple[str, ...]], (1, "a", 2), False),
+        (Mapping[str, int], {"a": 1}, True),
+        (Mapping[str, int], {"a": "b"}, False),
+        (Mapping[str, int], {1: 1}, False),
+    ),
+)
+def test_variant_checks_the_values_of_an_instance_of_the_generic_class(
+    annotation: Any,
+    given: Any,
+    accepted: bool,
+) -> None:
+    # an instance of the generic class itself is an instance of a variant whose arguments
+    # its values are accepted by as they are - which checks them only, from the first one
+    assert isinstance(Holder(value=given), Holder[annotation]) is accepted

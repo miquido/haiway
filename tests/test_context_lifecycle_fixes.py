@@ -1,10 +1,14 @@
 import asyncio
+import logging
+from collections.abc import Callable
 from types import TracebackType
+from typing import Any, Literal
 
 import pytest
 
 from haiway import State, ctx
-from haiway.context import Disposables
+from haiway.context import Disposable, Disposables
+from haiway.context.unwinding import unwind
 from haiway.helpers import cache_externally
 
 
@@ -246,3 +250,169 @@ async def test_disposables_are_released_with_the_cancellation_of_the_join() -> N
 
     assert len(seen) == 1
     assert isinstance(seen[0], asyncio.CancelledError)
+
+
+type _Releasing = Literal["scope", "disposables"]
+
+
+async def _released(
+    releasing: _Releasing,
+    disposable: Disposable,
+    body: Callable[[], Any],
+) -> None:
+    match releasing:
+        case "scope":
+            async with ctx.scope("releasing", disposables=(disposable,)):
+                body()
+
+        case "disposables":
+            async with ctx.scope("releasing"), ctx.disposables(disposable):
+                body()
+
+
+class _Exiting:
+    def __init__(
+        self,
+        exiting: Callable[[], Any],
+    ) -> None:
+        self._exiting: Callable[[], Any] = exiting
+
+    async def __aenter__(self) -> tuple[()]:
+        return ()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self._exiting()
+
+
+def _logged(
+    caplog: pytest.LogCaptureFixture,
+    failure: BaseException,
+) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.exc_info is not None and record.exc_info[1] is failure
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("releasing", ["scope", "disposables"])
+async def test_cancellation_while_releasing_wins_over_task_failure(
+    releasing: _Releasing,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    disposing: asyncio.Event = asyncio.Event()
+    released: asyncio.Event = asyncio.Event()
+    failure = RuntimeError("task")
+
+    async def failing() -> None:
+        raise failure
+
+    async def exiting() -> None:
+        disposing.set()
+        await released.wait()
+
+    task: asyncio.Task[None] = asyncio.create_task(
+        _released(releasing, _Exiting(exiting), lambda: ctx.spawn(failing))
+    )
+    await disposing.wait()
+    task.cancel("stopping")  # delivered while the disposables are released
+    released.set()
+    with caplog.at_level(logging.ERROR), pytest.raises(asyncio.CancelledError) as cancelled:
+        await task
+
+    assert task.cancelled()
+    assert cancelled.value.args == ("stopping",)
+    # the failure of the task is not lost - logged when it failed, and when it gave way
+    expected: str = "Scope" if releasing == "scope" else "Disposables"
+    assert any(
+        message.endswith(f"{expected} exit errors: failure logged, raising CancelledError instead")
+        for message in _logged(caplog, failure)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("releasing", ["scope", "disposables"])
+async def test_timeout_while_releasing_wins_over_task_failure(releasing: _Releasing) -> None:
+    loop = asyncio.get_running_loop()
+
+    async def failing() -> None:
+        raise RuntimeError("task")
+
+    async def scenario() -> None:
+        async with asyncio.timeout(None) as deadline:
+
+            async def exiting() -> None:
+                deadline.reschedule(loop.time())  # expires while the disposables are released
+                await asyncio.sleep(0.01)
+
+            await _released(releasing, _Exiting(exiting), lambda: ctx.spawn(failing))
+
+    with pytest.raises(TimeoutError):
+        await scenario()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("releasing", ["scope", "disposables"])
+async def test_cancellation_of_the_join_wins_over_disposal_failure(
+    releasing: _Releasing,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    joining: asyncio.Event = asyncio.Event()
+    failure = OSError("close failed")
+
+    async def exiting() -> None:
+        raise failure
+
+    def body() -> None:
+        ctx.spawn(asyncio.sleep, 10)
+        joining.set()
+
+    task: asyncio.Task[None] = asyncio.create_task(_released(releasing, _Exiting(exiting), body))
+    await joining.wait()
+    await asyncio.sleep(0)
+    task.cancel()  # delivered while the tasks are joined
+    with caplog.at_level(logging.ERROR), pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert task.cancelled()
+    expected: str = "Scope" if releasing == "scope" else "Disposables"
+    assert any(
+        message.endswith(f"{expected} exit errors: failure logged, raising CancelledError instead")
+        for message in _logged(caplog, failure)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("releasing", ["scope", "disposables"])
+async def test_generator_exit_while_releasing_wins_over_task_failure(
+    releasing: _Releasing,
+) -> None:
+    async def failing() -> None:
+        raise RuntimeError("task")
+
+    async def exiting() -> None:
+        raise GeneratorExit()
+
+    with pytest.raises(GeneratorExit):
+        await _released(releasing, _Exiting(exiting), lambda: ctx.spawn(failing))
+
+
+@pytest.mark.asyncio
+async def test_exit_of_the_process_is_not_given_way_to_a_cancellation() -> None:
+    def cancelled(*_: object) -> None:
+        raise asyncio.CancelledError("stopping")
+
+    def exiting(*_: object) -> None:
+        raise SystemExit(3)
+
+    # exited in reverse - the cancellation is collected first, then the exit of the process
+    with pytest.raises(BaseExceptionGroup) as caught:
+        await unwind([exiting, cancelled], None, None, None, message="Exit errors")
+
+    assert [type(exc) for exc in caught.value.exceptions] == [asyncio.CancelledError, SystemExit]

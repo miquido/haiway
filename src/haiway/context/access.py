@@ -313,6 +313,16 @@ class ctx:
             A context manager that manages the lifecycle of all provided disposables
             and propagates their state to the context, similar to ctx.scope()
 
+        Raises
+        ------
+        CancelledError
+            When the task is cancelled while exiting - while joining the tasks or releasing
+            the disposables. The cancellation is raised as it is and wins over the failures
+            of the exit, which are logged instead
+        ExceptionGroup
+            "Disposables exit errors" - when joining the tasks raises an error and the
+            disposal fails too, without a cancellation; a single failure is raised as it is
+
         Notes
         -----
         Tasks spawned within the body are joined when it exits, before the disposables
@@ -320,11 +330,9 @@ class ctx:
         of an enclosing scope or for a subscription created outside of the body to end.
         A failed task is passed to the disposables as the error of the body.
 
-        Exiting works as it does for a scope: when joining the tasks raises an error and
-        the disposal fails too, both are raised together as an ``ExceptionGroup``
-        ("Disposables exit errors"), while a single failure is raised as it is. A failure
-        while entering releases the disposables which were already prepared before it is
-        raised.
+        Exiting works as it does for a scope: joining the tasks first, then releasing the
+        disposables against the error of the body or of the join. A failure while entering
+        releases the disposables which were already prepared before it is raised.
 
         Examples
         --------

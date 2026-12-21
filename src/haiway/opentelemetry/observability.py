@@ -1076,8 +1076,8 @@ class OpenTelemetry:
 
         This installs global OpenTelemetry logger, meter, and tracer providers
         for the current process. ``service``, ``version``, ``environment`` and
-        ``instance`` are written into the resource shared by those providers,
-        so they identify the service in all exported telemetry. Call it during
+        ``instance`` are written into the resource of the providers it builds;
+        a provider it adopts keeps its own resource. Call it during
         application startup before creating OpenTelemetry-backed observability
         scopes.
 

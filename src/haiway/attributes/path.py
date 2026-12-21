@@ -468,6 +468,16 @@ class MappingItemAttributePathComponent:
         return subject.__class__(items)
 
 
+def _nominal(expected: type[Any], /) -> type[Any]:
+    # isinstance of a specialized State validates the values of all of its attributes
+    # against the type arguments - a path only needs the class of what it walks through,
+    # not its content, so it is checked against the generic the specialization derives from
+    if getattr(expected, "__SPECIALIZED__", False):
+        return expected.__origin__
+
+    return expected
+
+
 def _expect_subject(
     subject: Any,
     expected: type[Any],
@@ -476,7 +486,7 @@ def _expect_subject(
 ) -> None:
     # what the annotation promised is checked, whether assertions run or not - a subject
     # of another type would otherwise be read or rebuilt as if it was the declared one
-    if not isinstance(subject, expected):
+    if not isinstance(subject, _nominal(expected)):
         raise TypeError(
             f"AttributePath used on unexpected subject of"
             f" '{type(subject).__name__}' instead of '{expected.__name__}' for '{component}'"
@@ -534,30 +544,12 @@ class AttributePath[Root, Attribute]:
     __setattr__ = refuse_assignment
     __delattr__ = refuse_deletion
 
-    @overload
     def __init__(
         self,
         root: type[Root],
         /,
         *components: AttributePathComponent,
         attribute: AttributeAnnotation,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self,
-        root: type[Root],
-        /,
-        *,
-        attribute: type[Attribute],
-    ) -> None: ...
-
-    def __init__(
-        self,
-        root: type[Root],
-        /,
-        *components: AttributePathComponent,
-        attribute: type[Root] | AttributeAnnotation,
     ) -> None:
         """
         Initialize a new attribute path.
@@ -568,36 +560,16 @@ class AttributePath[Root, Attribute]:
             The State class this path starts from
         *components : AttributePathComponent
             Path components defining the traversal from root to attribute
-        attribute : type[Root] | AttributeAnnotation
-            The attribute at the end of this path, as resolved by its class - or the
-            root class itself for the path without components, which points to it
-
-        Raises
-        ------
-        TypeError
-            If a path without components is given another class than its root
+        attribute : AttributeAnnotation
+            The attribute at the end of this path, as resolved by its class
         """
-        node: AttributeAnnotation
-        match attribute:
-            case type():
-                if components or attribute is not root:
-                    raise TypeError(
-                        f"AttributePath of '{root.__name__}' given '{attribute.__name__}'"
-                        " can only point to its root"
-                    )
-
-                node = vars(root)["__SELF_ATTRIBUTE__"]
-
-            case resolved:
-                node = resolved
-
         self.__root__: type[Root]
         assign(self, "__root__", root)
         self.__components__: Sequence[AttributePathComponent]
         assign(self, "__components__", components)
         # the attribute the path points to, as its class resolved it
         self.__node__: AttributeAnnotation
-        assign(self, "__node__", node)
+        assign(self, "__node__", attribute)
         # a path is immutable, so the one reached by an attribute or an item is always the
         # same - it is made once and kept, instead of resolving its annotation again
         self.__children__: MutableMapping[Any, AttributePath[Root, Any]]
@@ -834,7 +806,7 @@ class AttributePath[Root, Attribute]:
             value which is not a root, or if updating a path component requires
             an unsupported subject or value type.
         """
-        if not isinstance(root, self.__root__):
+        if not isinstance(root, _nominal(self.__root__)):
             raise TypeError(
                 f"AttributePath '{self.__repr__()}' used on unexpected root of "
                 f"'{type(root).__name__}' instead of '{self.__root__.__name__}'"
@@ -842,6 +814,7 @@ class AttributePath[Root, Attribute]:
 
         if updated is not Missing:
             if not self.__components__:  # the path is the root itself - it is what replaces it
+                # the value replaces the root, so all of it is checked - not only its class
                 if not isinstance(updated, self.__root__):
                     raise TypeError(
                         f"AttributePath '{self.__repr__()}' used with unexpected value of "

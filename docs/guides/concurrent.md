@@ -70,9 +70,12 @@ exiting - even repeatedly - lets every one of them finish first, and is raised a
 failures are then logged instead of raised). A scope and `ctx.disposables(...)` exit alike: when
 joining their tasks raises an error and the disposal fails too, both are raised together as an
 `ExceptionGroup` (`Scope exit errors`, respectively `Disposables exit errors`), while a single
-failure is raised as it is. A failure while entering either of them releases the disposables already
-prepared before it is raised. The closing future of a scope, `ContextClosing`, always completes with
-the scope identifier - the error of the scope body is not a result of waiting for it.
+failure is raised as it is. A cancellation delivered while they exit - while joining the tasks or
+releasing the disposables - is raised as it is and wins over those failures, which are logged
+instead, so a cancelled task still ends as cancelled and `asyncio.timeout` still raises
+`TimeoutError`. A failure while entering either of them releases the disposables already prepared
+before it is raised. The closing future of a scope, `ContextClosing`, always completes with the
+scope identifier - the error of the scope body is not a result of waiting for it.
 
 ## Jobs
 
@@ -362,7 +365,7 @@ the one path which keeps the buffer.
 ## Cancellation and Failure Semantics
 
 The helpers run their work in local tasks joined before they return - a local `ContextTaskGroup`,
-with `ContextTaskGroup.run(...)` instead of `ctx.spawn(...)`, except `stream_concurrently`, which
+spawning with its `run(...)` method instead of `ctx.spawn(...)`, except `stream_concurrently`, which
 joins its producers itself so it can release every source before raising.
 
 That gives them predictable behavior:
