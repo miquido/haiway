@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from functools import reduce
 from pathlib import Path
@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import pytest
 
-from haiway import Map, State, ValidationError
+from haiway import Map, Meta, State, ValidationError
 from haiway._native import nstruct
 from haiway.attributes.native import Kind
 
@@ -101,6 +101,20 @@ def test_union_past_a_word_of_alternatives(index: int) -> None:
 def test_union_past_a_word_of_alternatives_refused() -> None:
     with pytest.raises(ValidationError):
         Wide(value="value-70")
+
+
+def test_meta_among_the_alternatives_of_a_union_is_kept_as_it_is() -> None:
+    meta = Meta.of({"a": 1})
+    assert Holder[Meta | int](value=meta).value is meta
+
+
+@pytest.mark.parametrize(("given", "expected"), (([1, 2], (1, 2)), ("ab", "ab")))
+def test_validated_alternative_of_a_union_is_checked_through_what_it_validates(
+    given: Any,
+    expected: Any,
+) -> None:
+    # an iterable is made a snapshot first - the alternative it is is checked as a sequence
+    assert Holder[Iterable[int] | str](value=given).value == expected
 
 
 class FailingPathLike:

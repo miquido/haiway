@@ -279,6 +279,22 @@ def test_union_attempts_each_alternative_once() -> None:
     assert len(cause.exceptions) == 2
 
 
+class _OptionalFloat(TypedDict):
+    x: NotRequired[float]
+
+
+def test_typed_dict_with_an_optional_key_not_matching_is_not_matched_by_a_union() -> None:
+    # a key which is not required, but given with a value it would convert, makes the
+    # TypedDict convert the value - an alternative taking it as it is wins
+    validated: Any = Holder[_OptionalFloat | Mapping[str, int]](value={"x": 1}).value
+    assert validated == {"x": 1}
+    assert type(validated["x"]) is int
+    spec = Holder[_OptionalFloat].__FIELDS__[0].spec
+    assert not nstruct.check(spec, {"x": 1})
+    assert nstruct.check(spec, {"x": 1.0})
+    assert nstruct.check(spec, {})
+
+
 class _PairsAsLists(Mapping[str, int]):
     # a mapping of the user may spell its items as anything - it is read through its keys
     def __getitem__(self, key: str) -> int:
