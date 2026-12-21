@@ -133,6 +133,30 @@ def test_logical_and_or_requirements() -> None:
         or_req.check(Example(x=2, ys=[3, 4]))
 
 
+class Inner(State):
+    value: int
+
+
+class OptionalExample(State):
+    inner: Inner | None
+    x: int
+
+
+def test_or_requirement_tries_the_right_side_when_the_left_path_meets_no_subject() -> None:
+    # the path of the left side can't go through None - a failed alternative, as for
+    # `check` and `filter`, not a failure of the whole requirement
+    req = AttributeRequirement.equal(1, OptionalExample._.inner.value) | AttributeRequirement.equal(
+        2, OptionalExample._.x
+    )
+    assert req.check(OptionalExample(inner=None, x=2))
+    assert req.filter([OptionalExample(inner=None, x=2), OptionalExample(inner=None, x=3)]) == [
+        OptionalExample(inner=None, x=2)
+    ]
+    # the right side failing too reports its own failure
+    with pytest.raises(ValueError):
+        req.check(OptionalExample(inner=None, x=3))
+
+
 def test_filter() -> None:
     path_x = Example._.x
     req = AttributeRequirement.equal(1, path_x)

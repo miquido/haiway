@@ -680,7 +680,13 @@ class AttributePath[Root, Attribute]:
 
         component: AttributePathComponent
         node: AttributeAnnotation
-        component, node = _attribute_step(self.__node__, name, self)
+        try:
+            component, node = _attribute_step(self.__node__, name, self)
+
+        except TypeError as exc:
+            # an attribute which can't be reached is an AttributeError, as `hasattr` expects
+            raise AttributeError(str(exc), name=name, obj=self) from exc
+
         extended: AttributePath[Root, Any] = AttributePath(
             self.__root__,
             *self.__components__,

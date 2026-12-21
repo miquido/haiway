@@ -315,7 +315,8 @@ class ObservabilityLink(State):
         Trace position encoded by the observability backend of the linked scope. Holds
         only W3C ``traceparent`` of version 00 and ``tracestate`` within the limits of
         W3C Trace Context Level 1, can be empty. A value outside of them is rejected
-        with ``ValueError`` on construction and decoding.
+        with ``ValidationError`` on construction and decoding from a mapping, and
+        with the ``ValueError`` of ``from_json`` when decoded from JSON.
     """
 
     trace_id: UUID

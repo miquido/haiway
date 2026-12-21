@@ -746,8 +746,6 @@ def _verify[Root](  # noqa: C901, PLR0912
             right.check(root)
 
         case RequirementOr(left=left, right=right):
-            try:
-                left.check(root)
-
-            except ValueError:
+            # the left side fails as `check` tells, a path meeting no subject included
+            if not left.check(root, raise_exception=False):
                 right.check(root)

@@ -773,8 +773,14 @@ def test_path_continues_through_an_optional_with_missing() -> None:
 
 
 def test_path_refuses_a_union_of_several_types_when_built() -> None:
-    with raises(TypeError, match="either"):
+    # an attribute which can't be reached is an AttributeError, as `hasattr` expects -
+    # an item which can't be reached is a TypeError
+    with raises(AttributeError, match="either"):
         _ = _Tree._.either.name
+
+    assert not hasattr(_Tree._.either, "name")
+    with raises(TypeError, match="either"):
+        _ = _Tree._.either[0]
 
 
 def test_path_reaches_variadic_elements_of_an_open_tuple() -> None:

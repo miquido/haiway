@@ -255,9 +255,9 @@ class PostgresRow(Mapping[str, PostgresValue]):
         returned when the column does not exist or resolves to ``NULL``.
         """
 
-        value: PostgresValue = self._present(key, required, default)
+        value: PostgresValue = self._record.get(key, None)
         if value is None:
-            return default
+            return _absent(key, required, default)
 
         if isinstance(value, UUID):
             return value
@@ -306,9 +306,9 @@ class PostgresRow(Mapping[str, PostgresValue]):
         is returned for missing or ``NULL`` entries.
         """
 
-        value: PostgresValue = self._present(key, required, default)
+        value: PostgresValue = self._record.get(key, None)
         if value is None:
-            return default
+            return _absent(key, required, default)
 
         if isinstance(value, datetime):
             return value
@@ -356,9 +356,9 @@ class PostgresRow(Mapping[str, PostgresValue]):
         Values of any other type are rejected rather than stringified.
         """
 
-        value: PostgresValue = self._present(key, required, default)
+        value: PostgresValue = self._record.get(key, None)
         if value is None:
-            return default
+            return _absent(key, required, default)
 
         if not isinstance(value, str):
             raise TypeError(f"Unexpected value '{type(value).__name__}' for {key}, expected 'str'")
@@ -401,9 +401,9 @@ class PostgresRow(Mapping[str, PostgresValue]):
         too, since narrowing it would be lossy - use :meth:`get_float`.
         """
 
-        value: PostgresValue = self._present(key, required, default)
+        value: PostgresValue = self._record.get(key, None)
         if value is None:
-            return default
+            return _absent(key, required, default)
 
         # bool is a subclass of int, so accepting it here would silently turn
         # a BOOLEAN column into 0 or 1
@@ -453,9 +453,9 @@ class PostgresRow(Mapping[str, PostgresValue]):
         larger values belongs to :meth:`get_int`.
         """
 
-        value: PostgresValue = self._present(key, required, default)
+        value: PostgresValue = self._record.get(key, None)
         if value is None:
-            return default
+            return _absent(key, required, default)
 
         if isinstance(value, bool):
             # a BOOLEAN column must not silently become 0.0 or 1.0
@@ -519,9 +519,9 @@ class PostgresRow(Mapping[str, PostgresValue]):
         unchanged rather than treated as missing.
         """
 
-        value: PostgresValue = self._present(key, required, default)
+        value: PostgresValue = self._record.get(key, None)
         if value is None:
-            return default
+            return _absent(key, required, default)
 
         if isinstance(value, Decimal):
             return value
@@ -577,24 +577,12 @@ class PostgresRow(Mapping[str, PostgresValue]):
         Only a native ``bool`` is accepted - no truthiness coercion.
         """
 
-        value: PostgresValue = self._present(key, required, default)
+        value: PostgresValue = self._record.get(key, None)
         if value is None:
-            return default
+            return _absent(key, required, default)
 
         if not isinstance(value, bool):
             raise TypeError(f"Unexpected value '{type(value).__name__}' for {key}, expected 'bool'")
-
-        return value
-
-    def _present(
-        self,
-        key: str,
-        required: bool,
-        default: object,
-    ) -> PostgresValue:
-        value: PostgresValue = self._record.get(key, None)
-        if value is None and required and default is None:
-            raise ValueError(f"Missing required value for '{key}'")
 
         return value
 
@@ -639,6 +627,19 @@ class PostgresRow(Mapping[str, PostgresValue]):
         """Return ``self`` because the row is immutable."""
 
         return self  # Consider immutable, no need to provide an actual copy
+
+
+def _absent[Value](
+    key: str,
+    required: bool,
+    default: Value | None,
+) -> Value | None:
+    # what a `get_*` accessor gives for a column which is missing or NULL - called only
+    # then, so reading a present value costs no more than the record lookup
+    if required and default is None:
+        raise ValueError(f"Missing required value for '{key}'")
+
+    return default
 
 
 @runtime_checkable

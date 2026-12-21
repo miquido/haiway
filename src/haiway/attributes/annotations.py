@@ -1743,7 +1743,18 @@ class _Resolution:
     # recursion - while where a part is read from (its module, the names it sees, the
     # parameters bound, what Self is) is given to each part. one is made for each
     # resolution and never kept, so nothing outside of it reaches the tables
-    __slots__ = ("aliases", "localns", "module", "own", "own_references", "parameters", "types")
+    __slots__ = (
+        "aliases",
+        "evaluated",
+        "localns",
+        "module",
+        "own",
+        "own_references",
+        "parameters",
+        "pending_aliases",
+        "pending_uses",
+        "types",
+    )
 
     def __init__(
         self,
@@ -1754,20 +1765,36 @@ class _Resolution:
         own: ObjectAttribute | TypedDictAttribute | None,
         # the class being resolved, by what refers to it
         own_references: MutableMapping[_OwnReference, AttributeAnnotation],
-        # a type by its key, or a resolved forward reference by what it refers to
-        types: MutableMapping[Hashable, AttributeAnnotation],
+        # a type by its key
+        types: MutableMapping[_TypeKey, AttributeAnnotation],
+        # a resolved forward reference by what it evaluated to - any hashable annotation
+        evaluated: MutableMapping[Hashable, AttributeAnnotation],
         # an alias, or a generic alias by what it is given
         aliases: MutableMapping[typing.TypeAliasType | _AliasUse, AttributeAnnotation],
+        # the placeholder of an alias still being resolved, and what it is resolved for -
+        # shared by every part of the resolution, each one is there only while its alias
+        # is resolved, which is within the part that made it
+        pending_aliases: MutableMapping[AliasAttribute, typing.TypeAliasType | _AliasUse],
+        # the use of a generic alias still being resolved and its placeholder, by the alias -
+        # one at most, any other use of it within its own value is the same or refused
+        pending_uses: MutableMapping[typing.TypeAliasType, tuple[_AliasUse, AliasAttribute]],
     ) -> None:
         self.module: str = module
         self.localns: Mapping[str, Any] | None = localns
         self.parameters: Mapping[str, AttributeAnnotation] = parameters
         self.own: ObjectAttribute | TypedDictAttribute | None = own
         self.own_references: MutableMapping[_OwnReference, AttributeAnnotation] = own_references
-        self.types: MutableMapping[Hashable, AttributeAnnotation] = types
+        self.types: MutableMapping[_TypeKey, AttributeAnnotation] = types
+        self.evaluated: MutableMapping[Hashable, AttributeAnnotation] = evaluated
         self.aliases: MutableMapping[typing.TypeAliasType | _AliasUse, AttributeAnnotation] = (
             aliases
         )
+        self.pending_aliases: MutableMapping[AliasAttribute, typing.TypeAliasType | _AliasUse] = (
+            pending_aliases
+        )
+        self.pending_uses: MutableMapping[
+            typing.TypeAliasType, tuple[_AliasUse, AliasAttribute]
+        ] = pending_uses
 
     @staticmethod
     def starting(
@@ -1776,7 +1803,7 @@ class _Resolution:
         parameters: Mapping[str, AttributeAnnotation],
         /,
     ) -> _Resolution:
-        return _Resolution(module, localns, parameters, None, {}, {}, {})
+        return _Resolution(module, localns, parameters, None, {}, {}, {}, {}, {}, {})
 
     def in_module(self, module: str, /) -> _Resolution:
         return _Resolution(
@@ -1786,7 +1813,10 @@ class _Resolution:
             self.own,
             self.own_references,
             self.types,
+            self.evaluated,
             self.aliases,
+            self.pending_aliases,
+            self.pending_uses,
         )
 
     def given(self, parameters: Mapping[str, AttributeAnnotation], /) -> _Resolution:
@@ -1797,7 +1827,10 @@ class _Resolution:
             self.own,
             self.own_references,
             self.types,
+            self.evaluated,
             self.aliases,
+            self.pending_aliases,
+            self.pending_uses,
         )
 
     def within_alias(self, alias: typing.TypeAliasType, /) -> _Resolution:
@@ -1808,7 +1841,10 @@ class _Resolution:
             self.own,
             self.own_references,
             self.types,
+            self.evaluated,
             self.aliases,
+            self.pending_aliases,
+            self.pending_uses,
         )
 
     def standing_for(self, own: ObjectAttribute | TypedDictAttribute, /) -> _Resolution:
@@ -1819,7 +1855,10 @@ class _Resolution:
             own,
             self.own_references,
             self.types,
+            self.evaluated,
             self.aliases,
+            self.pending_aliases,
+            self.pending_uses,
         )
 
     def within_value_of(
@@ -1847,9 +1886,16 @@ class _Resolution:
             {key: value for key, value in self.types.items() if _terminates_recursion(key, value)},
             {
                 key: value
+                for key, value in self.evaluated.items()
+                if _terminates_recursion(key, value)
+            },
+            {
+                key: value
                 for key, value in self.aliases.items()
                 if _terminates_recursion(key, value)
             },
+            self.pending_aliases,
+            self.pending_uses,
         )
 
 
@@ -2177,7 +2223,7 @@ def _resolve_forward_reference(
         if guard := resolution.aliases.get(resolved):
             return guard
 
-    elif isinstance(resolved, Hashable) and (guard := resolution.types.get(resolved)):
+    elif isinstance(resolved, Hashable) and (guard := resolution.evaluated.get(resolved)):
         return guard
 
     # a class being resolved is guarded by itself, whatever refers to it
@@ -2190,7 +2236,7 @@ def _resolve_forward_reference(
         resolution.aliases[resolved] = attribute
 
     elif isinstance(resolved, Hashable):
-        resolution.types[resolved] = attribute
+        resolution.evaluated[resolved] = attribute
 
     resolution.types.setdefault(recursion_key, attribute)
 
@@ -2362,7 +2408,7 @@ def _alias_parameters(
             check_type_arguments(
                 alias,
                 tuple(
-                    (parameter, _checked_type(given, resolution.aliases))
+                    (parameter, _checked_type(given, resolution.pending_aliases))
                     if isinstance(argument, TypeVar)
                     and (given := resolution.parameters.get(argument.__name__))
                     else (parameter, argument)
@@ -2418,7 +2464,7 @@ def _alias_parameters(
 
 def _checked_type(
     given: AttributeAnnotation,
-    aliases: Mapping[typing.TypeAliasType | _AliasUse, AttributeAnnotation],
+    pending_aliases: Mapping[AliasAttribute, typing.TypeAliasType | _AliasUse],
     /,
 ) -> Any:
     # what a bound is checked against - an alias still being resolved stands for nothing yet,
@@ -2426,23 +2472,20 @@ def _checked_type(
     if not isinstance(given, AliasAttribute) or given.is_resolved:
         return given.base
 
-    for key, value in aliases.items():
-        if value is not given:
-            continue
+    match pending_aliases.get(given):
+        case typing.TypeAliasType() as alias:
+            return alias
 
-        match key:
-            case typing.TypeAliasType():
-                return key
+        case _AliasUse() as use:
+            return use.alias[_checked_arguments(use, pending_aliases)]
 
-            case _AliasUse():
-                return key.alias[_checked_arguments(key, aliases)]
-
-    return Any  # not a placeholder of the scope it is checked in - nothing to decide against
+        case None:  # not a placeholder of this resolution - nothing to decide against
+            return Any
 
 
 def _checked_arguments(
     use: _AliasUse,
-    aliases: Mapping[typing.TypeAliasType | _AliasUse, AttributeAnnotation],
+    pending_aliases: Mapping[AliasAttribute, typing.TypeAliasType | _AliasUse],
     /,
 ) -> tuple[Any, ...]:
     # what a variadic parameter or a signature is given decides no bound - only a type
@@ -2451,7 +2494,7 @@ def _checked_arguments(
     for parameter, argument in zip(use.alias.__type_params__, use.arguments, strict=True):
         match parameter:
             case TypeVar():
-                arguments.append(_checked_type(argument, aliases))
+                arguments.append(_checked_type(argument, pending_aliases))
 
             case typing.TypeVarTuple():
                 arguments.append(typing.Unpack[tuple[Any, ...]])
@@ -2482,29 +2525,26 @@ def _resolve_generic_type_alias(
     if guard := resolution.aliases.get(use):
         return guard
 
-    for key, value in resolution.aliases.items():
-        if (
-            isinstance(key, _AliasUse)
-            and key.alias is alias
-            and isinstance(value, AliasAttribute)
-            and not value.is_resolved
+    if (pending := resolution.pending_uses.get(alias)) is not None:
+        pending_use, pending_placeholder = pending
+        # within its own value it is given the same arguments, each resolved anew - or
+        # other ones, which would be given yet others within those, without end
+        if pending_use.references == use.references and _equivalent(
+            pending_use.arguments,
+            use.arguments,
+            set(),
         ):
-            # within its own value it is given the same arguments, each resolved anew - or
-            # other ones, which would be given yet others within those, without end
-            if key.references == use.references and _equivalent(
-                key.arguments,
-                use.arguments,
-                set(),
-            ):
-                return value
+            return pending_placeholder
 
-            raise TypeError(f"{alias.__name__} can't be given other arguments within its own value")
+        raise TypeError(f"{alias.__name__} can't be given other arguments within its own value")
 
     placeholder = AliasAttribute(
         type_alias=alias.__name__,
         module=alias.__module__ or resolution.module,
     )
     resolution.aliases[use] = placeholder
+    resolution.pending_aliases[placeholder] = use
+    resolution.pending_uses[alias] = (use, placeholder)
 
     resolved_attribute: AttributeAnnotation = _resolve_alias_value(
         alias,
@@ -2513,6 +2553,8 @@ def _resolve_generic_type_alias(
     )
     placeholder.resolve(resolved_attribute)
     resolution.aliases[use] = resolved_attribute
+    del resolution.pending_aliases[placeholder]
+    del resolution.pending_uses[alias]
 
     return resolved_attribute
 
@@ -2548,6 +2590,7 @@ def _resolve_type_alias(
         module=alias.__module__ or resolution.module,
     )
     resolution.aliases[alias] = placeholder
+    resolution.pending_aliases[placeholder] = alias
 
     resolved_attribute: AttributeAnnotation = _resolve_alias_value(
         alias,
@@ -2556,6 +2599,7 @@ def _resolve_type_alias(
     )
     placeholder.resolve(resolved_attribute)
     resolution.aliases[alias] = resolved_attribute
+    del resolution.pending_aliases[placeholder]
 
     return resolved_attribute
 
