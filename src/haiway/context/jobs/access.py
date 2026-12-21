@@ -24,6 +24,14 @@ from haiway.utils.pagination import Paginated, Pagination
 __all__ = ("Jobs",)
 
 
+def _runtime() -> JobsRuntime:
+    runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+    if runtime is None:
+        raise JobsMissing("Jobs are not available outside of Jobs.scope")
+
+    return runtime
+
+
 @final
 class Jobs:
     """
@@ -258,7 +266,7 @@ class Jobs:
             the retry, ``1`` for the first, and the exception. The store counts them by its
             own clock. Finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT``, 365 days. A number
             out of range raises ``ValueError`` at registration, a delay a callable returns out
-            of range fails the job with ``ValueError``.
+            of range fails the job with ``ValidationError``.
         retry_catching : Callable[[Exception], bool] | type[Exception], default=Exception
             Predicate or exception type deciding whether an exception is retried, as the
             ``catching`` of ``retry``. A try past its time limit is decided with a
@@ -348,9 +356,7 @@ class Jobs:
         JobContentRejected
             When the store cannot hold the argument as JSON, nothing is stored.
         """
-        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
-        if runtime is None:
-            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+        runtime: JobsRuntime = _runtime()
 
         return await runtime.spawn(job, argument)
 
@@ -378,9 +384,7 @@ class Jobs:
         JobsMissing
             When used outside of any ``Jobs.scope``.
         """
-        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
-        if runtime is None:
-            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+        runtime: JobsRuntime = _runtime()
 
         return await runtime.handle(identifier)
 
@@ -419,9 +423,7 @@ class Jobs:
         JobsMissing
             When used outside of any ``Jobs.scope``.
         """
-        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
-        if runtime is None:
-            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+        runtime: JobsRuntime = _runtime()
 
         return await runtime.cancel(identifier)
 
@@ -486,9 +488,7 @@ class Jobs:
         JobsMissing
             When used outside of any ``Jobs.scope``.
         """
-        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
-        if runtime is None:
-            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+        runtime: JobsRuntime = _runtime()
 
         return JobsBinding(runtime)
 
@@ -538,17 +538,18 @@ class Jobs:
         TypeError
             When ``identifiers``, ``names`` or ``statuses`` is a single ``str`` instead of a
             collection.
+        ValidationError
+            When the limit of the page is outside ``MINIMUM_PAGE_LIMIT`` to
+            ``MAXIMUM_PAGE_LIMIT``.
         ValueError
-            When the store rejects the pagination, passed on unchanged.
+            When the store rejects the pagination token, passed on unchanged.
         """
         if isinstance(identifiers, str) or isinstance(names, str) or isinstance(statuses, str):
             raise TypeError(
                 "Jobs query identifiers, names and statuses have to be collections, not a str"
             )
 
-        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
-        if runtime is None:
-            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+        runtime: JobsRuntime = _runtime()
 
         return await runtime.query(
             identifiers=None if identifiers is None else frozenset(identifiers),
@@ -623,17 +624,15 @@ class Jobs:
             When used outside of any ``Jobs.scope``.
         ValueError
             When ``job`` is not the ``JobFunction`` registered under its name, before the
-            argument is validated, or when the store rejects the key, the period or the
-            delay. Nothing is stored.
+            argument is validated. Nothing is stored.
         ValidationError
             When the argument is refused by the annotation of the job's argument, its
-            validators or verifiers. Nothing is stored.
+            validators or verifiers, or when the key is empty, or the period or the delay is
+            out of its range. Nothing is stored.
         JobContentRejected
             When the store cannot hold the argument as JSON, nothing is stored.
         """
-        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
-        if runtime is None:
-            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+        runtime: JobsRuntime = _runtime()
 
         return await runtime.schedule(
             job,
@@ -669,9 +668,7 @@ class Jobs:
         JobsMissing
             When used outside of any ``Jobs.scope``.
         """
-        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
-        if runtime is None:
-            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+        runtime: JobsRuntime = _runtime()
 
         return await runtime.unschedule(key)
 
@@ -705,15 +702,16 @@ class Jobs:
             When used outside of any ``Jobs.scope``.
         TypeError
             When ``keys`` is a single ``str`` instead of a collection.
+        ValidationError
+            When the limit of the page is outside ``MINIMUM_PAGE_LIMIT`` to
+            ``MAXIMUM_PAGE_LIMIT``.
         ValueError
-            When the store rejects the pagination, passed on unchanged.
+            When the store rejects the pagination token, passed on unchanged.
         """
         if isinstance(keys, str):
             raise TypeError("Jobs schedules keys have to be a collection, not a str")
 
-        runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
-        if runtime is None:
-            raise JobsMissing("Jobs are not available outside of Jobs.scope")
+        runtime: JobsRuntime = _runtime()
 
         return await runtime.schedules(
             keys=None if keys is None else frozenset(keys),

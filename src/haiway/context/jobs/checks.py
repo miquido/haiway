@@ -38,38 +38,46 @@ def check_time_limit(
         )
 
 
-def check_retry_delay(delay: float) -> None:
-    if isinstance(delay, bool) or not isfinite(delay) or delay < 0 or delay > MAXIMUM_TIME_LIMIT:
+def check_retry_delay(value: float) -> float:
+    if isinstance(value, bool) or not isfinite(value) or value < 0 or value > MAXIMUM_TIME_LIMIT:
         raise ValueError(
             f"Job retry delay has to be finite, not below 0 and at most"
-            f" {MAXIMUM_TIME_LIMIT}: {delay!r}"
+            f" {MAXIMUM_TIME_LIMIT}: {value!r}"
         )
 
+    return value
 
-def check_schedule_key(key: str) -> None:
-    if not key:
+
+def check_schedule_key(value: str) -> str:
+    if not value:
         raise ValueError("Job schedule key must not be empty")
 
+    return value
 
-def check_schedule_period(period: float) -> None:
+
+def check_schedule_period(value: float) -> float:
     if (
-        isinstance(period, bool)
-        or not isfinite(period)
-        or period < MINIMUM_SCHEDULE_PERIOD
-        or period > MAXIMUM_TIME_LIMIT
+        isinstance(value, bool)
+        or not isfinite(value)
+        or value < MINIMUM_SCHEDULE_PERIOD
+        or value > MAXIMUM_TIME_LIMIT
     ):
         raise ValueError(
             f"Job schedule period has to be finite, at least {MINIMUM_SCHEDULE_PERIOD} and at"
-            f" most {MAXIMUM_TIME_LIMIT}: {period!r}"
+            f" most {MAXIMUM_TIME_LIMIT}: {value!r}"
         )
 
+    return value
 
-def check_schedule_delay(delay: float) -> None:
-    if isinstance(delay, bool) or not isfinite(delay) or delay < 0 or delay > MAXIMUM_TIME_LIMIT:
+
+def check_schedule_delay(value: float) -> float:
+    if isinstance(value, bool) or not isfinite(value) or value < 0 or value > MAXIMUM_TIME_LIMIT:
         raise ValueError(
             f"Job schedule delay has to be finite, not below 0 and at most"
-            f" {MAXIMUM_TIME_LIMIT}: {delay!r}"
+            f" {MAXIMUM_TIME_LIMIT}: {value!r}"
         )
+
+    return value
 
 
 def check_page_limit(limit: int) -> None:

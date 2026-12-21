@@ -11,14 +11,6 @@ from typing import Any, Final, Literal, final
 from uuid import UUID, uuid7
 
 from haiway.context import ctx
-from haiway.context.jobs.checks import (
-    check_page_limit,
-    check_retry_delay,
-    check_schedule_delay,
-    check_schedule_key,
-    check_schedule_period,
-    check_time_limit,
-)
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttempt,
@@ -462,9 +454,6 @@ class _PostgresJobs:
     ) -> JobRequest | None:
         runner: UUID = claim.runner
         limits: Mapping[str, float] = claim.limits
-        for name, time_limit in limits.items():
-            check_time_limit(name, time_limit)
-
         if not limits:
             return None  # matches nothing, no statement needed
 
@@ -677,7 +666,6 @@ class _PostgresJobs:
                 arguments = ("failed", None if detail is Missing else detail, None, None)
 
             case JobRetry(delay=delay, detail=detail):
-                check_retry_delay(delay)
                 arguments = ("retried", None if detail is Missing else detail, delay, None)
 
             case JobReturn():
@@ -744,10 +732,8 @@ class _PostgresJobs:
         statuses: Set[JobStatus] | None = query.statuses
         pagination: Pagination = query.pagination
         # the limit is written into the statement, as the exact int it holds: a subclass of int
-        # could compare and render otherwise. A bool is left as it is for the check to refuse
-        # the exact int an int subclass holds, which is written into the statement
+        # could compare and render otherwise
         limit: int = int.__index__(pagination.limit)
-        check_page_limit(limit)
         after: tuple[datetime, UUID] | None = (
             None
             if pagination.token is None
@@ -784,9 +770,6 @@ class _PostgresJobs:
         put: JobSchedulePut,
     ) -> JobSchedule:
         key: str = put.key
-        check_schedule_key(key)
-        check_schedule_period(put.period)
-        check_schedule_delay(put.delay)
         definition: tuple[PostgresValue, ...] = (key, put.name, put.argument, put.period, put.delay)
         # every lock is taken in one order: the job of the occurrence, then the schedule
         with rejecting("schedule"), operation("schedule"):
@@ -904,7 +887,6 @@ class _PostgresJobs:
         pagination: Pagination = query.pagination
         # the exact int an int subclass holds, as the query of jobs takes it
         limit: int = int.__index__(pagination.limit)
-        check_page_limit(limit)
         after: str | None = (
             None
             if pagination.token is None
@@ -1052,11 +1034,7 @@ def PostgresJobStore(
         When ``waking`` is ``"notifications"`` and the ``connection_limit`` of ``pool`` is below
         2: the connection held for listening would leave none for the operations of the store.
         Use a larger pool, or ``waking="polling"``, which works with a single connection. Also
-        from the operations of its session: for a time limit which is not finite, above 0 and
-        at most ``MAXIMUM_TIME_LIMIT`` (365 days) in ``claim``, for a retry delay which is not
-        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, for a limit
-        outside 1 to 1000 or a malformed pagination token in ``query`` and ``schedules``, and
-        for an empty key, a period or a delay out of its range in ``schedule``.
+        from ``query`` and ``schedules`` of its session, for a malformed pagination token.
     JobContentRejected
         From ``record``, ``release`` and ``schedule`` when ``JSONB`` cannot hold the JSON text
         given, for example an escaped ``\\u0000`` or an escaped lone surrogate, text which is not

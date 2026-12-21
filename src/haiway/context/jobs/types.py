@@ -1,9 +1,17 @@
 from collections.abc import Mapping, Sequence, Set
 from datetime import UTC, datetime
-from typing import Literal, Protocol, final
+from typing import Annotated, Literal, Protocol, final
 from uuid import UUID
 
-from haiway.attributes import State
+from haiway.attributes import State, Verifier
+from haiway.context.jobs.checks import (
+    check_page_limit,
+    check_retry_delay,
+    check_schedule_delay,
+    check_schedule_key,
+    check_schedule_period,
+    check_time_limit,
+)
 from haiway.context.observability import Observability, ObservabilityLink
 from haiway.types import Missing, missing
 from haiway.utils.pagination import Pagination
@@ -284,6 +292,19 @@ class JobSpawn(State):
     origin: ObservabilityLink | Missing = Missing
 
 
+def _verified_limits(value: Mapping[str, float]) -> Mapping[str, float]:
+    for name, time_limit in value.items():
+        check_time_limit(name, time_limit)
+
+    return value
+
+
+def _verified_page(value: Pagination) -> Pagination:
+    # the exact int an int subclass holds, the one a store writes into its statement
+    check_page_limit(int.__index__(value.limit))
+    return value
+
+
 @final
 class JobClaim(State):
     """
@@ -296,10 +317,15 @@ class JobClaim(State):
     limits : Mapping[str, float]
         The time limit in seconds of each name requested, finite, above 0 and at most
         ``MAXIMUM_TIME_LIMIT``.
+
+    Raises
+    ------
+    ValidationError
+        When a time limit is out of its range.
     """
 
     runner: UUID
-    limits: Mapping[str, float]
+    limits: Annotated[Mapping[str, float], Verifier(_verified_limits)]
 
 
 @final
@@ -366,10 +392,15 @@ class JobRetry(State):
     detail : str | Missing
         The qualified name of the exception type of the failure being retried, never its
         message, or ``Missing`` when there is none.
+
+    Raises
+    ------
+    ValidationError
+        When the delay is out of its range.
     """
 
     kind: Literal["retried"] = "retried"
-    delay: float
+    delay: Annotated[float, Verifier(check_retry_delay)]
     detail: str | Missing = Missing
 
 
@@ -476,13 +507,18 @@ class JobQuery(State):
     statuses : Set[JobStatus] | None
         Statuses, any of. ``None`` does not filter, an empty set matches nothing.
     pagination : Pagination
-        The page requested.
+        The page requested, its limit from ``MINIMUM_PAGE_LIMIT`` to ``MAXIMUM_PAGE_LIMIT``.
+
+    Raises
+    ------
+    ValidationError
+        When the limit of the page is out of its range.
     """
 
     identifiers: Set[UUID] | None = None
     names: Set[str] | None = None
     statuses: Set[JobStatus] | None = None
-    pagination: Pagination
+    pagination: Annotated[Pagination, Verifier(_verified_page)]
 
 
 @final
@@ -524,7 +560,7 @@ class JobSchedulePut(State):
     Attributes
     ----------
     key : str
-        The key of the schedule.
+        The key of the schedule, not empty.
     name : str
         The registered name of the job to run.
     argument : str
@@ -534,13 +570,18 @@ class JobSchedulePut(State):
         ``MAXIMUM_TIME_LIMIT``.
     delay : float
         Seconds before the first run: finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT``.
+
+    Raises
+    ------
+    ValidationError
+        When the key is empty, or the period or the delay is out of its range.
     """
 
-    key: str
+    key: Annotated[str, Verifier(check_schedule_key)]
     name: str
     argument: str
-    period: float
-    delay: float = 0.0
+    period: Annotated[float, Verifier(check_schedule_period)]
+    delay: Annotated[float, Verifier(check_schedule_delay)] = 0.0
 
 
 @final
@@ -567,11 +608,16 @@ class JobSchedulesQuery(State):
     keys : Set[str] | None
         Keys, any of. ``None`` does not filter, an empty set matches nothing.
     pagination : Pagination
-        The page requested.
+        The page requested, its limit from ``MINIMUM_PAGE_LIMIT`` to ``MAXIMUM_PAGE_LIMIT``.
+
+    Raises
+    ------
+    ValidationError
+        When the limit of the page is out of its range.
     """
 
     keys: Set[str] | None = None
-    pagination: Pagination
+    pagination: Annotated[Pagination, Verifier(_verified_page)]
 
 
 @final

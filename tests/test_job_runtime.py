@@ -361,6 +361,17 @@ async def test_query_refuses_a_bare_string_filter(filters: dict[str, Any]) -> No
 
 
 @mark.asyncio
+@mark.parametrize("limit", (0, 1001))
+async def test_query_refuses_a_page_limit_out_of_its_range(limit: int) -> None:
+    store: QueryingStore = QueryingStore()
+    async with Jobs.scope(store=opening(store)):
+        with raises(ValidationError):
+            await Jobs.query(pagination=Pagination.of(limit=limit))
+
+    assert store.queries == []
+
+
+@mark.asyncio
 async def test_query_passes_the_rejection_of_the_pagination_on() -> None:
     store: QueryingStore = QueryingStore(failing=ValueError("unknown token"))
     async with Jobs.scope(store=opening(store)):
