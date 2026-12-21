@@ -64,30 +64,11 @@ from haiway.postgres.jobs import store as store_module
 from haiway.postgres.jobs import waking as waking_module
 from haiway.types import Missing
 
-# every POSTGRES_* variable resolves when a pool is constructed
-POSTGRES_VARIABLES = (
-    "POSTGRES_ACQUIRE_TIMEOUT",
-    "POSTGRES_CLOSE_TIMEOUT",
-    "POSTGRES_COMMAND_TIMEOUT",
-    "POSTGRES_CONNECTIONS",
-    "POSTGRES_DATABASE",
-    "POSTGRES_HOST",
-    "POSTGRES_PASSWORD",
-    "POSTGRES_PORT",
-    "POSTGRES_SSLMODE",
-    "POSTGRES_STATEMENT_CACHE",
-    "POSTGRES_USER",
-)
-
 RUNNER = UUID(int=1)
 IDENTIFIER = UUID(int=2)
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
 
-
-@pytest.fixture(autouse=True)
-def clear_postgres_environment(monkeypatch: MonkeyPatch) -> None:
-    for name in POSTGRES_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
+pytestmark = pytest.mark.usefixtures("clear_postgres_environment")
 
 
 class _Record:

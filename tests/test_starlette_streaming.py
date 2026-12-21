@@ -22,16 +22,13 @@ from haiway.starlette import (
 )
 from tests.asgi import (
     TRACE_ID_HEADER,
+    ExampleState,
     Result,
     http_scope,
     receive_request,
     running,
     send_request,
 )
-
-
-class ExampleState(State):
-    value: str = "example"
 
 
 @mark.asyncio

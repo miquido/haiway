@@ -17,62 +17,23 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.trace import ProxyTracerProvider, SpanContext, SpanKind, StatusCode, Tracer
 from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises
 
 from haiway import Observability, ObservabilityLevel, ObservabilityLink, ScopeKind, ctx
 from haiway.context.identifier import ContextIdentifier
 from haiway.opentelemetry import OpenTelemetry, OpenTelemetryException, observability
-
-_CONFIGURATION_ATTRIBUTES: Sequence[str] = (
-    "_logger",
-    "_logger_provider",
-    "_meter_provider",
-    "_tracer_provider",
-)
+from tests.opentelemetry_helpers import in_memory_spans, isolated_configuration
 
 
 @fixture(autouse=True)
-def isolated_configuration() -> Iterator[None]:
-    """Keep `OpenTelemetry` process wide configuration from leaking between tests."""
-    snapshot = {name: getattr(OpenTelemetry, name) for name in _CONFIGURATION_ATTRIBUTES}
-    yield
-    for name, value in snapshot.items():
-        setattr(OpenTelemetry, name, value)
+def isolated_opentelemetry_configuration() -> Iterator[None]:
+    yield from isolated_configuration()
 
 
 @fixture
 def spans(monkeypatch: MonkeyPatch) -> Iterator[InMemorySpanExporter]:
-    """Install an in-memory tracer provider for the duration of one test."""
-
-    # OTEL_* in the ambient environment must not decide whether spans are
-    # recorded - an always-on sampler keeps the test independent of the shell
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
-    monkeypatch.delenv("OTEL_TRACES_SAMPLER_ARG", raising=False)
-
-    exporter = InMemorySpanExporter()
-    # shutdown_on_exit=False - the provider is per test, an atexit hook per test
-    # would pile up for the whole session
-    provider = TracerProvider(sampler=ALWAYS_ON, shutdown_on_exit=False)
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-
-    def get_tracer_provider() -> TracerProvider:
-        return provider
-
-    def get_tracer(*args: object, **kwargs: object) -> Tracer:
-        return provider.get_tracer("test")
-
-    # the global tracer provider is set-once, so patch the lookup instead
-    monkeypatch.setattr(trace, "get_tracer_provider", get_tracer_provider)
-    monkeypatch.setattr(trace, "get_tracer", get_tracer)
-
-    OpenTelemetry.autoconfigure()
-
-    yield exporter
-
-    exporter.clear()
+    yield from in_memory_spans(monkeypatch)
 
 
 def _named(

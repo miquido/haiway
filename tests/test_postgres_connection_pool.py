@@ -9,27 +9,7 @@ from haiway.postgres import PostgresException
 from haiway.postgres import client as client_module
 from haiway.postgres.client import PostgresConnectionPool
 
-# every POSTGRES_* variable resolves when a pool is constructed, so the ambient
-# environment would otherwise decide what the tests below observe
-POSTGRES_VARIABLES = (
-    "POSTGRES_ACQUIRE_TIMEOUT",
-    "POSTGRES_CLOSE_TIMEOUT",
-    "POSTGRES_COMMAND_TIMEOUT",
-    "POSTGRES_CONNECTIONS",
-    "POSTGRES_DATABASE",
-    "POSTGRES_HOST",
-    "POSTGRES_PASSWORD",
-    "POSTGRES_PORT",
-    "POSTGRES_SSLMODE",
-    "POSTGRES_STATEMENT_CACHE",
-    "POSTGRES_USER",
-)
-
-
-@pytest.fixture(autouse=True)
-def clear_postgres_environment(monkeypatch: MonkeyPatch) -> None:
-    for name in POSTGRES_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
+pytestmark = pytest.mark.usefixtures("clear_postgres_environment")
 
 
 class _FakePool:

@@ -46,6 +46,9 @@ from haiway.starlette import context as server_context_module
 from haiway.starlette.middleware import _MountTemplates  # pyright: ignore[reportPrivateUsage]
 from tests.asgi import (
     TRACE_ID_HEADER,
+    DisposableState,
+    ExampleDisposable,
+    ExampleState,
     LogCapture,
     Result,
     http_scope,
@@ -59,37 +62,8 @@ from tests.job_helpers import MemoryStore
 _TRACE_ID: UUID = UUID("0af7651916cd43dd8448eb211c80319c")
 
 
-class ExampleState(State):
-    value: str = "example"
-
-
-class DisposableState(State):
-    value: str = "disposable"
-
-
 class PresetState(State):
     value: str = "preset"
-
-
-class ExampleDisposable:
-    def __init__(
-        self,
-        log: MutableSequence[str],
-        /,
-    ) -> None:
-        self.log: MutableSequence[str] = log
-
-    async def __aenter__(self) -> Iterable[State]:
-        self.log.append("enter")
-        return (DisposableState(),)
-
-    async def __aexit__(
-        self,
-        exc_type: Any,
-        exc_val: Any,
-        exc_tb: Any,
-    ) -> None:
-        self.log.append("exit")
 
 
 @mark.asyncio

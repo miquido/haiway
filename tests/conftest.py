@@ -41,3 +41,26 @@ def restore_job_registry() -> Generator[None]:
     registered = dict(JobsRegistry._registry)  # pyright: ignore[reportPrivateUsage]
     yield
     JobsRegistry._registry = registered  # pyright: ignore[reportPrivateUsage]
+
+
+# every POSTGRES_* variable resolves when a pool is constructed, so the ambient
+# environment would otherwise decide what the tests observe
+_POSTGRES_VARIABLES = (
+    "POSTGRES_ACQUIRE_TIMEOUT",
+    "POSTGRES_CLOSE_TIMEOUT",
+    "POSTGRES_COMMAND_TIMEOUT",
+    "POSTGRES_CONNECTIONS",
+    "POSTGRES_DATABASE",
+    "POSTGRES_HOST",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_PORT",
+    "POSTGRES_SSLMODE",
+    "POSTGRES_STATEMENT_CACHE",
+    "POSTGRES_USER",
+)
+
+
+@pytest.fixture
+def clear_postgres_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _POSTGRES_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
