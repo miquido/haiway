@@ -570,6 +570,9 @@ def test_configure_puts_service_details_into_the_exported_resource(
     monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
     monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
     monkeypatch.delenv("OTEL_TRACES_SAMPLER_ARG", raising=False)
+    # and whether the span is sent somewhere when the provider shuts down
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
     monkeypatch.setattr(OpenTelemetry, "_tracer_provider", None)
     monkeypatch.setattr(OpenTelemetry, "_meter_provider", None)
     monkeypatch.setattr(OpenTelemetry, "_logger_provider", None)
