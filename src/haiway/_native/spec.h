@@ -1302,12 +1302,22 @@ walk:
         Py_LeaveRecursiveCall();
         return outcome;
     }
-    case SPEC_ALIAS:
-        /* followed in this frame - one referring back to itself does so through a union or a
-         * container, which recurse */
-        spec = alias_target(state, spec);
-        if (spec == NULL) return AS_IS_FAILED;
-        goto walk;
+    case SPEC_ALIAS: {
+        Spec *target = alias_target(state, spec);
+        if (target == NULL) return AS_IS_FAILED;
+        /* followed in this frame - one referring back to itself through a union or a
+         * container recurses through their guard */
+        if (target->kind != SPEC_ALIAS) {
+            spec = target;
+            goto walk;
+        }
+        /* an alias standing for nothing but an alias - `type A = A` - is followed through
+         * the guard, so a cycle of aliases ends in a RecursionError instead of spinning */
+        if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+        AsIs outcome = validate_as_is(state, target, value, built);
+        Py_LeaveRecursiveCall();
+        return outcome;
+    }
     default:
         PyErr_Format(PyExc_TypeError, "unknown spec kind %d", spec->kind);
         return AS_IS_FAILED;

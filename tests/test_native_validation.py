@@ -2,6 +2,8 @@ import inspect
 import operator
 import os
 import random
+import subprocess  # nosec: B404
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from datetime import date, datetime, time, timedelta
 from enum import IntEnum, StrEnum
@@ -1047,3 +1049,30 @@ def test_a_value_refused_deep_in_a_document_is_reported_at_its_path() -> None:
         "'bytes' is not matching any of the allowed alternatives:"
         " str | float | int | bool | None (5 sub-exceptions)",
     ]
+
+
+@pytest.mark.parametrize(
+    "aliases",
+    [
+        "type A = A",
+        "type A = B\ntype B = A",
+    ],
+)
+def test_alias_referring_only_to_aliases_ends_instead_of_spinning(aliases: str) -> None:
+    # run apart - a walk spinning forever holds the interpreter it runs in
+    program = (
+        f"{aliases}\n"
+        "from haiway.attributes.function import Function\n"
+        "def checked(value: A | int) -> int:\n"
+        "    return value\n"
+        "print(Function(checked)(1))\n"
+    )
+    finished = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert finished.returncode == 0, finished.stderr
+    assert finished.stdout.strip() == "1"
