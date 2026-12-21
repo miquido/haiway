@@ -10,7 +10,7 @@ from typing import Any, Literal, Protocol, TypeVar
 import pytest
 from pytest import mark, raises
 
-from haiway import State, ValidationError
+from haiway import Default, Missing, State, ValidationError
 from haiway.attributes.state import StateMeta
 
 
@@ -490,6 +490,37 @@ def test_defaults_are_carried_over_to_variants() -> None:
 
     assert Defaulted[int](value=1).label == "default"
     assert Defaulted[int](value=1, label="x").label == "x"
+
+
+def test_variant_refuses_missing_default_its_annotation_does_not_accept() -> None:
+    class MissingDefault[T](State):
+        value: T = Missing
+
+    assert MissingDefault().value is Missing
+    with raises(TypeError, match="defaults to Missing"):
+        MissingDefault[int]
+
+
+def test_variant_keeps_declared_default_of_its_origin() -> None:
+    class Defaulted[T](State):
+        value: T = Default(3)
+
+    assert Defaulted[int]().value == 3
+
+
+def test_variant_calls_factory_default_for_each_instance() -> None:
+    calls: list[int] = []
+
+    def make() -> list[int]:
+        calls.append(len(calls))
+        return list(calls)
+
+    class Produced[T](State):
+        value: T = Default(factory=make)
+
+    assert Produced[Sequence[int]]().value == (0,)
+    assert Produced[Sequence[int]]().value == (0, 1)
+    assert calls == [0, 1]
 
 
 def test_specialization_serializes_and_round_trips() -> None:

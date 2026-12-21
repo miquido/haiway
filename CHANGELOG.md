@@ -2,6 +2,24 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.74.4
+
+### Fixed
+
+- A specialization of a generic `State` whose attribute defaults to `Missing` without accepting it
+  (`class Box[T](State): value: T = Missing`, then `Box[int]`) now raises the same `TypeError` as a
+  non-generic class, telling to add `| Missing` to the type, instead of one about `NotRequired`.
+- `Postgres.execute_migrations`: `timeout` takes a `float` and is sent rounded up to whole
+  milliseconds, as `migrate_postgres_jobs` does, instead of truncated to whole seconds, which turned
+  a timeout below one second into `0`, no bound at all. A negative, non-finite or `bool` timeout
+  raises `ValueError` before any statement runs. A cancelled migration run no longer awaits the
+  release of its advisory lock and the reset of `lock_timeout` on the connection the cancelled
+  transaction terminated, and a lock that was never acquired is no longer released, here and in
+  `migrate_postgres_jobs`.
+- Documentation: `Postgres.execute_migrations` needs a pool with `connection_reset="full"` (the
+  default) to guarantee its advisory lock and `lock_timeout` are cleared when the run ends by a
+  failure or a cancellation.
+
 ## 0.74.3
 
 ### Added

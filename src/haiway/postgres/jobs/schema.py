@@ -1,6 +1,5 @@
-from asyncio import CancelledError
 from collections.abc import Sequence
-from math import ceil, isfinite
+from contextlib import AbstractAsyncContextManager
 from typing import Literal, final
 
 from haiway.context import ctx
@@ -11,12 +10,7 @@ from haiway.postgres.jobs.statements import (
     JOBS_SCHEMA_ADVISORY_LOCK_KEY,
     JOBS_SCHEMA_CHECK_STATEMENT,
 )
-from haiway.postgres.state import (
-    MIGRATIONS_ADVISORY_LOCK_STATEMENT,
-    MIGRATIONS_ADVISORY_UNLOCK_STATEMENT,
-    MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT,
-    MIGRATIONS_LOCK_TIMEOUT_STATEMENT,
-)
+from haiway.postgres.locking import locked_session
 from haiway.postgres.types import PostgresException, PostgresRow
 
 __all__ = (
@@ -111,22 +105,20 @@ async def migrate_postgres_jobs(
         When a statement fails, the lock is not acquired within ``timeout``, or the pool is
         entered already. A failed setup is rolled back.
     """
-    if isinstance(timeout, bool) or not isfinite(timeout) or timeout < 0:
-        raise ValueError(f"Schema setup timeout has to be finite and not below 0: {timeout!r}")
-
-    # whole milliseconds, a bound under one never becomes the 0 which disables it
-    lock_timeout: str = f"{ceil(timeout * 1000)}ms"
     async with pool, pool.acquire_connection() as connection:
         ctx.log_info("Setting up the job store schema...")
-        cancelled: bool = False
-        try:
-            with operation("schema setup"):
-                await connection.execute(MIGRATIONS_LOCK_TIMEOUT_STATEMENT, lock_timeout)
-                await connection.execute(
-                    MIGRATIONS_ADVISORY_LOCK_STATEMENT,
-                    JOBS_SCHEMA_ADVISORY_LOCK_KEY,
-                )
-                found: SchemaFound
+        # the session is created outside of the operation, which would translate a refused
+        # timeout into a storage failure. Closing the pool at the end of the setup ends the
+        # session holding the lock and the timeout whatever its cleanup did
+        session: AbstractAsyncContextManager[None] = locked_session(
+            connection,
+            key=JOBS_SCHEMA_ADVISORY_LOCK_KEY,
+            timeout=timeout,
+            subject="job store schema",
+        )
+        found: SchemaFound
+        with operation("schema setup"):
+            async with session:
                 try:
                     async with connection.transaction():
                         # a schema set up already is left alone: creating an index which exists
@@ -139,38 +131,13 @@ async def migrate_postgres_jobs(
                     ctx.log_error("...job store schema setup failed...", exception=exc)
                     raise
 
-            match found:
-                case SchemaComplete() | "blank":
-                    ctx.log_info("...job store schema set up successfully!")
+        match found:
+            case SchemaComplete() | "blank":
+                ctx.log_info("...job store schema set up successfully!")
 
-                case SchemaMissing() as missing:
-                    # no part is created next to parts which exist: nothing tells how they came
-                    # to differ from the schema
-                    error: PostgresException = incomplete(missing)
-                    ctx.log_error("...job store schema setup failed: %s", error)
-                    raise error
-
-        except CancelledError:
-            # a transaction cancelled meanwhile terminated the connection, and closing the
-            # pool ends the session anyway - nothing more is awaited on it
-            cancelled = True
-            raise
-
-        finally:
-            # best effort: the pool is closed at the end of the setup, which ends the session
-            # holding both, and a failure here must not replace the failure of the setup
-            if not cancelled:
-                try:
-                    await connection.execute(
-                        MIGRATIONS_ADVISORY_UNLOCK_STATEMENT,
-                        JOBS_SCHEMA_ADVISORY_LOCK_KEY,
-                    )
-
-                except Exception as exc:
-                    ctx.log_error("Failed to release job store schema lock", exception=exc)
-
-                try:
-                    await connection.execute(MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT)
-
-                except Exception as exc:
-                    ctx.log_error("Failed to reset job store lock timeout", exception=exc)
+            case SchemaMissing() as missing:
+                # no part is created next to parts which exist: nothing tells how they came to
+                # differ from the schema
+                error: PostgresException = incomplete(missing)
+                ctx.log_error("...job store schema setup failed: %s", error)
+                raise error
