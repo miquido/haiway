@@ -104,7 +104,7 @@ Migration notes follow each item.
   (`resolve_attribute` keeps and ignores `recursion_guard`); the constant attribute classes share
   one base; the native validation checks and builds a value in one walker; native descriptions
   are built by one helper; the concurrency helpers share one bounded-spawn core and
-  `ContextTaskGroup.run` is an instance method; `ctx.record_*` share one dispatch; the RabbitMQ
+  `ContextTaskGroup.run` is an instance method; the RabbitMQ
   client keeps its connection and settings as records and has no internal base class; the
   Starlette and FastAPI factories share one middleware stack builder.
 
