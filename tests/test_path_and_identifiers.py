@@ -52,14 +52,8 @@ def test_cached_path_reads_and_updates_every_time() -> None:
 
 
 def test_path_still_refuses_what_is_not_an_attribute() -> None:
-    try:
+    with pytest.raises(AttributeError, match="has no attribute 'missing'"):
         Branch._.missing  # noqa: B018  # pyright: ignore[reportAttributeAccessIssue]
-
-    except AttributeError, AssertionError:
-        pass
-
-    else:
-        raise AssertionError("an attribute which does not exist was reached")
 
 
 def test_random_identifier_is_a_version_four_uuid() -> None:

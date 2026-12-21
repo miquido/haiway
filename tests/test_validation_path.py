@@ -248,3 +248,14 @@ def test_reported_validation_error_is_extended_rather_than_nested() -> None:
 
     assert exception.value.path == (".value", "[2]")
     assert isinstance(exception.value.cause, ValueError)
+
+
+def test_updating_a_typed_dict_key_reports_the_construction_path() -> None:
+    root: Root = Root(**root_payload())
+    with raises(ValidationError) as constructed:
+        Root(**root_payload(middle=middle_payload(typed={"number": "invalid"})))
+
+    with raises(ValidationError) as updated:
+        Root._.middle.typed["number"](root, "invalid")
+
+    assert updated.value.path == constructed.value.path == (".middle", ".typed", '["number"]')

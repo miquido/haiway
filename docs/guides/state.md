@@ -833,8 +833,62 @@ AttributeRequirement.equal(
 tests or guard clauses. Use paths for bulk updates in performance-sensitive code—they only rebuild
 the segments that actually change.
 
-Paths support nested attribute traversal, indexing into sequences and tuples, mapping access for
-`str` and `int` keys, and optional container access for unions shaped like `T | None`.
+What a requirement checks is its `condition`, one record for each kind of check: `RequirementEqual`,
+`RequirementNotEqual`, `RequirementTextMatch`, `RequirementContains`, `RequirementContainsAny` and
+`RequirementContainedIn` carry the `path` and the `value` (or `values`) they compare,
+`RequirementAnd` and `RequirementOr` the `left` and `right` requirements they combine.
+`RequirementCondition` is their union, so a match over it translates a requirement into another
+form, such as a query filter, and the type checker tells when a case is missing:
+
+```python
+from haiway import (
+    AttributeRequirement,
+    RequirementAnd,
+    RequirementCondition,
+    RequirementContainedIn,
+    RequirementContains,
+    RequirementContainsAny,
+    RequirementEqual,
+    RequirementNotEqual,
+    RequirementOr,
+    RequirementTextMatch,
+)
+
+def to_filter(condition: RequirementCondition[User]) -> str:
+    match condition:
+        case RequirementEqual(path=path, value=value):
+            return f"{'.'.join(map(str, path.serialized_components))} = {value!r}"
+
+        case RequirementContainedIn(path=path, values=values):
+            return f"{'.'.join(map(str, path.serialized_components))} IN {tuple(values)!r}"
+
+        case RequirementAnd(left=left, right=right):
+            return f"({to_filter(left.condition)} AND {to_filter(right.condition)})"
+
+        case RequirementOr(left=left, right=right):
+            return f"({to_filter(left.condition)} OR {to_filter(right.condition)})"
+
+        case RequirementNotEqual() | RequirementTextMatch() | RequirementContains() | RequirementContainsAny():
+            raise NotImplementedError("not supported by this filter")
+
+requirement = AttributeRequirement[User].equal("Alice", User._.profile.name) & (
+    AttributeRequirement[User].contained_in(("admin", "owner"), User._.roles[0])
+)
+assert to_filter(requirement.condition) == (
+    "(profile.name = 'Alice' AND roles.0 IN ('admin', 'owner'))"
+)
+```
+
+Paths follow the attributes the class resolved for its annotations: nested `State` fields,
+attributes of other classes (such as dataclasses) by their own annotations, items of sequences and
+mappings (`str` and `int` keys), elements of tuples, including the variadic part of
+`tuple[int, *tuple[T, ...]]` where the position tells the element apart, and keys of a `TypedDict`
+as items (`path["key"]`, not `path.key`). An optional, like `T | None` or `T | Missing`, is gone
+through to the one type it holds when present, through `type` aliases as well. A path which can't be
+followed is refused when it is built: an attribute or a key the type doesn't declare, a union of
+several types, an item of a set (it has no positions). Applying a path to a value of another type
+than the one it declares raises a `TypeError`, and an attribute missing from the value raises its
+own `AttributeError`.
 
 `path.components` and `str(path)` use Python attribute names. Fields declared with an `Alias` are
 stored under the alias by `to_mapping`, so queries and filters against stored data should use
@@ -868,10 +922,9 @@ for component in path.serialized_components:
 assert located == "Book"
 ```
 
-Resolution works through nested `State` fields, `T | None` unions, sequences, tuples, mappings,
-`Annotated` types, `TypedDict` and `type` aliases. A field without an alias keeps its Python name.
-Mapping keys are always returned as strings, so a `Mapping[int, T]` key `3` becomes `"3"`, matching
-the JSON object keys.
+Resolution works through every step a path can take, as described above. A field without an alias
+keeps its Python name. Mapping keys are always returned as strings, so a `Mapping[int, T]` key `3`
+becomes `"3"`, matching the JSON object keys.
 
 ### Example: Complex State Management
 

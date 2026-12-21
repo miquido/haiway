@@ -1,9 +1,21 @@
 from collections.abc import Sequence
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
-from haiway import AttributePath, AttributeRequirement, State
+from haiway import (
+    AttributePath,
+    AttributeRequirement,
+    RequirementAnd,
+    RequirementContainedIn,
+    RequirementContains,
+    RequirementContainsAny,
+    RequirementEqual,
+    RequirementNotEqual,
+    RequirementOr,
+    RequirementTextMatch,
+    State,
+)
 
 
 class Example(State):
@@ -22,9 +34,9 @@ text_example = TextExample(text="Alpha beta, gamma - delta.")
 def test_equal_requirement() -> None:
     path = Example._.x
     req = AttributeRequirement.equal(1, path)
-    assert req.lhs is path
-    assert req.operator == "equal"
-    assert req.rhs == 1
+    assert isinstance(req.condition, RequirementEqual)
+    assert req.condition.path is path
+    assert req.condition.value == 1
     assert req.check(example)
     assert req.check(example, raise_exception=False)
     with pytest.raises(ValueError):
@@ -35,9 +47,9 @@ def test_equal_requirement() -> None:
 def test_not_equal_requirement() -> None:
     path = Example._.x
     req = AttributeRequirement.not_equal(1, path)
-    assert req.lhs is path
-    assert req.operator == "not_equal"
-    assert req.rhs == 1
+    assert isinstance(req.condition, RequirementNotEqual)
+    assert req.condition.path is path
+    assert req.condition.value == 1
     assert req.check(Example(x=2, ys=[1, 2, 3]))
     assert req.check(Example(x=2, ys=[1, 2, 3]), raise_exception=False)
     with pytest.raises(ValueError):
@@ -48,9 +60,9 @@ def test_not_equal_requirement() -> None:
 def test_contains_requirement() -> None:
     path = Example._.ys
     req = AttributeRequirement.contains(2, path)
-    assert req.lhs is path
-    assert req.operator == "contains"
-    assert req.rhs == 2
+    assert isinstance(req.condition, RequirementContains)
+    assert req.condition.path is path
+    assert req.condition.value == 2
     assert req.check(example)
     assert req.check(example, raise_exception=False)
     with pytest.raises(ValueError):
@@ -61,9 +73,9 @@ def test_contains_requirement() -> None:
 def test_contains_any_requirement() -> None:
     path = Example._.ys
     req = AttributeRequirement[Example].contains_any([2, 4], path)
-    assert req.lhs is path
-    assert req.operator == "contains_any"
-    assert req.rhs == [2, 4]
+    assert isinstance(req.condition, RequirementContainsAny)
+    assert req.condition.path is path
+    assert req.condition.values == [2, 4]
     assert req.check(example)
     assert req.check(example, raise_exception=False)
     with pytest.raises(ValueError):
@@ -74,9 +86,10 @@ def test_contains_any_requirement() -> None:
 def test_contained_in_requirement() -> None:
     path = Example._.x
     req = AttributeRequirement.contained_in([1, 2], path)
-    assert req.lhs == [1, 2]
-    assert req.operator == "contained_in"
-    assert req.rhs is path
+    # the path and the values are kept as they are by every other condition, never swapped
+    assert isinstance(req.condition, RequirementContainedIn)
+    assert req.condition.path is path
+    assert req.condition.values == [1, 2]
     assert req.check(example)
     assert req.check(example, raise_exception=False)
     with pytest.raises(ValueError):
@@ -104,16 +117,16 @@ def test_logical_and_or_requirements() -> None:
     req1 = AttributeRequirement.equal(1, path_x)
     req2 = AttributeRequirement.contains(2, path_ys)
     and_req = req1 & req2
-    assert and_req.lhs is req1
-    assert and_req.operator == "and"
-    assert and_req.rhs is req2
+    assert isinstance(and_req.condition, RequirementAnd)
+    assert and_req.condition.left is req1
+    assert and_req.condition.right is req2
     assert and_req.check(example)
     with pytest.raises(ValueError):
         and_req.check(Example(x=1, ys=[3, 4]))
     or_req = req1 | req2
-    assert or_req.lhs is req1
-    assert or_req.operator == "or"
-    assert or_req.rhs is req2
+    assert isinstance(or_req.condition, RequirementOr)
+    assert or_req.condition.left is req1
+    assert or_req.condition.right is req2
     assert or_req.check(Example(x=1, ys=[3, 4]))
     assert or_req.check(Example(x=2, ys=[1, 2]))
     with pytest.raises(ValueError):
@@ -135,6 +148,39 @@ def test_immutability() -> None:
     path = cast(AttributePath[Example, int], Example._.x)
     req = AttributeRequirement.equal(1, path)
     with pytest.raises(AttributeError):
-        req.lhs = path
+        req.condition = req.condition  # pyright: ignore[reportAttributeAccessIssue]
     with pytest.raises(AttributeError):
-        del req.rhs
+        del req.condition  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(AttributeError):
+        req.condition.path = path  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_text_match_requirement_holds_its_term() -> None:
+    path = TextExample._.text
+    req = AttributeRequirement.text_match("beta", path)
+    assert isinstance(req.condition, RequirementTextMatch)
+    assert req.condition.path is path
+    assert req.condition.value == "beta"
+
+
+@pytest.mark.parametrize(
+    ("requirement", "text"),
+    (
+        (AttributeRequirement.equal(1, Example._.x), "x equal 1"),
+        (AttributeRequirement.not_equal(1, Example._.x), "x not_equal 1"),
+        (AttributeRequirement.text_match("a b", TextExample._.text), "text text_match a b"),
+        (AttributeRequirement.contains(1, Example._.ys), "ys contains 1"),
+        (AttributeRequirement.contains_any([1], Example._.ys), "ys contains_any [1]"),
+        (AttributeRequirement.contained_in([1], Example._.x), "[1] contained_in x"),
+        (
+            AttributeRequirement.equal(1, Example._.x) & AttributeRequirement.equal(2, Example._.x),
+            "(x equal 1 and x equal 2)",
+        ),
+        (
+            AttributeRequirement.equal(1, Example._.x) | AttributeRequirement.equal(2, Example._.x),
+            "(x equal 1 or x equal 2)",
+        ),
+    ),
+)
+def test_requirement_text_is_kept(requirement: AttributeRequirement[Any], text: str) -> None:
+    assert str(requirement) == text
