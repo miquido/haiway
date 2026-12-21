@@ -59,7 +59,7 @@ from haiway.postgres import (
     migrate_postgres_jobs,
 )
 from haiway.postgres import client as client_module
-from haiway.postgres import state as state_module
+from haiway.postgres import locking as locking_module
 from haiway.postgres.jobs import statements as statements_module
 from haiway.postgres.jobs import store as store_module
 from haiway.postgres.jobs import waking as waking_module
@@ -1357,7 +1357,7 @@ async def test_migrate_of_an_incomplete_schema_raises_naming_what_it_lacks_and_c
 
     statements = [statement.strip() for statement, _ in pool.connection.calls]
     assert statements_module.JOBS_SCHEMA.strip() not in statements
-    assert state_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
+    assert locking_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
     assert pool.closed == 1
 
 
@@ -1370,9 +1370,9 @@ async def test_migrate_runs_the_schema_in_one_transaction_under_a_lock(
     connection_pool, pool = _pool(monkeypatch, schema_present=schema_present)
     await migrate_postgres_jobs(connection_pool, timeout=7)
     assert [(statement.strip(), args) for statement, args in pool.connection.calls] == [
-        (state_module.MIGRATIONS_LOCK_TIMEOUT_STATEMENT.strip(), ("7000ms",)),
+        (locking_module.MIGRATIONS_LOCK_TIMEOUT_STATEMENT.strip(), ("7000ms",)),
         (
-            state_module.MIGRATIONS_ADVISORY_LOCK_STATEMENT.strip(),
+            locking_module.MIGRATIONS_ADVISORY_LOCK_STATEMENT.strip(),
             (statements_module.JOBS_SCHEMA_ADVISORY_LOCK_KEY,),
         ),
         ("BEGIN", ()),
@@ -1381,10 +1381,10 @@ async def test_migrate_runs_the_schema_in_one_transaction_under_a_lock(
         *(() if schema_present else ((statements_module.JOBS_SCHEMA.strip(), ()),)),
         ("COMMIT", ()),
         (
-            state_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip(),
+            locking_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip(),
             (statements_module.JOBS_SCHEMA_ADVISORY_LOCK_KEY,),
         ),
-        (state_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip(), ()),
+        (locking_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip(), ()),
     ]
     assert pool.closed == 1
 
@@ -1430,7 +1430,7 @@ async def test_migrate_releases_lock_and_pool_when_the_schema_fails(
 
     statements = [statement.strip() for statement, _ in pool.connection.calls]
     assert "ROLLBACK" in statements
-    assert state_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
+    assert locking_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() in statements
     assert pool.closed == 1
 
 
@@ -1444,8 +1444,8 @@ async def test_migrate_awaits_nothing_more_when_cancelled_in_the_schema(
         await migrate_postgres_jobs(connection_pool)
 
     statements = [statement.strip() for statement, _ in pool.connection.calls]
-    assert state_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() not in statements
-    assert state_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip() not in statements
+    assert locking_module.MIGRATIONS_ADVISORY_UNLOCK_STATEMENT.strip() not in statements
+    assert locking_module.MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT.strip() not in statements
     assert pool.closed == 1
 
 

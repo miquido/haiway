@@ -173,8 +173,8 @@ broken path to the server, so handle it where re-running the work is safe.
 reset query runs, which unlocks advisory locks, closes cursors, removes `LISTEN` registrations and
 restores session settings. `"minimal"` keeps the first two steps and skips the reset query, which
 saves one round trip per use. Choose it only for a pool whose users leave no session state behind,
-such as the pool of the [job store](#the-pool). The pool exposes the resolved `connection_limit` as
-a read-only property.
+such as the pool of the [job store](#the-pool), and not for the one running
+[migrations](#migrations). The pool exposes the resolved `connection_limit` as a read-only property.
 
 `acquire_listening_connection()` lends the `asyncpg` connection of the pool itself, for `LISTEN`
 with its `add_listener`, which a released connection loses. It counts against `connection_limit` and
@@ -356,6 +356,23 @@ async with ctx.scope("migrations", disposables=(PostgresConnectionPool(),)):
 The runner ensures a `migrations` table exists, reads the current version, and applies any pending
 entries in numeric order. Each migration executes inside its own transaction and appends an entry to
 the table once complete.
+
+The runner holds a session advisory lock for the whole run, so concurrent migrators wait for each
+other. `timeout` bounds how long any statement may wait for a lock, the advisory lock included: it
+is set as PostgreSQL `lock_timeout` for the migration session, in seconds rounded up to whole
+milliseconds, `300` by default and `0` to disable the bound. A negative, non-finite or `bool` value
+raises `ValueError` before any statement runs.
+
+```python
+async with ctx.scope("migrations", disposables=(PostgresConnectionPool(),)):
+    await Postgres.execute_migrations("my_app.db.migrations", timeout=30.0)
+```
+
+The lock and the timeout belong to the session of the connection. The runner releases and resets
+them when it ends, except after a cancellation, and after a failure only as far as the connection
+still allows. A pool created with `connection_reset="full"`, the default, clears whatever is left
+when the connection returns to it; a `"minimal"` pool does not, and would hand the connection to its
+next user still holding the lock. Run migrations through a `"full"` pool.
 
 ```sql
 CREATE TABLE migrations (

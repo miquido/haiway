@@ -12,6 +12,7 @@ from typing import Final, NamedTuple
 from haiway.attributes import State
 from haiway.context import ctx
 from haiway.helpers import statemethod
+from haiway.postgres.locking import locked_session
 from haiway.postgres.observability import (
     OPERATION_DURATION_METRIC,
     OPERATION_RETRIED_EVENT,
@@ -417,7 +418,7 @@ class Postgres(State):
         self,
         migrations: Sequence[PostgresMigrating] | str,
         /,
-        timeout: int = 300,
+        timeout: float = 300,
     ) -> None:
         """Run sequential migrations against the current database.
 
@@ -435,22 +436,31 @@ class Postgres(State):
         still has to execute, and no automatic repair is possible once the
         database has moved on, so the finding is reported for a human to judge.
 
+        The advisory lock and ``lock_timeout`` belong to the session of the
+        connection. They are released and reset when the run ends, unless it is
+        cancelled, and on a failure only as far as the connection still allows.
+        A pool created with ``connection_reset="full"`` (the default) clears
+        what is left when the connection returns to it, one with ``"minimal"``
+        does not, so run migrations through a ``"full"`` pool.
+
         Parameters
         ----------
         migrations : Sequence[PostgresMigrating] | str
             Explicit sequence of migration callables or dotted package path used
             for discovery.
-        timeout : int, default=300
+        timeout : float, default=300
             Seconds any single statement may wait for a lock before raising, set
             as PostgreSQL ``lock_timeout`` for the whole migration session. It
             bounds acquiring the advisory lock and, because the setting is not
             statement scoped, every lock a migration itself waits on. ``0``
-            disables the bound.
+            disables the bound, a positive value is rounded up to whole
+            milliseconds.
 
         Raises
         ------
         ValueError
-            If discovered migration modules are not numbered continuously from
+            If ``timeout`` is not finite, is negative or is a ``bool``, before
+            any statement runs. If discovered migration modules are not numbered continuously from
             ``migration_0``, or if the recorded database version exceeds the
             number of available migrations.
         Exception
@@ -478,15 +488,12 @@ class Postgres(State):
                 migration_sequence = [_provided_migration(migration) for migration in migrations]
 
             connection: PostgresConnection = ctx.state(PostgresConnection)
-            try:
-                await connection.execute(
-                    MIGRATIONS_LOCK_TIMEOUT_STATEMENT,
-                    f"{int(timeout)}s",
-                )
-                await connection.execute(
-                    MIGRATIONS_ADVISORY_LOCK_STATEMENT,
-                    MIGRATIONS_ADVISORY_LOCK_KEY,
-                )
+            async with locked_session(
+                connection,
+                key=MIGRATIONS_ADVISORY_LOCK_KEY,
+                timeout=timeout,
+                subject="migration",
+            ):
                 # make sure migrations table exists and matches the expected shape
                 await connection.execute(MIGRATIONS_TABLE_CREATE_STATEMENT)
                 await connection.execute(MIGRATIONS_TABLE_UPGRADE_STATEMENT)
@@ -539,35 +546,6 @@ class Postgres(State):
                         ctx.log_info(f"...migration {current_version + idx} completed...")
 
                 ctx.log_info("...migrations completed successfully!")
-
-            finally:
-                # a failed migration commonly leaves the connection unusable, so
-                # cleanup failures are reported rather than allowed to replace
-                # the exception explaining why migrations failed. asyncpg also
-                # runs pg_advisory_unlock_all() and RESET ALL when releasing the
-                # connection, so this is best-effort tidying rather than required
-                try:
-                    await connection.execute(
-                        MIGRATIONS_ADVISORY_UNLOCK_STATEMENT,
-                        MIGRATIONS_ADVISORY_LOCK_KEY,
-                    )
-
-                except Exception as exc:
-                    ctx.log_error(
-                        "...failed to release migration lock state...",
-                        exception=exc,
-                    )
-
-                try:
-                    await connection.execute(
-                        MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT,
-                    )
-
-                except Exception as exc:
-                    ctx.log_error(
-                        "...failed to reset migration lock timeout...",
-                        exception=exc,
-                    )
 
     @statemethod
     async def fetch_one(
@@ -733,20 +711,6 @@ BEGIN
 END $upgrade$;\
 """
 MIGRATIONS_ADVISORY_LOCK_KEY: Final[int] = 1264456023
-MIGRATIONS_ADVISORY_LOCK_STATEMENT: Final[str] = """\
-SELECT pg_advisory_lock($1::BIGINT);\
-"""
-MIGRATIONS_ADVISORY_UNLOCK_STATEMENT: Final[str] = """\
-SELECT pg_advisory_unlock($1::BIGINT);\
-"""
-# plain SET cannot be parameterized, set_config can
-MIGRATIONS_LOCK_TIMEOUT_STATEMENT: Final[str] = """\
-SELECT set_config('lock_timeout', $1, false);\
-"""
-# RESET restores the configured default instead of pinning the pooled connection to 0
-MIGRATIONS_LOCK_TIMEOUT_RESET_STATEMENT: Final[str] = """\
-RESET lock_timeout;\
-"""
 # ordered by the serial primary key, so the rows line up with the migration
 # sequence positionally the same way the applied count does
 APPLIED_MIGRATIONS_FETCH_STATEMENT: Final[str] = """\

@@ -187,7 +187,8 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
     # every key an attribute can be provided under, by the name of the attribute
     __ALLOWED_FIELDS__: Mapping[str, str]
     __DESCRIPTION__: str | None
-    __DEFAULTED__: Set[str]
+    # the defaults as declared - a value, a `DefaultValue` or `Missing` - inherited ones included
+    __DEFAULTS__: Mapping[str, Any]
     __ANNOTATED__: Mapping[str, Any]
     # held by a generic class alone, filled in place when first asked for
     __SPECIALIZATIONS__: MutableMapping[tuple[Any, ...], Any]
@@ -240,16 +241,6 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
         # name, as in `str: str = "text"` resolving to `"text"`. the keys do not
         # depend on that, which is why the annotations are resolved again below
         names: tuple[str, ...] = tuple(_attribute_annotations(namespace))
-        # a specialized generic re-collects the fields of its origin, whose
-        # defaults are no longer class attributes - they are carried over from
-        # the fields the origin already resolved them into. a specialization is
-        # the only class with a base declaring fields, and it has exactly one
-        defaults: MutableMapping[str, Any] = {
-            field.name: field.default
-            for base in bases
-            for field in getattr(base, "__FIELDS__", ())
-            if field.default is not None
-        }
         # the declared defaults have to leave the namespace - `type.__new__`
         # refuses a slot shadowed by a class variable of the same name, and a
         # surviving one would win over the slot descriptor
@@ -259,7 +250,6 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
         for key, default in declared_defaults.items():
             _refuse_mutable_default(name, key, default)
 
-        defaults.update(declared_defaults)
         # resolved again, now that no declared default can answer for a type of
         # the same name - see the note on the names above
         declared: Mapping[str, Any] = _attribute_annotations(namespace)
@@ -291,12 +281,16 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
         )
 
         # with the defaults gone from the namespace and a descriptor in place
-        # of each of them, having a default can no longer be told by looking the
-        # name up on the class - it is recorded here and inherited explicitly
-        defaulted: Set[str] = frozenset(declared_defaults.keys()).union(
-            *(getattr(base, "__DEFAULTED__", ()) for base in bases)
-        )
-        cls.__DEFAULTED__ = defaulted  # pyright: ignore[reportConstantRedefinition]
+        # of each of them, a default can no longer be looked up on the class - the
+        # declared ones are kept here, as declared, and inherited explicitly. a
+        # specialized generic re-collects the fields of its origin, reading them
+        # from there - it is the only class with a base declaring fields
+        defaults: MutableMapping[str, Any] = {}
+        for base in reversed(bases):
+            defaults.update(getattr(base, "__DEFAULTS__", {}))
+
+        defaults.update(declared_defaults)
+        cls.__DEFAULTS__ = defaults  # pyright: ignore[reportConstantRedefinition]
 
         # a specialized generic declares nothing of its own, so it resolves the
         # annotations of its origin - which were resolved there before the descriptors
@@ -320,7 +314,7 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
             # a generic which is not specialized stands for its defaults (PEP 696), and
             # for anything where a parameter declares none
             parameters=parameters or unspecialized_defaults(cls),
-            defaults=defaulted,
+            defaults=defaults.keys(),
             annotations=annotations,
         )
 
