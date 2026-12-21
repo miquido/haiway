@@ -30,7 +30,7 @@ def logs(monkeypatch: MonkeyPatch) -> Iterator[InMemoryLogRecordExporter]:
         OpenTelemetry._logger_provider,
         OpenTelemetry._logger,
     )
-    OpenTelemetry.autoconfigure(service="test-service")
+    OpenTelemetry.autoconfigure()
 
     yield exporter
 

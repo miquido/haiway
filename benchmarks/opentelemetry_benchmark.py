@@ -98,7 +98,7 @@ def configure_providers() -> None:
         BatchLogRecordProcessor(DropLogs(), max_queue_size=1 << 20, schedule_delay_millis=200)
     )
     set_logger_provider(logger_provider)
-    OpenTelemetry.autoconfigure(service="benchmark", version="0")
+    OpenTelemetry.autoconfigure()
 
 
 def backend(setup: str) -> Observability | logging.Logger:

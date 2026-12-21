@@ -55,7 +55,7 @@ def logs(
     provider = LoggerProvider(shutdown_on_exit=False)
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     monkeypatch.setattr(observability, "get_logger_provider", lambda: provider)
-    OpenTelemetry.autoconfigure(service="test-service")
+    OpenTelemetry.autoconfigure()
 
     yield exporter
 
@@ -86,7 +86,7 @@ def telemetry(
         OpenTelemetry._logger_provider,
         OpenTelemetry._logger,
     )
-    OpenTelemetry.autoconfigure(service="test-service")
+    OpenTelemetry.autoconfigure()
 
     yield spans, reader
 

@@ -66,12 +66,13 @@ variables, or auto-instrumentation, bind Haiway to those global providers instea
 ```python
 from haiway.opentelemetry import OpenTelemetry
 
-OpenTelemetry.autoconfigure(
-    service="my-service",
-    version="1.0.0",
-    environment="production",
-)
+OpenTelemetry.autoconfigure()
 ```
+
+`autoconfigure()` takes no service name, version or environment: the resource of an installed SDK
+provider is fixed when the provider is built, so the service identity is whatever the installed
+providers carry - typically set through the `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`
+environment variables, or by the code that built them.
 
 OpenTelemetry providers can only be installed once per process, and each signal has its own global
 slot. `configure()` resolves the tracer, meter, and logger providers independently: any provider
@@ -93,13 +94,14 @@ provider yet, every global one is still a non-exporting proxy - that is reported
 than raised, since providers may be installed later, but until then telemetry is discarded and
 scopes report a zero trace identifier.
 
-Both `configure()` and `autoconfigure()` raise `OpenTelemetryException` when `service` is empty, and
-`observability()` raises it when neither has been called yet.
+`configure()` raises `OpenTelemetryException` when `service` is empty, and `observability()` raises
+it when neither `configure()` nor `autoconfigure()` has been called yet.
 
 Telemetry is attributed to an instrumentation scope named `haiway`, carrying the installed Haiway
 version - the scope names the library producing telemetry. The service is identified by the resource
-attributes, per the OpenTelemetry specification, which is what `autoconfigure()` relies on - there
-the resource belongs to the externally installed providers.
+attributes, per the OpenTelemetry specification. `configure()` writes its `service`, `version` and
+`environment` into the resource of the providers it builds; `autoconfigure()` leaves the resource to
+the externally installed providers.
 
 ### Flushing and Shutdown
 

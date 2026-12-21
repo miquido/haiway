@@ -47,9 +47,6 @@ from tests.asgi import (
 )
 
 _CONFIGURATION_ATTRIBUTES: Sequence[str] = (
-    "service",
-    "version",
-    "environment",
     "_logger",
     "_logger_provider",
     "_meter_provider",
@@ -92,11 +89,7 @@ def spans(monkeypatch: MonkeyPatch) -> Iterator[InMemorySpanExporter]:
     monkeypatch.setattr(trace, "get_tracer_provider", get_tracer_provider)
     monkeypatch.setattr(trace, "get_tracer", get_tracer)
 
-    OpenTelemetry.autoconfigure(
-        service="test-service",
-        version="1.2.3",
-        environment="test",
-    )
+    OpenTelemetry.autoconfigure()
 
     yield exporter
 
@@ -500,7 +493,7 @@ def logs(
     provider = LoggerProvider(shutdown_on_exit=False)
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     monkeypatch.setattr(observability, "get_logger_provider", lambda: provider)
-    OpenTelemetry.autoconfigure(service="test-service", version="1.2.3", environment="test")
+    OpenTelemetry.autoconfigure()
 
     yield exporter
 
