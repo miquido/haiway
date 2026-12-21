@@ -3,7 +3,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from functools import reduce
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import pytest
 
@@ -115,6 +115,64 @@ def test_validated_alternative_of_a_union_is_checked_through_what_it_validates(
 ) -> None:
     # an iterable is made a snapshot first - the alternative it is is checked as a sequence
     assert Holder[Iterable[int] | str](value=given).value == expected
+
+
+class _RefusingInts(type):
+    def __instancecheck__(cls, instance: Any) -> bool:
+        if type(instance) is int:
+            raise ValueError("refused")
+
+        return False
+
+
+class Refusing(metaclass=_RefusingInts):
+    pass
+
+
+def test_union_tries_the_next_alternative_after_one_failing_to_be_checked() -> None:
+    # an ordinary failure of checking an alternative refuses it - the next one is tried
+    assert Holder[Refusing | int](value=1).value == 1
+
+
+class Exhausting:
+    @classmethod
+    def validate(cls, value: Any) -> Self:
+        raise MemoryError()
+
+
+class Recursing:
+    @classmethod
+    def validate(cls, value: Any) -> Self:
+        raise RecursionError("maximum recursion depth exceeded")
+
+
+@pytest.mark.parametrize(
+    ("alternative", "error"),
+    ((Recursing, RecursionError), (Exhausting, MemoryError)),
+)
+def test_union_passes_on_running_out_of_depth_or_memory(
+    alternative: type[Any],
+    error: type[Exception],
+) -> None:
+    # an alternative which ran out refused nothing - the next one is not tried
+    with pytest.raises(ValidationError) as raised:
+        Holder[alternative | str](value=1)
+
+    assert type(raised.value.cause) is error
+
+
+type _Tree = int | Sequence[_Tree]
+
+
+def test_union_passes_on_a_value_nested_beyond_the_stack() -> None:
+    value: Any = 1
+    for _ in range(1_000_000):
+        value = [value]
+
+    with pytest.raises(ValidationError) as raised:
+        Holder[_Tree](value=value)
+
+    assert type(raised.value.cause) is RecursionError
 
 
 class FailingPathLike:

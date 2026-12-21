@@ -1059,7 +1059,8 @@ def test_a_value_refused_deep_in_a_document_is_reported_at_its_path() -> None:
     ],
 )
 def test_alias_referring_only_to_aliases_ends_instead_of_spinning(aliases: str) -> None:
-    # run apart - a walk spinning forever holds the interpreter it runs in
+    # run apart - a walk spinning forever holds the interpreter it runs in. It ends in a
+    # RecursionError, which the union passes on rather than trying the next alternative
     program = (
         f"{aliases}\n"
         "from haiway.attributes.function import Function\n"
@@ -1074,5 +1075,5 @@ def test_alias_referring_only_to_aliases_ends_instead_of_spinning(aliases: str) 
         timeout=60,
         check=False,
     )
-    assert finished.returncode == 0, finished.stderr
-    assert finished.stdout.strip() == "1"
+    assert finished.returncode == 1, finished.stderr
+    assert "RecursionError" in finished.stderr

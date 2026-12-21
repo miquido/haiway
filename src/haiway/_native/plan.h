@@ -720,8 +720,9 @@ compile_plan(PyObject *mod, PyObject *args)
     plan->pure = PURITY_UNKNOWN;
     plan->validates_itself = 0;
     plan->count = n;
-    plan->names = PyTuple_New(2 * n);
-    plan->json_keys = PyTuple_New(n);
+    /* filled while the defaults are validated, see `untracked_tuple` */
+    plan->names = untracked_tuple(2 * n);
+    plan->json_keys = untracked_tuple(n);
     plan->keys = PyDict_New();
     plan->cached = PyList_New(0);
     /* room for every name and alias at most half full, so a search always ends */
@@ -793,6 +794,9 @@ compile_plan(PyObject *mod, PyObject *args)
             }
         }
     }
+
+    track_whole(plan->names);
+    track_whole(plan->json_keys);
 
     plan->validates_itself = validates_itself(state, type);
     if (plan->validates_itself < 0) goto fail;

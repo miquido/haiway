@@ -534,9 +534,21 @@ alias_target(ModuleState *state, Spec *spec)
     return published;
 }
 
+/* a snapshot made here, kept from the collector before any code of the user runs: nothing
+ * else holds it then, and nothing can find it until `finish_elements` hands it over - so it
+ * can be changed in place, its hash never computed. Changed only after code of the user ran
+ * for the elements before, it could have been found, hashed and let go of again, which no
+ * count of its references tells */
+static inline PyObject *
+private_snapshot(PyObject *snapshot)
+{
+    if (snapshot != NULL) PyObject_GC_UnTrack(snapshot);
+    return snapshot;
+}
+
 /* the elements of a value as a tuple, for what is accepted as a sequence: the tuple itself,
  * a snapshot of a list, NULL without an error for anything else - with an error for a
- * sequence which fails to iterate */
+ * sequence which fails to iterate. A snapshot is `owned`, see `private_snapshot` */
 static PyObject *
 sequence_snapshot(ModuleState *state, PyObject *value, int *owned)
 {
@@ -545,10 +557,10 @@ sequence_snapshot(ModuleState *state, PyObject *value, int *owned)
         return Py_NewRef(value);
     }
     *owned = 1;
-    if (PyList_CheckExact(value)) return PyList_AsTuple(value);
+    if (PyList_CheckExact(value)) return private_snapshot(PyList_AsTuple(value));
     int r = PyObject_IsInstance(value, state->sequence);
     if (r <= 0) return NULL;
-    return PySequence_Tuple(value);
+    return private_snapshot(PySequence_Tuple(value));
 }
 
 /* the elements of a value as a tuple, for what is accepted as a set: a snapshot of a set,
@@ -576,7 +588,7 @@ set_snapshot(ModuleState *state, PyObject *value, int *owned)
 {
     if (PyAnySet_Check(value)) {
         *owned = 1;
-        return set_elements(value);
+        return private_snapshot(set_elements(value));
     }
     return sequence_snapshot(state, value, owned);
 }
@@ -638,8 +650,10 @@ element_spec(Spec *spec, int layout, Py_ssize_t index, Py_ssize_t n)
 /*
  * What the element at an index of a tuple validated to (`checked`, which is taken over) set
  * into the `result` of validating the elements: none is made while no element changes, a new
- * tuple is made with the first one which does - or, when the tuple is `owned` (made here, seen
- * by nothing else), the tuple is changed in place. 0, or -1 with an error set.
+ * tuple is made with the first one which does - or, when the tuple is `owned`, see
+ * `private_snapshot`, the tuple is changed in place. The result is kept from the collector
+ * until it is whole, see `untracked_tuple` - `finish_elements` hands it over. 0, or -1 with
+ * an error set.
  * Inlined: validating every element of a long sequence of plain values passes through it.
  */
 static inline Py_ALWAYS_INLINE int
@@ -654,8 +668,7 @@ store_element(PyObject *tuple, int owned, PyObject **result, Py_ssize_t index, P
         if (owned) {
             *result = tuple;
         } else {
-            Py_ssize_t n = PyTuple_GET_SIZE(tuple);
-            *result = PyTuple_New(n);
+            *result = untracked_tuple(PyTuple_GET_SIZE(tuple));
             if (*result == NULL) {
                 Py_DECREF(checked);
                 return -1;
@@ -667,21 +680,31 @@ store_element(PyObject *tuple, int owned, PyObject **result, Py_ssize_t index, P
         PyObject *previous = PyTuple_GET_ITEM(tuple, index);
         PyTuple_SET_ITEM(tuple, index, checked);
         Py_DECREF(previous);
-        /* a snapshot of what the collector need not track is made untracked - and what
-         * replaces its elements may lead back, so it is tracked again, until `settle`
-         * finds out it holds nothing which can */
-        if (PyObject_IS_GC(checked) && !PyObject_GC_IsTracked(tuple)) PyObject_GC_Track(tuple);
     } else {
         PyTuple_SET_ITEM(*result, index, checked);
     }
     return 0;
 }
 
+/* the elements of a tuple validated, as `store_element` left them - a new reference, handed
+ * over to the collector when made here: changed or not, an `owned` tuple is untracked until
+ * now, any other is returned as it came */
+static inline PyObject *
+finish_elements(PyObject *tuple, int owned, PyObject *result)
+{
+    if (result == NULL) {
+        if (owned) track_whole(tuple);
+        return Py_NewRef(tuple);
+    }
+    track_whole(result);
+    return result == tuple ? Py_NewRef(tuple) : result;
+}
+
 /*
  * The elements of a tuple validated with a spec each - the one of the sequence, the one
  * of the position, or the one an open tuple has for it, as the `layout` tells. The result is a new reference: the tuple itself
- * when no element changes, a new tuple otherwise - or, when the tuple is `owned` (made
- * here, seen by nothing else), the tuple changed in place.
+ * when no element changes, a new tuple otherwise - or, when the tuple is `owned`, see
+ * `private_snapshot`, the tuple changed in place.
  */
 static PyObject *
 validate_elements(ModuleState *state, Spec *spec, int layout, PyObject *tuple, int owned, int ignore_extra)
@@ -696,7 +719,7 @@ validate_elements(ModuleState *state, Spec *spec, int layout, PyObject *tuple, i
         }
         if (store_element(tuple, owned, &result, i, checked) < 0) return NULL;
     }
-    return result == NULL || result == tuple ? Py_NewRef(tuple) : result;
+    return finish_elements(tuple, owned, result);
 }
 
 /* a conversion of a str by a callable of the standard library, with the error it has */
@@ -1023,6 +1046,15 @@ fail:
     return NULL;
 }
 
+/* whether the error set is an alternative of a union refusing the value - one running out of
+ * depth or memory refused nothing, and the next one is not to be tried in its place */
+static inline int
+alternative_refused(void)
+{
+    return PyErr_ExceptionMatches(PyExc_Exception) && !PyErr_ExceptionMatches(PyExc_RecursionError)
+        && !PyErr_ExceptionMatches(PyExc_MemoryError);
+}
+
 /* the error set, taken over into the list of what the alternatives of a union failed with -
  * which is made for the first of them */
 static int
@@ -1078,7 +1110,7 @@ static Py_NO_INLINE AsIs
 elements_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
     if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
-    int owned = 1;
+    int owned = 0;  /* a set is only checked here, see `built` below */
     PyObject *tuple = spec->kind == SPEC_SET ? set_elements(value) : sequence_snapshot(state, value, &owned);
     if (tuple == NULL) {
         Py_LeaveRecursiveCall();
@@ -1108,7 +1140,7 @@ elements_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built
             outcome = validate_as_is(state, element_spec(spec, layout, i, n), PyTuple_GET_ITEM(tuple, i), NULL);
         }
     }
-    if (outcome == AS_IS_BUILT) *built = result == NULL || result == tuple ? Py_NewRef(tuple) : result;
+    if (outcome == AS_IS_BUILT) *built = finish_elements(tuple, owned, result);
     else if (result != NULL && result != tuple) Py_DECREF(result);
     Py_DECREF(tuple);
     Py_LeaveRecursiveCall();
@@ -1395,7 +1427,7 @@ validate_union(ModuleState *state, Spec *spec, PyObject *value, int flags)
                 int r = pass == 0 ? (int)validate_as_is(state, alternative, value, &validated)
                                   : spec_check(state, alternative, whole);
                 if (r < 0) {
-                    if (!PyErr_ExceptionMatches(PyExc_Exception)) goto fail_whole;
+                    if (!alternative_refused()) goto fail_whole;
                     ATTEMPT(i);  /* refused already - its validation would refuse it too */
                     if (gather_error(&errors) < 0) goto fail_whole;
                     continue;
@@ -1412,7 +1444,7 @@ validate_union(ModuleState *state, Spec *spec, PyObject *value, int flags)
                 Py_XDECREF(errors);
                 return validated;
             }
-            if (!PyErr_ExceptionMatches(PyExc_Exception) || gather_error(&errors) < 0) goto fail_whole;
+            if (!alternative_refused() || gather_error(&errors) < 0) goto fail_whole;
         }
     }
     Py_XDECREF(whole);
@@ -1845,7 +1877,8 @@ validate_kind(ModuleState *state, Spec *spec, PyObject *value, int flags)
         PyObject *items = set_snapshot(state, value, &owned);
         if (items == NULL) return PyErr_Occurred() ? NULL : type_error("Set", value);
         /* the snapshot of a frozenset is not changed in place - it would hide a converted
-         * element, and the frozenset itself would be returned with it unconverted */
+         * element, and the frozenset itself would be returned with it unconverted. Handed
+         * back as it came when nothing converts, it is only let go of below */
         int given_frozen = PyFrozenSet_CheckExact(value);
         PyObject *checked = validate_elements(state, spec, ELEMENTS_SAME, items, owned && !given_frozen, ignore_extra);
         int unchanged = checked == items;

@@ -18,7 +18,7 @@ path_tuple(PathNode *node, PyObject *prefix)
     Py_ssize_t depth = 0;
     for (PathNode *n = node; n != NULL; n = n->parent) depth++;
     Py_ssize_t head = PyTuple_GET_SIZE(prefix);
-    PyObject *result = PyTuple_New(head + depth);
+    PyObject *result = untracked_tuple(head + depth);  /* the str of a key is code of the user */
     if (result == NULL) return NULL;
     for (Py_ssize_t i = 0; i < head; i++) PyTuple_SET_ITEM(result, i, Py_NewRef(PyTuple_GET_ITEM(prefix, i)));
     Py_ssize_t at = head + depth - 1;
@@ -37,6 +37,7 @@ path_tuple(PathNode *node, PyObject *prefix)
         }
         PyTuple_SET_ITEM(result, at, step);
     }
+    track_whole(result);
     return result;
 }
 
@@ -308,7 +309,7 @@ basic_convert_unbounded(ModuleState *state, PyObject *value, int strict, PathNod
         PyObject *items = PySequence_Tuple(value);  /* a snapshot of a list, the tuple itself otherwise */
         if (items == NULL) return NULL;
         Py_ssize_t n = PyTuple_GET_SIZE(items);
-        PyObject *result = PyTuple_New(n);
+        PyObject *result = untracked_tuple(n);
         if (result == NULL) {
             Py_DECREF(items);
             return NULL;
@@ -324,6 +325,7 @@ basic_convert_unbounded(ModuleState *state, PyObject *value, int strict, PathNod
             PyTuple_SET_ITEM(result, i, converted);
         }
         Py_DECREF(items);
+        track_whole(result);
         return result;
     }
 
@@ -472,6 +474,7 @@ recursive_convert_unbounded(ModuleState *state, PyObject *value)
             Py_DECREF(items);
             return NULL;
         }
+        PyObject_GC_UnTrack(result);  /* until it is whole, see `untracked_tuple` */
         for (Py_ssize_t i = 0; i < n; i++) {
             PyObject *converted = recursive_convert(state, PyTuple_GET_ITEM(items, i));
             if (converted == NULL) {
@@ -482,6 +485,7 @@ recursive_convert_unbounded(ModuleState *state, PyObject *value)
             PyList_SET_ITEM(result, i, converted);
         }
         Py_DECREF(items);
+        PyObject_GC_Track(result);  /* a list can be changed to lead back, it is tracked whatever it holds */
         return result;
     }
 
