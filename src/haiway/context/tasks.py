@@ -315,45 +315,33 @@ def _contains(
 
 @final
 class ContextTaskGroup:
-    @classmethod
+    __slots__ = ("_task_group",)
+
+    def __init__(self) -> None:
+        self._task_group: TaskGroup | None = None
+
     def run[Result, **Arguments](
-        cls,
+        self,
         coro: Callable[Arguments, Coroutine[None, None, Result]] | Coroutine[None, None, Result],
         /,
         *args: Arguments.args,
         **kwargs: Arguments.kwargs,
     ) -> Task[Result]:
-        current: TaskGroup | None = cls._context.get(None)
-        if current is None:
+        if self._task_group is None:
             if iscoroutine(coro):
                 coro.close()  # never started
 
             raise ContextMissing("Tasks can't be spawned outside of a context task group") from None
 
-        coroutine: Coroutine[None, None, Result] = _coroutine(coro, *args, **kwargs)
-
-        return current.create_task(
-            coroutine,
+        return self._task_group.create_task(
+            _coroutine(coro, *args, **kwargs),
             context=copy_context(),
         )
 
-    _context: ClassVar[ContextVar[TaskGroup]] = ContextVar[TaskGroup]("ContextTaskGroup")
-
-    __slots__ = (
-        "_task_group",
-        "_token",
-    )
-
-    def __init__(self) -> None:
-        self._task_group: TaskGroup | None = None
-        self._token: Token[TaskGroup] | None = None
-
     async def __aenter__(self) -> Self:
-        assert self._token is None, "Context reentrance is not allowed"  # nosec: B101
-        assert self._task_group is None  # nosec: B101
+        assert self._task_group is None, "Context reentrance is not allowed"  # nosec: B101
         self._task_group = TaskGroup()
         await self._task_group.__aenter__()
-        self._token = ContextTaskGroup._context.set(self._task_group)
         return self
 
     async def __aexit__(
@@ -362,8 +350,7 @@ class ContextTaskGroup:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        assert self._token is not None, "Unbalanced context enter/exit"  # nosec: B101
-        assert self._task_group is not None  # nosec: B101
+        assert self._task_group is not None, "Unbalanced context enter/exit"  # nosec: B101
 
         failure: BaseException | None = None
         try:
@@ -381,8 +368,6 @@ class ContextTaskGroup:
                 failure = self._failure(exc, body_exception=exc_val)
 
             finally:
-                ContextTaskGroup._context.reset(self._token)
-                self._token = None
                 self._task_group = None
 
             if failure is None:

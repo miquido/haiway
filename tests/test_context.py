@@ -4,7 +4,6 @@ import logging
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from types import TracebackType
 from uuid import UUID, uuid4
 
 from pytest import mark, raises
@@ -15,7 +14,6 @@ from haiway.context import (
     Observability,
     ObservabilityLevel,
 )
-from haiway.context import tasks as tasks_module
 from haiway.context.state import ContextState
 from haiway.context.tasks import ContextTaskGroup, ScopeTaskGroup
 
@@ -326,37 +324,24 @@ async def test_scope_task_group_exit_chains_spawned_task_errors_to_body_error():
 
 
 @mark.asyncio
-async def test_context_task_group_keeps_context_during_exit(monkeypatch):
-    instances: list[object] = []
-    captured: list[object | None] = []
+async def test_context_task_group_runs_tasks_spawned_during_exit():
+    finished: list[str] = []
+    body_ended = asyncio.Event()
 
-    class CapturingTaskGroup(asyncio.TaskGroup):
-        def __init__(self) -> None:
-            super().__init__()
-            instances.append(self)
-
-        async def __aenter__(self) -> asyncio.TaskGroup:
-            return await super().__aenter__()
-
-        async def __aexit__(
-            self,
-            exc_type: type[BaseException] | None,
-            exc_val: BaseException | None,
-            exc_tb: TracebackType | None,
-        ) -> bool | None:
-            try:
-                captured.append(ContextTaskGroup._context.get())
-            except LookupError:
-                captured.append(None)
-            return await super().__aexit__(exc_type, exc_val, exc_tb)
-
-    monkeypatch.setattr(tasks_module, "TaskGroup", CapturingTaskGroup)
-
-    async with ContextTaskGroup():
+    async def late() -> None:
         await asyncio.sleep(0)
+        finished.append("late")
 
-    assert len(instances) == 1
-    assert captured == [instances[0]]
+    async with ContextTaskGroup() as group:
+
+        async def spawning() -> None:
+            await body_ended.wait()  # resumed while the group waits for its tasks
+            group.run(late)
+
+        group.run(spawning)
+        body_ended.set()
+
+    assert finished == ["late"]
 
 
 @mark.asyncio
@@ -761,16 +746,24 @@ async def test_spawn_function_outside_of_scope_raises_context_missing() -> None:
 
 
 @mark.asyncio
-async def test_context_task_group_run_outside_of_task_group_closes_coroutine() -> None:
+@mark.parametrize("exited", [False, True])
+async def test_context_task_group_run_outside_of_task_group_closes_coroutine(
+    exited: bool,
+) -> None:
     async def worker() -> None:
         pass
+
+    group = ContextTaskGroup()
+    if exited:
+        async with group:
+            pass
 
     coroutine = worker()
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         with raises(ContextMissing):
-            ContextTaskGroup.run(coroutine)
+            group.run(coroutine)
 
         assert coroutine.cr_frame is None  # closed, never started
         del coroutine

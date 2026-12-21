@@ -25,6 +25,7 @@ from haiway import (
     ctx,
     timeout,
 )
+from haiway.context import disposables as disposables_module
 from haiway.context.disposables import ContextDisposables, Disposables
 from haiway.context.jobs import InMemoryJobsStore, JobClaim, JobRequest
 from haiway.context.tasks import ContextTaskGroup
@@ -235,6 +236,35 @@ async def test_context_disposables_exit_reraised() -> None:
     async def scenario() -> None:
         async with ContextDisposables.of(Reraising()):
             raise Failure()
+
+    async with leaving_no_cycles():
+        await raised(scenario, Failure)
+
+
+@pytest.mark.asyncio
+async def test_context_disposables_task_and_exit_failure() -> None:
+    async def failing() -> None:
+        raise Failure()
+
+    async def scenario() -> None:
+        async with ctx.scope("cycles"), ContextDisposables.of(Disposal(exiting=Failure)):
+            ctx.spawn(failing)
+
+    async with leaving_no_cycles():
+        await raised(scenario, ExceptionGroup)
+
+
+@pytest.mark.asyncio
+async def test_context_disposables_enter_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def failing() -> None:
+        raise Failure()
+
+    monkeypatch.setattr(disposables_module, "ScopeTaskGroup", failing)
+
+    async def scenario() -> None:
+        # the failure of exiting what was entered is raised in place of the enter failure
+        async with ContextDisposables.of(Disposal(exiting=Failure)):
+            pass
 
     async with leaving_no_cycles():
         await raised(scenario, Failure)
@@ -801,8 +831,8 @@ async def test_context_task_group_failure(body: type[Exception] | None) -> None:
     # the group itself - the helpers using it keep their tasks, and so their failures, in
     # frames of their own
     async def scenario() -> None:
-        async with ContextTaskGroup():
-            ContextTaskGroup.run(failing)
+        async with ContextTaskGroup() as group:
+            group.run(failing)
             if body is not None:
                 raise body()
 
@@ -818,8 +848,8 @@ async def test_context_task_group_cancelled() -> None:
         await asyncio.sleep(10)
 
     async def scenario() -> None:
-        async with ContextTaskGroup():
-            ContextTaskGroup.run(sleeping)
+        async with ContextTaskGroup() as group:
+            group.run(sleeping)
             entered.set()
             await asyncio.sleep(10)
 

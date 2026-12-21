@@ -2,12 +2,13 @@ import logging
 from asyncio import CancelledError, Event, Task, all_tasks, current_task, ensure_future, sleep
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from typing import Any
 
-from pytest import LogCaptureFixture, mark, raises
+from pytest import LogCaptureFixture, MonkeyPatch, mark, raises
 
 from haiway import State, ctx
+from haiway.context import disposables as disposables_module
 from haiway.context.disposables import ContextDisposables, Disposables
 
 
@@ -144,6 +145,53 @@ async def test_context_disposables_exit_with_multiple_exceptions_groups() -> Non
     assert len(exception_group.exceptions) == 2
     assert exc1 in exception_group.exceptions
     assert exc2 in exception_group.exceptions
+
+
+@mark.asyncio
+async def test_context_disposables_raises_task_and_disposal_failures_together() -> None:
+    task_failure = RuntimeError("task failed")
+    disposal_failure = ValueError("disposal failed")
+    mock = MockDisposable(exit_exception=disposal_failure)
+
+    async def failing() -> None:
+        raise task_failure
+
+    with raises(ExceptionGroup) as exc_info:
+        async with ctx.scope("test"), ContextDisposables.of(mock):
+            ctx.spawn(failing)
+
+    assert exc_info.value.message == "Disposables exit errors"
+    assert exc_info.value.exceptions == (task_failure, disposal_failure)
+    # the failed task ends the body - the disposables are released against it
+    assert mock.exit_args[1] is task_failure
+
+
+@mark.asyncio
+@mark.parametrize("failing", ["ContextState", "ScopeTaskGroup"])
+async def test_context_disposables_failed_enter_exits_what_was_entered(
+    monkeypatch: MonkeyPatch,
+    failing: str,
+) -> None:
+    failure = RuntimeError("enter failed")
+
+    def fail(*args: Any) -> Any:
+        raise failure
+
+    monkeypatch.setattr(
+        disposables_module,
+        failing,
+        SimpleNamespace(updating=fail) if failing == "ContextState" else fail,
+    )
+    mock = MockDisposable(enter_return=ExampleState(value="prepared"))
+
+    async with ctx.scope("test"):
+        with raises(RuntimeError) as exc_info:
+            async with ContextDisposables.of(mock):
+                pass  # pragma: no cover
+
+        assert exc_info.value is failure
+        assert mock.exit_args[1] is failure
+        assert ctx.state(ExampleState).value == "test"
 
 
 @mark.asyncio

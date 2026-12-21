@@ -320,6 +320,12 @@ class ctx:
         of an enclosing scope or for a subscription created outside of the body to end.
         A failed task is passed to the disposables as the error of the body.
 
+        Exiting works as it does for a scope: when joining the tasks raises an error and
+        the disposal fails too, both are raised together as an ``ExceptionGroup``
+        ("Disposables exit errors"), while a single failure is raised as it is. A failure
+        while entering releases the disposables which were already prepared before it is
+        raised.
+
         Examples
         --------
         Using disposables with database connections:
@@ -888,6 +894,43 @@ class ctx:
             exception=exception,
         )
 
+    @staticmethod
+    def _record(
+        level: ObservabilityLevel,
+        /,
+        *,
+        event: str | None,
+        metric: str | None,
+        value: float | int | None,
+        unit: str | None,
+        kind: ObservabilityMetricKind | None,
+        attributes: Mapping[str, ObservabilityAttribute] | None,
+    ) -> None:
+        if event is not None:
+            ContextObservability.record(
+                level,
+                event=event,
+                attributes=attributes,
+            )
+
+        elif metric is not None:
+            assert value is not None and kind is not None  # nosec: B101
+            ContextObservability.record(
+                level,
+                metric=metric,
+                value=value,
+                unit=unit,
+                kind=kind,
+                attributes=attributes,
+            )
+
+        else:
+            assert attributes is not None  # nosec: B101
+            ContextObservability.record(
+                level,
+                attributes=attributes,
+            )
+
     @overload
     @staticmethod
     def record_error(
@@ -924,30 +967,15 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        if event is not None:
-            ContextObservability.record(
-                ObservabilityLevel.ERROR,
-                event=event,
-                attributes=attributes,
-            )
-
-        elif metric is not None:
-            assert value is not None and kind is not None  # nosec: B101
-            ContextObservability.record(
-                ObservabilityLevel.ERROR,
-                metric=metric,
-                value=value,
-                unit=unit,
-                kind=kind,
-                attributes=attributes,
-            )
-
-        else:
-            assert attributes is not None  # nosec: B101
-            ContextObservability.record(
-                ObservabilityLevel.ERROR,
-                attributes=attributes,
-            )
+        ctx._record(
+            ObservabilityLevel.ERROR,
+            event=event,
+            metric=metric,
+            value=value,
+            unit=unit,
+            kind=kind,
+            attributes=attributes,
+        )
 
     @overload
     @staticmethod
@@ -985,30 +1013,15 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        if event is not None:
-            ContextObservability.record(
-                ObservabilityLevel.WARNING,
-                event=event,
-                attributes=attributes,
-            )
-
-        elif metric is not None:
-            assert value is not None and kind is not None  # nosec: B101
-            ContextObservability.record(
-                ObservabilityLevel.WARNING,
-                metric=metric,
-                value=value,
-                unit=unit,
-                kind=kind,
-                attributes=attributes,
-            )
-
-        else:
-            assert attributes is not None  # nosec: B101
-            ContextObservability.record(
-                ObservabilityLevel.WARNING,
-                attributes=attributes,
-            )
+        ctx._record(
+            ObservabilityLevel.WARNING,
+            event=event,
+            metric=metric,
+            value=value,
+            unit=unit,
+            kind=kind,
+            attributes=attributes,
+        )
 
     @overload
     @staticmethod
@@ -1046,30 +1059,15 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        if event is not None:
-            ContextObservability.record(
-                ObservabilityLevel.INFO,
-                event=event,
-                attributes=attributes,
-            )
-
-        elif metric is not None:
-            assert value is not None and kind is not None  # nosec: B101
-            ContextObservability.record(
-                ObservabilityLevel.INFO,
-                metric=metric,
-                value=value,
-                unit=unit,
-                kind=kind,
-                attributes=attributes,
-            )
-
-        else:
-            assert attributes is not None  # nosec: B101
-            ContextObservability.record(
-                ObservabilityLevel.INFO,
-                attributes=attributes,
-            )
+        ctx._record(
+            ObservabilityLevel.INFO,
+            event=event,
+            metric=metric,
+            value=value,
+            unit=unit,
+            kind=kind,
+            attributes=attributes,
+        )
 
     @overload
     @staticmethod
@@ -1107,30 +1105,15 @@ class ctx:
         kind: ObservabilityMetricKind | None = None,
         attributes: Mapping[str, ObservabilityAttribute] | None = None,
     ) -> None:
-        if event is not None:
-            ContextObservability.record(
-                ObservabilityLevel.DEBUG,
-                event=event,
-                attributes=attributes,
-            )
-
-        elif metric is not None:
-            assert value is not None and kind is not None  # nosec: B101
-            ContextObservability.record(
-                ObservabilityLevel.DEBUG,
-                metric=metric,
-                value=value,
-                unit=unit,
-                kind=kind,
-                attributes=attributes,
-            )
-
-        else:
-            assert attributes is not None  # nosec: B101
-            ContextObservability.record(
-                ObservabilityLevel.DEBUG,
-                attributes=attributes,
-            )
+        ctx._record(
+            ObservabilityLevel.DEBUG,
+            event=event,
+            metric=metric,
+            value=value,
+            unit=unit,
+            kind=kind,
+            attributes=attributes,
+        )
 
     def __init__(self) -> NoReturn:
         raise RuntimeError("ctx instantiation is forbidden")

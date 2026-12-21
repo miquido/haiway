@@ -7,6 +7,7 @@ from haiway.attributes import State
 from haiway.context.observability import ContextObservability, ObservabilityLevel
 from haiway.context.state import ContextState
 from haiway.context.tasks import ScopeTaskGroup
+from haiway.context.unwinding import Unwind, unwind
 from haiway.utils.completion import completed
 from haiway.utils.exceptions import raise_collected
 
@@ -306,9 +307,8 @@ class ContextDisposables:
         return cls(disposables)
 
     __slots__ = (
-        "_context_state",
         "_disposables",
-        "_task_group",
+        "_unwinds",
     )
 
     def __init__(
@@ -317,22 +317,42 @@ class ContextDisposables:
         /,
     ) -> None:
         self._disposables: Disposables = Disposables(disposables)
-        self._context_state: ContextState | None = None
-        self._task_group: ScopeTaskGroup | None = None
+        self._unwinds: MutableSequence[Unwind] | None = None
 
     def __bool__(self) -> bool:
         return bool(self._disposables)
 
     async def __aenter__(self) -> None:
-        assert self._context_state is None  # nosec: B101
-        prepared = await self._disposables.__aenter__()
+        assert self._unwinds is None, "Context reentrance is not allowed"  # nosec: B101
+        # elements which were entered, exited in reverse order - the same way a scope
+        # exits its own, so both report the failures of their exit alike
+        unwinds: MutableSequence[Unwind] = []
+        try:
+            prepared: Iterator[State] = await self._disposables.__aenter__()
+            unwinds.append(self._disposables.__aexit__)
 
-        self._context_state = ContextState.updating(prepared)
-        self._context_state.__enter__()
+            state: ContextState = ContextState.updating(prepared)
+            state.__enter__()
+            unwinds.append(state.__exit__)
 
-        # tasks spawned within the body are joined before the disposables are released
-        self._task_group = ScopeTaskGroup()
-        self._task_group.enter()
+            # tasks spawned within the body are joined before the disposables are released
+            task_group: ScopeTaskGroup = ScopeTaskGroup()
+            task_group.enter()
+            unwinds.append(task_group.__aexit__)
+
+            # claimed only when fully entered - a failed enter unwinds what was entered
+            # here and leaves nothing behind to exit later
+            self._unwinds = unwinds
+
+        except BaseException as exc:
+            await unwind(
+                unwinds,
+                type(exc),
+                exc,
+                exc.__traceback__,
+                message="Disposables exit errors",
+            )
+            raise  # reraise original
 
     async def __aexit__(
         self,
@@ -340,46 +360,20 @@ class ContextDisposables:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        assert self._context_state is not None  # nosec: B101
-        assert self._task_group is not None  # nosec: B101
-
-        task_group: ScopeTaskGroup = self._task_group
-        self._task_group = None
-        try:
-            try:
-                await task_group.__aexit__(
-                    exc_type,
-                    exc_val,
-                    exc_tb,
-                )
-
-            except BaseException as exc:
-                # a failed task or a cancelled join ends the body as its own error - the
-                # disposables are released against it, as a scope releases them
-                await self._disposables.__aexit__(
-                    type(exc),
-                    exc,
-                    exc.__traceback__,
-                )
-
-                raise
-
-            await self._disposables.__aexit__(
-                exc_type,
-                exc_val,
-                exc_tb,
-            )
-
-        finally:
-            self._context_state.__exit__(
-                exc_type,
-                exc_val,
-                exc_tb,
-            )
-            self._context_state = None
-            # a disposable reraising the error given here raises it through this frame - kept
-            # by a parameter, it would keep itself
-            del exc_val, exc_tb
+        unwinds: MutableSequence[Unwind] | None = self._unwinds
+        assert unwinds is not None, "Unbalanced context enter/exit"  # nosec: B101
+        # released before unwinding - spent either way, a failing exit can't leave it
+        # looking like it could be exited again
+        self._unwinds = None
+        # a failed task or a cancelled join ends the body as its own error - the
+        # disposables are released against it, as a scope releases them
+        await unwind(
+            unwinds,
+            exc_type,
+            exc_val,
+            exc_tb,
+            message="Disposables exit errors",
+        )
 
 
 _NO_DISPOSABLES: Final[Disposables] = Disposables(())

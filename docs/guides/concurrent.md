@@ -67,8 +67,12 @@ own the task. A coroutine given to the call is closed, so it is never reported a
 Disposables of a scope are prepared and disposed concurrently - none of them may depend on another
 being available. Disposal is never abandoned: a cancellation delivered while the disposables are
 exiting - even repeatedly - lets every one of them finish first, and is raised afterwards (their
-failures are then logged instead of raised). The closing future of a scope, `ContextClosing`, always
-completes with the scope identifier - the error of the scope body is not a result of waiting for it.
+failures are then logged instead of raised). A scope and `ctx.disposables(...)` exit alike: when
+joining their tasks raises an error and the disposal fails too, both are raised together as an
+`ExceptionGroup` (`Scope exit errors`, respectively `Disposables exit errors`), while a single
+failure is raised as it is. A failure while entering either of them releases the disposables already
+prepared before it is raised. The closing future of a scope, `ContextClosing`, always completes with
+the scope identifier - the error of the scope body is not a result of waiting for it.
 
 ## Jobs
 
