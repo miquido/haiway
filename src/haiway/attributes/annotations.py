@@ -124,7 +124,10 @@ def _slot_names(
     self: object,
     /,
 ) -> tuple[str, ...]:
-    return getattr(type(self), "__slots__", ())
+    # the slots of the class and of its bases, the ones of a base first
+    return tuple(
+        name for cls in reversed(type(self).__mro__) for name in cls.__dict__.get("__slots__", ())
+    )
 
 
 def _record_text(
@@ -550,6 +553,26 @@ class _MetadataAnnotation:
         return annotation
 
 
+class _ConstantAttribute[Name: str](_MetadataAnnotation):
+    # an annotation of one type, holding nothing but its metadata - named by its type
+    __slots__ = (
+        "metadata",
+        "type_name",
+    )
+
+    type_name: Name
+    metadata: AttributeMetadata
+
+    def __init__(
+        self,
+        *,
+        type_name: Name,
+        metadata: AttributeMetadata,
+    ) -> None:
+        assign(self, "type_name", type_name)
+        assign(self, "metadata", metadata)
+
+
 def _iterable_snapshot(value: Any) -> Any:
     # only unordered or single use iterables need normalization, anything else
     # is passed through to be validated (or rejected) as a sequence
@@ -562,13 +585,8 @@ def _iterable_snapshot(value: Any) -> Any:
 
 
 @final
-class AnyAttribute(_MetadataAnnotation):
-    type_name: Literal["Any"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class AnyAttribute(_ConstantAttribute[Literal["Any"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -576,8 +594,7 @@ class AnyAttribute(_MetadataAnnotation):
         type_name: Literal["Any"] = "Any",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> Any:
@@ -726,13 +743,8 @@ class AliasAttribute:
 
 
 @final
-class MissingAttribute(_MetadataAnnotation):
-    type_name: Literal["Missing"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class MissingAttribute(_ConstantAttribute[Literal["Missing"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -740,8 +752,7 @@ class MissingAttribute(_MetadataAnnotation):
         type_name: Literal["Missing"] = "Missing",
         metadata: AttributeMetadata = _MISSING_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> Any:  # the sentinel - it is its own type
@@ -749,13 +760,8 @@ class MissingAttribute(_MetadataAnnotation):
 
 
 @final
-class NoneAttribute(_MetadataAnnotation):
-    type_name: Literal["None"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class NoneAttribute(_ConstantAttribute[Literal["None"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -763,8 +769,7 @@ class NoneAttribute(_MetadataAnnotation):
         type_name: Literal["None"] = "None",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> None:
@@ -799,13 +804,8 @@ class LiteralAttribute(_MetadataAnnotation):
 
 
 @final
-class BoolAttribute(_MetadataAnnotation):
-    type_name: Literal["bool"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class BoolAttribute(_ConstantAttribute[Literal["bool"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -813,8 +813,7 @@ class BoolAttribute(_MetadataAnnotation):
         type_name: Literal["bool"] = "bool",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[bool]:
@@ -822,13 +821,8 @@ class BoolAttribute(_MetadataAnnotation):
 
 
 @final
-class IntegerAttribute(_MetadataAnnotation):
-    type_name: Literal["int"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class IntegerAttribute(_ConstantAttribute[Literal["int"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -836,8 +830,7 @@ class IntegerAttribute(_MetadataAnnotation):
         type_name: Literal["int"] = "int",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[int]:
@@ -845,13 +838,8 @@ class IntegerAttribute(_MetadataAnnotation):
 
 
 @final
-class FloatAttribute(_MetadataAnnotation):
-    type_name: Literal["float"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class FloatAttribute(_ConstantAttribute[Literal["float"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -859,8 +847,7 @@ class FloatAttribute(_MetadataAnnotation):
         type_name: Literal["float"] = "float",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[float]:
@@ -868,13 +855,8 @@ class FloatAttribute(_MetadataAnnotation):
 
 
 @final
-class BytesAttribute(_MetadataAnnotation):
-    type_name: Literal["bytes"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class BytesAttribute(_ConstantAttribute[Literal["bytes"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -882,8 +864,7 @@ class BytesAttribute(_MetadataAnnotation):
         type_name: Literal["bytes"] = "bytes",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[bytes]:
@@ -891,13 +872,8 @@ class BytesAttribute(_MetadataAnnotation):
 
 
 @final
-class UUIDAttribute(_MetadataAnnotation):
-    type_name: Literal["UUID"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class UUIDAttribute(_ConstantAttribute[Literal["UUID"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -905,8 +881,7 @@ class UUIDAttribute(_MetadataAnnotation):
         type_name: Literal["UUID"] = "UUID",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[uuid.UUID]:
@@ -914,13 +889,8 @@ class UUIDAttribute(_MetadataAnnotation):
 
 
 @final
-class StringAttribute(_MetadataAnnotation):
-    type_name: Literal["str"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class StringAttribute(_ConstantAttribute[Literal["str"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -928,8 +898,7 @@ class StringAttribute(_MetadataAnnotation):
         type_name: Literal["str"] = "str",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[str]:
@@ -937,13 +906,8 @@ class StringAttribute(_MetadataAnnotation):
 
 
 @final
-class DatetimeAttribute(_MetadataAnnotation):
-    type_name: Literal["datetime"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class DatetimeAttribute(_ConstantAttribute[Literal["datetime"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -951,8 +915,7 @@ class DatetimeAttribute(_MetadataAnnotation):
         type_name: Literal["datetime"] = "datetime",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[datetime.datetime]:
@@ -960,13 +923,8 @@ class DatetimeAttribute(_MetadataAnnotation):
 
 
 @final
-class DateAttribute(_MetadataAnnotation):
-    type_name: Literal["date"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class DateAttribute(_ConstantAttribute[Literal["date"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -974,8 +932,7 @@ class DateAttribute(_MetadataAnnotation):
         type_name: Literal["date"] = "date",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[datetime.date]:
@@ -983,13 +940,8 @@ class DateAttribute(_MetadataAnnotation):
 
 
 @final
-class TimedeltaAttribute(_MetadataAnnotation):
-    type_name: Literal["timedelta"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class TimedeltaAttribute(_ConstantAttribute[Literal["timedelta"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -997,8 +949,7 @@ class TimedeltaAttribute(_MetadataAnnotation):
         type_name: Literal["timedelta"] = "timedelta",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[datetime.timedelta]:
@@ -1006,13 +957,8 @@ class TimedeltaAttribute(_MetadataAnnotation):
 
 
 @final
-class TimeAttribute(_MetadataAnnotation):
-    type_name: Literal["time"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class TimeAttribute(_ConstantAttribute[Literal["time"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -1020,8 +966,7 @@ class TimeAttribute(_MetadataAnnotation):
         type_name: Literal["time"] = "time",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[datetime.time]:
@@ -1029,13 +974,8 @@ class TimeAttribute(_MetadataAnnotation):
 
 
 @final
-class PathAttribute(_MetadataAnnotation):
-    type_name: Literal["Path"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class PathAttribute(_ConstantAttribute[Literal["Path"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -1043,8 +983,7 @@ class PathAttribute(_MetadataAnnotation):
         type_name: Literal["Path"] = "Path",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[pathlib.Path]:
@@ -1199,13 +1138,8 @@ class MappingAttribute(_MetadataAnnotation):
 
 
 @final
-class MetaAttribute(_MetadataAnnotation):
-    type_name: Literal["Meta"]
-    metadata: AttributeMetadata
-    __slots__ = (
-        "metadata",
-        "type_name",
-    )
+class MetaAttribute(_ConstantAttribute[Literal["Meta"]]):
+    __slots__ = ()
 
     def __init__(
         self,
@@ -1213,8 +1147,7 @@ class MetaAttribute(_MetadataAnnotation):
         type_name: Literal["Meta"] = "Meta",
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
-        assign(self, "type_name", type_name)
-        assign(self, "metadata", metadata)
+        super().__init__(type_name=type_name, metadata=metadata)
 
     @property
     def base(self) -> type[haiway_types.Meta]:
@@ -1803,6 +1736,123 @@ class _AliasUse:
         )
 
 
+@final
+class _Resolution:
+    # what one resolution, from a whole annotation down, is made within. the tables are
+    # shared by all of it - what is resolved or still being resolved there is what ends a
+    # recursion - while where a part is read from (its module, the names it sees, the
+    # parameters bound, what Self is) is given to each part. one is made for each
+    # resolution and never kept, so nothing outside of it reaches the tables
+    __slots__ = ("aliases", "localns", "module", "own", "own_references", "parameters", "types")
+
+    def __init__(
+        self,
+        module: str,
+        localns: Mapping[str, Any] | None,
+        parameters: Mapping[str, AttributeAnnotation],
+        # what Self refers to - the class or TypedDict being resolved
+        own: ObjectAttribute | TypedDictAttribute | None,
+        # the class being resolved, by what refers to it
+        own_references: MutableMapping[_OwnReference, AttributeAnnotation],
+        # a type by its key, or a resolved forward reference by what it refers to
+        types: MutableMapping[Hashable, AttributeAnnotation],
+        # an alias, or a generic alias by what it is given
+        aliases: MutableMapping[typing.TypeAliasType | _AliasUse, AttributeAnnotation],
+    ) -> None:
+        self.module: str = module
+        self.localns: Mapping[str, Any] | None = localns
+        self.parameters: Mapping[str, AttributeAnnotation] = parameters
+        self.own: ObjectAttribute | TypedDictAttribute | None = own
+        self.own_references: MutableMapping[_OwnReference, AttributeAnnotation] = own_references
+        self.types: MutableMapping[Hashable, AttributeAnnotation] = types
+        self.aliases: MutableMapping[typing.TypeAliasType | _AliasUse, AttributeAnnotation] = (
+            aliases
+        )
+
+    @staticmethod
+    def starting(
+        module: str,
+        localns: Mapping[str, Any] | None,
+        parameters: Mapping[str, AttributeAnnotation],
+        /,
+    ) -> _Resolution:
+        return _Resolution(module, localns, parameters, None, {}, {}, {})
+
+    def in_module(self, module: str, /) -> _Resolution:
+        return _Resolution(
+            module,
+            self.localns,
+            self.parameters,
+            self.own,
+            self.own_references,
+            self.types,
+            self.aliases,
+        )
+
+    def given(self, parameters: Mapping[str, AttributeAnnotation], /) -> _Resolution:
+        return _Resolution(
+            self.module,
+            self.localns,
+            parameters,
+            self.own,
+            self.own_references,
+            self.types,
+            self.aliases,
+        )
+
+    def within_alias(self, alias: typing.TypeAliasType, /) -> _Resolution:
+        return _Resolution(
+            self.module,
+            _alias_scope(alias, self.localns),
+            self.parameters,
+            self.own,
+            self.own_references,
+            self.types,
+            self.aliases,
+        )
+
+    def standing_for(self, own: ObjectAttribute | TypedDictAttribute, /) -> _Resolution:
+        return _Resolution(
+            self.module,
+            self.localns,
+            self.parameters,
+            own,
+            self.own_references,
+            self.types,
+            self.aliases,
+        )
+
+    def within_value_of(
+        self,
+        parameters: Mapping[str, AttributeAnnotation],
+        references: Mapping[_OwnReference, AttributeAnnotation],
+        /,
+    ) -> _Resolution:
+        # within a generic alias its own parameters stand where the type parameters of the
+        # class would, the class is referred to by them only - and by nothing else resolved
+        # on the way is any of it to be taken for what the alias is not given - only what
+        # is still being resolved is carried, the results are not
+        return _Resolution(
+            self.module,
+            self.localns,
+            parameters,
+            self.own,
+            {
+                **{
+                    _OwnReference(reference.origin, ()): attribute
+                    for reference, attribute in self.own_references.items()
+                },
+                **references,
+            },
+            {key: value for key, value in self.types.items() if _terminates_recursion(key, value)},
+            {
+                key: value
+                for key, value in self.aliases.items()
+                if _terminates_recursion(key, value)
+            },
+        )
+
+
 def _equivalent(
     left: Any,
     right: Any,
@@ -1878,7 +1928,6 @@ def resolve_self_attribute(
     # since a descriptor stands in for every attribute, default or not
     defaults: Set[str] = frozenset(),
 ) -> ObjectAttribute:
-    recursion_guard: MutableMapping[Any, AttributeAnnotation] = {}
     generic: type[Any] = _generic_origin(cls)
     declared_parameters: tuple[Any, ...] = tuple(type_parameters_of(generic))
     # what a string annotation sees: the generic itself, and its type parameters - as
@@ -1887,16 +1936,11 @@ def resolve_self_attribute(
         **{parameter.__name__: parameter for parameter in declared_parameters},
         generic.__name__: generic,
     }
+    resolution: _Resolution = _Resolution.starting(cls.__module__, localns, parameters)
     resolved_parameters: dict[str, AttributeAnnotation] = {}
     for key, value in parameters.items():
         try:
-            resolved_parameters[key] = resolve_attribute(
-                value,
-                localns=localns,
-                module=cls.__module__,
-                resolved_parameters=parameters,
-                recursion_guard=recursion_guard,
-            )
+            resolved_parameters[key] = _resolve_attribute(value, resolution)
 
         except TypeError as exc:
             exc.add_note(f"in type argument '{key}' of {generic.__qualname__}")
@@ -1909,27 +1953,23 @@ def resolve_self_attribute(
         parameters=tuple(resolved_parameters.values()),
     )
 
-    # Use current annotation as reference to Self
-    recursion_guard["Self"] = self_attribute
-    # and so is the generic given its own parameters, `Tree[V]` within `Tree[V]`
+    # the generic given its own parameters is the class itself, `Tree[V]` within `Tree[V]`
     if declared_parameters:
-        recursion_guard[
+        resolution.own_references[
             _OwnReference(
                 generic,
                 tuple(frozenset((parameter,)) for parameter in declared_parameters),
             )
         ] = self_attribute
 
-    recursion_guard[_TypeKey(cls, tuple(resolved_parameters.values()))] = self_attribute
+    resolution.types[_TypeKey(cls, tuple(resolved_parameters.values()))] = self_attribute
 
     for key, annotation in annotations.items():
         try:
-            attribute: AttributeAnnotation = resolve_annotation_attribute(
+            attribute: AttributeAnnotation = _resolve_annotation_attribute(
                 annotation,
-                localns=localns,
-                module=self_attribute.base.__module__,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
+                # Self is the class being resolved
+                resolution.standing_for(self_attribute).given(resolved_parameters),
             )
 
         except TypeError as exc:
@@ -2021,11 +2061,8 @@ def _unpacked_tuple(argument: Any, /) -> Sequence[Any] | None:
 
 def _resolve_tuple(  # noqa: C901
     annotation: Any,
-    *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
+    /,
 ) -> AttributeAnnotation:
     leading: MutableSequence[AttributeAnnotation] = []
     variadic: AttributeAnnotation | None = None
@@ -2055,7 +2092,7 @@ def _resolve_tuple(  # noqa: C901
     def splice_parameter(name: str) -> None:
         # a variadic parameter stands for the arguments it was given, which is
         # a tuple of them - and for any number of anything when it was not
-        resolved: AttributeAnnotation | None = resolved_parameters.get(name)
+        resolved: AttributeAnnotation | None = resolution.parameters.get(name)
         if isinstance(resolved, TupleAttribute):
             for value in resolved.values:
                 append(value)
@@ -2085,13 +2122,7 @@ def _resolve_tuple(  # noqa: C901
         match arguments:
             case [element, builtins.Ellipsis]:
                 open_at(
-                    resolve_attribute(
-                        element,
-                        localns=localns,
-                        module=module,
-                        resolved_parameters=resolved_parameters,
-                        recursion_guard=recursion_guard,
-                    ),
+                    _resolve_attribute(element, resolution),
                     lambda: element,
                 )
                 return
@@ -2107,15 +2138,7 @@ def _resolve_tuple(  # noqa: C901
                 splice(unpacked)
 
             else:
-                append(
-                    resolve_attribute(
-                        argument,
-                        localns=localns,
-                        module=module,
-                        resolved_parameters=resolved_parameters,
-                        recursion_guard=recursion_guard,
-                    )
-                )
+                append(_resolve_attribute(argument, resolution))
 
     splice(get_args(annotation))
     if variadic is None:
@@ -2143,75 +2166,60 @@ def _resolve_tuple(  # noqa: C901
 
 def _resolve_forward_reference(
     resolved: Any,
-    *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
+    /,
 ) -> AttributeAnnotation:
     # checked before the guard is asked, which holds what was resolved as a whole annotation
     _refuse_nested_annotated(resolved)
 
-    hashable: bool = isinstance(resolved, Hashable)
-    if hashable and (guard := recursion_guard.get(resolved)):
+    # an alias is held with the aliases being resolved, anything else with the types
+    if isinstance(resolved, typing.TypeAliasType):
+        if guard := resolution.aliases.get(resolved):
+            return guard
+
+    elif isinstance(resolved, Hashable) and (guard := resolution.types.get(resolved)):
         return guard
 
     # a class being resolved is guarded by itself, whatever refers to it
     recursion_key: _TypeKey = _TypeKey(resolved)
-    if guard := recursion_guard.get(recursion_key):
+    if guard := resolution.types.get(recursion_key):
         return guard
 
-    attribute: AttributeAnnotation = resolve_attribute(
-        resolved,
-        localns=localns,
-        module=module,
-        resolved_parameters=resolved_parameters,
-        recursion_guard=recursion_guard,
-    )
-    if hashable:
-        recursion_guard[resolved] = attribute
+    attribute: AttributeAnnotation = _resolve_attribute(resolved, resolution)
+    if isinstance(resolved, typing.TypeAliasType):
+        resolution.aliases[resolved] = attribute
 
-    recursion_guard.setdefault(recursion_key, attribute)
+    elif isinstance(resolved, Hashable):
+        resolution.types[resolved] = attribute
+
+    resolution.types.setdefault(recursion_key, attribute)
 
     return attribute
 
 
 def _resolve_parameters(
     annotation: Any,
-    *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
+    /,
 ) -> Sequence[AttributeAnnotation]:
-    return tuple(
-        resolve_attribute(
-            argument,
-            localns=localns,
-            resolved_parameters=resolved_parameters,
-            module=module,
-            recursion_guard=recursion_guard,
-        )
-        for argument in get_args(annotation)
-    )
+    return tuple(_resolve_attribute(argument, resolution) for argument in get_args(annotation))
 
 
 def _evaluate_forward_ref(
     annotation: ForwardRef | str,
+    resolution: _Resolution,
     /,
-    localns: Mapping[str, Any] | None,
-    module: str,
 ) -> Any:
     try:
         if isinstance(annotation, ForwardRef):
             try:  # within what the reference was made in, when it knows that
-                return annotation.evaluate(locals=localns)
+                return annotation.evaluate(locals=resolution.localns)
 
             except NameError:
                 # a reference made without its module - the module of the attribute
                 annotation = annotation.__forward_arg__
 
-        return ForwardRef(annotation, module=module).evaluate(locals=localns)
+        return ForwardRef(annotation, module=resolution.module).evaluate(locals=resolution.localns)
 
     except (NameError, AttributeError) as error:
         raise RuntimeError(f"Cannot resolve annotation of {annotation}") from error
@@ -2227,10 +2235,11 @@ def _resolve_literal(
     )
 
 
-def _terminates_recursion(key: Any, value: AttributeAnnotation, /) -> bool:
+def _terminates_recursion(key: Hashable, value: AttributeAnnotation, /) -> bool:
     # what a resolution still going on within the scope of an alias needs to be found
-    # there: an alias being resolved, and a class by itself or as Self. a completed result
-    # was resolved for the class being what it is referred to by outside of the alias
+    # there: an alias being resolved, and a class by itself (Self is always carried). a
+    # completed result was resolved for the class being what it is referred to by outside
+    # of the alias
     if isinstance(value, AliasAttribute):
         return not value.is_resolved
 
@@ -2240,7 +2249,7 @@ def _terminates_recursion(key: Any, value: AttributeAnnotation, /) -> bool:
 
 
 def _alias_references(
-    recursion_guard: Mapping[Any, AttributeAnnotation],
+    own_references: Mapping[_OwnReference, AttributeAnnotation],
     /,
     parameters: Sequence[Any],
     arguments: Sequence[Any],
@@ -2249,8 +2258,8 @@ def _alias_references(
     # of a class it is given - the class being resolved is referred to by the ones
     # standing for its parameters, whichever of them is used where several stand for one
     references: dict[_OwnReference, AttributeAnnotation] = {}
-    for reference, attribute in tuple(recursion_guard.items()):
-        if not isinstance(reference, _OwnReference) or not reference.standing_for:
+    for reference, attribute in tuple(own_references.items()):
+        if not reference.standing_for:
             continue
 
         standing_for: tuple[frozenset[Any], ...] = tuple(
@@ -2292,21 +2301,11 @@ def _alias_scope(
 def _resolve_alias_value(
     annotation: typing.TypeAliasType,
     value: Any,
+    resolution: _Resolution,
     /,
-    *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
 ) -> AttributeAnnotation:
     with _alias_errors(annotation):
-        return resolve_attribute(
-            value,
-            localns=_alias_scope(annotation, localns),
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
+        return _resolve_attribute(value, resolution.within_alias(annotation))
 
 
 @contextmanager
@@ -2340,25 +2339,21 @@ def _alias_parameters(
     alias: typing.TypeAliasType,
     # the alias itself, not specialized, or given its arguments
     annotation: typing.TypeAliasType | GenericAlias,
-    *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
+    /,
 ) -> Mapping[str, AttributeAnnotation]:
     # what each parameter of a generic alias stands for within its value, as the parameters
     # of a class do within it - and nothing of the class using the alias does
     parameters: dict[str, AttributeAnnotation] = {}
     match annotation:
         case typing.TypeAliasType():
-            # not specialized - what each parameter stands for given nothing
+            # not specialized - what each parameter stands for given nothing, each seeing
+            # the ones bound before it
+            unspecialized: _Resolution = resolution.within_alias(alias).given(parameters)
             for parameter, argument in unspecialized_bindings(alias):
-                parameters[parameter.__name__] = resolve_attribute(
+                parameters[parameter.__name__] = _resolve_attribute(
                     tuple[*argument] if isinstance(parameter, typing.TypeVarTuple) else argument,
-                    localns=_alias_scope(alias, localns),
-                    module=module,
-                    resolved_parameters=parameters,
-                    recursion_guard=recursion_guard,
+                    unspecialized,
                 )
 
         case GenericAlias():
@@ -2367,9 +2362,9 @@ def _alias_parameters(
             check_type_arguments(
                 alias,
                 tuple(
-                    (parameter, _checked_type(given, recursion_guard))
+                    (parameter, _checked_type(given, resolution.aliases))
                     if isinstance(argument, TypeVar)
-                    and (given := resolved_parameters.get(argument.__name__))
+                    and (given := resolution.parameters.get(argument.__name__))
                     else (parameter, argument)
                     for parameter, argument in bindings
                 ),
@@ -2389,7 +2384,7 @@ def _alias_parameters(
                     case _:
                         passed = None
 
-                if passed is not None and (given := resolved_parameters.get(passed)) is not None:
+                if passed is not None and (given := resolution.parameters.get(passed)) is not None:
                     parameters[parameter.__name__] = given
                     continue
 
@@ -2403,7 +2398,7 @@ def _alias_parameters(
                             hint="move Annotated to the outermost annotation of the attribute",
                         )
 
-                    parameters[parameter.__name__] = resolve_attribute(
+                    parameters[parameter.__name__] = _resolve_attribute(
                         # the arguments of a variadic one as the tuple of them, the parameter
                         # of an unspecialized class as what it stands for
                         tuple[*argument]
@@ -2411,10 +2406,7 @@ def _alias_parameters(
                         else unspecialized_type(argument)
                         if isinstance(argument, typing.ParamSpec)
                         else argument,
-                        localns=localns,
-                        module=module,
-                        resolved_parameters=resolved_parameters,
-                        recursion_guard=recursion_guard,
+                        resolution,
                     )
 
                 except TypeError as exc:
@@ -2426,7 +2418,7 @@ def _alias_parameters(
 
 def _checked_type(
     given: AttributeAnnotation,
-    recursion_guard: Mapping[Any, AttributeAnnotation],
+    aliases: Mapping[typing.TypeAliasType | _AliasUse, AttributeAnnotation],
     /,
 ) -> Any:
     # what a bound is checked against - an alias still being resolved stands for nothing yet,
@@ -2434,7 +2426,7 @@ def _checked_type(
     if not isinstance(given, AliasAttribute) or given.is_resolved:
         return given.base
 
-    for key, value in recursion_guard.items():
+    for key, value in aliases.items():
         if value is not given:
             continue
 
@@ -2443,17 +2435,14 @@ def _checked_type(
                 return key
 
             case _AliasUse():
-                return key.alias[_checked_arguments(key, recursion_guard)]
-
-            case _:
-                pass
+                return key.alias[_checked_arguments(key, aliases)]
 
     return Any  # not a placeholder of the scope it is checked in - nothing to decide against
 
 
 def _checked_arguments(
     use: _AliasUse,
-    recursion_guard: Mapping[Any, AttributeAnnotation],
+    aliases: Mapping[typing.TypeAliasType | _AliasUse, AttributeAnnotation],
     /,
 ) -> tuple[Any, ...]:
     # what a variadic parameter or a signature is given decides no bound - only a type
@@ -2462,7 +2451,7 @@ def _checked_arguments(
     for parameter, argument in zip(use.alias.__type_params__, use.arguments, strict=True):
         match parameter:
             case TypeVar():
-                arguments.append(_checked_type(argument, recursion_guard))
+                arguments.append(_checked_type(argument, aliases))
 
             case typing.TypeVarTuple():
                 arguments.append(typing.Unpack[tuple[Any, ...]])
@@ -2476,30 +2465,24 @@ def _checked_arguments(
 def _resolve_generic_type_alias(
     alias: typing.TypeAliasType,
     annotation: typing.TypeAliasType | GenericAlias,
-    *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
+    /,
 ) -> AttributeAnnotation:
     parameters: Mapping[str, AttributeAnnotation] = _alias_parameters(
         alias,
         annotation,
-        localns=localns,
-        module=module,
-        resolved_parameters=resolved_parameters,
-        recursion_guard=recursion_guard,
+        resolution,
     )
     references: Mapping[_OwnReference, AttributeAnnotation] = _alias_references(
-        recursion_guard,
+        resolution.own_references,
         parameters=alias.__type_params__,
         arguments=get_args(annotation),
     )
     use: _AliasUse = _AliasUse(alias, tuple(parameters.values()), frozenset(references))
-    if guard := recursion_guard.get(use):
+    if guard := resolution.aliases.get(use):
         return guard
 
-    for key, value in recursion_guard.items():
+    for key, value in resolution.aliases.items():
         if (
             isinstance(key, _AliasUse)
             and key.alias is alias
@@ -2519,37 +2502,17 @@ def _resolve_generic_type_alias(
 
     placeholder = AliasAttribute(
         type_alias=alias.__name__,
-        module=alias.__module__ or module,
+        module=alias.__module__ or resolution.module,
     )
-    recursion_guard[use] = placeholder
+    resolution.aliases[use] = placeholder
 
-    # within the alias its own parameters stand where the type parameters of the class
-    # would, the class is referred to by them only - and by nothing else resolved on the
-    # way is any of it to be taken for what the alias is not given - only what is still
-    # being resolved is carried, the results are not
-    scope: MutableMapping[Any, AttributeAnnotation] = {
-        key: value
-        for key, value in recursion_guard.items()
-        if not isinstance(key, _OwnReference) and _terminates_recursion(key, value)
-    }
-    scope.update(
-        {
-            _OwnReference(reference.origin, ()): attribute
-            for reference, attribute in recursion_guard.items()
-            if isinstance(reference, _OwnReference)
-        }
-    )
-    scope.update(references)
     resolved_attribute: AttributeAnnotation = _resolve_alias_value(
         alias,
         alias_value(alias),
-        localns=localns,
-        module=module,
-        resolved_parameters=parameters,
-        recursion_guard=scope,
+        resolution.within_value_of(parameters, references),
     )
     placeholder.resolve(resolved_attribute)
-    recursion_guard[use] = resolved_attribute
+    resolution.aliases[use] = resolved_attribute
 
     return resolved_attribute
 
@@ -2558,10 +2521,7 @@ def _resolve_type_alias(
     # the alias itself, not specialized, or given its arguments
     annotation: typing.TypeAliasType | GenericAlias,
     *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
 ) -> AttributeAnnotation:
     # checked before the guards are asked, which hold what was resolved as a whole annotation
     _refuse_nested_annotated(annotation)
@@ -2576,32 +2536,26 @@ def _resolve_type_alias(
         return _resolve_generic_type_alias(
             alias,
             annotation,
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
+            resolution,
         )
 
-    if guard := recursion_guard.get(alias):
+    if guard := resolution.aliases.get(alias):
         return guard
 
     value: Any = alias_value(alias)
     placeholder = AliasAttribute(
         type_alias=alias.__name__,
-        module=alias.__module__ or module,
+        module=alias.__module__ or resolution.module,
     )
-    recursion_guard[alias] = placeholder
+    resolution.aliases[alias] = placeholder
 
     resolved_attribute: AttributeAnnotation = _resolve_alias_value(
         alias,
         value,
-        localns=localns,
-        module=module,
-        resolved_parameters=resolved_parameters,
-        recursion_guard=recursion_guard,
+        resolution,
     )
     placeholder.resolve(resolved_attribute)
-    recursion_guard[alias] = resolved_attribute
+    resolution.aliases[alias] = resolved_attribute
 
     return resolved_attribute
 
@@ -2698,15 +2652,13 @@ def _resolved_alias_arguments(
 def _own_attribute(
     origin_type: Any,
     annotation: GenericAlias,
-    recursion_guard: Mapping[Any, AttributeAnnotation],
+    own_references: Mapping[_OwnReference, AttributeAnnotation],
     /,
 ) -> AttributeAnnotation | None:
     # the class being resolved, given its own parameters, is the class itself
     arguments: tuple[Any, ...] = get_args(annotation)
     references: Sequence[tuple[_OwnReference, AttributeAnnotation]] = tuple(
-        (key, value)
-        for key, value in recursion_guard.items()
-        if isinstance(key, _OwnReference) and key.origin is origin_type
+        (key, value) for key, value in own_references.items() if key.origin is origin_type
     )
     for reference, own in references:
         if reference.refers_to(arguments):
@@ -2721,11 +2673,8 @@ def _own_attribute(
 
 def _resolve_generic_alias(  # noqa: PLR0911
     annotation: GenericAlias,
-    *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
+    /,
 ) -> AttributeAnnotation:
     origin_type: Any = annotation.__origin__
     if is_callback_protocol(origin_type):
@@ -2734,33 +2683,21 @@ def _resolve_generic_alias(  # noqa: PLR0911
         return FunctionAttribute(base=annotation)
 
     if not hasattr(origin_type, "__class_getitem__"):
-        return resolve_attribute(
-            origin_type,
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
+        return _resolve_attribute(origin_type, resolution)
 
-    if own := _own_attribute(origin_type, annotation, recursion_guard):
+    if own := _own_attribute(origin_type, annotation, resolution.own_references):
         return own
 
     # try to resolve the alias with available types
     resolved_arguments_of_alias: Sequence[Any] | None = _resolved_alias_arguments(
         origin_type,
         get_args(annotation),
-        resolved_parameters,
+        resolution.parameters,
     )
     if resolved_arguments_of_alias is None:
         # a variadic parameter which is not given its arguments - no number of them
         # to specialize with, the generic is taken unspecialized
-        return resolve_attribute(
-            origin_type,
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
+        return _resolve_attribute(origin_type, resolution)
 
     resolved_origin: Any = origin_type.__class_getitem__(tuple(resolved_arguments_of_alias))
 
@@ -2769,97 +2706,74 @@ def _resolve_generic_alias(  # noqa: PLR0911
         if specialized_self := _declared_self_attribute(resolved_origin):
             return specialized_self
 
-        return resolve_attribute(
-            resolved_origin,
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
+        return _resolve_attribute(resolved_origin, resolution)
 
     # otherwise resolve alias as we can
     resolved_arguments: Sequence[Any] = get_args(resolved_origin)
     generic_parameters: Sequence[Any] = getattr(annotation.__origin__, "__parameters__", ())
 
+    specialized: _Resolution = resolution
     if generic_parameters and resolved_arguments:
         # bound as resolved attributes, as a parameter is read everywhere else
-        resolved_parameters = {
-            **resolved_parameters,
-            **{
-                parameter.__name__: resolve_attribute(
-                    argument,
-                    localns=localns,
-                    module=module,
-                    resolved_parameters=resolved_parameters,
-                    recursion_guard=recursion_guard,
-                )
-                for parameter, argument in zip(
-                    generic_parameters,
-                    resolved_arguments,
-                    strict=False,
-                )
-                if hasattr(parameter, "__name__")
-            },
-        }
+        specialized = resolution.given(
+            {
+                **resolution.parameters,
+                **{
+                    parameter.__name__: _resolve_attribute(argument, resolution)
+                    for parameter, argument in zip(
+                        generic_parameters,
+                        resolved_arguments,
+                        strict=False,
+                    )
+                    if hasattr(parameter, "__name__")
+                },
+            }
+        )
 
-    resolved_module: str = getattr(resolved_origin, "__module__", module)
+    specialized = specialized.in_module(getattr(resolved_origin, "__module__", resolution.module))
     recursion_key: _TypeKey = _TypeKey(
         resolved_origin.__origin__,
-        _resolve_parameters(
-            resolved_origin.__origin__,
-            localns=localns,
-            module=resolved_module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        ),
+        _resolve_parameters(resolved_origin.__origin__, specialized),
     )
-    if guard := recursion_guard.get(recursion_key):
+    if guard := resolution.types.get(recursion_key):
         return guard
 
-    resolved_attribute: AttributeAnnotation = resolve_attribute(
+    resolved_attribute: AttributeAnnotation = _resolve_attribute(
         resolved_origin.__origin__,
-        localns=localns,
-        module=resolved_module,
-        resolved_parameters=resolved_parameters,
-        recursion_guard=recursion_guard,
+        specialized,
     )
-    recursion_guard[recursion_key] = resolved_attribute
+    resolution.types[recursion_key] = resolved_attribute
 
     return resolved_attribute
 
 
 def _resolve_typeddict(
     annotation: Any,
-    *,
     arguments: Sequence[Any],
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
+    /,
 ) -> AttributeAnnotation:
     parameters: Sequence[AttributeAnnotation] = tuple(
-        resolve_attribute(
-            argument,
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
-        for argument in arguments
+        _resolve_attribute(argument, resolution) for argument in arguments
+    )
+    members: _Resolution = resolution.in_module(
+        getattr(annotation, "__module__", resolution.module)
     )
     if parameters:
-        resolved_parameters = {
-            **resolved_parameters,
-            **{
-                parameter.__name__: resolved
-                for parameter, resolved in zip(
-                    getattr(annotation, "__parameters__", ()),
-                    parameters,
-                    strict=False,
-                )
-                if hasattr(parameter, "__name__")
-            },
-        }
+        members = members.given(
+            {
+                **resolution.parameters,
+                **{
+                    parameter.__name__: resolved
+                    for parameter, resolved in zip(
+                        getattr(annotation, "__parameters__", ()),
+                        parameters,
+                        strict=False,
+                    )
+                    if hasattr(parameter, "__name__")
+                },
+            }
+        )
 
     attributes: MutableMapping[str, AttributeAnnotation] = {}
     resolved_attribute: TypedDictAttribute = TypedDictAttribute(
@@ -2869,49 +2783,33 @@ def _resolve_typeddict(
 
     recursion_key: _TypeKey = _TypeKey(annotation, parameters)
 
-    if guard := recursion_guard.get(recursion_key):
+    if guard := resolution.types.get(recursion_key):
         return guard
 
-    recursion_guard[recursion_key] = resolved_attribute
+    resolution.types[recursion_key] = resolved_attribute
 
-    # Self refers to the TypedDict within it - the reference of the enclosing
-    # resolution is brought back afterwards, or removed when there was none
-    self_attribute: AttributeAnnotation | None = recursion_guard.get("Self", None)
-    recursion_guard["Self"] = resolved_attribute
-    try:
-        for key, element in get_type_hints(
-            annotation,
-            localns={annotation.__name__: annotation},
-            include_extras=True,
-        ).items():
-            try:
-                attribute: AttributeAnnotation = resolve_annotation_attribute(
-                    element,
-                    localns=localns,
-                    module=getattr(annotation, "__module__", module),
-                    resolved_parameters=resolved_parameters,
-                    recursion_guard=recursion_guard,
-                )
+    # Self refers to the TypedDict within it
+    members = members.standing_for(resolved_attribute)
+    for key, element in get_type_hints(
+        annotation,
+        localns={annotation.__name__: annotation},
+        include_extras=True,
+    ).items():
+        try:
+            attribute: AttributeAnnotation = _resolve_annotation_attribute(element, members)
 
-            except TypeError as exc:
-                exc.add_note(f"in key '{key}' of TypedDict {annotation.__qualname__}")
-                raise
+        except TypeError as exc:
+            exc.add_note(f"in key '{key}' of TypedDict {annotation.__qualname__}")
+            raise
 
-            if not attribute.required:
-                attributes[key] = attribute
-                continue  # already annotated
-
-            if key not in annotation.__required_keys__ and not _declares_required(element):
-                attribute = attribute.annotated((NOT_REQUIRED,))
-
+        if not attribute.required:
             attributes[key] = attribute
+            continue  # already annotated
 
-    finally:
-        if self_attribute is None:
-            del recursion_guard["Self"]
+        if key not in annotation.__required_keys__ and not _declares_required(element):
+            attribute = attribute.annotated((NOT_REQUIRED,))
 
-        else:
-            recursion_guard["Self"] = self_attribute
+        attributes[key] = attribute
 
     return resolved_attribute
 
@@ -2930,75 +2828,55 @@ DATE_ATTRIBUTE: Final[DateAttribute] = DateAttribute()
 TIMEDELTA_ATTRIBUTE: Final[TimedeltaAttribute] = TimedeltaAttribute()
 TIME_ATTRIBUTE: Final[TimeAttribute] = TimeAttribute()
 PATH_ATTRIBUTE: Final[PathAttribute] = PathAttribute()
+META_ATTRIBUTE: Final[MetaAttribute] = MetaAttribute()
+
+# the annotations of a type which are the same wherever it is used, by the type
+_CONSTANT_ATTRIBUTES: Final[Mapping[Any, AttributeAnnotation]] = {
+    types.NoneType: NONE_ATTRIBUTE,
+    None: NONE_ATTRIBUTE,
+    haiway_types.Missing: MISSING_ATTRIBUTE,
+    typing.Any: ANY_ATTRIBUTE,
+    haiway_types.Meta: META_ATTRIBUTE,
+    builtins.str: STRING_ATTRIBUTE,
+    builtins.int: INTEGER_ATTRIBUTE,
+    builtins.float: FLOAT_ATTRIBUTE,
+    builtins.bool: BOOL_ATTRIBUTE,
+    builtins.bytes: BYTES_ATTRIBUTE,
+    uuid.UUID: UUID_ATTRIBUTE,
+    datetime.datetime: DATETIME_ATTRIBUTE,
+    datetime.date: DATE_ATTRIBUTE,
+    datetime.timedelta: TIMEDELTA_ATTRIBUTE,
+    datetime.time: TIME_ATTRIBUTE,
+    pathlib.Path: PATH_ATTRIBUTE,
+}
 
 
 def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
     annotation: Any,
-    *,
-    localns: Mapping[str, Any] | None,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    resolution: _Resolution,
+    /,
 ) -> AttributeAnnotation:
-    match get_origin(annotation) or annotation:
-        case types.NoneType | None:
-            return NONE_ATTRIBUTE
+    subject: Any = get_origin(annotation) or annotation
+    try:
+        constant: AttributeAnnotation | None = _CONSTANT_ATTRIBUTES.get(subject)
 
+    except TypeError:  # an annotation which can't be hashed is not one of them
+        constant = None
+
+    if constant is not None:
+        return constant
+
+    match subject:
         # what Self refers to within the class or TypedDict being resolved
-        case typing.Self if self_attribute := recursion_guard.get("Self"):  # pyright: ignore[reportUnknownMemberType]
-            return self_attribute
+        case typing.Self if resolution.own is not None:  # pyright: ignore[reportUnknownMemberType]
+            return resolution.own
 
         case typeddict if any(check(typeddict) for check in _TYPEDDICT_CHECKS):
             return _resolve_typeddict(
                 typeddict,
-                arguments=get_args(annotation),
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
+                get_args(annotation),
+                resolution,
             )
-
-        case haiway_types.Missing:
-            return MISSING_ATTRIBUTE
-
-        case typing.Any:
-            return ANY_ATTRIBUTE
-
-        case haiway_types.Meta:
-            return MetaAttribute()
-
-        case builtins.str:
-            return STRING_ATTRIBUTE
-
-        case builtins.int:
-            return INTEGER_ATTRIBUTE
-
-        case builtins.float:
-            return FLOAT_ATTRIBUTE
-
-        case builtins.bool:
-            return BOOL_ATTRIBUTE
-
-        case builtins.bytes:
-            return BYTES_ATTRIBUTE
-
-        case uuid.UUID:
-            return UUID_ATTRIBUTE
-
-        case datetime.datetime:
-            return DATETIME_ATTRIBUTE
-
-        case datetime.date:
-            return DATE_ATTRIBUTE
-
-        case datetime.timedelta:
-            return TIMEDELTA_ATTRIBUTE
-
-        case datetime.time:
-            return TIME_ATTRIBUTE
-
-        case pathlib.Path:
-            return PATH_ATTRIBUTE
 
         case type() as str_enum if issubclass(str_enum, enum.StrEnum):
             return StrEnumAttribute(base=str_enum)
@@ -3027,20 +2905,8 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
 
             return MappingAttribute(
                 base=Mapping[keys_annotation, values_annotation],
-                keys=resolve_attribute(
-                    keys_annotation,
-                    localns=localns,
-                    module=module,
-                    resolved_parameters=resolved_parameters,
-                    recursion_guard=recursion_guard,
-                ),
-                values=resolve_attribute(
-                    values_annotation,
-                    localns=localns,
-                    module=module,
-                    resolved_parameters=resolved_parameters,
-                    recursion_guard=recursion_guard,
-                ),
+                keys=_resolve_attribute(keys_annotation, resolution),
+                values=_resolve_attribute(values_annotation, resolution),
             )
 
         case (
@@ -3062,13 +2928,7 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
 
             return SetAttribute(
                 base=Set[values_annotation],
-                values=resolve_attribute(
-                    values_annotation,
-                    localns=localns,
-                    module=module,
-                    resolved_parameters=resolved_parameters,
-                    recursion_guard=recursion_guard,
-                ),
+                values=_resolve_attribute(values_annotation, resolution),
             )
 
         case builtins.tuple | typing.Tuple:  # noqa: UP006
@@ -3083,23 +2943,11 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 case (values_annotation, builtins.Ellipsis):
                     return SequenceAttribute(
                         base=Sequence[values_annotation],
-                        values=resolve_attribute(
-                            values_annotation,
-                            localns=localns,
-                            module=module,
-                            resolved_parameters=resolved_parameters,
-                            recursion_guard=recursion_guard,
-                        ),
+                        values=_resolve_attribute(values_annotation, resolution),
                     )
 
                 case _:
-                    return _resolve_tuple(
-                        annotation,
-                        localns=localns,
-                        module=module,
-                        resolved_parameters=resolved_parameters,
-                        recursion_guard=recursion_guard,
-                    )
+                    return _resolve_tuple(annotation, resolution)
 
         case (
             builtins.list
@@ -3119,13 +2967,7 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
 
             return SequenceAttribute(
                 base=Sequence[values_annotation],
-                values=resolve_attribute(
-                    values_annotation,
-                    localns=localns,
-                    module=module,
-                    resolved_parameters=resolved_parameters,
-                    recursion_guard=recursion_guard,
-                ),
+                values=_resolve_attribute(values_annotation, resolution),
             )
 
         case (
@@ -3149,13 +2991,7 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 validating=_iterable_snapshot,
                 attribute=SequenceAttribute(
                     base=Sequence[values_annotation],
-                    values=resolve_attribute(
-                        values_annotation,
-                        localns=localns,
-                        module=module,
-                        resolved_parameters=resolved_parameters,
-                        recursion_guard=recursion_guard,
-                    ),
+                    values=_resolve_attribute(values_annotation, resolution),
                 ),
             )
 
@@ -3169,12 +3005,9 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
 
             parameters: Sequence[AttributeAnnotation] = _resolve_parameters(
                 annotation,
-                localns=localns,
-                module=getattr(annotation, "__module__", module),
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
+                resolution.in_module(getattr(annotation, "__module__", resolution.module)),
             )
-            if guard := recursion_guard.get(_TypeKey(origin, parameters)):
+            if guard := resolution.types.get(_TypeKey(origin, parameters)):
                 return guard
 
             return CustomAttribute(
@@ -3467,8 +3300,35 @@ def resolve_annotation_attribute(
     /,
     module: str,
     resolved_parameters: Mapping[str, AttributeAnnotation],
+    # not used - kept for the callers passing it, each resolution keeps its own tables
     recursion_guard: MutableMapping[Any, AttributeAnnotation],
     localns: Mapping[str, Any] | None = None,
+) -> AttributeAnnotation:
+    return _resolve_annotation_attribute(
+        annotation,
+        _Resolution.starting(module, localns, resolved_parameters),
+    )
+
+
+def resolve_attribute(
+    annotation: Any,
+    /,
+    module: str,
+    resolved_parameters: Mapping[str, AttributeAnnotation],
+    # not used - kept for the callers passing it, each resolution keeps its own tables
+    recursion_guard: MutableMapping[Any, AttributeAnnotation],
+    localns: Mapping[str, Any] | None = None,
+) -> AttributeAnnotation:
+    return _resolve_attribute(
+        annotation,
+        _Resolution.starting(module, localns, resolved_parameters),
+    )
+
+
+def _resolve_annotation_attribute(
+    annotation: Any,
+    resolution: _Resolution,
+    /,
 ) -> AttributeAnnotation:
     # the whole annotation of a State field, a TypedDict key or a parameter or the result
     # of a function - the only place `Annotated` is allowed. It peels what may wrap the
@@ -3478,53 +3338,27 @@ def resolve_annotation_attribute(
     origin: Any | None = get_origin(annotation)
     if origin is typing.Annotated:
         arguments: Sequence[Any] = get_args(annotation)
-        return resolve_annotation_attribute(
-            arguments[0],
-            module,
-            resolved_parameters,
-            recursion_guard,
-            localns,
-        ).annotated(_annotation_markers(arguments[1:]))
+        return _resolve_annotation_attribute(arguments[0], resolution).annotated(
+            _annotation_markers(arguments[1:])
+        )
 
     if origin in QUALIFIERS:
         return _qualified(
             origin,
-            resolve_annotation_attribute(
-                get_args(annotation)[0],
-                module,
-                resolved_parameters,
-                recursion_guard,
-                localns,
-            ),
+            _resolve_annotation_attribute(get_args(annotation)[0], resolution),
         )
 
     if isinstance(annotation, str | typing.ForwardRef):
-        resolved: Any = _evaluate_forward_ref(
-            annotation,
-            localns=localns,
-            module=module,
-        )
+        resolved: Any = _evaluate_forward_ref(annotation, resolution)
         # what only wraps the annotation is peeled here, as it is for any other whole one
         if (
             is_annotated(resolved)
             or get_origin(resolved) in QUALIFIERS
             or peel_alias(resolved) is not None
         ):
-            return resolve_annotation_attribute(
-                resolved,
-                module,
-                resolved_parameters,
-                recursion_guard,
-                localns,
-            )
+            return _resolve_annotation_attribute(resolved, resolution)
 
-        return _resolve_forward_reference(
-            resolved,
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
+        return _resolve_forward_reference(resolved, resolution)
 
     alias: Any = annotation if isinstance(annotation, typing.TypeAliasType) else origin
     if isinstance(alias, typing.TypeAliasType) and stands_for_wrapper(alias):
@@ -3533,39 +3367,24 @@ def resolve_annotation_attribute(
             _alias_parameters(
                 alias,
                 annotation,
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
+                resolution,
             )
             if alias.__type_params__
-            else resolved_parameters
+            else resolution.parameters
         )
         with _alias_errors(alias):
-            return resolve_annotation_attribute(
+            return _resolve_annotation_attribute(
                 alias_value(alias),
-                module,
-                parameters,
-                recursion_guard,
-                _alias_scope(alias, localns),
+                resolution.within_alias(alias).given(parameters),
             )
 
-    return resolve_attribute(
-        annotation,
-        localns=localns,
-        module=module,
-        resolved_parameters=resolved_parameters,
-        recursion_guard=recursion_guard,
-    )
+    return _resolve_attribute(annotation, resolution)
 
 
-def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
+def _resolve_attribute(  # noqa: C901, PLR0911, PLR0912
     annotation: Any,
+    resolution: _Resolution,
     /,
-    module: str,
-    resolved_parameters: Mapping[str, AttributeAnnotation],
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
-    localns: Mapping[str, Any] | None = None,
 ) -> AttributeAnnotation:
     # `Annotated` is never met here - it is the whole annotation of an attribute, which is
     # resolved by `resolve_annotation_attribute`, or it is nested and refused
@@ -3573,13 +3392,7 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
 
     # a generic alias given its arguments, whatever they are - its parameters are bound to them
     if isinstance(origin, typing.TypeAliasType):
-        return _resolve_type_alias(
-            annotation,
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
+        return _resolve_type_alias(annotation, resolution=resolution)
 
     # a generic given a type parameter is specialized once the parameter is known - a
     # special form wrapping a parameter, `Union[T, ...]` among them, is resolved by its own
@@ -3598,13 +3411,7 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
             for argument in get_args(annotation)
         )
     ):
-        return _resolve_generic_alias(
-            annotation,
-            localns=localns,
-            module=module,
-            resolved_parameters=resolved_parameters,
-            recursion_guard=recursion_guard,
-        )
+        return _resolve_generic_alias(annotation, resolution)
 
     match origin or type(annotation):
         case None:
@@ -3617,40 +3424,22 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
             return UnionAttribute(
                 base=annotation,
                 alternatives=tuple(
-                    resolve_attribute(
-                        alternative,
-                        localns=localns,
-                        module=module,
-                        resolved_parameters=resolved_parameters,
-                        recursion_guard=recursion_guard,
-                    )
+                    _resolve_attribute(alternative, resolution)
                     for alternative in get_args(annotation) or getattr(annotation, "__args__", ())
                 ),
             )
 
         case typing.TypeAliasType:
-            return _resolve_type_alias(
-                annotation,
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
-            )
+            return _resolve_type_alias(annotation, resolution=resolution)
 
         case typing.Annotated:
             _nested_annotated(annotation)
 
         case typing.TypeVar:
-            if resolved := resolved_parameters.get(annotation.__name__):
+            if resolved := resolution.parameters.get(annotation.__name__):
                 return resolved
 
-            return resolve_attribute(
-                unspecialized_type(annotation),
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
-            )
+            return _resolve_attribute(unspecialized_type(annotation), resolution)
 
         case typing.Literal:
             return _resolve_literal(annotation)
@@ -3663,34 +3452,20 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
                     hint="move Annotated to the outermost annotation of the attribute",
                 )
 
-            return FunctionAttribute(base=_specialized_callable(annotation, resolved_parameters))
+            return FunctionAttribute(base=_specialized_callable(annotation, resolution.parameters))
 
         case typing.Optional:
             return UnionAttribute(
                 base=annotation,
                 alternatives=(
-                    resolve_attribute(
-                        get_args(annotation)[0],
-                        localns=localns,
-                        module=module,
-                        resolved_parameters=resolved_parameters,
-                        recursion_guard=recursion_guard,
-                    ),
+                    _resolve_attribute(get_args(annotation)[0], resolution),
                     NONE_ATTRIBUTE,
                 ),
             )
 
         case typing.ForwardRef:
             return _resolve_forward_reference(
-                _evaluate_forward_ref(
-                    annotation,
-                    localns=localns,
-                    module=module,
-                ),
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
+                _evaluate_forward_ref(annotation, resolution), resolution
             )
 
         # a value pattern, not a class pattern - the subject is the type of the
@@ -3699,25 +3474,11 @@ def resolve_attribute(  # noqa: C901, PLR0911, PLR0912
         # as an opaque custom type which fails on the first validation
         case builtins.str:
             return _resolve_forward_reference(
-                _evaluate_forward_ref(
-                    annotation,
-                    localns=localns,
-                    module=module,
-                ),
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
+                _evaluate_forward_ref(annotation, resolution), resolution
             )
 
         case type():
-            return _resolve_type(
-                annotation,
-                localns=localns,
-                module=module,
-                resolved_parameters=resolved_parameters,
-                recursion_guard=recursion_guard,
-            )
+            return _resolve_type(annotation, resolution)
 
         case _:
             # an alias of `Annotated` is none of the cases above, whatever it is given

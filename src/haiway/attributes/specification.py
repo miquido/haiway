@@ -18,6 +18,7 @@ from haiway.attributes.annotations import (
     DateAttribute,
     DatetimeAttribute,
     FloatAttribute,
+    FunctionAttribute,
     IntegerAttribute,
     IntEnumAttribute,
     LiteralAttribute,
@@ -25,6 +26,7 @@ from haiway.attributes.annotations import (
     MetaAttribute,
     MissingAttribute,
     NoneAttribute,
+    ObjectAttribute,
     OpenTupleAttribute,
     PathAttribute,
     SequenceAttribute,
@@ -176,33 +178,114 @@ def _specification(
         guard.referenced = True
         return {"$ref": f"#{guard.anchor}"}
 
-    elif isinstance(annotation, AliasAttribute):
-        return _guarded_specification(
-            annotation,
-            resolve=lambda: _specification(
+    return _guarded_specification(
+        annotation,
+        resolve=lambda: _resolved_specification(annotation, recursion_guard),
+        recursion_guard=recursion_guard,
+    )
+
+
+def _resolved_specification(  # noqa: C901, PLR0911, PLR0912
+    annotation: AttributeAnnotation,
+    recursion_guard: MutableMapping[int, _RecursionGuard],
+) -> TypeSpecification | None:
+    match annotation:
+        case AliasAttribute():
+            return _specification(
                 annotation.resolved,
                 recursion_guard,
-            ),
-            recursion_guard=recursion_guard,
-        )
+            )
 
-    elif getattr(annotation.base, "__SERIALIZABLE__", False):
-        # the class resolved its own specification when it was created, including
-        # the anchor of a reference to itself - there is nothing to resolve here
-        return _state_specification(annotation)
+        case _ if getattr(annotation.base, "__SERIALIZABLE__", False):
+            # the class resolved its own specification when it was created, including
+            # the anchor of a reference to itself - there is nothing to resolve here
+            return _state_specification(annotation)
 
-    elif specification_factory := SPECIFICATIONS.get(type(annotation)):
-        return _guarded_specification(
-            annotation,
-            resolve=lambda: specification_factory(
-                annotation,
-                recursion_guard,
-            ),
-            recursion_guard=recursion_guard,
-        )
+        case AnyAttribute():
+            return _prepare_specification_of_any()
 
-    else:
-        return None  # Unsupported type annotation
+        case NoneAttribute():
+            return _prepare_specification_of_none()
+
+        case MissingAttribute():
+            return _prepare_specification_of_missing()
+
+        case BoolAttribute():
+            return _prepare_specification_of_bool()
+
+        case IntegerAttribute():
+            return _prepare_specification_of_int()
+
+        case FloatAttribute():
+            return _prepare_specification_of_float()
+
+        case StringAttribute():
+            return _prepare_specification_of_str()
+
+        case StrEnumAttribute():
+            return _prepare_specification_of_str_enum(annotation)
+
+        case IntEnumAttribute():
+            return _prepare_specification_of_int_enum(annotation)
+
+        case LiteralAttribute():
+            return _prepare_specification_of_literal(annotation)
+
+        case SequenceAttribute():
+            return _prepare_specification_of_sequence(annotation, recursion_guard)
+
+        case SetAttribute():
+            return _prepare_specification_of_set(annotation, recursion_guard)
+
+        case TupleAttribute():
+            return _prepare_specification_of_tuple(annotation, recursion_guard)
+
+        case OpenTupleAttribute():
+            return _prepare_specification_of_open_tuple(annotation, recursion_guard)
+
+        case MappingAttribute():
+            return _prepare_specification_of_mapping(annotation, recursion_guard)
+
+        case TypedDictAttribute():
+            return _prepare_specification_of_typed_dict(annotation, recursion_guard)
+
+        case UnionAttribute():
+            return _prepare_specification_of_union(annotation, recursion_guard)
+
+        case ValidableAttribute():
+            return _prepare_specification_of_validable(annotation, recursion_guard)
+
+        case BytesAttribute():
+            return _prepare_specification_of_bytes()
+
+        case UUIDAttribute():
+            return _prepare_specification_of_uuid()
+
+        case DateAttribute():
+            return _prepare_specification_of_date()
+
+        case DatetimeAttribute():
+            return _prepare_specification_of_datetime()
+
+        case TimeAttribute():
+            return _prepare_specification_of_time()
+
+        case TimedeltaAttribute():
+            return _prepare_specification_of_timedelta()
+
+        case PathAttribute():
+            return _prepare_specification_of_path()
+
+        case MetaAttribute():
+            return _prepare_specification_of_meta()
+
+        # a callable is never written, and what a class does not declare serializable
+        # has no schema - which makes the class itself not serializable
+        case FunctionAttribute() | CustomAttribute() | ObjectAttribute():
+            return None
+
+        case _:
+            raise TypeError(f"{type(annotation).__name__} has no specification")
 
 
 def _guarded_specification(
@@ -240,10 +323,7 @@ def _guarded_specification(
     return specification
 
 
-def _prepare_specification_of_any(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_any() -> TypeSpecification:
     # `Any` accepts every value, which has to be spelled out - a schema naming a
     # single type would refuse the values the annotation validates just fine
     return {
@@ -259,19 +339,13 @@ def _prepare_specification_of_any(
     }
 
 
-def _prepare_specification_of_none(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_none() -> TypeSpecification:
     return {
         "type": "null",
     }
 
 
-def _prepare_specification_of_missing(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification | None:
+def _prepare_specification_of_missing() -> TypeSpecification | None:
     # `Missing` stands for a value which was not provided, there is no JSON
     # value for it - an attribute accepting it can be left out, which is what
     # `required` of the object tells
@@ -279,11 +353,10 @@ def _prepare_specification_of_missing(
 
 
 def _prepare_specification_of_literal(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
+    annotation: LiteralAttribute,
 ) -> TypeSpecification | None:
     values: list[Any] = []
-    for element in cast(LiteralAttribute, annotation).values:
+    for element in annotation.values:
         if element is Missing:
             continue  # it has no JSON value, the attribute accepting it can be left out
 
@@ -348,11 +421,11 @@ def _literal_json_value(
 
 
 def _prepare_specification_of_sequence(
-    annotation: AttributeAnnotation,
+    annotation: SequenceAttribute,
     recursion_guard: MutableMapping[int, _RecursionGuard],
 ) -> TypeSpecification | None:
     items_specification: TypeSpecification | None = _specification(
-        cast(SequenceAttribute, annotation).values,
+        annotation.values,
         recursion_guard=recursion_guard,
     )
 
@@ -366,11 +439,11 @@ def _prepare_specification_of_sequence(
 
 
 def _prepare_specification_of_set(
-    annotation: AttributeAnnotation,
+    annotation: SetAttribute,
     recursion_guard: MutableMapping[int, _RecursionGuard],
 ) -> TypeSpecification | None:
     items_specification: TypeSpecification | None = _specification(
-        cast(SetAttribute, annotation).values,
+        annotation.values,
         recursion_guard=recursion_guard,
     )
 
@@ -386,11 +459,11 @@ def _prepare_specification_of_set(
 
 
 def _prepare_specification_of_mapping(
-    annotation: AttributeAnnotation,
+    annotation: MappingAttribute,
     recursion_guard: MutableMapping[int, _RecursionGuard],
 ) -> TypeSpecification | None:
     properties_specification: TypeSpecification | None = _specification(
-        cast(MappingAttribute, annotation).values,
+        annotation.values,
         recursion_guard=recursion_guard,
     )
 
@@ -398,7 +471,7 @@ def _prepare_specification_of_mapping(
         return None
 
     names_specification: TypeSpecification | None = _key_specification(
-        cast(MappingAttribute, annotation).keys,
+        annotation.keys,
     )
     if names_specification is None:
         return {
@@ -516,10 +589,7 @@ def _distinct(
     return list(dict.fromkeys(values))
 
 
-def _prepare_specification_of_meta(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_meta() -> TypeSpecification:
     return {
         "type": "object",
         "additionalProperties": True,
@@ -527,12 +597,11 @@ def _prepare_specification_of_meta(
 
 
 def _prepare_specification_of_tuple(
-    annotation: AttributeAnnotation,
+    annotation: TupleAttribute,
     recursion_guard: MutableMapping[int, _RecursionGuard],
 ) -> TypeSpecification | None:
-    tuple_attribute = cast(TupleAttribute, annotation)
     elements_specification: MutableSequence[TypeSpecification] = []
-    for element in tuple_attribute.values:
+    for element in annotation.values:
         element_specification: TypeSpecification | None = _specification(
             element,
             recursion_guard=recursion_guard,
@@ -559,12 +628,11 @@ def _prepare_specification_of_tuple(
 
 
 def _prepare_specification_of_open_tuple(
-    annotation: AttributeAnnotation,
+    annotation: OpenTupleAttribute,
     recursion_guard: MutableMapping[int, _RecursionGuard],
 ) -> TypeSpecification | None:
-    open_tuple = cast(OpenTupleAttribute, annotation)
     leading_specification: MutableSequence[TypeSpecification] = []
-    for element in open_tuple.leading:
+    for element in annotation.leading:
         element_specification: TypeSpecification | None = _specification(
             element,
             recursion_guard=recursion_guard,
@@ -578,7 +646,7 @@ def _prepare_specification_of_open_tuple(
     # the elements at the end can't be told from the ones in the middle by a schema, so
     # everything after the leading ones is allowed to be any of them
     rest_specification: MutableSequence[TypeSpecification] = []
-    for element in (open_tuple.variadic, *open_tuple.trailing):
+    for element in (annotation.variadic, *annotation.trailing):
         element_specification = _specification(
             element,
             recursion_guard=recursion_guard,
@@ -596,7 +664,7 @@ def _prepare_specification_of_open_tuple(
 
     # the elements which have to be there - a schema can't tell where the ones at the
     # end are, though the number of them is known
-    minimum: int = len(open_tuple.leading) + len(open_tuple.trailing)
+    minimum: int = len(annotation.leading) + len(annotation.trailing)
 
     if not leading_specification:
         if minimum:
@@ -645,13 +713,13 @@ def _compressed_type(
 
 
 def _prepare_specification_of_union(
-    annotation: AttributeAnnotation,
+    annotation: UnionAttribute,
     recursion_guard: MutableMapping[int, _RecursionGuard],
 ) -> TypeSpecification | None:
     alternatives: list[TypeSpecification] = []
     compressed_alternatives: list[str] = []
     compressible: bool = True
-    for argument in cast(UnionAttribute, annotation).alternatives:
+    for argument in annotation.alternatives:
         if isinstance(argument, MissingAttribute):
             continue  # it has no JSON value, the attribute accepting it can be left out
 
@@ -702,60 +770,45 @@ def _prepare_specification_of_union(
     }
 
 
-def _prepare_specification_of_bool(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_bool() -> TypeSpecification:
     return {
         "type": "boolean",
     }
 
 
-def _prepare_specification_of_int(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_int() -> TypeSpecification:
     return {
         "type": "integer",
     }
 
 
-def _prepare_specification_of_float(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_float() -> TypeSpecification:
     return {
         "type": "number",
     }
 
 
-def _prepare_specification_of_str(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_str() -> TypeSpecification:
     return {
         "type": "string",
     }
 
 
 def _prepare_specification_of_str_enum(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
+    annotation: StrEnumAttribute,
 ) -> TypeSpecification:
     return {
         "type": "string",
-        "enum": _distinct([member.value for member in cast(StrEnumAttribute, annotation).base]),
+        "enum": _distinct([member.value for member in annotation.base]),
     }
 
 
 def _prepare_specification_of_int_enum(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
+    annotation: IntEnumAttribute,
 ) -> TypeSpecification:
-    members: type[Enum] = cast(IntEnumAttribute, annotation).base
     return {
         "type": "integer",
-        "enum": _distinct([int(member.value) for member in members]),
+        "enum": _distinct([int(member.value) for member in annotation.base]),
     }
 
 
@@ -774,10 +827,7 @@ _DURATION_TIME: str = rf"T([0-9]+H([0-9]+M)?({_SECONDS})?|[0-9]+M({_SECONDS})?|{
 _DURATION: str = rf"^-?P([0-9]+D({_DURATION_TIME})?|{_DURATION_TIME})$"
 
 
-def _prepare_specification_of_bytes(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_bytes() -> TypeSpecification:
     return {
         "type": "string",
         "contentEncoding": "base64",
@@ -785,10 +835,7 @@ def _prepare_specification_of_bytes(
     }
 
 
-def _prepare_specification_of_uuid(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_uuid() -> TypeSpecification:
     return {
         "type": "string",
         "format": "uuid",
@@ -796,82 +843,58 @@ def _prepare_specification_of_uuid(
     }
 
 
-def _prepare_specification_of_date(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_date() -> TypeSpecification:
     return {
         "type": "string",
         "format": "date",
     }
 
 
-def _prepare_specification_of_datetime(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_datetime() -> TypeSpecification:
     return {
         "type": "string",
         "pattern": _DATETIME,
     }
 
 
-def _prepare_specification_of_time(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_time() -> TypeSpecification:
     return {
         "type": "string",
         "pattern": _TIME,
     }
 
 
-def _prepare_specification_of_timedelta(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_timedelta() -> TypeSpecification:
     return {
         "type": "string",
         "pattern": _DURATION,
     }
 
 
-def _prepare_specification_of_path(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification:
+def _prepare_specification_of_path() -> TypeSpecification:
     return {
         "type": "string",
     }
 
 
-def _prepare_specification_of_custom(
-    annotation: AttributeAnnotation,
-    recursion_guard: MutableMapping[int, _RecursionGuard],
-) -> TypeSpecification | None:
-    return None
-
-
 def _prepare_specification_of_validable(
-    annotation: AttributeAnnotation,
+    annotation: ValidableAttribute,
     recursion_guard: MutableMapping[int, _RecursionGuard],
 ) -> TypeSpecification | None:
     return _specification(
-        cast(ValidableAttribute, annotation).attribute,
+        annotation.attribute,
         recursion_guard=recursion_guard,
     )
 
 
 def _prepare_specification_of_typed_dict(
-    annotation: AttributeAnnotation,
+    annotation: TypedDictAttribute,
     recursion_guard: MutableMapping[int, _RecursionGuard],
 ) -> TypeSpecification | None:
-    typed_dict = cast(TypedDictAttribute, annotation)
-
     required: list[str] = []
     properties: dict[str, TypeSpecification] = {}
 
-    for key, element in typed_dict.attributes.items():
+    for key, element in annotation.attributes.items():
         specification: TypeSpecification | None = _specification(
             element,
             recursion_guard=recursion_guard,
@@ -1067,40 +1090,3 @@ def _anchor_name(
         return f"_{anchor}"
 
     return anchor
-
-
-SPECIFICATIONS: Mapping[
-    type[AttributeAnnotation],
-    Callable[
-        [AttributeAnnotation, MutableMapping[int, _RecursionGuard]],
-        TypeSpecification | None,
-    ],
-] = {
-    AnyAttribute: _prepare_specification_of_any,
-    NoneAttribute: _prepare_specification_of_none,
-    MissingAttribute: _prepare_specification_of_missing,
-    BoolAttribute: _prepare_specification_of_bool,
-    IntegerAttribute: _prepare_specification_of_int,
-    FloatAttribute: _prepare_specification_of_float,
-    StringAttribute: _prepare_specification_of_str,
-    StrEnumAttribute: _prepare_specification_of_str_enum,
-    IntEnumAttribute: _prepare_specification_of_int_enum,
-    LiteralAttribute: _prepare_specification_of_literal,
-    SequenceAttribute: _prepare_specification_of_sequence,
-    SetAttribute: _prepare_specification_of_set,
-    TupleAttribute: _prepare_specification_of_tuple,
-    OpenTupleAttribute: _prepare_specification_of_open_tuple,
-    MappingAttribute: _prepare_specification_of_mapping,
-    TypedDictAttribute: _prepare_specification_of_typed_dict,
-    UnionAttribute: _prepare_specification_of_union,
-    ValidableAttribute: _prepare_specification_of_validable,
-    BytesAttribute: _prepare_specification_of_bytes,
-    UUIDAttribute: _prepare_specification_of_uuid,
-    DateAttribute: _prepare_specification_of_date,
-    DatetimeAttribute: _prepare_specification_of_datetime,
-    TimeAttribute: _prepare_specification_of_time,
-    TimedeltaAttribute: _prepare_specification_of_timedelta,
-    PathAttribute: _prepare_specification_of_path,
-    MetaAttribute: _prepare_specification_of_meta,
-    CustomAttribute: _prepare_specification_of_custom,
-}
