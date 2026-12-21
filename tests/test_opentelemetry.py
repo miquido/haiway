@@ -566,6 +566,10 @@ def test_configure_installs_providers_missing_from_a_partial_setup(
 def test_configure_puts_service_details_into_the_exported_resource(
     monkeypatch: MonkeyPatch,
 ) -> None:
+    # the ambient environment would otherwise decide whether the span is sampled at all
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER_ARG", raising=False)
     monkeypatch.setattr(OpenTelemetry, "_tracer_provider", None)
     monkeypatch.setattr(OpenTelemetry, "_meter_provider", None)
     monkeypatch.setattr(OpenTelemetry, "_logger_provider", None)

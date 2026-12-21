@@ -926,8 +926,8 @@ undeclared_key(Spec *spec, PyObject *entries)
 
 /* whether a mapping is accepted as the TypedDict as it is - a key which is not declared is
  * refused, as validating refuses it, and so is a key given with a value which is not accepted
- * as it is, whether it is required or not */
-static int
+ * as it is, whether it is required or not. Not inlined into the walk, see `elements_as_is` */
+static Py_NO_INLINE int
 typed_dict_check(ModuleState *state, Spec *spec, PyObject *value)
 {
     if (!PyAnyDict_Check(value)) {
@@ -1061,15 +1061,29 @@ typedef enum {  /* told apart the way the result of `spec_check` is: below zero,
     AS_IS_CHECKED = 2,  /* accepted as it is, to be validated */
 } AsIs;
 
-static AsIs validate_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built);
+/* the walk compiled twice, see `walk_as_is` */
+static Py_NO_INLINE AsIs check_as_is(ModuleState *state, Spec *spec, PyObject *value);
+static Py_NO_INLINE AsIs build_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built);
 
-/* the elements of what is accepted as a tuple, a sequence or a set, see `validate_elements` */
-static AsIs
+static inline AsIs
+validate_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
+{
+    return built == NULL ? check_as_is(state, spec, value) : build_as_is(state, spec, value, built);
+}
+
+/* the elements of what is accepted as a tuple, a sequence or a set, see `validate_elements` -
+ * guarded against recursion here, where the walk recurses, and not inlined, nor is
+ * `mapping_as_is`: what they keep would weigh on the frame of every step of the walk */
+static Py_NO_INLINE AsIs
 elements_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
+    if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
     int owned = 1;
     PyObject *tuple = spec->kind == SPEC_SET ? set_elements(value) : sequence_snapshot(state, value, &owned);
-    if (tuple == NULL) return PyErr_Occurred() ? AS_IS_FAILED : AS_IS_REFUSED;
+    if (tuple == NULL) {
+        Py_LeaveRecursiveCall();
+        return PyErr_Occurred() ? AS_IS_FAILED : AS_IS_REFUSED;
+    }
     if (!PyTuple_CheckExact(value) && !PyList_CheckExact(value)) built = NULL;
     int layout = spec->kind == SPEC_TUPLE ? ELEMENTS_POSITIONAL : spec->kind == SPEC_OPEN_TUPLE ? ELEMENTS_OPEN : ELEMENTS_SAME;
     Py_ssize_t n = PyTuple_GET_SIZE(tuple);
@@ -1097,6 +1111,7 @@ elements_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built
     if (outcome == AS_IS_BUILT) *built = result == NULL || result == tuple ? Py_NewRef(tuple) : result;
     else if (result != NULL && result != tuple) Py_DECREF(result);
     Py_DECREF(tuple);
+    Py_LeaveRecursiveCall();
     return outcome;
 }
 
@@ -1105,11 +1120,15 @@ elements_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built
  * and compares keys, which runs code of the user for any other, and would run it again when what
  * is made here is left for the validation after. A str or an int accepted as it is validates to
  * itself, so a key is only checked */
-static AsIs
+static Py_NO_INLINE AsIs
 mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
+    if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
     PyObject *source = mapping_snapshot(state, value);
-    if (source == NULL) return PyErr_Occurred() ? AS_IS_FAILED : AS_IS_REFUSED;
+    if (source == NULL) {
+        Py_LeaveRecursiveCall();
+        return PyErr_Occurred() ? AS_IS_FAILED : AS_IS_REFUSED;
+    }
     if (!PyDict_CheckExact(value) && !PyFrozenDict_CheckExact(value) && !Py_IS_TYPE(value, (PyTypeObject *)state->map)) {
         built = NULL;
     }
@@ -1155,14 +1174,27 @@ mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
     }
     Py_XDECREF(result);
     Py_DECREF(source);
+    Py_LeaveRecursiveCall();
     return outcome;
 }
 
+/*
+ * The walk - compiled twice, inlined into each: checking only (`check_as_is`), where every test
+ * of `built` folds away, which keeps checking each element of a long container as short as it
+ * was when checking was a walk of its own, and making what is accepted (`build_as_is`).
+ *
+ * A value nested deeply goes through a few steps of it for each level, so how many frames those
+ * take, and how large, is how deep it can go on the stack of a thread: an alias is followed in
+ * the frame which met it, a container is handed in tail position to what walks its elements,
+ * which guards the recursion, and so is a TypedDict - a level takes the frame of the container
+ * and, where it is an alternative, of the union.
+ */
 static inline Py_ALWAYS_INLINE AsIs
-validate_as_is_unbounded(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
+walk_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
-    if (spec->validating != NULL || spec->verifying != NULL) built = NULL;
     int r;  /* for a value which is what it validates to when accepted, see below */
+walk:
+    if (spec->validating != NULL || spec->verifying != NULL) built = NULL;
     switch (spec->kind) {
     case SPEC_ANY:
         r = 1;
@@ -1242,7 +1274,9 @@ validate_as_is_unbounded(ModuleState *state, Spec *spec, PyObject *value, PyObje
         break;
     case SPEC_TYPED_DICT:
         built = NULL;
+        if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
         r = typed_dict_check(state, spec, value);
+        Py_LeaveRecursiveCall();
         break;
     case SPEC_TUPLE:
     case SPEC_OPEN_TUPLE:
@@ -1252,19 +1286,28 @@ validate_as_is_unbounded(ModuleState *state, Spec *spec, PyObject *value, PyObje
         return PyAnySet_Check(value) ? elements_as_is(state, spec, value, built) : AS_IS_REFUSED;
     case SPEC_MAPPING:
         return mapping_as_is(state, spec, value, built);
-    case SPEC_UNION:
+    case SPEC_UNION: {
         /* the first alternative accepting it */
-        for (Py_ssize_t i = 0; i < spec->count; i++) {
-            AsIs outcome = validate_as_is(state, spec->children[i], value, built);
-            if (outcome != AS_IS_REFUSED) return outcome;
+        if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+        AsIs outcome = AS_IS_REFUSED;
+        for (Py_ssize_t i = 0; outcome == AS_IS_REFUSED && i < spec->count; i++) {
+            outcome = validate_as_is(state, spec->children[i], value, built);
         }
-        return AS_IS_REFUSED;
-    case SPEC_VALIDABLE:
-        return validate_as_is(state, spec->children[0], value, NULL);
-    case SPEC_ALIAS: {
-        Spec *target = alias_target(state, spec);
-        return target == NULL ? AS_IS_FAILED : validate_as_is(state, target, value, built);
+        Py_LeaveRecursiveCall();
+        return outcome;
     }
+    case SPEC_VALIDABLE: {
+        if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+        AsIs outcome = validate_as_is(state, spec->children[0], value, NULL);
+        Py_LeaveRecursiveCall();
+        return outcome;
+    }
+    case SPEC_ALIAS:
+        /* followed in this frame - one referring back to itself does so through a union or a
+         * container, which recurse */
+        spec = alias_target(state, spec);
+        if (spec == NULL) return AS_IS_FAILED;
+        goto walk;
     default:
         PyErr_Format(PyExc_TypeError, "unknown spec kind %d", spec->kind);
         return AS_IS_FAILED;
@@ -1275,30 +1318,16 @@ validate_as_is_unbounded(ModuleState *state, Spec *spec, PyObject *value, PyObje
     return AS_IS_BUILT;
 }
 
-/* the walk compiled twice, inlined into each: checking only, where every test of `built` folds
- * away - which keeps checking each element of a long container as short as it was when checking
- * was a walk of its own - and making what is accepted */
 static Py_NO_INLINE AsIs
 check_as_is(ModuleState *state, Spec *spec, PyObject *value)
 {
-    return validate_as_is_unbounded(state, spec, value, NULL);
+    return walk_as_is(state, spec, value, NULL);
 }
 
 static Py_NO_INLINE AsIs
 build_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
-    return validate_as_is_unbounded(state, spec, value, built);
-}
-
-/* guarded against recursion where the spec validates other specs, or instances */
-static AsIs
-validate_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
-{
-    int guarded = spec->nested;
-    if (guarded && Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
-    AsIs outcome = built == NULL ? check_as_is(state, spec, value) : build_as_is(state, spec, value, built);
-    if (guarded) Py_LeaveRecursiveCall();
-    return outcome;
+    return walk_as_is(state, spec, value, built);
 }
 
 /* whether a value is accepted as it is - 1, 0, or -1 with an error set */
