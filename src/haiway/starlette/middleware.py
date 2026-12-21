@@ -1,13 +1,15 @@
 import re
-from collections.abc import MutableMapping, MutableSequence, Sequence
+from collections.abc import Iterable, MutableMapping, MutableSequence, Sequence
 from time import monotonic
 from typing import Any, Final, final
 
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException, WebSocketException
+from starlette.middleware import Middleware
+from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.requests import ClientDisconnect
 from starlette.routing import BaseRoute, Host, Mount
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 
 from haiway.context import ObservabilityAttribute
@@ -264,6 +266,26 @@ class ContextMiddleware:
 
         if withheld is not None:
             raise withheld
+
+
+def context_middleware_stack(
+    context: ServerContext,
+    exception_handler: ExceptionHandler | None,
+    middleware: Iterable[Middleware],
+    debug: bool,
+) -> Sequence[Middleware]:
+    return (
+        Middleware(
+            ContextMiddleware,
+            context=context,
+        ),
+        Middleware(
+            ServerErrorMiddleware,
+            handler=exception_handler,
+            debug=debug,
+        ),
+        *middleware,
+    )
 
 
 def _request_attributes(

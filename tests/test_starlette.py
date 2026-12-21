@@ -980,6 +980,19 @@ async def test_prepared_logger_records_request_scopes() -> None:
 
 
 @mark.asyncio
+async def test_state_stays_readable_after_shutdown() -> None:
+    context = ServerContext(ExampleState(value="declared"))
+
+    assert not hasattr(context, "state")
+
+    async with context.lifespan():
+        serving = context.state
+
+    assert context.state == serving
+    assert context.request_state == serving
+
+
+@mark.asyncio
 async def test_cancelled_lifespan_is_not_a_failure() -> None:
     log: MutableSequence[str] = []
     context = ServerContext(disposables=(ExampleDisposable(log),))

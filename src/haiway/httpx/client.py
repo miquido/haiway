@@ -22,7 +22,6 @@ from haiway.helpers import (
     HTTPResponse,
     HTTPTimeoutError,
 )
-from haiway.types import assign
 from haiway.utils.exceptions import thrown_exception
 
 __all__ = ("HTTPXClient",)
@@ -154,16 +153,8 @@ class HTTPXClient:
                 **extra,
             )
 
-        assign(
-            self,
-            "_prepare_client",
-            prepare_client,
-        )
-        assign(
-            self,
-            "_client",
-            prepare_client(),
-        )
+        self._prepare_client = prepare_client
+        self._client = prepare_client()
 
     @property
     def base_url(self) -> URL:
@@ -193,11 +184,7 @@ class HTTPXClient:
         with the same configuration before entering the context.
         """
         if self._client.is_closed:
-            assign(
-                self,
-                "_client",
-                self._prepare_client(),
-            )
+            self._client = self._prepare_client()
 
         await self._client.__aenter__()
 
@@ -336,52 +323,42 @@ class HTTPXClient:
                     body=response.content,
                 )
 
-        except TimeoutException as exc:
-            raise HTTPTimeoutError(
-                message="HTTP request timed out",
-                method=method,
-                url=url,
-            ) from exc
-
-        except NetworkError as exc:
-            raise HTTPConnectionError(
-                message="HTTP connection failed",
-                method=method,
-                url=url,
-            ) from exc
-
         except Exception as exc:
-            raise HTTPClientError(
-                message="HTTP request failed",
-                method=method,
-                url=url,
-            ) from exc
+            raise _translated_error(exc, method, url) from exc
+
+
+def _translated_error(
+    exc: Exception,
+    method: str,
+    url: str,
+) -> HTTPClientError:
+    if isinstance(exc, TimeoutException):
+        return HTTPTimeoutError(
+            message="HTTP request timed out",
+            method=method,
+            url=url,
+        )
+
+    elif isinstance(exc, NetworkError):
+        return HTTPConnectionError(
+            message="HTTP connection failed",
+            method=method,
+            url=url,
+        )
+
+    else:
+        return HTTPClientError(
+            message="HTTP request failed",
+            method=method,
+            url=url,
+        )
 
 
 def _streaming_error(
     response: Response,
     exc: Exception,
 ) -> HTTPClientError:
-    if isinstance(exc, TimeoutException):
-        return HTTPTimeoutError(
-            message="HTTP request timed out",
-            method=response.request.method,
-            url=str(response.request.url),
-        )
-
-    elif isinstance(exc, NetworkError):
-        return HTTPConnectionError(
-            message="HTTP connection failed",
-            method=response.request.method,
-            url=str(response.request.url),
-        )
-
-    else:
-        return HTTPClientError(
-            message="HTTP request failed",
-            method=response.request.method,
-            url=str(response.request.url),
-        )
+    return _translated_error(exc, response.request.method, str(response.request.url))
 
 
 @final

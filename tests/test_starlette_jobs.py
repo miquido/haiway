@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncGenerator, Iterable, MutableSequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from logging import Logger, getLogger
 from typing import Any
 from uuid import UUID, uuid4
@@ -222,12 +222,12 @@ async def test_the_request_state_does_not_carry_the_jobs() -> None:
 @mark.asyncio
 async def test_the_jobs_runtime_is_available_only_while_the_lifespan_lasts() -> None:
     context = ServerContext(jobs_store=JobsStore(opening=MemoryStore().open))
-    assert context._jobs_binding is None  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(context.request_jobs_runtime, nullcontext)
 
     async with context.lifespan():
-        assert context._jobs_binding is not None  # pyright: ignore[reportPrivateUsage]
+        assert not isinstance(context.request_jobs_runtime, nullcontext)
 
-    assert context._jobs_binding is None  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(context.request_jobs_runtime, nullcontext)
 
 
 @mark.asyncio

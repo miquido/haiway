@@ -185,11 +185,13 @@ async def fetch_with_retries():
     return await HTTPClient.get(url="https://api.example.com/data")
 ```
 
-Both derive from `HTTPClientError`, so `except HTTPClientError` still catches everything. Each error
-carries the `method` and `url` of the request it belongs to - both are required, so a failure is
-always attributable - and renders them as a `"{method} {url}|{message}"` prefix, which keeps the
-context readable in logs. The originating backend exception is preserved as `__cause__`. Request
-bodies and headers are deliberately left out so credentials cannot leak into a log line.
+Both derive from `HTTPClientError`, so `except HTTPClientError` still catches everything. An error
+carries the `method` and `url` of the request it belongs to and renders them as a
+`"{method} {url}|{message}"` prefix, which keeps the context readable in logs. Both are optional on
+`HTTPClientError`: a backend raising for a request in flight always passes them, while
+`HTTPBodyConsumedError`, raised by an `HTTPResponse` that does not carry its request, has neither
+and renders its message alone. The originating backend exception is preserved as `__cause__`.
+Request bodies and headers are deliberately left out so credentials cannot leak into a log line.
 
 `HTTPClient` does not automatically raise on `4xx` or `5xx` responses. Those are returned as a
 normal `HTTPResponse`; `HTTPClientError` is used for transport and adapter-level failures.

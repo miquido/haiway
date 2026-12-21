@@ -40,6 +40,35 @@ DEFAULT_LOGGER: Final[Logger] = getLogger()
 
 
 @final
+class _Declared:
+    __slots__ = ()
+
+
+@final
+class _Serving:
+    __slots__ = ("binding", "state")
+
+    def __init__(
+        self,
+        state: Sequence[State],
+        binding: JobsBinding,
+    ) -> None:
+        self.state: Sequence[State] = state
+        self.binding: JobsBinding = binding
+
+
+@final
+class _Closed:
+    __slots__ = ("state",)
+
+    def __init__(
+        self,
+        state: Sequence[State],
+    ) -> None:
+        self.state: Sequence[State] = state
+
+
+@final
 class ServerContext:
     """Application wide context of a Starlette application.
 
@@ -129,13 +158,12 @@ class ServerContext:
 
     __slots__ = (
         "_disposables",
-        "_jobs_binding",
         "_jobs_concurrency_limit",
         "_jobs_store",
         "_observability",
+        "_phase",
         "_state",
         "presets",
-        "state",
     )
 
     def __init__(
@@ -148,13 +176,28 @@ class ServerContext:
         jobs_concurrency_limit: int = 2,
     ) -> None:
         self._state: Sequence[State] = tuple(element for element in state if element is not None)
-        self.state: Sequence[State]
         self._disposables: Disposables = Disposables.of(*disposables)
         self.presets: Collection[ContextPresets] = tuple(presets)
         self._observability: Observability | Logger | ObservabilityPreparing = observability
         self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
         self._jobs_concurrency_limit: int = jobs_concurrency_limit
-        self._jobs_binding: JobsBinding | None = None
+        self._phase: _Declared | _Serving | _Closed = _Declared()
+
+    @property
+    def state(self) -> Sequence[State]:
+        """State of the running application, kept after it shut down.
+
+        Raises
+        ------
+        AttributeError
+            While the lifespan did not prepare it yet.
+        """
+        match self._phase:
+            case _Declared():
+                raise AttributeError("Server context state is not prepared")
+
+            case _Serving(state=state) | _Closed(state=state):
+                return state
 
     def lifespan(
         self,
@@ -193,7 +236,7 @@ class ServerContext:
 
     @asynccontextmanager
     async def _lifespan(self) -> AsyncGenerator[None]:
-        assert not hasattr(self, "state"), "Server context reentrance is not allowed"  # nosec: B101
+        assert isinstance(self._phase, _Declared), "Server context reentrance is not allowed"  # nosec: B101
 
         if __debug__:
             DEFAULT_LOGGER.warning("Starting DEBUG server...")
@@ -206,23 +249,23 @@ class ServerContext:
             async with self._disposables as disposable_state:
                 # explicitly declared state goes last to take precedence
                 # over the state prepared by the disposables
-                self.state = (*disposable_state, *self._state)
+                state: Sequence[State] = (*disposable_state, *self._state)
                 try:
                     # the presets reach the jobs as they reach the requests - a preset named
                     # after a job prepares the scope of each of its tries
-                    with ctx.updating(*self.state), ctx.presets(*self.presets):
+                    with ctx.updating(*state), ctx.presets(*self.presets):
                         async with Jobs.scope(
                             store=self._jobs_store,
                             concurrency_limit=self._jobs_concurrency_limit,
                             observability=self._job_observability,
                         ):
-                            self._jobs_binding = Jobs.binding()
+                            self._phase = _Serving(state, Jobs.binding())
                             try:
                                 DEFAULT_LOGGER.info("...server state initialized...")
                                 yield  # suspend until shutdown
 
                             finally:
-                                self._jobs_binding = None
+                                self._phase = _Closed(state)
 
                 finally:
                     DEFAULT_LOGGER.info("...closing server...")
@@ -275,10 +318,12 @@ class ServerContext:
             Context manager binding the runtime for as long as it is entered, or doing
             nothing while the lifespan is not running.
         """
-        if self._jobs_binding is None:
-            return nullcontext()
+        match self._phase:
+            case _Serving(binding=binding):
+                return binding
 
-        return self._jobs_binding
+            case _Declared() | _Closed():
+                return nullcontext()
 
     def request_observability(
         self,
