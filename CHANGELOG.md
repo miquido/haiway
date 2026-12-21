@@ -30,7 +30,8 @@ Migration notes follow each item.
   through a TypedDict, which built a path that failed when used, is refused when the path is
   built. A path continues through a union only when one alternative is left after `None` and
   `Missing`; other unions, items of a set and tuple positions out of range raise `TypeError` when
-  the path is built. Reaching a private name through a path raises `AttributeError` (was
+  the path is built - an attribute reached that way raises `AttributeError` instead, so `hasattr`
+  gives `False`. Reaching a private name through a path raises `AttributeError` (was
   `AssertionError`). Migration: catch `TypeError`/`AttributeError`, use `["key"]` for TypedDict
   members.
 - Generic `State` and type alias parameters: bounds and constraints are checked with the rule
@@ -79,13 +80,24 @@ Migration notes follow each item.
   `{"x": 1}` gives the mapping with `1` instead of the TypedDict with `1.0`. This may change which
   union member wins for such values.
 - `DefaultValue` records are immutable; assigning `.constant` used to succeed.
-- A cancellation (or the expiry of `asyncio.timeout`) delivered while `ctx.scope` or
-  `ctx.disposables` exits is raised as the `CancelledError` itself, also when tasks or disposals
-  failed meanwhile, instead of a `BaseExceptionGroup` mixing them: the task ends cancelled and
-  `asyncio.timeout` raises `TimeoutError`. The failures are logged.
+- `ctx.scope` and `ctx.disposables` finish their exit before a cancellation goes on: every exit
+  step (tasks, disposables, the state restored) runs to its end, then the cancellation (or the
+  expiry of `asyncio.timeout`) is raised as the `CancelledError` itself, also when tasks or
+  disposals failed meanwhile, instead of a `BaseExceptionGroup` mixing them: the task ends
+  cancelled and `asyncio.timeout` raises `TimeoutError`. A body ended by a cancellation keeps it
+  when an exit step then fails, where the failure replaced it before. The failures are logged.
 - `ServerContext`: `state` and `request_state` are available as soon as the disposables are
   prepared, also while the jobs store opens; when the jobs runtime fails to start, the state stays
-  readable and the context cannot be entered again.
+  readable and the context cannot be entered again. A lifespan started while another one prepares
+  the disposables is refused (debug builds) instead of entering them a second time.
+- `left | right` requirements try `right` whenever `left` fails as `check` counts failures,
+  including a path meeting no subject (`None`), where only a `ValueError` did before.
+- Native: a tuple or list being filled is out of the collector's reach while code of the user runs
+  (validators, `__instancecheck__`, `gc.callbacks`), so `gc.get_objects()` can no longer hand out a
+  container with unfilled slots, which crashed the interpreter.
+- Native: a `RecursionError` or `MemoryError` raised by an alternative of a union is raised as it
+  is, instead of counting as that alternative refusing the value and ending in an
+  `ExceptionGroup`.
 
 ### Changed
 
@@ -98,7 +110,8 @@ Migration notes follow each item.
   (a comma more than before). The exception stays `AttributeError`.
 - `HTTPXClient.request` translates errors through the classifier streaming uses; messages are
   unchanged.
-- Documentation: `method` and `url` are optional on `HTTPClientError`; the OpenTelemetry page says
+- Documentation: `method` and `url` are optional on `HTTPClientError`; `ObservabilityLink` names
+  the `ValidationError` it raises; the OpenTelemetry page says
   where the service identity comes from.
 - Internal, no behaviour change: annotation resolution carries one typed resolution context
   (`resolve_attribute` keeps and ignores `recursion_guard`); the constant attribute classes share
