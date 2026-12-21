@@ -91,9 +91,11 @@ from requiring a branch. State declared directly takes precedence over state pre
 disposables when both provide the same type.
 
 The disposables are the instances declared here, prepared once, so a single context backs a single
-run of a single application: a lifespan which already ended cannot be entered again, and a test
-exercising more than one run declares a context per run. Resources which have to be created within
-the running event loop belong inside a disposable's `__aenter__` rather than in its constructor.
+run of a single application: a lifespan which already ended cannot be entered again, neither can a
+second one while the first runs, and a test exercising more than one run declares a context per run.
+A lifespan whose disposables failed to prepare leaves the context declared, so it can be started
+again. Resources which have to be created within the running event loop belong inside a disposable's
+`__aenter__` rather than in its constructor.
 
 The lifespan is what a request scope is built from, so it is not optional. Requests reaching an
 application whose lifespan was not installed - or arriving before its startup completed - fail

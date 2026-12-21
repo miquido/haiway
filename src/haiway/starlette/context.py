@@ -45,6 +45,12 @@ class _Declared(NamedTuple):
 
 
 @final
+class _Preparing(NamedTuple):
+    # claimed by a lifespan, its disposables are being prepared
+    pass
+
+
+@final
 class _Prepared(NamedTuple):
     # the state is ready, the jobs runtime is being started
     state: Sequence[State]
@@ -174,7 +180,7 @@ class ServerContext:
         self._observability: Observability | Logger | ObservabilityPreparing = observability
         self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
         self._jobs_concurrency_limit: int = jobs_concurrency_limit
-        self._phase: _Declared | _Prepared | _Serving | _Closed = _Declared()
+        self._phase: _Declared | _Preparing | _Prepared | _Serving | _Closed = _Declared()
 
     @property
     def state(self) -> Sequence[State]:
@@ -186,7 +192,7 @@ class ServerContext:
             While the lifespan did not prepare it yet.
         """
         match self._phase:
-            case _Declared():
+            case _Declared() | _Preparing():
                 raise AttributeError("Server context state is not prepared")
 
             case _Prepared(state=state) | _Serving(state=state) | _Closed(state=state):
@@ -220,10 +226,11 @@ class ServerContext:
         Raises
         ------
         AssertionError
-            When entered a second time - the disposables of the context are the
-            instances it was declared with, so a lifespan which already ended
-            has nothing left to prepare. Checked in debug builds only, where a
-            wiring mistake is worth reporting rather than paying for at runtime.
+            When entered a second time, or while another lifespan of it runs - the
+            disposables of the context are the instances it was declared with, so a
+            lifespan which already ended has nothing left to prepare. Checked in debug
+            builds only, where a wiring mistake is worth reporting rather than paying
+            for at runtime.
         """
         return self._lifespan()
 
@@ -237,6 +244,8 @@ class ServerContext:
         else:
             DEFAULT_LOGGER.info("Starting server...")
 
+        # claimed before the first await - a lifespan started meanwhile is refused as well
+        self._phase = _Preparing()
         try:
             DEFAULT_LOGGER.info("...initializing server state...")
             async with self._disposables as disposable_state:
@@ -269,6 +278,10 @@ class ServerContext:
                     DEFAULT_LOGGER.info("...closing server...")
 
         finally:
+            if isinstance(self._phase, _Preparing):
+                # the disposables were not prepared, a next lifespan may try again
+                self._phase = _Declared()
+
             DEFAULT_LOGGER.info("...server closed!")
 
     @property
@@ -320,7 +333,7 @@ class ServerContext:
             case _Serving(binding=binding):
                 return binding
 
-            case _Declared() | _Prepared() | _Closed():
+            case _Declared() | _Preparing() | _Prepared() | _Closed():
                 return nullcontext()
 
     def request_observability(

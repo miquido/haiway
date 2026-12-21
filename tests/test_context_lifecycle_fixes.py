@@ -7,7 +7,7 @@ from typing import Any, Literal
 import pytest
 
 from haiway import State, ctx
-from haiway.context import Disposable, Disposables
+from haiway.context import ContextPresets, Disposable, Disposables, DisposableState
 from haiway.context.unwinding import unwind
 from haiway.helpers import cache_externally
 
@@ -416,3 +416,183 @@ async def test_exit_of_the_process_is_not_given_way_to_a_cancellation() -> None:
         await unwind([exiting, cancelled], None, None, None, message="Exit errors")
 
     assert [type(exc) for exc in caught.value.exceptions] == [asyncio.CancelledError, SystemExit]
+
+
+class _Logging:
+    def __init__(
+        self,
+        log: list[str],
+        name: str,
+        exiting: Callable[[], Any] | None = None,
+    ) -> None:
+        self._log: list[str] = log
+        self._name: str = name
+        self._exiting: Callable[[], Any] | None = exiting
+
+    async def __aenter__(self) -> tuple[()]:
+        return ()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self._exiting is not None:
+            await self._exiting()
+
+        await asyncio.sleep(0.01)  # suspends past the cancellation, which must not cut it short
+        self._log.append(self._name)
+
+
+async def _released_in_layers(
+    releasing: _Releasing,
+    first: Disposable,
+    later: Disposable,
+) -> None:
+    # `first` exits first, `later` in a later step of the same exit
+    match releasing:
+        case "scope":
+            async with ctx.scope(
+                ContextPresets.of("releasing", disposables=(lambda: later,)),
+                _Ping(value=2),
+                disposables=(first,),
+            ):
+                assert ctx.state(_Ping).value == 2
+
+        case "disposables":
+            async with (
+                ctx.disposables(later),
+                ctx.disposables(first, DisposableState.of(_Ping(value=2))),
+            ):
+                assert ctx.state(_Ping).value == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("releasing", ["scope", "disposables"])
+@pytest.mark.parametrize("cancellations", [1, 2])
+async def test_cancellation_while_releasing_lets_every_later_step_finish(
+    releasing: _Releasing,
+    cancellations: int,
+) -> None:
+    disposing: asyncio.Event = asyncio.Event()
+    log: list[str] = []
+    observed: list[tuple[int, int]] = []
+
+    async def exiting() -> None:
+        disposing.set()
+
+    async def scenario() -> None:
+        async with ctx.scope("outer", _Ping(value=1)):
+            try:
+                await _released_in_layers(
+                    releasing,
+                    _Logging(log, "first", exiting),
+                    _Logging(log, "later"),
+                )
+
+            except asyncio.CancelledError:
+                task: asyncio.Task[Any] | None = asyncio.current_task()
+                assert task is not None
+                # the state of the released layers is gone, the cancellation is counted once
+                # for each time it was requested
+                observed.append((ctx.state(_Ping).value, task.cancelling()))
+                raise
+
+    task: asyncio.Task[None] = asyncio.create_task(scenario())
+    await disposing.wait()
+    for _ in range(cancellations):
+        task.cancel()  # delivered while the first disposable is released
+        await asyncio.sleep(0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert task.cancelled()
+    assert log == ["first", "later"]
+    assert observed == [(1, cancellations)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("releasing", ["scope", "disposables"])
+async def test_cancelled_body_wins_over_exit_failure(
+    releasing: _Releasing,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    entered: asyncio.Event = asyncio.Event()
+    log: list[str] = []
+    failure = OSError("close failed")
+    observed: list[int] = []
+
+    async def exiting() -> None:
+        raise failure
+
+    async def body() -> None:
+        entered.set()
+        await asyncio.sleep(10)
+
+    async def scenario() -> None:
+        async with ctx.scope("outer", _Ping(value=1)):
+            try:
+                match releasing:
+                    case "scope":
+                        async with ctx.scope(
+                            ContextPresets.of(
+                                "releasing", disposables=(lambda: _Logging(log, "later"),)
+                            ),
+                            _Ping(value=2),
+                            disposables=(_Exiting(exiting),),
+                        ):
+                            await body()
+
+                    case "disposables":
+                        async with (
+                            ctx.disposables(_Logging(log, "later")),
+                            ctx.disposables(_Exiting(exiting), DisposableState.of(_Ping(value=2))),
+                        ):
+                            await body()
+
+            except asyncio.CancelledError:
+                observed.append(ctx.state(_Ping).value)
+                raise
+
+    task: asyncio.Task[None] = asyncio.create_task(scenario())
+    await entered.wait()
+    task.cancel("stopping")  # delivered to the body, the exit then fails
+    with caplog.at_level(logging.ERROR), pytest.raises(asyncio.CancelledError) as cancelled:
+        await task
+
+    assert task.cancelled()
+    assert cancelled.value.args == ("stopping",)
+    # every step of the exit ran - the later disposable and the restore of the state
+    assert log == ["later"]
+    assert observed == [1]
+    expected: str = "Scope" if releasing == "scope" else "Disposables"
+    assert any(
+        message.endswith(f"{expected} exit errors: failure logged, raising CancelledError instead")
+        for message in _logged(caplog, failure)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("releasing", ["scope", "disposables"])
+async def test_timeout_of_the_body_wins_over_exit_failure(releasing: _Releasing) -> None:
+    async def exiting() -> None:
+        raise OSError("close failed")
+
+    async def body() -> None:
+        await asyncio.sleep(10)
+
+    async def scenario() -> None:
+        async with asyncio.timeout(0.01):
+            match releasing:
+                case "scope":
+                    async with ctx.scope("releasing", disposables=(_Exiting(exiting),)):
+                        await body()
+
+                case "disposables":
+                    async with ctx.scope("releasing"), ctx.disposables(_Exiting(exiting)):
+                        await body()
+
+    with pytest.raises(TimeoutError):
+        await scenario()

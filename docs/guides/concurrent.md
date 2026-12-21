@@ -73,9 +73,13 @@ joining their tasks raises an error and the disposal fails too, both are raised 
 failure is raised as it is. A cancellation delivered while they exit - while joining the tasks or
 releasing the disposables - is raised as it is and wins over those failures, which are logged
 instead, so a cancelled task still ends as cancelled and `asyncio.timeout` still raises
-`TimeoutError`. A failure while entering either of them releases the disposables already prepared
-before it is raised. The closing future of a scope, `ContextClosing`, always completes with the
-scope identifier - the error of the scope body is not a result of waiting for it.
+`TimeoutError`. The exit is finalized rather than cut short: whether the cancellation arrives while
+exiting or the body itself was cancelled, every step of the exit - joining the tasks, releasing the
+disposables, restoring the state - still runs to completion, and only then is the cancellation
+raised. A body that was cancelled keeps its cancellation when the exit fails afterwards; the
+failures are logged. A failure while entering either of them releases the disposables already
+prepared before it is raised. The closing future of a scope, `ContextClosing`, always completes with
+the scope identifier - the error of the scope body is not a result of waiting for it.
 
 ## Jobs
 

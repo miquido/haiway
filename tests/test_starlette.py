@@ -302,6 +302,21 @@ async def test_lifespan_can_not_be_entered_twice() -> None:
 
 
 @mark.asyncio
+async def test_lifespans_started_together_are_not_both_entered() -> None:
+    log: MutableSequence[str] = []
+    context = ServerContext(disposables=(ExampleDisposable(log),))
+
+    # the second one is started while the first one is still preparing the disposables
+    first: Task[None] = create_task(_entering(context))
+    second: Task[None] = create_task(_entering(context))
+    await first
+    with raises(AssertionError):
+        await second
+
+    assert log == ["enter", "exit"]
+
+
+@mark.asyncio
 async def test_jobs_declared_with_a_store_see_the_state_of_the_context_in_the_lifespan() -> None:
     context = ServerContext(
         ExampleState(value="declared"),

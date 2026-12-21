@@ -48,6 +48,8 @@ async def unwind(
     message: str,
 ) -> None:
     frame_exception: BaseException | None = sys.exception()
+    # what ended the body - the elements are given the newest error instead
+    given: BaseException | None = exc_val
     collected: MutableSequence[BaseException] = []
     while unwinds:
         element = unwinds.pop()
@@ -80,10 +82,13 @@ async def unwind(
         # a cancellation, or a `GeneratorExit` closing the generator the exits run in, is
         # never grouped with failures - it would no longer be recognized as what it is, an
         # enclosing timeout would not convert it and the task would not end as cancelled.
-        # The first one is raised as it is, the failures are logged instead of being lost
+        # Arriving while exiting or having cancelled the body, it is raised once every
+        # element exited, the failures are logged instead of being lost. A `GeneratorExit`
+        # of the body is not given way to - a generator closed from another context is
+        # what fails its exit, and that failure is raised
         interruption = next(
             (exc for exc in collected if isinstance(exc, CancelledError | GeneratorExit)),
-            None,
+            given if isinstance(given, CancelledError) else None,
         )
         # an exit of the process (`SystemExit`, `KeyboardInterrupt`) is no failure to log
         # either - with one collected, all are raised together as they always were
@@ -104,6 +109,9 @@ async def unwind(
                     exception=failure,
                 )
 
+        if interruption is given:
+            return  # the cancellation of the body propagates as it is
+
         raise_collected(
             (interruption,),
             message=message,
@@ -112,4 +120,4 @@ async def unwind(
     finally:
         # what is raised holds this frame through its traceback, and so does an error an
         # element reraised - kept by a local or a parameter, it would keep itself
-        del collected, interruption, failure, exc_val, exc_tb, frame_exception
+        del collected, interruption, failure, given, exc_val, exc_tb, frame_exception
