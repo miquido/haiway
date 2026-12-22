@@ -487,7 +487,6 @@ def _resolve_attribute(
             type_hint,
             module=module,
             resolved_parameters={},
-            recursion_guard={},
         )
 
     except TypeError as exc:

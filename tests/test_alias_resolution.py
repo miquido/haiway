@@ -131,7 +131,6 @@ def test_recursive_alias_with_annotated_element_is_refused() -> None:
             AnnotatedTree,
             module=__name__,
             resolved_parameters={},
-            recursion_guard={},
         )
 
 

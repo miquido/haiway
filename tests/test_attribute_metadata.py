@@ -412,7 +412,6 @@ def test_single_type_annotations_keep_their_shape(
         annotation,
         module=__name__,
         resolved_parameters={},
-        recursion_guard={},
     )
     assert type(resolved) is cls
     assert repr(resolved) == repr(made)

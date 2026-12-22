@@ -110,7 +110,6 @@ def annotation_of(annotation: Any) -> AttributeAnnotation:
         annotation,
         module=__name__,
         resolved_parameters={},
-        recursion_guard={},
     )
 
 

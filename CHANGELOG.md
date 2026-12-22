@@ -2,6 +2,26 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.75.1
+
+### Breaking changes
+
+- `resolve_attribute` and `resolve_annotation_attribute` no longer take `recursion_guard`. The
+  parameter was ignored since 0.75.0, each resolution keeping its own tables. Migration: drop the
+  argument.
+
+### Fixed
+
+- `Subprocess` on macOS: the scope exit reads the environment marker of a descendant started right
+  before the program exited. The kernel fails to copy the environment area of a process which is
+  still completing its exec for a few milliseconds. Such a descendant was counted as unreadable
+  and survived the exit; the read is now repeated for up to 20 ms.
+- `Subprocess` on macOS: the processes protected from the cleanup (this process, its group and its
+  ancestors) reach init when an ancestor belongs to another user, such as the root-owned `login`
+  of a Terminal session. The walk stopped at that ancestor, leaving those above it unprotected.
+- Tests: the mode of an existing file is checked as root too, and the OpenTelemetry resource test
+  ignores the metrics and logs endpoints of the environment.
+
 ## 0.75.0
 
 ### Breaking changes

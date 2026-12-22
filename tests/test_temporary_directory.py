@@ -3044,9 +3044,15 @@ async def test_access_keeps_the_mode_of_an_existing_file(
 ) -> None:
     async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
         written = await tmp.write("kept.txt", "x", mode=0o400)
-        with pytest.raises(FileException, match="Failed to open file"):
-            async with tmp.access("kept.txt", create=True, mode=0o600):
-                pass  # read only for its owner, opened for writing as well
+        if os.access(written, os.W_OK):
+            # root opens it for writing whatever its mode - the mode is kept all the same
+            async with tmp.access("kept.txt", create=True, mode=0o600) as file:
+                assert await file.read() == b"x"
+
+        else:
+            with pytest.raises(FileException, match="Failed to open file"):
+                async with tmp.access("kept.txt", create=True, mode=0o600):
+                    pass  # read only for its owner, opened for writing as well
 
         assert permissions(written) == 0o400
         os.chmod(written, 0o640)
