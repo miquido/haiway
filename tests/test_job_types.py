@@ -1,14 +1,15 @@
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 import pytest
 
+from haiway.attributes import ValidationError
 from haiway.context.jobs.checks import (
+    MAXIMUM_PAGE_LIMIT,
     MAXIMUM_TIME_LIMIT,
+    MINIMUM_PAGE_LIMIT,
     MINIMUM_SCHEDULE_PERIOD,
-    check_schedule_delay,
-    check_schedule_key,
-    check_schedule_period,
 )
 from haiway.context.jobs.types import (
     JobAttempt,
@@ -17,6 +18,9 @@ from haiway.context.jobs.types import (
     JobAttemptFinished,
     JobAttemptRetried,
     JobAttemptReturned,
+    JobClaim,
+    JobQuery,
+    JobRetry,
     JobSchedule,
     JobScheduleDrop,
     JobSchedulePut,
@@ -222,45 +226,110 @@ def test_schedule_records_round_trip_through_json() -> None:
     assert JobSchedulesQuery.from_json(query.to_json()) == query
 
 
-def test_schedule_key_check_rejects_an_empty_key() -> None:
-    check_schedule_key("a")
+OUT_OF_RANGE_DELAYS = (
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    -1.0,
+    -0.001,
+    MAXIMUM_TIME_LIMIT + 1,
+    True,
+)
+OUT_OF_RANGE_PERIODS = (
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    0.0,
+    -1.0,
+    MINIMUM_SCHEDULE_PERIOD / 2,
+    MAXIMUM_TIME_LIMIT + 1,
+    True,
+)
+OUT_OF_RANGE_PAGE_LIMITS = (MINIMUM_PAGE_LIMIT - 1, -1, MAXIMUM_PAGE_LIMIT + 1)
 
-    with pytest.raises(ValueError):
-        check_schedule_key("")
 
-
-@pytest.mark.parametrize("period", [MINIMUM_SCHEDULE_PERIOD, 60.0, MAXIMUM_TIME_LIMIT])
-def test_schedule_period_check_accepts(period: float) -> None:
-    check_schedule_period(period)
+def schedule_put(**changes: Any) -> JobSchedulePut:
+    return JobSchedulePut(**{"key": "k", "name": "a", "argument": "{}", "period": 60.0, **changes})
 
 
 @pytest.mark.parametrize(
-    "period",
+    "changes",
     [
-        MINIMUM_SCHEDULE_PERIOD / 2,
-        0.0,
-        -1.0,
-        MAXIMUM_TIME_LIMIT + 1,
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        True,
+        {"key": "a"},
+        {"period": MINIMUM_SCHEDULE_PERIOD},
+        {"period": MAXIMUM_TIME_LIMIT},
+        {"delay": 0.0},
+        {"delay": MAXIMUM_TIME_LIMIT},
     ],
 )
-def test_schedule_period_check_rejects(period: float) -> None:
-    with pytest.raises(ValueError):
-        check_schedule_period(period)
+def test_schedule_put_accepts_values_within_their_range(changes: dict[str, Any]) -> None:
+    assert schedule_put(**changes).to_mapping().items() >= changes.items()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"key": ""}, id="empty-key"),
+        *(pytest.param({"period": value}, id=f"period-{value}") for value in OUT_OF_RANGE_PERIODS),
+        *(pytest.param({"delay": delay}, id=f"delay-{delay}") for delay in OUT_OF_RANGE_DELAYS),
+    ],
+)
+def test_schedule_put_refuses_values_out_of_their_range(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError) as caught:
+        schedule_put(**changes)
+
+    assert caught.value.path == tuple(f".{name}" for name in changes)
 
 
 @pytest.mark.parametrize("delay", [0.0, 60.0, MAXIMUM_TIME_LIMIT])
-def test_schedule_delay_check_accepts(delay: float) -> None:
-    check_schedule_delay(delay)
+def test_retry_accepts_a_delay_within_its_range(delay: float) -> None:
+    assert JobRetry(delay=delay).delay == delay
+
+
+@pytest.mark.parametrize("delay", OUT_OF_RANGE_DELAYS)
+def test_retry_refuses_a_delay_out_of_its_range(delay: float) -> None:
+    with pytest.raises(ValidationError) as caught:
+        JobRetry(delay=delay)
+
+    assert caught.value.path == (".delay",)
 
 
 @pytest.mark.parametrize(
-    "delay",
-    [-0.001, MAXIMUM_TIME_LIMIT + 1, float("nan"), float("inf"), float("-inf"), True],
+    "limits",
+    [{}, {"a": MAXIMUM_TIME_LIMIT}, {"a": 0.001, "b": 60.0}],
 )
-def test_schedule_delay_check_rejects(delay: float) -> None:
-    with pytest.raises(ValueError):
-        check_schedule_delay(delay)
+def test_claim_accepts_time_limits_within_their_range(limits: dict[str, float]) -> None:
+    assert JobClaim(runner=uuid4(), limits=limits).limits == limits
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -1.0, 0, MAXIMUM_TIME_LIMIT + 1],
+)
+def test_claim_refuses_a_time_limit_out_of_its_range_naming_it(limit: float) -> None:
+    with pytest.raises(ValidationError, match="'b'") as caught:
+        JobClaim(runner=uuid4(), limits={"a": 60.0, "b": limit})
+
+    assert caught.value.path == (".limits",)
+    assert isinstance(caught.value.cause, ValueError)
+
+
+@pytest.mark.parametrize("limit", [MINIMUM_PAGE_LIMIT, MAXIMUM_PAGE_LIMIT])
+def test_queries_accept_a_page_limit_within_its_range(limit: int) -> None:
+    pagination: Pagination = Pagination.of(limit=limit, token="t")
+
+    assert JobQuery(pagination=pagination).pagination == pagination
+    assert JobSchedulesQuery(pagination=pagination).pagination == pagination
+
+
+@pytest.mark.parametrize("limit", OUT_OF_RANGE_PAGE_LIMITS)
+@pytest.mark.parametrize("query", [JobQuery, JobSchedulesQuery])
+def test_queries_refuse_a_page_limit_out_of_its_range(
+    query: type[JobQuery | JobSchedulesQuery],
+    limit: int,
+) -> None:
+    with pytest.raises(ValidationError) as caught:
+        query(pagination=Pagination.of(limit=limit))
+
+    assert caught.value.path == (".pagination",)
+    assert isinstance(caught.value.cause, ValueError)

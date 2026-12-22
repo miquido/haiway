@@ -534,9 +534,21 @@ alias_target(ModuleState *state, Spec *spec)
     return published;
 }
 
+/* a snapshot made here, kept from the collector before any code of the user runs: nothing
+ * else holds it then, and nothing can find it until `finish_elements` hands it over - so it
+ * can be changed in place, its hash never computed. Changed only after code of the user ran
+ * for the elements before, it could have been found, hashed and let go of again, which no
+ * count of its references tells */
+static inline PyObject *
+private_snapshot(PyObject *snapshot)
+{
+    if (snapshot != NULL) PyObject_GC_UnTrack(snapshot);
+    return snapshot;
+}
+
 /* the elements of a value as a tuple, for what is accepted as a sequence: the tuple itself,
  * a snapshot of a list, NULL without an error for anything else - with an error for a
- * sequence which fails to iterate */
+ * sequence which fails to iterate. A snapshot is `owned`, see `private_snapshot` */
 static PyObject *
 sequence_snapshot(ModuleState *state, PyObject *value, int *owned)
 {
@@ -545,10 +557,10 @@ sequence_snapshot(ModuleState *state, PyObject *value, int *owned)
         return Py_NewRef(value);
     }
     *owned = 1;
-    if (PyList_CheckExact(value)) return PyList_AsTuple(value);
+    if (PyList_CheckExact(value)) return private_snapshot(PyList_AsTuple(value));
     int r = PyObject_IsInstance(value, state->sequence);
     if (r <= 0) return NULL;
-    return PySequence_Tuple(value);
+    return private_snapshot(PySequence_Tuple(value));
 }
 
 /* the elements of a value as a tuple, for what is accepted as a set: a snapshot of a set,
@@ -576,7 +588,7 @@ set_snapshot(ModuleState *state, PyObject *value, int *owned)
 {
     if (PyAnySet_Check(value)) {
         *owned = 1;
-        return set_elements(value);
+        return private_snapshot(set_elements(value));
     }
     return sequence_snapshot(state, value, owned);
 }
@@ -610,203 +622,12 @@ open_tuple_element(Spec *spec, Py_ssize_t index, Py_ssize_t n)
     return spec->children[spec->leading];
 }
 
-static int
-check_elements(ModuleState *state, Spec *element, PyObject *items)
-{
-    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(items); i++) {
-        int r = spec_check(state, element, PyTuple_GET_ITEM(items, i));
-        if (r <= 0) return r;
-    }
-    return 1;
-}
-
 /* whether a callable accepts the calls the annotation of a function describes */
 static int
 function_accepts(ModuleState *state, Spec *spec, PyObject *value)
 {
     if (spec->signature == NULL) return 1;
     return signature_accepts(state, spec->signature, value);
-}
-
-/* whether a value is accepted as it is - what the first pass of a union decides by */
-static int
-spec_check_unbounded(ModuleState *state, Spec *spec, PyObject *value)
-{
-    switch (spec->kind) {
-    case SPEC_ANY:
-        return 1;
-    case SPEC_NONE:
-        return value == Py_None;
-    case SPEC_MISSING:
-        return value == state->missing;
-    case SPEC_LITERAL: {
-        PyObject *accepted;
-        int r = literal_match(spec->data, value, &accepted);
-        if (r <= 0) return r;
-        Py_DECREF(accepted);
-        return accepted == value;
-    }
-    case SPEC_BOOL:
-        return PyBool_Check(value);
-    case SPEC_INT:
-        return PyLong_Check(value) && !PyBool_Check(value);  /* a bool is an int to the language, not to the annotation */
-    case SPEC_FLOAT:
-        return PyFloat_Check(value);
-    case SPEC_STR:
-        return PyUnicode_Check(value);
-    case SPEC_BYTES:
-        return PyBytes_Check(value);
-    case SPEC_UUID:
-        return PyObject_IsInstance(value, state->uuid);
-    case SPEC_DATETIME:
-        return PyObject_IsInstance(value, state->datetime);
-    case SPEC_DATE: {
-        /* a datetime is a date for the language, and none for the annotation */
-        int r = PyObject_IsInstance(value, state->datetime);
-        if (r != 0) return r > 0 ? 0 : r;
-        return PyObject_IsInstance(value, state->date);
-    }
-    case SPEC_TIME:
-        return PyObject_IsInstance(value, state->time);
-    case SPEC_TIMEDELTA:
-        return PyObject_IsInstance(value, state->timedelta);
-    case SPEC_PATH:
-        return PyObject_IsInstance(value, state->path);
-    case SPEC_STATE:
-    case SPEC_CUSTOM_STATE:
-        /* a dictionary is never an instance, see struct_validate_value */
-        if (Py_IS_TYPE(value, (PyTypeObject *)spec->base)) return 1;
-        if (PyAnyDict_Check(value)) return 0;
-        return PyObject_IsInstance(value, spec->base);
-    case SPEC_STR_ENUM:
-    case SPEC_INT_ENUM:
-    case SPEC_CUSTOM:
-        return PyObject_IsInstance(value, spec->base);
-    case SPEC_META:
-        return PyObject_IsInstance(value, state->meta);
-    case SPEC_FUNCTION:
-        return PyCallable_Check(value) ? function_accepts(state, spec, value) : 0;
-    case SPEC_TUPLE: {
-        if (is_text_like(value)) return 0;
-        int owned;
-        PyObject *items = sequence_snapshot(state, value, &owned);
-        if (items == NULL) return PyErr_Occurred() ? -1 : 0;
-        int r = PyTuple_GET_SIZE(items) == spec->count;
-        for (Py_ssize_t i = 0; r > 0 && i < spec->count; i++) r = spec_check(state, spec->children[i], PyTuple_GET_ITEM(items, i));
-        Py_DECREF(items);
-        return r;
-    }
-    case SPEC_OPEN_TUPLE: {
-        if (is_text_like(value)) return 0;
-        int owned;
-        PyObject *items = sequence_snapshot(state, value, &owned);
-        if (items == NULL) return PyErr_Occurred() ? -1 : 0;
-        Py_ssize_t n = PyTuple_GET_SIZE(items);
-        int r = n >= spec->count - 1;
-        for (Py_ssize_t i = 0; r > 0 && i < n; i++) r = spec_check(state, open_tuple_element(spec, i, n), PyTuple_GET_ITEM(items, i));
-        Py_DECREF(items);
-        return r;
-    }
-    case SPEC_SEQUENCE: {
-        if (is_text_like(value)) return 0;
-        int owned;
-        PyObject *items = sequence_snapshot(state, value, &owned);
-        if (items == NULL) return PyErr_Occurred() ? -1 : 0;
-        int r = check_elements(state, spec->children[0], items);
-        Py_DECREF(items);
-        return r;
-    }
-    case SPEC_SET: {
-        if (!PyAnySet_Check(value)) return 0;
-        PyObject *items = set_elements(value);
-        if (items == NULL) return -1;
-        int r = check_elements(state, spec->children[0], items);
-        Py_DECREF(items);
-        return r;
-    }
-    case SPEC_MAPPING: {
-        PyObject *entries = mapping_snapshot(state, value);
-        if (entries == NULL) return PyErr_Occurred() ? -1 : 0;
-        int r = 1;
-        PyObject *key;
-        PyObject *item;
-        Py_ssize_t position = 0;
-        while (r > 0 && PyDict_Next(entries, &position, &key, &item)) {
-            r = spec_check(state, spec->children[0], key);
-            if (r > 0) r = spec_check(state, spec->children[1], item);
-        }
-        Py_DECREF(entries);
-        return r;
-    }
-    case SPEC_TYPED_DICT: {
-        if (!PyAnyDict_Check(value)) {
-            int r = PyObject_IsInstance(value, state->mapping);
-            if (r <= 0) return r;
-        }
-        /* a key which is not declared is refused, as validating refuses it */
-        PyObject *entries = mapping_snapshot(state, value);  /* read from, as validating reads it */
-        if (entries == NULL) return PyErr_Occurred() ? -1 : 0;
-        PyObject *unknown = undeclared_key(spec, entries);
-        if (unknown != NULL) {
-            Py_DECREF(unknown);
-            Py_DECREF(entries);
-            return 0;
-        }
-        if (PyErr_Occurred()) {
-            Py_DECREF(entries);
-            return -1;
-        }
-        int accepted = 1;
-        for (Py_ssize_t i = 0; accepted > 0 && i < spec->count; i++) {
-            PyObject *entry = PyTuple_GET_ITEM(spec->data, i);
-            PyObject *key = PyTuple_GET_ITEM(entry, 0);
-            int required = PyTuple_GET_ITEM(entry, 1) == Py_True;
-            PyObject *item = NULL;
-            int present = PyMapping_GetOptionalItem(entries, key, &item);
-            if (present < 0) {
-                accepted = -1;
-                break;
-            }
-            int ok = 0;
-            if (present) {
-                ok = spec_check(state, spec->children[i], item);
-                Py_DECREF(item);
-                if (ok < 0) {
-                    accepted = -1;
-                    break;
-                }
-            }
-            if (!ok && required) accepted = 0;
-        }
-        Py_DECREF(entries);
-        return accepted;
-    }
-    case SPEC_UNION:
-        for (Py_ssize_t i = 0; i < spec->count; i++) {
-            int r = spec_check(state, spec->children[i], value);
-            if (r != 0) return r;
-        }
-        return 0;
-    case SPEC_VALIDABLE:
-        return spec_check(state, spec->children[0], value);
-    case SPEC_ALIAS: {
-        Spec *target = alias_target(state, spec);
-        return target == NULL ? -1 : spec_check(state, target, value);
-    }
-    default:
-        PyErr_Format(PyExc_TypeError, "unknown spec kind %d", spec->kind);
-        return -1;
-    }
-}
-
-static int
-spec_check(ModuleState *state, Spec *spec, PyObject *value)
-{
-    if (!spec->nested) return spec_check_unbounded(state, spec, value);
-    if (Py_EnterRecursiveCall(" while checking a value")) return -1;
-    int r = spec_check_unbounded(state, spec, value);
-    Py_LeaveRecursiveCall();
-    return r;
 }
 
 /* -------------------------------------------------------- validation */
@@ -829,8 +650,10 @@ element_spec(Spec *spec, int layout, Py_ssize_t index, Py_ssize_t n)
 /*
  * What the element at an index of a tuple validated to (`checked`, which is taken over) set
  * into the `result` of validating the elements: none is made while no element changes, a new
- * tuple is made with the first one which does - or, when the tuple is `owned` (made here, seen
- * by nothing else), the tuple is changed in place. 0, or -1 with an error set.
+ * tuple is made with the first one which does - or, when the tuple is `owned`, see
+ * `private_snapshot`, the tuple is changed in place. The result is kept from the collector
+ * until it is whole, see `untracked_tuple` - `finish_elements` hands it over. 0, or -1 with
+ * an error set.
  * Inlined: validating every element of a long sequence of plain values passes through it.
  */
 static inline Py_ALWAYS_INLINE int
@@ -845,8 +668,7 @@ store_element(PyObject *tuple, int owned, PyObject **result, Py_ssize_t index, P
         if (owned) {
             *result = tuple;
         } else {
-            Py_ssize_t n = PyTuple_GET_SIZE(tuple);
-            *result = PyTuple_New(n);
+            *result = untracked_tuple(PyTuple_GET_SIZE(tuple));
             if (*result == NULL) {
                 Py_DECREF(checked);
                 return -1;
@@ -858,21 +680,31 @@ store_element(PyObject *tuple, int owned, PyObject **result, Py_ssize_t index, P
         PyObject *previous = PyTuple_GET_ITEM(tuple, index);
         PyTuple_SET_ITEM(tuple, index, checked);
         Py_DECREF(previous);
-        /* a snapshot of what the collector need not track is made untracked - and what
-         * replaces its elements may lead back, so it is tracked again, until `settle`
-         * finds out it holds nothing which can */
-        if (PyObject_IS_GC(checked) && !PyObject_GC_IsTracked(tuple)) PyObject_GC_Track(tuple);
     } else {
         PyTuple_SET_ITEM(*result, index, checked);
     }
     return 0;
 }
 
+/* the elements of a tuple validated, as `store_element` left them - a new reference, handed
+ * over to the collector when made here: changed or not, an `owned` tuple is untracked until
+ * now, any other is returned as it came */
+static inline PyObject *
+finish_elements(PyObject *tuple, int owned, PyObject *result)
+{
+    if (result == NULL) {
+        if (owned) track_whole(tuple);
+        return Py_NewRef(tuple);
+    }
+    track_whole(result);
+    return result == tuple ? Py_NewRef(tuple) : result;
+}
+
 /*
  * The elements of a tuple validated with a spec each - the one of the sequence, the one
  * of the position, or the one an open tuple has for it, as the `layout` tells. The result is a new reference: the tuple itself
- * when no element changes, a new tuple otherwise - or, when the tuple is `owned` (made
- * here, seen by nothing else), the tuple changed in place.
+ * when no element changes, a new tuple otherwise - or, when the tuple is `owned`, see
+ * `private_snapshot`, the tuple changed in place.
  */
 static PyObject *
 validate_elements(ModuleState *state, Spec *spec, int layout, PyObject *tuple, int owned, int ignore_extra)
@@ -887,7 +719,7 @@ validate_elements(ModuleState *state, Spec *spec, int layout, PyObject *tuple, i
         }
         if (store_element(tuple, owned, &result, i, checked) < 0) return NULL;
     }
-    return result == NULL || result == tuple ? Py_NewRef(tuple) : result;
+    return finish_elements(tuple, owned, result);
 }
 
 /* a conversion of a str by a callable of the standard library, with the error it has */
@@ -1115,6 +947,36 @@ undeclared_key(Spec *spec, PyObject *entries)
     return NULL;
 }
 
+/* whether a mapping is accepted as the TypedDict as it is - a key which is not declared is
+ * refused, as validating refuses it, and so is a key given with a value which is not accepted
+ * as it is, whether it is required or not. Not inlined into the walk, see `elements_as_is` */
+static Py_NO_INLINE int
+typed_dict_check(ModuleState *state, Spec *spec, PyObject *value)
+{
+    if (!PyAnyDict_Check(value)) {
+        int r = PyObject_IsInstance(value, state->mapping);
+        if (r <= 0) return r;
+    }
+    PyObject *entries = mapping_snapshot(state, value);  /* read from, as validating reads it */
+    if (entries == NULL) return PyErr_Occurred() ? -1 : 0;
+    PyObject *unknown = undeclared_key(spec, entries);
+    int accepted = unknown != NULL ? 0 : PyErr_Occurred() ? -1 : 1;
+    Py_XDECREF(unknown);
+    for (Py_ssize_t i = 0; accepted > 0 && i < spec->count; i++) {
+        PyObject *entry = PyTuple_GET_ITEM(spec->data, i);
+        PyObject *item;
+        int present = PyMapping_GetOptionalItem(entries, PyTuple_GET_ITEM(entry, 0), &item);
+        if (present > 0) {
+            accepted = spec_check(state, spec->children[i], item);
+            Py_DECREF(item);
+        } else {
+            accepted = present < 0 ? -1 : PyTuple_GET_ITEM(entry, 1) != Py_True;
+        }
+    }
+    Py_DECREF(entries);
+    return accepted;
+}
+
 /*
  * A TypedDict refuses a key it does not declare, before any of the values is validated,
  * the way a State does - or leaves it out when `ignore_extra`.
@@ -1184,6 +1046,15 @@ fail:
     return NULL;
 }
 
+/* whether the error set is an alternative of a union refusing the value - one running out of
+ * depth or memory refused nothing, and the next one is not to be tried in its place */
+static inline int
+alternative_refused(void)
+{
+    return PyErr_ExceptionMatches(PyExc_Exception) && !PyErr_ExceptionMatches(PyExc_RecursionError)
+        && !PyErr_ExceptionMatches(PyExc_MemoryError);
+}
+
 /* the error set, taken over into the list of what the alternatives of a union failed with -
  * which is made for the first of them */
 static int
@@ -1197,22 +1068,23 @@ gather_error(PyObject **errors)
 }
 
 /*
- * What the first pass of a union tells of an alternative: whether the value is accepted as it
- * is - what `spec_check` tells, walking it the same way - and, where the whole of it is, the
- * value validated, made in the same walk. Checking and then validating would walk the value
- * twice, and a union nested in it would check what is within it again, as would every union
- * nested in that - a document would take time growing with the square of how deep it goes.
- * That holds for a value accepted as it is and made whole here; one which is only checked
- * (below) or refused, and so validated or converted after, is still walked again by every
- * union nested in it.
+ * Whether a value is accepted as it is - what `spec_check` tells and the first pass of a union
+ * decides by - and, where the whole of it is, the value validated, made in the same walk.
+ * Checking and then validating would walk the value twice, and a union nested in it would check
+ * what is within it again, as would every union nested in that - a document would take time
+ * growing with the square of how deep it goes. That holds for a value accepted as it is and made
+ * whole here; one which is only checked (below) or refused, and so validated or converted after,
+ * is still walked again by every union nested in it.
  *
  * Made is only what validating runs no code of the user for: a spec with a validator or a
  * verifier, a class (a State among them), a function, a set, a TypedDict, a container which is
  * no list, tuple, dict, frozendict or Map, and a mapping with a key which is no str or int, are
- * checked only, as `spec_check` does - and the rest of the walk checks only too, the value being
- * validated once it is told accepted, as it always was. So nothing of the user runs while the
- * walk makes anything, and what does runs as often, and in the same order, as when every value
- * was checked first.
+ * checked only - and the rest of the walk checks only too, the value being validated once it is
+ * told accepted, as it always was. So nothing of the user runs while the walk makes anything, and
+ * what does runs as often, and in the same order, as when every value was checked first.
+ *
+ * `built` is where what is made goes - NULL to check only, which is how the walk goes on below
+ * anything checked only.
  */
 typedef enum {  /* told apart the way the result of `spec_check` is: below zero, zero, above it */
     AS_IS_FAILED = -1,  /* an error set - what the check fails with */
@@ -1221,81 +1093,98 @@ typedef enum {  /* told apart the way the result of `spec_check` is: below zero,
     AS_IS_CHECKED = 2,  /* accepted as it is, to be validated */
 } AsIs;
 
+/* the walk compiled twice, see `walk_as_is` */
+static Py_NO_INLINE AsIs check_as_is(ModuleState *state, Spec *spec, PyObject *value);
+static Py_NO_INLINE AsIs build_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built);
+
 static inline AsIs
-as_checked(int r)
+validate_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
-    return r > 0 ? AS_IS_CHECKED : (AsIs)r;
+    return built == NULL ? check_as_is(state, spec, value) : build_as_is(state, spec, value, built);
 }
 
-static AsIs validate_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built);
-
-/* the elements of a list or a tuple, see `validate_elements` */
-static AsIs
-elements_as_is(ModuleState *state, Spec *spec, int layout, PyObject *value, PyObject **built)
+/* the elements of what is accepted as a tuple, a sequence or a set, see `validate_elements` -
+ * guarded against recursion here, where the walk recurses, and not inlined, nor is
+ * `mapping_as_is`: what they keep would weigh on the frame of every step of the walk */
+static Py_NO_INLINE AsIs
+elements_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
-    int owned = PyList_CheckExact(value);
-    PyObject *tuple = owned ? PyList_AsTuple(value) : Py_NewRef(value);
-    if (tuple == NULL) return AS_IS_FAILED;
+    if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+    int owned = 0;  /* a set is only checked here, see `built` below */
+    PyObject *tuple = spec->kind == SPEC_SET ? set_elements(value) : sequence_snapshot(state, value, &owned);
+    if (tuple == NULL) {
+        Py_LeaveRecursiveCall();
+        return PyErr_Occurred() ? AS_IS_FAILED : AS_IS_REFUSED;
+    }
+    if (!PyTuple_CheckExact(value) && !PyList_CheckExact(value)) built = NULL;
+    int layout = spec->kind == SPEC_TUPLE ? ELEMENTS_POSITIONAL : spec->kind == SPEC_OPEN_TUPLE ? ELEMENTS_OPEN : ELEMENTS_SAME;
     Py_ssize_t n = PyTuple_GET_SIZE(tuple);
-    AsIs outcome = AS_IS_BUILT;
+    AsIs outcome = built != NULL ? AS_IS_BUILT : AS_IS_CHECKED;
     if (layout == ELEMENTS_POSITIONAL ? n != spec->count : layout == ELEMENTS_OPEN && n < spec->count - 1) {
         outcome = AS_IS_REFUSED;
     }
     PyObject *result = NULL;
-    for (Py_ssize_t i = 0; outcome > AS_IS_REFUSED && i < n; i++) {
-        Spec *element = element_spec(spec, layout, i, n);
-        if (outcome == AS_IS_CHECKED) {
-            outcome = as_checked(spec_check(state, element, PyTuple_GET_ITEM(tuple, i)));
-            continue;
-        }
+    /* made while every element is, then only checked from the first which is not - each in a loop
+     * of its own, which keeps checking each element of a long one short */
+    Py_ssize_t i = 0;
+    for (; outcome == AS_IS_BUILT && i < n; i++) {
         PyObject *checked;
-        outcome = validate_as_is(state, element, PyTuple_GET_ITEM(tuple, i), &checked);
+        outcome = validate_as_is(state, element_spec(spec, layout, i, n), PyTuple_GET_ITEM(tuple, i), &checked);
         if (outcome == AS_IS_BUILT && store_element(tuple, owned, &result, i, checked) < 0) outcome = AS_IS_FAILED;
     }
-    if (outcome == AS_IS_BUILT) *built = result == NULL || result == tuple ? Py_NewRef(tuple) : result;
+    if (layout == ELEMENTS_SAME) {
+        Spec *element = spec->children[0];  /* read once - read for each element, it costs about as much as checking an int */
+        for (; outcome == AS_IS_CHECKED && i < n; i++) outcome = validate_as_is(state, element, PyTuple_GET_ITEM(tuple, i), NULL);
+    } else {
+        for (; outcome == AS_IS_CHECKED && i < n; i++) {
+            outcome = validate_as_is(state, element_spec(spec, layout, i, n), PyTuple_GET_ITEM(tuple, i), NULL);
+        }
+    }
+    if (outcome == AS_IS_BUILT) *built = finish_elements(tuple, owned, result);
     else if (result != NULL && result != tuple) Py_DECREF(result);
     Py_DECREF(tuple);
+    Py_LeaveRecursiveCall();
     return outcome;
 }
 
-/* the entries of a dict, a frozendict or a Map, see `validate_mapping` - made only when every
- * key is a str or an int: setting an entry, or making the Map, hashes and compares keys, which
- * runs code of the user for any other, and would run it again when what is made here is left
- * for the validation after. A str or an int accepted as it is validates to itself, so a key is
- * only checked */
-static AsIs
+/* the entries of what is accepted as a mapping, see `validate_mapping` - made only for a dict, a
+ * frozendict or a Map with every key a str or an int: setting an entry, or making the Map, hashes
+ * and compares keys, which runs code of the user for any other, and would run it again when what
+ * is made here is left for the validation after. A str or an int accepted as it is validates to
+ * itself, so a key is only checked */
+static Py_NO_INLINE AsIs
 mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
 {
-    int owned = PyDict_CheckExact(value);
-    PyObject *source = owned ? PyDict_Copy(value) : Py_NewRef(value);
-    if (source == NULL) return AS_IS_FAILED;
-    PyObject *result = owned ? Py_NewRef(source) : NULL;  /* made when a value changes */
-    AsIs outcome = AS_IS_BUILT;
+    if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+    PyObject *source = mapping_snapshot(state, value);
+    if (source == NULL) {
+        Py_LeaveRecursiveCall();
+        return PyErr_Occurred() ? AS_IS_FAILED : AS_IS_REFUSED;
+    }
+    if (!PyDict_CheckExact(value) && !PyFrozenDict_CheckExact(value) && !Py_IS_TYPE(value, (PyTypeObject *)state->map)) {
+        built = NULL;
+    }
     PyObject *key;
     PyObject *item;
     Py_ssize_t position = 0;
-    while (PyDict_Next(source, &position, &key, NULL)) {
-        if (!PyUnicode_CheckExact(key) && !PyLong_CheckExact(key)) {
-            outcome = AS_IS_CHECKED;
-            break;
-        }
+    while (built != NULL && PyDict_Next(source, &position, &key, NULL)) {
+        if (!PyUnicode_CheckExact(key) && !PyLong_CheckExact(key)) built = NULL;
     }
+    PyObject *result = source != value ? Py_NewRef(source) : NULL;  /* a private copy, or made when a value changes */
+    AsIs outcome = built != NULL ? AS_IS_BUILT : AS_IS_CHECKED;
     position = 0;
-    while (outcome > AS_IS_REFUSED && PyDict_Next(source, &position, &key, &item)) {
-        int accepted = spec_check(state, spec->children[0], key);
-        if (accepted <= 0) {
-            outcome = (AsIs)accepted;
+    /* made while every entry is, then only checked from the first which is not, see `elements_as_is` */
+    while (outcome == AS_IS_BUILT && PyDict_Next(source, &position, &key, &item)) {
+        AsIs accepted = validate_as_is(state, spec->children[0], key, NULL);
+        if (accepted <= AS_IS_REFUSED) {
+            outcome = accepted;
             continue;
         }
-        if (outcome == AS_IS_CHECKED) {
-            outcome = as_checked(spec_check(state, spec->children[1], item));
-            continue;
-        }
-        if (outcome != AS_IS_BUILT) continue;
         PyObject *checked;
         outcome = validate_as_is(state, spec->children[1], item, &checked);
-        if (outcome != AS_IS_BUILT || checked == item) {
-            if (outcome == AS_IS_BUILT) Py_DECREF(checked);
+        if (outcome != AS_IS_BUILT) continue;
+        if (checked == item) {
+            Py_DECREF(checked);
             continue;
         }
         if (result == NULL) {  /* a copy of what can't change, set while iterating it, which keeps the keys */
@@ -1305,6 +1194,10 @@ mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
         if (result == NULL || PyDict_SetItem(result, key, checked) < 0) outcome = AS_IS_FAILED;
         Py_DECREF(checked);
     }
+    while (outcome == AS_IS_CHECKED && PyDict_Next(source, &position, &key, &item)) {
+        outcome = validate_as_is(state, spec->children[0], key, NULL);
+        if (outcome == AS_IS_CHECKED) outcome = validate_as_is(state, spec->children[1], item, NULL);
+    }
     if (outcome == AS_IS_BUILT) {
         if (result != NULL) *built = PyObject_CallOneArg(state->map, result);
         else if (PyObject_TypeCheck(value, (PyTypeObject *)state->map)) *built = Py_NewRef(value);
@@ -1313,90 +1206,178 @@ mapping_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
     }
     Py_XDECREF(result);
     Py_DECREF(source);
-    return outcome;
-}
-
-static AsIs
-validate_as_is_unbounded(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
-{
-    if (spec->validating == NULL && spec->verifying == NULL) {
-        switch (spec->kind) {
-        case SPEC_ANY:
-        case SPEC_NONE:
-        case SPEC_MISSING:
-        case SPEC_LITERAL:
-        case SPEC_BOOL:
-        case SPEC_INT:
-        case SPEC_FLOAT:
-        case SPEC_STR:
-        case SPEC_BYTES:
-        case SPEC_UUID:
-        case SPEC_DATETIME:
-        case SPEC_DATE:
-        case SPEC_TIME:
-        case SPEC_TIMEDELTA:
-        case SPEC_PATH:
-        case SPEC_STR_ENUM:
-        case SPEC_INT_ENUM:
-        case SPEC_META: {
-            /* what one of these accepts as it is, it validates to - the very value */
-            int r = spec_check_unbounded(state, spec, value);
-            if (r > 0) *built = Py_NewRef(value);
-            return (AsIs)r;
-        }
-        case SPEC_TUPLE:
-            if (PyTuple_CheckExact(value) || PyList_CheckExact(value)) {
-                return elements_as_is(state, spec, ELEMENTS_POSITIONAL, value, built);
-            }
-            break;
-        case SPEC_OPEN_TUPLE:
-            if (PyTuple_CheckExact(value) || PyList_CheckExact(value)) {
-                return elements_as_is(state, spec, ELEMENTS_OPEN, value, built);
-            }
-            break;
-        case SPEC_SEQUENCE:
-            if (PyTuple_CheckExact(value) || PyList_CheckExact(value)) {
-                return elements_as_is(state, spec, ELEMENTS_SAME, value, built);
-            }
-            break;
-        case SPEC_MAPPING:
-            if (PyDict_CheckExact(value) || PyFrozenDict_CheckExact(value) || Py_IS_TYPE(value, (PyTypeObject *)state->map)) {
-                return mapping_as_is(state, spec, value, built);
-            }
-            break;
-        case SPEC_UNION:
-            /* the first alternative accepting it, as `spec_check` tells */
-            for (Py_ssize_t i = 0; i < spec->count; i++) {
-                AsIs outcome = validate_as_is(state, spec->children[i], value, built);
-                if (outcome != AS_IS_REFUSED) return outcome;
-            }
-            return AS_IS_REFUSED;
-        case SPEC_ALIAS: {
-            Spec *target = alias_target(state, spec);
-            return target == NULL ? AS_IS_FAILED : validate_as_is(state, target, value, built);
-        }
-        case SPEC_SET:
-        case SPEC_TYPED_DICT:
-        case SPEC_STATE:
-        case SPEC_CUSTOM_STATE:
-        case SPEC_CUSTOM:
-        case SPEC_FUNCTION:
-        case SPEC_VALIDABLE:
-            break;
-        }
-    }
-    return as_checked(spec_check_unbounded(state, spec, value));
-}
-
-/* guarded the way `spec_check` is, whose walk it is */
-static AsIs
-validate_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
-{
-    if (!spec->nested) return validate_as_is_unbounded(state, spec, value, built);
-    if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
-    AsIs outcome = validate_as_is_unbounded(state, spec, value, built);
     Py_LeaveRecursiveCall();
     return outcome;
+}
+
+/*
+ * The walk - compiled twice, inlined into each: checking only (`check_as_is`), where every test
+ * of `built` folds away, which keeps checking each element of a long container as short as it
+ * was when checking was a walk of its own, and making what is accepted (`build_as_is`).
+ *
+ * A value nested deeply goes through a few steps of it for each level, so how many frames those
+ * take, and how large, is how deep it can go on the stack of a thread: an alias is followed in
+ * the frame which met it, a container is handed in tail position to what walks its elements,
+ * which guards the recursion, and so is a TypedDict - a level takes the frame of the container
+ * and, where it is an alternative, of the union.
+ */
+static inline Py_ALWAYS_INLINE AsIs
+walk_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
+{
+    int r;  /* for a value which is what it validates to when accepted, see below */
+walk:
+    if (spec->validating != NULL || spec->verifying != NULL) built = NULL;
+    switch (spec->kind) {
+    case SPEC_ANY:
+        r = 1;
+        break;
+    case SPEC_NONE:
+        r = value == Py_None;
+        break;
+    case SPEC_MISSING:
+        r = value == state->missing;
+        break;
+    case SPEC_LITERAL: {
+        PyObject *accepted;
+        r = literal_match(spec->data, value, &accepted);
+        if (r > 0) {
+            Py_DECREF(accepted);
+            r = accepted == value;
+        }
+        break;
+    }
+    case SPEC_BOOL:
+        r = PyBool_Check(value);
+        break;
+    case SPEC_INT:
+        r = PyLong_Check(value) && !PyBool_Check(value);  /* a bool is an int to the language, not to the annotation */
+        break;
+    case SPEC_FLOAT:
+        r = PyFloat_Check(value);
+        break;
+    case SPEC_STR:
+        r = PyUnicode_Check(value);
+        break;
+    case SPEC_BYTES:
+        r = PyBytes_Check(value);
+        break;
+    case SPEC_UUID:
+        r = PyObject_IsInstance(value, state->uuid);
+        break;
+    case SPEC_DATETIME:
+        r = PyObject_IsInstance(value, state->datetime);
+        break;
+    case SPEC_DATE:
+        /* a datetime is a date for the language, and none for the annotation */
+        r = PyObject_IsInstance(value, state->datetime);
+        if (r == 0) r = PyObject_IsInstance(value, state->date);
+        else if (r > 0) r = 0;
+        break;
+    case SPEC_TIME:
+        r = PyObject_IsInstance(value, state->time);
+        break;
+    case SPEC_TIMEDELTA:
+        r = PyObject_IsInstance(value, state->timedelta);
+        break;
+    case SPEC_PATH:
+        r = PyObject_IsInstance(value, state->path);
+        break;
+    case SPEC_STR_ENUM:
+    case SPEC_INT_ENUM:
+        r = PyObject_IsInstance(value, spec->base);
+        break;
+    case SPEC_META:
+        r = PyObject_IsInstance(value, state->meta);
+        break;
+    /* what the ones below validate to is made by code of the user, or is no value checked here */
+    case SPEC_STATE:
+    case SPEC_CUSTOM_STATE:
+        built = NULL;
+        /* a dictionary is never an instance, see struct_validate_value */
+        r = Py_IS_TYPE(value, (PyTypeObject *)spec->base) ? 1 : PyAnyDict_Check(value) ? 0 : PyObject_IsInstance(value, spec->base);
+        break;
+    case SPEC_CUSTOM:
+        built = NULL;
+        r = PyObject_IsInstance(value, spec->base);
+        break;
+    case SPEC_FUNCTION:
+        built = NULL;
+        r = PyCallable_Check(value) ? function_accepts(state, spec, value) : 0;
+        break;
+    case SPEC_TYPED_DICT:
+        built = NULL;
+        if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+        r = typed_dict_check(state, spec, value);
+        Py_LeaveRecursiveCall();
+        break;
+    case SPEC_TUPLE:
+    case SPEC_OPEN_TUPLE:
+    case SPEC_SEQUENCE:
+        return is_text_like(value) ? AS_IS_REFUSED : elements_as_is(state, spec, value, built);
+    case SPEC_SET:
+        return PyAnySet_Check(value) ? elements_as_is(state, spec, value, built) : AS_IS_REFUSED;
+    case SPEC_MAPPING:
+        return mapping_as_is(state, spec, value, built);
+    case SPEC_UNION: {
+        /* the first alternative accepting it */
+        if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+        AsIs outcome = AS_IS_REFUSED;
+        for (Py_ssize_t i = 0; outcome == AS_IS_REFUSED && i < spec->count; i++) {
+            outcome = validate_as_is(state, spec->children[i], value, built);
+        }
+        Py_LeaveRecursiveCall();
+        return outcome;
+    }
+    case SPEC_VALIDABLE: {
+        if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+        AsIs outcome = validate_as_is(state, spec->children[0], value, NULL);
+        Py_LeaveRecursiveCall();
+        return outcome;
+    }
+    case SPEC_ALIAS: {
+        Spec *target = alias_target(state, spec);
+        if (target == NULL) return AS_IS_FAILED;
+        /* followed in this frame - one referring back to itself through a union or a
+         * container recurses through their guard */
+        if (target->kind != SPEC_ALIAS) {
+            spec = target;
+            goto walk;
+        }
+        /* an alias standing for nothing but an alias - `type A = A` - is followed through
+         * the guard, so a cycle of aliases ends in a RecursionError instead of spinning */
+        if (Py_EnterRecursiveCall(" while checking a value")) return AS_IS_FAILED;
+        AsIs outcome = validate_as_is(state, target, value, built);
+        Py_LeaveRecursiveCall();
+        return outcome;
+    }
+    default:
+        PyErr_Format(PyExc_TypeError, "unknown spec kind %d", spec->kind);
+        return AS_IS_FAILED;
+    }
+    if (r <= 0) return (AsIs)r;
+    if (built == NULL) return AS_IS_CHECKED;
+    *built = Py_NewRef(value);
+    return AS_IS_BUILT;
+}
+
+static Py_NO_INLINE AsIs
+check_as_is(ModuleState *state, Spec *spec, PyObject *value)
+{
+    return walk_as_is(state, spec, value, NULL);
+}
+
+static Py_NO_INLINE AsIs
+build_as_is(ModuleState *state, Spec *spec, PyObject *value, PyObject **built)
+{
+    return walk_as_is(state, spec, value, built);
+}
+
+/* whether a value is accepted as it is - 1, 0, or -1 with an error set */
+static int
+spec_check(ModuleState *state, Spec *spec, PyObject *value)
+{
+    AsIs outcome = validate_as_is(state, spec, value, NULL);
+    return outcome == AS_IS_FAILED ? -1 : outcome != AS_IS_REFUSED;
 }
 
 /* the alternatives of a union a first pass attempted - as the bits of a word for as many as
@@ -1446,7 +1427,7 @@ validate_union(ModuleState *state, Spec *spec, PyObject *value, int flags)
                 int r = pass == 0 ? (int)validate_as_is(state, alternative, value, &validated)
                                   : spec_check(state, alternative, whole);
                 if (r < 0) {
-                    if (!PyErr_ExceptionMatches(PyExc_Exception)) goto fail_whole;
+                    if (!alternative_refused()) goto fail_whole;
                     ATTEMPT(i);  /* refused already - its validation would refuse it too */
                     if (gather_error(&errors) < 0) goto fail_whole;
                     continue;
@@ -1463,7 +1444,7 @@ validate_union(ModuleState *state, Spec *spec, PyObject *value, int flags)
                 Py_XDECREF(errors);
                 return validated;
             }
-            if (!PyErr_ExceptionMatches(PyExc_Exception) || gather_error(&errors) < 0) goto fail_whole;
+            if (!alternative_refused() || gather_error(&errors) < 0) goto fail_whole;
         }
     }
     Py_XDECREF(whole);
@@ -1896,7 +1877,8 @@ validate_kind(ModuleState *state, Spec *spec, PyObject *value, int flags)
         PyObject *items = set_snapshot(state, value, &owned);
         if (items == NULL) return PyErr_Occurred() ? NULL : type_error("Set", value);
         /* the snapshot of a frozenset is not changed in place - it would hide a converted
-         * element, and the frozenset itself would be returned with it unconverted */
+         * element, and the frozenset itself would be returned with it unconverted. Handed
+         * back as it came when nothing converts, it is only let go of below */
         int given_frozen = PyFrozenSet_CheckExact(value);
         PyObject *checked = validate_elements(state, spec, ELEMENTS_SAME, items, owned && !given_frozen, ignore_extra);
         int unchanged = checked == items;

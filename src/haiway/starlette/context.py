@@ -6,7 +6,7 @@ from contextlib import (
     nullcontext,
 )
 from logging import Logger, getLogger
-from typing import Final, final
+from typing import Final, NamedTuple, final
 
 from starlette.applications import Starlette
 from starlette.types import Scope
@@ -37,6 +37,34 @@ __all__ = ("ServerContext",)
 # logger created on import, which `setup_logging` disables along with every other
 # logger predating it - silently dropping everything recorded through it
 DEFAULT_LOGGER: Final[Logger] = getLogger()
+
+
+@final
+class _Declared(NamedTuple):
+    pass
+
+
+@final
+class _Preparing(NamedTuple):
+    # claimed by a lifespan, its disposables are being prepared
+    pass
+
+
+@final
+class _Prepared(NamedTuple):
+    # the state is ready, the jobs runtime is being started
+    state: Sequence[State]
+
+
+@final
+class _Serving(NamedTuple):
+    state: Sequence[State]
+    binding: JobsBinding
+
+
+@final
+class _Closed(NamedTuple):
+    state: Sequence[State]
 
 
 @final
@@ -129,13 +157,12 @@ class ServerContext:
 
     __slots__ = (
         "_disposables",
-        "_jobs_binding",
         "_jobs_concurrency_limit",
         "_jobs_store",
         "_observability",
+        "_phase",
         "_state",
         "presets",
-        "state",
     )
 
     def __init__(
@@ -148,13 +175,28 @@ class ServerContext:
         jobs_concurrency_limit: int = 2,
     ) -> None:
         self._state: Sequence[State] = tuple(element for element in state if element is not None)
-        self.state: Sequence[State]
         self._disposables: Disposables = Disposables.of(*disposables)
         self.presets: Collection[ContextPresets] = tuple(presets)
         self._observability: Observability | Logger | ObservabilityPreparing = observability
         self._jobs_store: JobsStore = jobs_store if jobs_store is not None else InMemoryJobsStore()
         self._jobs_concurrency_limit: int = jobs_concurrency_limit
-        self._jobs_binding: JobsBinding | None = None
+        self._phase: _Declared | _Preparing | _Prepared | _Serving | _Closed = _Declared()
+
+    @property
+    def state(self) -> Sequence[State]:
+        """State of the running application, kept after it shut down.
+
+        Raises
+        ------
+        AttributeError
+            While the lifespan did not prepare it yet.
+        """
+        match self._phase:
+            case _Declared() | _Preparing():
+                raise AttributeError("Server context state is not prepared")
+
+            case _Prepared(state=state) | _Serving(state=state) | _Closed(state=state):
+                return state
 
     def lifespan(
         self,
@@ -184,16 +226,17 @@ class ServerContext:
         Raises
         ------
         AssertionError
-            When entered a second time - the disposables of the context are the
-            instances it was declared with, so a lifespan which already ended
-            has nothing left to prepare. Checked in debug builds only, where a
-            wiring mistake is worth reporting rather than paying for at runtime.
+            When entered a second time, or while another lifespan of it runs - the
+            disposables of the context are the instances it was declared with, so a
+            lifespan which already ended has nothing left to prepare. Checked in debug
+            builds only, where a wiring mistake is worth reporting rather than paying
+            for at runtime.
         """
         return self._lifespan()
 
     @asynccontextmanager
     async def _lifespan(self) -> AsyncGenerator[None]:
-        assert not hasattr(self, "state"), "Server context reentrance is not allowed"  # nosec: B101
+        assert isinstance(self._phase, _Declared), "Server context reentrance is not allowed"  # nosec: B101
 
         if __debug__:
             DEFAULT_LOGGER.warning("Starting DEBUG server...")
@@ -201,33 +244,44 @@ class ServerContext:
         else:
             DEFAULT_LOGGER.info("Starting server...")
 
+        # claimed before the first await - a lifespan started meanwhile is refused as well
+        self._phase = _Preparing()
         try:
             DEFAULT_LOGGER.info("...initializing server state...")
             async with self._disposables as disposable_state:
                 # explicitly declared state goes last to take precedence
                 # over the state prepared by the disposables
-                self.state = (*disposable_state, *self._state)
+                state: Sequence[State] = (*disposable_state, *self._state)
+                self._phase = _Prepared(state)
                 try:
                     # the presets reach the jobs as they reach the requests - a preset named
                     # after a job prepares the scope of each of its tries
-                    with ctx.updating(*self.state), ctx.presets(*self.presets):
+                    with ctx.updating(*state), ctx.presets(*self.presets):
                         async with Jobs.scope(
                             store=self._jobs_store,
                             concurrency_limit=self._jobs_concurrency_limit,
                             observability=self._job_observability,
                         ):
-                            self._jobs_binding = Jobs.binding()
+                            self._phase = _Serving(state, Jobs.binding())
                             try:
                                 DEFAULT_LOGGER.info("...server state initialized...")
                                 yield  # suspend until shutdown
 
                             finally:
-                                self._jobs_binding = None
+                                # requests stop binding the runtime before it shuts down
+                                self._phase = _Closed(state)
 
                 finally:
+                    # reached by a failed start of the jobs runtime as well - the
+                    # disposables are released right after, so it can't be entered again
+                    self._phase = _Closed(state)
                     DEFAULT_LOGGER.info("...closing server...")
 
         finally:
+            if isinstance(self._phase, _Preparing):
+                # the disposables were not prepared, a next lifespan may try again
+                self._phase = _Declared()
+
             DEFAULT_LOGGER.info("...server closed!")
 
     @property
@@ -244,8 +298,8 @@ class ServerContext:
         ------
         ContextMissing
             When the lifespan of the context did not prepare the state - either
-            it was not installed as the application lifespan, or the startup it
-            belongs to has not completed yet.
+            it was not installed as the application lifespan, or its startup has
+            not prepared the disposables yet.
 
         Notes
         -----
@@ -275,10 +329,12 @@ class ServerContext:
             Context manager binding the runtime for as long as it is entered, or doing
             nothing while the lifespan is not running.
         """
-        if self._jobs_binding is None:
-            return nullcontext()
+        match self._phase:
+            case _Serving(binding=binding):
+                return binding
 
-        return self._jobs_binding
+            case _Declared() | _Preparing() | _Prepared() | _Closed():
+                return nullcontext()
 
     def request_observability(
         self,

@@ -144,3 +144,31 @@ is_struct(ModuleState *state, PyObject *value)
 {
     return PyType_IsSubtype(Py_TYPE(value), state->struct_type);
 }
+
+/*
+ * A tuple filled while code of the user can run - the hooks it calls, or the callbacks of a
+ * collection any allocation can start - is kept from the collector until it is whole: that
+ * code reaches everything the collector tracks, `gc.get_objects()` among the ways, and would
+ * read the slots not filled yet. Nothing else holds it, so no other thread finds it either.
+ */
+static inline PyObject *
+untracked_tuple(Py_ssize_t n)
+{
+    PyObject *tuple = PyTuple_New(n);
+    if (tuple != NULL) PyObject_GC_UnTrack(tuple);
+    return tuple;
+}
+
+/* a tuple kept from the collector while it was filled, once it is whole - tracked when it holds
+ * anything which could lead back to it, left to reference counting otherwise, as CPython leaves
+ * its own. Told by the type, inline - `PyObject_IS_GC` is a call, made for every element */
+static inline void
+track_whole(PyObject *tuple)
+{
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(tuple); i++) {
+        if (PyType_IS_GC(Py_TYPE(PyTuple_GET_ITEM(tuple, i)))) {
+            PyObject_GC_Track(tuple);
+            return;
+        }
+    }
+}

@@ -3,12 +3,11 @@ from typing import Any
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.routing import BaseRoute
 from starlette.types import ExceptionHandler
 
 from haiway.starlette.context import ServerContext
-from haiway.starlette.middleware import ContextMiddleware
+from haiway.starlette.middleware import context_middleware_stack
 
 __all__ = ("application",)
 
@@ -89,17 +88,11 @@ def application(
 
     return Starlette(
         routes=routes,
-        middleware=(
-            Middleware(
-                ContextMiddleware,
-                context=server_context,
-            ),
-            Middleware(
-                ServerErrorMiddleware,
-                handler=exception_handler,
-                debug=extra.get("debug", __debug__),
-            ),
-            *middleware,
+        middleware=context_middleware_stack(
+            server_context,
+            exception_handler,
+            middleware,
+            extra.get("debug", __debug__),
         ),
         lifespan=server_context.lifespan,
         **extra,

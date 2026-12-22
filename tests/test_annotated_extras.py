@@ -615,7 +615,7 @@ def test_annotated_in_bound_is_checked_as_the_bare_type() -> None:
     class Bounded[T: Annotated[int, Validator(_plus_hundred)]](State):
         x: T
 
-    assert Bounded[bool](x=True).x is True
+    assert Bounded[int](x=1).x == 1
     with pytest.raises(TypeError, match="bound"):
         Bounded[str]
 

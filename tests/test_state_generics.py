@@ -407,12 +407,14 @@ def test_bound_refuses_arguments_outside_of_it(argument: Any) -> None:
         Bounded[argument]
 
 
-@mark.parametrize("argument", [int, str, bool, Any, Literal["a"], Literal[1]])
+@mark.parametrize("argument", [int, str, Any, Literal["a"], Literal[1]])
 def test_constraints_admit_matching_arguments(argument: Any) -> None:
     assert Constrained[argument].__args__ == (argument,)
 
 
-@mark.parametrize("argument", [float, bytes, int | str, int | float, None, Literal[1.5]])
+@mark.parametrize(
+    "argument", [float, bytes, bool, int | str, int | float, None, Literal[1.5], Literal[True]]
+)
 def test_constraints_refuse_other_arguments(argument: Any) -> None:
     with raises(TypeError, match="is constrained to 'int', 'str'"):
         Constrained[argument]

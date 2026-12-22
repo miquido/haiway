@@ -20,8 +20,10 @@ def refuse_assignment(
 ) -> NoReturn:
     """Guard making an instance refuse to rebind its attributes.
 
-    Assigned as ``__setattr__`` of a final, slotted class which binds its values once,
-    from ``__init__``, through ``assign``(``object.__setattr__``).
+    Assigned as ``__setattr__`` of a final, slotted class which binds its values from
+    ``__init__`` through ``assign`` (``object.__setattr__``). A class which fills one of
+    its slots later, as ``HTTPResponse`` does with its body, still refuses every
+    assignment from outside.
 
     Raises
     ------
@@ -40,7 +42,7 @@ def refuse_deletion(
 ) -> NoReturn:
     """Guard making an instance refuse to delete its attributes.
 
-    Assigned as ``__delattr__`` of a final, slotted class which binds its values once.
+    Assigned as ``__delattr__`` of a final, slotted class whose attributes are never deleted.
 
     Raises
     ------
@@ -58,7 +60,7 @@ def same_copy[Value](
 ) -> Value:
     """Copy of an instance which can't change - the instance itself.
 
-    Assigned as ``__copy__`` of a final, slotted class which binds its values once.
+    Assigned as ``__copy__`` of a final, slotted class which can't change from outside.
     """
     return self
 
@@ -70,6 +72,6 @@ def same_deepcopy[Value](
 ) -> Value:
     """Deep copy of an instance which can't change - the instance itself.
 
-    Assigned as ``__deepcopy__`` of a final, slotted class which binds its values once.
+    Assigned as ``__deepcopy__`` of a final, slotted class which can't change from outside.
     """
     return self

@@ -1,7 +1,10 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
+from enum import IntEnum, StrEnum
 from types import UnionType
 from typing import Annotated, Any, Literal, TypedDict
+
+import pytest
 
 from haiway import (
     Description,
@@ -10,18 +13,43 @@ from haiway import (
     State,
     TypeSpecification,
 )
+from haiway.attributes import annotations as annotations_module
+from haiway.attributes import native
 from haiway.attributes.annotations import (
+    AliasAttribute,
+    AnyAttribute,
+    AttributeMetadata,
     BoolAttribute,
+    BytesAttribute,
+    CustomAttribute,
+    DateAttribute,
+    DatetimeAttribute,
     FloatAttribute,
+    FunctionAttribute,
     IntegerAttribute,
+    IntEnumAttribute,
+    LiteralAttribute,
     MappingAttribute,
+    MetaAttribute,
+    MissingAttribute,
     NoneAttribute,
+    ObjectAttribute,
+    OpenTupleAttribute,
+    PathAttribute,
     SequenceAttribute,
+    SetAttribute,
+    StrEnumAttribute,
     StringAttribute,
+    TimeAttribute,
+    TimedeltaAttribute,
     TupleAttribute,
+    TypedDictAttribute,
     UnionAttribute,
+    UUIDAttribute,
+    ValidableAttribute,
 )
 from haiway.attributes.specification import type_specification
+from haiway.attributes.validation import Validator
 
 ANY_TYPES = [
     "string",
@@ -581,3 +609,76 @@ def test_container_description_leaves_the_one_of_its_elements() -> None:
         "Settings of the assistant"
     )
     assert _Described.__SPECIFICATION__["description"] == "Settings of the assistant"
+
+
+class _Mode(StrEnum):
+    A = "a"
+
+
+class _Level(IntEnum):
+    ONE = 1
+
+
+def _every_attribute() -> Mapping[type[Any], Any]:
+    string = StringAttribute()
+    alias = AliasAttribute(type_alias="Text", module=__name__)
+    alias.resolve(string)
+    instances: Sequence[Any] = (
+        alias,
+        AnyAttribute(),
+        BoolAttribute(),
+        BytesAttribute(),
+        CustomAttribute(base=object),
+        DateAttribute(),
+        DatetimeAttribute(),
+        FloatAttribute(),
+        FunctionAttribute(base=Callable[[], None]),
+        IntEnumAttribute(base=_Level),
+        IntegerAttribute(),
+        LiteralAttribute(base=Literal["a"], values=("a",)),
+        MappingAttribute(base=Mapping, keys=string, values=string),
+        MetaAttribute(),
+        MissingAttribute(),
+        NoneAttribute(),
+        ObjectAttribute(base=object, attributes={}),
+        OpenTupleAttribute(base=tuple, leading=(), variadic=string, trailing=()),
+        PathAttribute(),
+        SequenceAttribute(base=Sequence, values=string),
+        SetAttribute(base=frozenset, values=string),
+        StrEnumAttribute(base=_Mode),
+        StringAttribute(),
+        TimeAttribute(),
+        TimedeltaAttribute(),
+        TupleAttribute(base=tuple, values=(string,)),
+        TypedDictAttribute(base=dict, attributes={}),
+        UUIDAttribute(),
+        UnionAttribute(base=int | str, alternatives=(string, IntegerAttribute())),
+        ValidableAttribute(attribute=string, validating=Validator(lambda value: value)),
+    )
+    return {type(instance): instance for instance in instances}
+
+
+def test_every_attribute_class_is_covered_by_the_specification_dispatch() -> None:
+    declared: set[type[Any]] = {
+        getattr(annotations_module, name)
+        for name in annotations_module.__all__
+        if name.endswith("Attribute")
+    }
+    instances: Mapping[type[Any], Any] = _every_attribute()
+
+    assert instances.keys() == declared
+
+    for annotation in instances.values():
+        # a schema or explicitly no schema, never an attribute class nobody handles
+        type_specification(annotation)
+        native.describe(annotation)
+
+
+def test_unknown_attribute_annotation_is_refused() -> None:
+    class Unknown:
+        base: Any = object
+        type_name: str = "Unknown"
+        metadata: AttributeMetadata = AttributeMetadata()
+
+    with pytest.raises(TypeError, match="Unknown"):
+        type_specification(Unknown())  # pyright: ignore[reportArgumentType]

@@ -1207,23 +1207,6 @@ async def test_runner_which_lost_the_job_to_a_reclaim_cannot_retry_it(
     assert (await database.job(identifier))["claimable"] == attempts[1]["ended"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("delay", [-1.0, float("inf"), float("nan")])
-async def test_retry_with_an_invalid_delay_raises_and_changes_nothing(
-    database: Database,
-    session: JobsStoreSession,
-    delay: float,
-) -> None:
-    identifier = await claimed(database, session)
-    attempts = await database.attempts(identifier)
-    with pytest.raises(ValueError, match="retry delay"):
-        await session.release(
-            JobRelease(runner=RUNNER, identifier=identifier, outcome=JobRetry(delay=delay))
-        )
-
-    assert await database.attempts(identifier) == attempts
-
-
 # query
 
 
@@ -1453,16 +1436,6 @@ async def test_query_of_an_exact_multiple_ends_with_an_empty_page(
     third = await session.query(JobQuery(pagination=Pagination.of(token=second.token, limit=2)))
     assert len(third) == 0
     assert third.token is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [0, -1, 1001])
-async def test_query_refuses_a_limit_out_of_range(
-    session: JobsStoreSession,
-    limit: int,
-) -> None:
-    with pytest.raises(ValueError, match="limit"):
-        await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
 
 
 @pytest.mark.asyncio

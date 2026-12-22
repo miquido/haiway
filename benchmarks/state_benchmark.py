@@ -192,6 +192,13 @@ def cases() -> Mapping[str, Callable[[], object]]:
     large_json: str = large.to_json()
     box_type: type[Box[int]] = Box[int]
     box: Box[int] = box_type(value=1)
+    # instances of the generic class itself - a variant checks their values, one by one
+    values_box: Box[Any] = Box(value=tuple(range(1000)))
+    values_box_type: type[Box[Sequence[int]]] = Box[Sequence[int]]
+    states_box: Box[Any] = Box(value=LARGE_KWARGS["items"])
+    states_box_type: type[Box[Sequence[Inner]]] = Box[Sequence[Inner]]
+    mapping_box: Box[Any] = Box(value=LARGE_KWARGS["mapping"])
+    mapping_box_type: type[Box[Mapping[str, int]]] = Box[Mapping[str, int]]
     rich_equal: Rich = Rich(**RICH_KWARGS)
     operation: Operation = Operation(apply=_double)
     plain: PlainSimple = PlainSimple(**SIMPLE_KWARGS)
@@ -256,6 +263,9 @@ def cases() -> Mapping[str, Callable[[], object]]:
         # type checks
         "isinstance/plain class": lambda: isinstance(simple, Simple),
         "isinstance/specialized variant": lambda: isinstance(box, box_type),
+        "isinstance/variant checking 1000 values": lambda: isinstance(values_box, values_box_type),
+        "isinstance/variant checking 100 states": lambda: isinstance(states_box, states_box_type),
+        "isinstance/variant checking 100 map": lambda: isinstance(mapping_box, mapping_box_type),
         "specialize/cached lookup": lambda: Box[int],
         # conversion
         "to_mapping/simple": simple.to_mapping,

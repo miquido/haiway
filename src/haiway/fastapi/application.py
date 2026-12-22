@@ -3,11 +3,10 @@ from typing import Any
 
 from fastapi import APIRouter, FastAPI
 from starlette.middleware import Middleware
-from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.types import ExceptionHandler
 
 from haiway.starlette import ServerContext
-from haiway.starlette.middleware import ContextMiddleware
+from haiway.starlette.middleware import context_middleware_stack
 
 __all__ = ("application",)
 
@@ -95,17 +94,11 @@ def application(
     server_context: ServerContext = context if context is not None else ServerContext()
 
     app: FastAPI = FastAPI(
-        middleware=(
-            Middleware(
-                ContextMiddleware,
-                context=server_context,
-            ),
-            Middleware(
-                ServerErrorMiddleware,
-                handler=exception_handler,
-                debug=extra.get("debug", __debug__),
-            ),
-            *middleware,
+        middleware=context_middleware_stack(
+            server_context,
+            exception_handler,
+            middleware,
+            extra.get("debug", __debug__),
         ),
         lifespan=server_context.lifespan,
         **extra,

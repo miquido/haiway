@@ -366,11 +366,12 @@ async def main() -> None:
 ```
 
 Limits: the `period` is from 1 second (`MINIMUM_SCHEDULE_PERIOD`) to 365 days (`MAXIMUM_TIME_LIMIT`)
-and the `delay` from 0 to 365 days, both finite, and the `key` is not empty. The store raises
-`ValueError` for anything else, and nothing is stored. As for `Jobs.spawn`, `Jobs.schedule` raises
-`ValueError` for a function which is not the one registered under its name, `ValidationError` for an
-argument the job refuses and `JobContentRejected` for one the store cannot hold, before anything is
-stored. The argument is stored as JSON, as the argument of a job, see [Stores](#stores).
+and the `delay` from 0 to 365 days, both finite, and the `key` is not empty. Anything else raises
+`ValidationError` before the store is reached, and nothing is stored. As for `Jobs.spawn`,
+`Jobs.schedule` raises `ValueError` for a function which is not the one registered under its name,
+`ValidationError` for an argument the job refuses and `JobContentRejected` for one the store cannot
+hold, before anything is stored. The argument is stored as JSON, as the argument of a job, see
+[Stores](#stores).
 
 ### Timing
 
@@ -527,8 +528,8 @@ async def log_pending() -> None:
   given, all of them have to match. `None` does not filter and an empty collection matches nothing.
   A single `str` instead of a collection raises `TypeError`.
 - The limit of a page is from 1 (`MINIMUM_PAGE_LIMIT`) to 1000 (`MAXIMUM_PAGE_LIMIT`). A limit
-  outside it, or a token the store did not make, raises `ValueError`. Tokens are opaque; the
-  pagination of a page holds a token only for a full page.
+  outside it raises `ValidationError`, a token the store did not make raises `ValueError`. Tokens
+  are opaque; the pagination of a page holds a token only for a full page.
 
 ## Execution
 
@@ -547,10 +548,10 @@ which logs its exception like any scope and joins the tasks the job spawned when
   `retry_delay` passed - counted by the clock of the store. `retry_delay` is a number of seconds, or
   a callable receiving the number of the retry, `1` for the first, and the exception, and returning
   seconds. A delay which is negative, not finite or above 365 days (`MAXIMUM_TIME_LIMIT`) returned
-  by a callable fails the job with the `detail` `"ValueError"`, and a callable which raises fails it
-  with the type of that exception as its `detail`. A try past its time limit is decided with a
-  `TimeoutError`. A time-out does not wait for `retry_delay`: the job is claimable again at the
-  deadline of its claim, and the report of the try cancelled by its time limit reaches the store
+  by a callable fails the job with the `detail` `"ValidationError"`, and a callable which raises
+  fails it with the type of that exception as its `detail`. A try past its time limit is decided
+  with a `TimeoutError`. A time-out does not wait for `retry_delay`: the job is claimable again at
+  the deadline of its claim, and the report of the try cancelled by its time limit reaches the store
   after that deadline, where it is recorded as late, see
   [Deadlines and Late Releases](#deadlines-and-late-releases). Every try is a claim of its own, in a
   context copied the same way.
@@ -855,7 +856,10 @@ scope lasts. The types of this interface are for store authors and are imported 
 
 An author constructs the session from eleven functions, each typed by a protocol and taking one
 record. Records can gain fields with defaults in later versions, so a store reads the fields it
-knows and accepts the ones it does not. Every time a store records or compares is its own clock:
+knows and accepts the ones it does not. A record checks the ranges of its values when it is made -
+time limits, the retry delay, the key, period and delay of a schedule and the limit of a page -
+raising `ValidationError`, so a store receives them in range and does not check them again. Every
+time a store records or compares is its own clock:
 
 - `recording=` (`JobRecording`) takes a `JobSpawn` - the `name`, the `argument` and the `origin` of
   a new job, an `ObservabilityLink` or `Missing` - stores it pending and returns its identifier. The
@@ -872,8 +876,7 @@ knows and accepts the ones it does not. Every time a store records or compares i
   The claim is appended to the attempts of the job and sets its claimable time to its deadline, and
   the request carries the number of tries, this claim included, `1` for the first: claims which
   ended returned before their deadline are not counted. A claim past its deadline counts as a try
-  which timed out. It raises `ValueError` for a limit which is not finite, above 0 and at most
-  `MAXIMUM_TIME_LIMIT`.
+  which timed out.
 - `claim_awaiting=` (`JobClaimAwaiting`) takes a `JobClaimWait` with the `names` and returns once a
   pending job of any of them may be claimable: at once when one is claimable now, otherwise once the
   earliest claimable time among those jobs passes, also when a change made meanwhile - a recording,
@@ -894,8 +897,7 @@ knows and accepts the ones it does not. Every time a store records or compares i
   running is not stopped. A late `JobFinish` ends the attempt as finished unless the job failed,
   when nothing is recorded, a late `JobFail` or `JobRetry` ends it as failed with its `detail`,
   without a retry, and a late `JobReturn` records nothing. It raises `JobContentRejected` when it
-  cannot hold the content of a `JobFinish`, and `ValueError` for a retry delay which is not finite,
-  at least 0 and at most `MAXIMUM_TIME_LIMIT`.
+  cannot hold the content of a `JobFinish`.
 - `fetching=` (`JobFetching`) takes a `JobFetch` with the `identifier` and returns the `JobResult`
   of a finished job, the `JobError` of a failed one, the `JobCancelled` of a cancelled one, a
   `JobPending` while the job is held and not settled, and `Missing` only when the store does not
@@ -920,9 +922,8 @@ once by raising, as does one made after.
 - `querying=` (`JobQuerying`) takes a `JobQuery` and lists the jobs matching every given filter -
   `identifiers`, `names`, `statuses` - as a `Paginated[JobSummary]`, oldest first. `None` does not
   filter, an empty set matches nothing. Tokens are made by the store and opaque to callers. It
-  raises `ValueError` for a token it did not make or a limit it does not accept, and the runtime
-  passes that on to the caller. The statuses filtered are the ones `JobSummary.status` derives, by
-  the clock of the store.
+  raises `ValueError` for a token it did not make, and the runtime passes that on to the caller. The
+  statuses filtered are the ones `JobSummary.status` derives, by the clock of the store.
 - `scheduling=` (`JobScheduling`) takes a `JobSchedulePut` - the `key`, the `name`, the `argument`
   as JSON text, the `period` and the `delay` - stores the schedule and returns the `JobSchedule`.
   For a new key it records the first occurrence: a pending job of that name and argument, with the
@@ -933,9 +934,8 @@ once by raising, as does one made after.
   by a new pending job, due at the same time when the period and the delay are unchanged and
   otherwise from the delay added to the time of the operation, and the old one is cancelled without
   a successor; an occurrence with an attempt runs to its end with what it started with, and when the
-  period or the delay changed its successor starts the new grid. It raises `ValueError` for an empty
-  key, a period outside 1 second to `MAXIMUM_TIME_LIMIT` or a delay outside 0 to
-  `MAXIMUM_TIME_LIMIT`, and `JobContentRejected` when it cannot hold the argument.
+  period or the delay changed its successor starts the new grid. It raises `JobContentRejected` when
+  it cannot hold the argument.
 - `unscheduling=` (`JobUnscheduling`) takes a `JobScheduleDrop` with the `key`, removes the schedule
   and returns it, `Missing` when it does not hold the key. It cancels the occurrence when it has no
   attempt; one with an attempt runs to its end, retries included, keeps its `schedule` and has no
@@ -943,7 +943,7 @@ once by raising, as does one made after.
 - `schedules_querying=` (`JobSchedulesQuerying`) takes a `JobSchedulesQuery` - `keys` and the
   `pagination` - and lists the schedules matching every given filter ordered by key, by code point,
   as a `Paginated[JobSchedule]`. `None` does not filter, an empty set matches nothing. It raises
-  `ValueError` for a token it did not make or a limit outside 1 to 1000.
+  `ValueError` for a token it did not make.
 
 A schedule is a chain of jobs, and the store keeps the chain: a schedule always has one occurrence,
 the job which is its next or running run, never settled. Every step which settles the current

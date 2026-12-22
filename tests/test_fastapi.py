@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator, Iterable, MutableSequence
+from collections.abc import AsyncGenerator, MutableSequence
 from json import loads
 from logging import Logger, getLogger
 from typing import Annotated, Any
@@ -13,7 +13,7 @@ from pytest import mark, raises
 from starlette.middleware import Middleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from haiway import ContextMissing, State, ctx
+from haiway import ContextMissing, ctx
 from haiway.fastapi import (
     ServerContext,
     StateResponse,
@@ -22,6 +22,9 @@ from haiway.fastapi import (
 )
 from tests.asgi import (
     TRACE_ID_HEADER,
+    DisposableState,
+    ExampleDisposable,
+    ExampleState,
     LogCapture,
     Result,
     http_scope,
@@ -29,35 +32,6 @@ from tests.asgi import (
     running,
     send_request,
 )
-
-
-class ExampleState(State):
-    value: str = "example"
-
-
-class DisposableState(State):
-    value: str = "disposable"
-
-
-class ExampleDisposable:
-    def __init__(
-        self,
-        log: MutableSequence[str],
-        /,
-    ) -> None:
-        self.log: MutableSequence[str] = log
-
-    async def __aenter__(self) -> Iterable[State]:
-        self.log.append("enter")
-        return (DisposableState(),)
-
-    async def __aexit__(
-        self,
-        exc_type: Any,
-        exc_val: Any,
-        exc_tb: Any,
-    ) -> None:
-        self.log.append("exit")
 
 
 @mark.asyncio

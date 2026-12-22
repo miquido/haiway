@@ -54,6 +54,62 @@ def _slots(
         ) from exc
 
 
+async def _spawn_bounded[Element, Result](
+    source: AsyncGenerator[Element] | Iterable[Element],
+    /,
+    run: Callable[[Element], Coroutine[None, None, Result]],
+    *,
+    slots: Semaphore,
+    results: MutableSequence[Task[Result]] | None = None,
+) -> None:
+    try:
+        # local task group for more granular management
+        async with ContextTaskGroup() as group:
+
+            def complete(
+                task: Task[Result],
+                /,
+            ) -> None:
+                slots.release()  # free the slot for the next task
+
+            async def spawn(
+                element: Element,
+                /,
+            ) -> None:
+                task: Task[Result] = group.run(run, element)
+                task.add_done_callback(complete)
+                if results is not None:
+                    results.append(task)
+
+                # failing while this waits for a slot, the task would keep itself through
+                # the cancellation raised here
+                del task
+                await slots.acquire()
+
+            if isinstance(source, AsyncGenerator):
+                try:
+                    async for element in source:
+                        await spawn(element)
+
+                finally:
+                    await source.aclose()
+
+            else:
+                # an async iterable which is not a generator has no `aclose`, so the
+                # source could not be released when spawning ends - hence not accepted,
+                # which the type of the argument already ensures and iterating it rejects
+                for element in source:
+                    await spawn(element)
+
+    except BaseException:
+        # a failed task holds what is raised through this frame - kept by the results, it
+        # would keep itself
+        if results is not None:
+            results.clear()
+
+        raise
+
+
 async def process_concurrently[Element](
     source: AsyncGenerator[Element] | Iterable[Element],
     /,
@@ -135,40 +191,11 @@ async def process_concurrently[Element](
     run: Callable[[Element], Coroutine[None, None, None]] = (
         ignoring_errors if ignore_exceptions else handler
     )
-
-    slots: Semaphore = _slots(concurrent_tasks)
-    # local task group for more granular management
-    async with ContextTaskGroup() as group:
-
-        def complete(
-            task: Task[None],
-            /,
-        ) -> None:
-            slots.release()  # free the slot for the next task
-
-        async def spawn(
-            element: Element,
-            /,
-        ) -> None:
-            # the task is not kept by a local - failing while this waits for a slot, it
-            # would keep itself through the cancellation raised here
-            group.run(run, element).add_done_callback(complete)
-            await slots.acquire()
-
-        if isinstance(source, AsyncGenerator):
-            try:
-                async for element in source:
-                    await spawn(element)
-
-            finally:
-                await source.aclose()
-
-        else:
-            # an async iterable which is not a generator has no `aclose`, so the
-            # source could not be released when processing ends - hence not accepted,
-            # which the type of the argument already ensures and iterating it rejects
-            for element in source:
-                await spawn(element)
+    await _spawn_bounded(
+        source,
+        run,
+        slots=_slots(concurrent_tasks),
+    )
 
 
 @overload
@@ -287,51 +314,13 @@ async def execute_concurrently[Element, Result](
     run: Callable[[Element], Coroutine[None, None, Result | Exception]] = (
         returning_errors if return_exceptions else handler
     )
-    slots: Semaphore = _slots(concurrent_tasks)
     results: MutableSequence[Task[Result | Exception]] = []  # ordered results collection
-    try:
-        # local task group for more granular management
-        async with ContextTaskGroup() as group:
-
-            def complete(
-                task: Task[Result | Exception],
-                /,
-            ) -> None:
-                slots.release()  # free the slot for the next task
-
-            async def spawn(
-                element: Element,
-                /,
-            ) -> None:
-                task: Task[Result | Exception] = group.run(run, element)
-                task.add_done_callback(complete)
-                results.append(task)
-                # failing while this waits for a slot, the task would keep itself through
-                # the cancellation raised here
-                del task
-                await slots.acquire()
-
-            if isinstance(elements, AsyncGenerator):
-                try:
-                    async for element in elements:
-                        await spawn(element)
-
-                finally:
-                    await elements.aclose()
-
-            else:
-                # an async iterable which is not a generator has no `aclose`, so the
-                # source could not be released when execution ends - hence not accepted,
-                # which the type of the argument already ensures and iterating it rejects
-                for element in elements:
-                    await spawn(element)
-
-    except BaseException:
-        # a failed task holds what is raised through this frame - kept by a local, it would
-        # keep itself
-        results.clear()
-        raise
-
+    await _spawn_bounded(
+        elements,
+        run,
+        slots=_slots(concurrent_tasks),
+        results=results,
+    )
     # task group joins all tasks so at this point it will be all completed
     return tuple(result.result() for result in results)
 
@@ -358,7 +347,7 @@ async def concurrently[Result](
 ) -> Sequence[Result | Exception]: ...
 
 
-async def concurrently[Result](  # noqa: C901
+async def concurrently[Result](
     coroutines: AsyncGenerator[Coroutine[None, None, Result]]
     | Iterable[Coroutine[None, None, Result]],
     /,
@@ -462,67 +451,42 @@ async def concurrently[Result](  # noqa: C901
         except Exception as exc:
             return exc
 
+    def as_given(
+        coro: Coroutine[None, None, Result],
+        /,
+    ) -> Coroutine[None, None, Result | Exception]:
+        return coro
+
     slots: Semaphore = _slots(concurrent_tasks)
+    run: Callable[[Coroutine[None, None, Result]], Coroutine[None, None, Result | Exception]] = (
+        returning_errors if return_exceptions else as_given
+    )
     results: MutableSequence[Task[Result | Exception]] = []  # ordered results collection
-    try:
-        # local task group for more granular management
-        async with ContextTaskGroup() as group:
+    if isinstance(coroutines, AsyncGenerator):
+        await _spawn_bounded(
+            coroutines,
+            run,
+            slots=slots,
+            results=results,
+        )
 
-            def complete(
-                task: Task[Result | Exception],
-                /,
-            ) -> None:
-                slots.release()  # free the slot for the next task
+    else:
+        remaining: Iterator[Coroutine[None, None, Result]] = iter(coroutines)
+        try:
+            await _spawn_bounded(
+                remaining,
+                run,
+                slots=slots,
+                results=results,
+            )
 
-            def run(
-                coro: Callable[[], Coroutine[None, None, Result | Exception]]
-                | Coroutine[None, None, Result | Exception],
-                /,
-            ) -> Task[Result | Exception]:
-                # typed as this union, a coroutine leaves no arguments of `run` unsolved
-                return group.run(coro)
-
-            async def spawn(
-                coro: Coroutine[None, None, Result],
-                /,
-            ) -> None:
-                task: Task[Result | Exception] = run(
-                    returning_errors(coro) if return_exceptions else coro
-                )
-                task.add_done_callback(complete)
-                results.append(task)
-                # failing while this waits for a slot, the task would keep itself through
-                # the cancellation raised here
-                del task
-                await slots.acquire()
-
-            if isinstance(coroutines, AsyncGenerator):
-                try:
-                    async for coro in coroutines:
-                        await spawn(coro)
-
-                finally:
-                    await coroutines.aclose()
-
-            else:
-                remaining: Iterator[Coroutine[None, None, Result]] = iter(coroutines)
-                try:
-                    for coro in remaining:
-                        await spawn(coro)
-
-                finally:
-                    if isinstance(coroutines, Collection):
-                        # a collection holds all of its coroutines already, so the ones
-                        # left when execution ends early are released here - a lazy
-                        # source has none left over, draining it could never end
-                        for coro in remaining:
-                            coro.close()
-
-    except BaseException:
-        # a failed task holds what is raised through this frame - kept by a local, it would
-        # keep itself
-        results.clear()
-        raise
+        finally:
+            if isinstance(coroutines, Collection):
+                # a collection holds all of its coroutines already, so the ones left when
+                # execution ends early are released here - a lazy source has none left
+                # over, draining it could never end
+                for coro in remaining:
+                    coro.close()
 
     # task group joins all tasks so at this point it will be all completed
     return tuple(result.result() for result in results)
@@ -567,16 +531,18 @@ async def gather[Result](
     ... )
     """
     tasks: MutableSequence[Task[Result]] = []
-
-    def spawn(
-        coro: Callable[[], Coroutine[None, None, Result]] | Coroutine[None, None, Result],
-        /,
-    ) -> Task[Result]:
-        return ContextTaskGroup.run(coro)
-
     try:
         try:
-            async with ContextTaskGroup():
+            async with ContextTaskGroup() as group:
+
+                def spawn(
+                    coro: Callable[[], Coroutine[None, None, Result]]
+                    | Coroutine[None, None, Result],
+                    /,
+                ) -> Task[Result]:
+                    # typed as this union, a coroutine leaves no arguments of `run` unsolved
+                    return group.run(coro)
+
                 for coroutine in coroutines:
                     tasks.append(spawn(coroutine))
 

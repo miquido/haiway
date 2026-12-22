@@ -1,13 +1,13 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from functools import reduce
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import pytest
 
-from haiway import Map, State, ValidationError
+from haiway import Map, Meta, State, ValidationError
 from haiway._native import nstruct
 from haiway.attributes.native import Kind
 
@@ -101,6 +101,78 @@ def test_union_past_a_word_of_alternatives(index: int) -> None:
 def test_union_past_a_word_of_alternatives_refused() -> None:
     with pytest.raises(ValidationError):
         Wide(value="value-70")
+
+
+def test_meta_among_the_alternatives_of_a_union_is_kept_as_it_is() -> None:
+    meta = Meta.of({"a": 1})
+    assert Holder[Meta | int](value=meta).value is meta
+
+
+@pytest.mark.parametrize(("given", "expected"), (([1, 2], (1, 2)), ("ab", "ab")))
+def test_validated_alternative_of_a_union_is_checked_through_what_it_validates(
+    given: Any,
+    expected: Any,
+) -> None:
+    # an iterable is made a snapshot first - the alternative it is is checked as a sequence
+    assert Holder[Iterable[int] | str](value=given).value == expected
+
+
+class _RefusingInts(type):
+    def __instancecheck__(cls, instance: Any) -> bool:
+        if type(instance) is int:
+            raise ValueError("refused")
+
+        return False
+
+
+class Refusing(metaclass=_RefusingInts):
+    pass
+
+
+def test_union_tries_the_next_alternative_after_one_failing_to_be_checked() -> None:
+    # an ordinary failure of checking an alternative refuses it - the next one is tried
+    assert Holder[Refusing | int](value=1).value == 1
+
+
+class Exhausting:
+    @classmethod
+    def validate(cls, value: Any) -> Self:
+        raise MemoryError()
+
+
+class Recursing:
+    @classmethod
+    def validate(cls, value: Any) -> Self:
+        raise RecursionError("maximum recursion depth exceeded")
+
+
+@pytest.mark.parametrize(
+    ("alternative", "error"),
+    ((Recursing, RecursionError), (Exhausting, MemoryError)),
+)
+def test_union_passes_on_running_out_of_depth_or_memory(
+    alternative: type[Any],
+    error: type[Exception],
+) -> None:
+    # an alternative which ran out refused nothing - the next one is not tried
+    with pytest.raises(ValidationError) as raised:
+        Holder[alternative | str](value=1)
+
+    assert type(raised.value.cause) is error
+
+
+type _Tree = int | Sequence[_Tree]
+
+
+def test_union_passes_on_a_value_nested_beyond_the_stack() -> None:
+    value: Any = 1
+    for _ in range(1_000_000):
+        value = [value]
+
+    with pytest.raises(ValidationError) as raised:
+        Holder[_Tree](value=value)
+
+    assert type(raised.value.cause) is RecursionError
 
 
 class FailingPathLike:
@@ -311,3 +383,69 @@ def test_mapping_accepted_as_it_is_with_a_key_which_changes() -> None:
     assert validated == {(Map({"a": 1}),): 1}
     ((key,),) = validated
     assert type(key) is Map
+
+
+# the first pass of a union makes the elements while each is, and checks the rest only from
+# the first which is checked only - through the spec of every element, or of each position
+@pytest.mark.parametrize(
+    ("annotation", "given", "expected"),
+    (
+        (Sequence[int | Point] | None, [1, Point(x=1, y=2), 2], (1, Point(x=1, y=2), 2)),
+        (tuple[int, Point, int] | None, [1, Point(x=1, y=2), 2], (1, Point(x=1, y=2), 2)),
+        (
+            tuple[int, *tuple[Point | int, ...]] | None,
+            [1, Point(x=1, y=2), 2],
+            (1, Point(x=1, y=2), 2),
+        ),
+        (
+            Mapping[str, int | Point] | None,
+            {"a": 1, "b": Point(x=1, y=2), "c": 2},
+            Map({"a": 1, "b": Point(x=1, y=2), "c": 2}),
+        ),
+    ),
+)
+def test_union_checks_the_rest_after_an_element_checked_only(
+    annotation: Any,
+    given: Any,
+    expected: Any,
+) -> None:
+    assert Holder[annotation](value=given).value == expected
+
+
+@pytest.mark.parametrize(
+    ("annotation", "given"),
+    (
+        (Sequence[int | Point] | None, [1, Point(x=1, y=2), "x"]),
+        (tuple[int, Point, int] | None, [1, Point(x=1, y=2), "x"]),
+        (Mapping[str, int | Point] | None, {"a": 1, "b": Point(x=1, y=2), "c": "x"}),
+        (Mapping[str, int | Point] | None, {"a": 1, "b": Point(x=1, y=2), 3: 2}),
+    ),
+)
+def test_union_checks_the_rest_after_an_element_checked_only_refused(
+    annotation: Any,
+    given: Any,
+) -> None:
+    with pytest.raises(ValidationError):
+        Holder[annotation](value=given)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "given", "accepted"),
+    (
+        (tuple[int, str], (1, "a"), True),
+        (tuple[int, str], (1, 2), False),
+        (tuple[int, *tuple[str, ...]], (1, "a", "b"), True),
+        (tuple[int, *tuple[str, ...]], (1, "a", 2), False),
+        (Mapping[str, int], {"a": 1}, True),
+        (Mapping[str, int], {"a": "b"}, False),
+        (Mapping[str, int], {1: 1}, False),
+    ),
+)
+def test_variant_checks_the_values_of_an_instance_of_the_generic_class(
+    annotation: Any,
+    given: Any,
+    accepted: bool,
+) -> None:
+    # an instance of the generic class itself is an instance of a variant whose arguments
+    # its values are accepted by as they are - which checks them only, from the first one
+    assert isinstance(Holder(value=given), Holder[annotation]) is accepted

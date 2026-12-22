@@ -2,6 +2,7 @@ import json
 import threading
 import types
 from collections.abc import Callable, Mapping, Sequence
+from enum import IntEnum
 from typing import Annotated, Any, Generic, NamedTuple, Self, TypeVar, TypeVarTuple
 
 import pytest
@@ -53,6 +54,10 @@ class VarSelf[*Ts](State):
 class DefaultTree[V = int](State):
     value: V
     children: Sequence[DefaultTree[V]] = ()
+
+
+class Level(IntEnum):
+    LOW = 1
 
 
 class BoundTree[V: int](State):
@@ -284,15 +289,15 @@ def test_bound_is_enforced_on_the_unspecialized_class() -> None:
     nested: Mapping[str, Any] = {"children": [{"value": 1}]}
     invalid: Mapping[str, Any] = {"children": [{"value": "x"}]}
     unspecialized: Any = BoundTree
-    specialized: Any = BoundTree[bool]
+    specialized: Any = BoundTree[Level]
 
     assert type(unspecialized(value=1, **nested).children[0]) is BoundTree
     with pytest.raises(ValidationError):
         unspecialized(value=1, **invalid)
 
-    assert type(specialized(value=True, **nested).children[0]) is specialized
+    assert type(specialized(value=Level.LOW, **nested).children[0]) is specialized
     with pytest.raises(ValidationError):
-        specialized(value=True, **invalid)
+        specialized(value=Level.LOW, **invalid)
 
 
 def test_old_style_generic_with_a_quoted_reference() -> None:

@@ -627,6 +627,10 @@ def test_a_recursive_generic_alias_given_a_parameter_of_the_class() -> None:
         specialized(tree=("a",))
 
 
+type Through[T] = Sequence[Standing[T]] | Sequence[Standing[str]] | int
+type Standing[T] = Through[T]
+
+
 @pytest.mark.parametrize(
     ("annotation", "name"),
     [
@@ -634,6 +638,9 @@ def test_a_recursive_generic_alias_given_a_parameter_of_the_class() -> None:
         pytest.param(Swap[int, str], "Swap", id="swapped"),
         pytest.param(Swap[Tree[int], Tree[str]], "Swap", id="swapped-aliases"),
         pytest.param(Retyped[str], "Retyped", id="concrete"),
+        # the other arguments reach Through by Standing, which stands for Through itself and
+        # was resolved before - it is Through which is given them within its own value
+        pytest.param(Through[int], "Through", id="through-an-alias"),
     ],
 )
 def test_a_generic_alias_given_other_arguments_within_its_own_value_is_refused(

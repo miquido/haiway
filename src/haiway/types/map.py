@@ -1,10 +1,23 @@
 """Utilities for working with immutable mapping-like objects."""
 
 import json
-from typing import Any, NoReturn, Self, final
+from typing import Any, Self, final
 
 from haiway.types.guards import is_mapping
-from haiway.types.mapping_base import MapBase, plain_repr
+from haiway.types.mapping_base import (
+    MapBase,
+    plain_repr,
+    refuse_attribute_assignment,
+    refuse_attribute_deletion,
+    refuse_clear,
+    refuse_in_place_union,
+    refuse_item_assignment,
+    refuse_item_deletion,
+    refuse_pop,
+    refuse_popitem,
+    refuse_setdefault,
+    refuse_update,
+)
 from haiway.types.strict_json import refused_constant
 
 __all__ = ("Map",)
@@ -104,81 +117,15 @@ class Map[Key, Element](MapBase[Key, Element]):
     def __repr__(self) -> str:
         return plain_repr(self)
 
-    def __setattr__(
-        self,
-        name: str,
-        value: object,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
-
-    def __setitem__(
-        self,
-        key: Key,
-        value: Element,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" item - '{key}' cannot be modified"
-        )
-
-    def __delitem__(
-        self,
-        key: Key,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__} item - '{key}' cannot be deleted"
-        )
-
-    def clear(self) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, clear is not supported"
-        )
-
-    def pop(
-        self,
-        key: Key,
-        default: Any | None = None,
-        /,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, pop is not supported"
-        )
-
-    def popitem(self) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, popitem is not supported"
-        )
-
-    def setdefault(
-        self,
-        key: Key,
-        default: Element | None = None,
-        /,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, setdefault is not supported"
-        )
-
-    def update(
-        self,
-        *updates: object,
-        **kwargs: Element,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, update is not supported"
-        )
+    __setattr__ = refuse_attribute_assignment
+    __delattr__ = refuse_attribute_deletion
+    __setitem__ = refuse_item_assignment
+    __delitem__ = refuse_item_deletion
+    clear = refuse_clear
+    pop = refuse_pop
+    popitem = refuse_popitem
+    setdefault = refuse_setdefault
+    update = refuse_update
 
     def __or__(
         self,
@@ -198,13 +145,7 @@ class Map[Key, Element](MapBase[Key, Element]):
 
         return self.__class__({**other, **self})
 
-    def __ior__(
-        self,
-        other: object,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}, |= is not supported"
-        )
+    __ior__ = refuse_in_place_union
 
     def copy(self) -> Self:
         return self  # Map is immutable, no need to provide an actual copy

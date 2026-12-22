@@ -1,15 +1,31 @@
+import datetime
+import pathlib
+import uuid
 from typing import Annotated, Any, NotRequired, TypedDict
 
 import pytest
 
-from haiway import State
-from haiway.attributes import Attribute
+from haiway import Missing, State
+from haiway.attributes import Attribute, annotations
 from haiway.attributes.annotations import (
+    AnyAttribute,
     AttributeAnnotation,
+    AttributeMetadata,
     BoolAttribute,
+    BytesAttribute,
+    DateAttribute,
+    DatetimeAttribute,
+    FloatAttribute,
     IntegerAttribute,
+    MetaAttribute,
+    MissingAttribute,
+    NoneAttribute,
     ObjectAttribute,
+    PathAttribute,
     StringAttribute,
+    TimeAttribute,
+    TimedeltaAttribute,
+    UUIDAttribute,
     ValidableAttribute,
 )
 from haiway.attributes.validation import ValidationError, Validator, Verifier
@@ -341,3 +357,90 @@ def test_attribute_refuses_assignment_and_deletion() -> None:
 
     assert attribute.spec is spec
     assert Example(value=1).value == 1
+
+
+# --- annotations of a single type read the same however they are made ------------------
+
+
+def _metadata_text(*, required: bool, description: str | None = None) -> str:
+    return (
+        f"AttributeMetadata(alias: None, description: {description}, meta: {{}},"
+        f" redaction: None, required: {required}, specification: None, verifying: None)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("cls", "annotation", "type_name", "base", "required"),
+    (
+        (AnyAttribute, Any, "Any", Any, True),
+        (MissingAttribute, Missing, "Missing", Missing, False),
+        (NoneAttribute, None, "None", None, True),
+        (BoolAttribute, bool, "bool", bool, True),
+        (IntegerAttribute, int, "int", int, True),
+        (FloatAttribute, float, "float", float, True),
+        (BytesAttribute, bytes, "bytes", bytes, True),
+        (UUIDAttribute, uuid.UUID, "UUID", uuid.UUID, True),
+        (StringAttribute, str, "str", str, True),
+        (DatetimeAttribute, datetime.datetime, "datetime", datetime.datetime, True),
+        (DateAttribute, datetime.date, "date", datetime.date, True),
+        (TimedeltaAttribute, datetime.timedelta, "timedelta", datetime.timedelta, True),
+        (TimeAttribute, datetime.time, "time", datetime.time, True),
+        (PathAttribute, pathlib.Path, "Path", pathlib.Path, True),
+        (MetaAttribute, Meta, "Meta", Meta, True),
+    ),
+)
+def test_single_type_annotations_keep_their_shape(
+    cls: Any,
+    annotation: Any,
+    type_name: str,
+    base: Any,
+    required: bool,
+) -> None:
+    assert cls.__name__ in annotations.__all__
+    assert getattr(annotations, cls.__name__) is cls
+
+    made: Any = cls()
+    assert made.type_name == type_name
+    assert made.base is base
+    assert repr(made) == str(made)
+    assert repr(made) == (
+        f"{cls.__name__}(metadata: {_metadata_text(required=required)}, type_name: {type_name})"
+    )
+    assert repr(cls(type_name=type_name, metadata=made.metadata)) == repr(made)
+
+    resolved: Any = annotations.resolve_attribute(
+        annotation,
+        module=__name__,
+        resolved_parameters={},
+        recursion_guard={},
+    )
+    assert type(resolved) is cls
+    assert repr(resolved) == repr(made)
+
+    described: Any = resolved.annotated(("described",))
+    assert type(described) is cls
+    assert described.type_name == type_name
+    assert described.base is base
+    assert described.description == "described"
+    assert repr(described) == (
+        f"{cls.__name__}(metadata: {_metadata_text(required=required, description='described')},"
+        f" type_name: {type_name})"
+    )
+    assert resolved.description is None  # annotating makes another one
+
+    match described:
+        case cls(metadata=AttributeMetadata() as metadata) if metadata is described.metadata:
+            pass
+
+        case _:
+            pytest.fail(f"{described} does not match its class")
+
+
+def test_single_type_annotation_matches_by_its_metadata() -> None:
+    annotated: AttributeAnnotation = IntegerAttribute().annotated((Alias("count"),))
+    match annotated:
+        case IntegerAttribute(metadata=metadata):
+            assert metadata.alias == "count"
+
+        case _:
+            pytest.fail(f"{annotated} is not an IntegerAttribute")

@@ -1,29 +1,40 @@
-import builtins
-import types
-import typing
 from abc import abstractmethod
-from collections import abc as collections_abc
 from collections import deque
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from copy import copy
 from typing import (
     Any,
     Final,
-    NoReturn,
     Protocol,
     Self,
-    TypeAliasType,
     TypeIs,
     final,
-    get_args,
     get_origin,
+    get_type_hints,
     overload,
     runtime_checkable,
 )
 
-from haiway.attributes.annotations import AttributeAnnotation, ObjectAttribute
+from haiway.attributes.annotations import (
+    AliasAttribute,
+    AttributeAnnotation,
+    CustomAttribute,
+    MappingAttribute,
+    MissingAttribute,
+    NoneAttribute,
+    ObjectAttribute,
+    OpenTupleAttribute,
+    SequenceAttribute,
+    SetAttribute,
+    TupleAttribute,
+    TypedDictAttribute,
+    UnionAttribute,
+    ValidableAttribute,
+    resolve_annotation_attribute,
+)
+from haiway.attributes.generics import type_parameters_of
 from haiway.attributes.validation import ValidationError
-from haiway.types import Missing, assign
+from haiway.types import Missing, assign, refuse_assignment, refuse_deletion
 
 __all__ = ("AttributePath",)
 
@@ -126,106 +137,28 @@ class AttributePathComponent(Protocol):
 
 @final
 class PropertyAttributePathComponent:
+    _subject: type[Any]
+    _name: str
+    _key: str
     __slots__ = (
-        "_access",
-        "_assigning",
         "_key",
         "_name",
+        "_subject",
     )
 
-    def __init__[Root, Attribute](
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
+
+    def __init__(
         self,
-        root: type[Root],
         *,
-        attribute: type[Attribute],
+        subject: type[Any],
         name: str,
-        key: str | None = None,
+        key: str,
     ) -> None:
-        root_origin: Any = _unaliased_origin(root)
-
-        def access(
-            subject: Root,
-            /,
-        ) -> Attribute:
-            assert isinstance(subject, root_origin), (  # nosec: B101
-                f"AttributePath used on unexpected subject of"
-                f" '{type(subject).__name__}' instead of '{root.__name__}' for '{name}'"
-            )
-
-            assert hasattr(subject, name), (  # nosec: B101
-                f"AttributePath pointing to attribute '{name}'"
-                f" which is not available in subject '{type(subject).__name__}'"
-            )
-
-            resolved: Any = getattr(subject, name)
-
-            return resolved
-
-        def assigning(
-            subject: Root,
-            /,
-            value: Attribute,
-        ) -> Root:
-            assert isinstance(subject, root_origin), (  # nosec: B101
-                f"AttributePath used on unexpected subject of"
-                f" '{type(subject).__name__}' instead of '{root.__name__}' for '{name}'"
-            )
-
-            assert hasattr(subject, name), (  # nosec: B101
-                f"AttributePath pointing to attribute '{name}'"
-                f" which is not available in subject '{type(subject).__name__}'"
-            )
-
-            if _replaceable(subject):
-                return subject.__replace__(**{name: value})
-
-            updated: Root = copy(subject)
-            setattr(updated, name, value)
-            return updated
-
-        self._access: Callable[[Any], Any]
-        assign(
-            self,
-            "_access",
-            access,
-        )
-        self._assigning: Callable[[Any, Any], Any]
-        assign(
-            self,
-            "_assigning",
-            assigning,
-        )
-        self._name: str
-        assign(
-            self,
-            "_name",
-            name,
-        )
-        self._key: str
-        assign(
-            self,
-            "_key",
-            name if key is None else key,
-        )
-
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
+        assign(self, "_subject", subject)
+        assign(self, "_name", name)
+        assign(self, "_key", key)
 
     def path_str(
         self,
@@ -271,8 +204,16 @@ class PropertyAttributePathComponent:
         -------
         Any
             The value of the property
+
+        Raises
+        ------
+        TypeError
+            If the subject is not of the type the path declares for it
+        AttributeError
+            If the subject lacks the property
         """
-        return self._access(subject)
+        _expect_subject(subject, self._subject, self._name)
+        return getattr(subject, self._name)
 
     def assigning(
         self,
@@ -298,9 +239,16 @@ class PropertyAttributePathComponent:
         Raises
         ------
         TypeError
-            If the subject doesn't support property updates
+            If the subject is not of the type the path declares for it, or doesn't
+            support property updates
         """
-        return self._assigning(subject, value)
+        _expect_subject(subject, self._subject, self._name)
+        if _replaceable(subject):
+            return subject.__replace__(**{self._name: value})
+
+        updated: Any = copy(subject)
+        setattr(updated, self._name, value)
+        return updated
 
 
 @final
@@ -312,85 +260,24 @@ class SequenceItemAttributePathComponent:
     in an attribute path. It provides type-safe access and updates for sequence items.
     """
 
+    _subject: type[Sequence[Any]]
+    _index: int
     __slots__ = (
-        "_access",
-        "_assigning",
         "_index",
+        "_subject",
     )
 
-    def __init__[Root: Sequence[Any], Attribute](
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
+
+    def __init__(
         self,
-        root: type[Root],
         *,
-        attribute: type[Attribute],
+        subject: type[Sequence[Any]],
         index: int,
     ) -> None:
-        root_origin: Any = _unaliased_origin(root)
-
-        def access(
-            subject: Root,
-            /,
-        ) -> Attribute:
-            assert isinstance(subject, root_origin), (  # nosec: B101
-                f"AttributePathComponent used on unexpected root of "
-                f"'{type(root).__name__}' instead of '{root.__name__}' for '{index}'"
-            )
-
-            resolved: Any = subject.__getitem__(index)
-
-            return resolved
-
-        def assigning(
-            subject: Root,
-            /,
-            value: Attribute,
-        ) -> Root:
-            assert isinstance(subject, root_origin), (  # nosec: B101
-                f"AttributePath used on unexpected root of "
-                f"'{type(subject).__name__}' instead of '{root.__name__}' for '{index}'"
-            )
-
-            temp_list: list[Any] = list(subject)
-            temp_list[index] = value
-            return subject.__class__(temp_list)  # pyright: ignore[reportCallIssue]
-
-        self._access: Callable[[Any], Any]
-        assign(
-            self,
-            "_access",
-            access,
-        )
-        self._assigning: Callable[[Any, Any], Any]
-        assign(
-            self,
-            "_assigning",
-            assigning,
-        )
-        self._index: Any
-        assign(
-            self,
-            "_index",
-            index,
-        )
-
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
+        assign(self, "_subject", subject)
+        assign(self, "_index", index)
 
     def path_str(
         self,
@@ -435,10 +322,13 @@ class SequenceItemAttributePathComponent:
 
         Raises
         ------
+        TypeError
+            If the subject is not of the type the path declares for it
         IndexError
             If the index is out of bounds
         """
-        return self._access(subject)
+        _expect_subject(subject, self._subject, self._index)
+        return subject[self._index]
 
     def assigning(
         self,
@@ -464,92 +354,35 @@ class SequenceItemAttributePathComponent:
         Raises
         ------
         TypeError
-            If the subject doesn't support item updates
+            If the subject is not of the type the path declares for it, or doesn't
+            support item updates
         """
-        return self._assigning(subject, value)
+        _expect_subject(subject, self._subject, self._index)
+        items: list[Any] = list(subject)
+        items[self._index] = value
+        return subject.__class__(items)
 
 
 @final
 class MappingItemAttributePathComponent:
+    _subject: type[Mapping[Any, Any]]
+    _key: str | int
     __slots__ = (
-        "_access",
-        "_assigning",
         "_key",
+        "_subject",
     )
 
-    def __init__[Root: Mapping[Any, Any], Attribute](
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
+
+    def __init__(
         self,
-        root: type[Root],
         *,
-        attribute: type[Attribute],
+        subject: type[Mapping[Any, Any]],
         key: str | int,
     ) -> None:
-        root_origin: Any = _unaliased_origin(root)
-
-        def access(
-            subject: Root,
-            /,
-        ) -> Attribute:
-            assert isinstance(subject, root_origin), (  # nosec: B101
-                f"AttributePathComponent used on unexpected root of "
-                f"'{type(root).__name__}' instead of '{root.__name__}' for '{key}'"
-            )
-
-            resolved: Any = subject.__getitem__(key)
-
-            return resolved
-
-        def assigning(
-            subject: Root,
-            /,
-            value: Attribute,
-        ) -> Root:
-            assert isinstance(subject, root_origin), (  # nosec: B101
-                f"AttributePath used on unexpected root of "
-                f"'{type(subject).__name__}' instead of '{root.__name__}' for '{key}'"
-            )
-
-            temp_dict: dict[Any, Any] = dict(subject)
-            temp_dict[key] = value
-            return subject.__class__(temp_dict)  # pyright: ignore[reportCallIssue]
-
-        self._access: Callable[[Any], Any]
-        assign(
-            self,
-            "_access",
-            access,
-        )
-        self._assigning: Callable[[Any, Any], Any]
-        assign(
-            self,
-            "_assigning",
-            assigning,
-        )
-        self._key: Any
-        assign(
-            self,
-            "_key",
-            key,
-        )
-
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
+        assign(self, "_subject", subject)
+        assign(self, "_key", key)
 
     def path_str(
         self,
@@ -594,10 +427,13 @@ class MappingItemAttributePathComponent:
 
         Raises
         ------
+        TypeError
+            If the subject is not of the type the path declares for it
         KeyError
             If the key doesn't exist in the mapping
         """
-        return self._access(subject)
+        _expect_subject(subject, self._subject, self._key)
+        return subject[self._key]
 
     def assigning(
         self,
@@ -623,9 +459,38 @@ class MappingItemAttributePathComponent:
         Raises
         ------
         TypeError
-            If the subject doesn't support item updates
+            If the subject is not of the type the path declares for it, or doesn't
+            support item updates
         """
-        return self._assigning(subject, value)
+        _expect_subject(subject, self._subject, self._key)
+        items: dict[Any, Any] = dict(subject)
+        items[self._key] = value
+        return subject.__class__(items)
+
+
+def _nominal(expected: type[Any], /) -> type[Any]:
+    # isinstance of a specialized State validates the values of all of its attributes
+    # against the type arguments - a path only needs the class of what it walks through,
+    # not its content, so it is checked against the generic the specialization derives from
+    if getattr(expected, "__SPECIALIZED__", False):
+        return expected.__origin__
+
+    return expected
+
+
+def _expect_subject(
+    subject: Any,
+    expected: type[Any],
+    component: str | int,
+    /,
+) -> None:
+    # what the annotation promised is checked, whether assertions run or not - a subject
+    # of another type would otherwise be read or rebuilt as if it was the declared one
+    if not isinstance(subject, _nominal(expected)):
+        raise TypeError(
+            f"AttributePath used on unexpected subject of"
+            f" '{type(subject).__name__}' instead of '{expected.__name__}' for '{component}'"
+        )
 
 
 @final
@@ -670,28 +535,21 @@ class AttributePath[Root, Attribute]:
     """
 
     __slots__ = (
-        "__attribute__",
         "__children__",
         "__components__",
+        "__node__",
         "__root__",
     )
 
-    @overload
-    def __init__(
-        self,
-        root: type[Root],
-        /,
-        *,
-        attribute: type[Root],
-    ) -> None: ...
+    __setattr__ = refuse_assignment
+    __delattr__ = refuse_deletion
 
-    @overload
     def __init__(
         self,
         root: type[Root],
         /,
         *components: AttributePathComponent,
-        attribute: type[Attribute],
+        attribute: AttributeAnnotation,
     ) -> None:
         """
         Initialize a new attribute path.
@@ -699,66 +557,23 @@ class AttributePath[Root, Attribute]:
         Parameters
         ----------
         root : type[Root]
-            The root type this path starts from
+            The State class this path starts from
         *components : AttributePathComponent
             Path components defining the traversal from root to attribute
-        attribute : type[Attribute]
-            The type of the attribute at the end of this path
+        attribute : AttributeAnnotation
+            The attribute at the end of this path, as resolved by its class
         """
-
-    def __init__(
-        self,
-        root: type[Root],
-        /,
-        *components: AttributePathComponent,
-        attribute: type[Attribute],
-    ) -> None:
-        assert components or root == attribute  # nosec: B101
         self.__root__: type[Root]
-        assign(
-            self,
-            "__root__",
-            root,
-        )
-        self.__attribute__: type[Attribute]
-        assign(
-            self,
-            "__attribute__",
-            attribute,
-        )
+        assign(self, "__root__", root)
         self.__components__: Sequence[AttributePathComponent]
-        assign(
-            self,
-            "__components__",
-            components,
-        )
+        assign(self, "__components__", components)
+        # the attribute the path points to, as its class resolved it
+        self.__node__: AttributeAnnotation
+        assign(self, "__node__", attribute)
         # a path is immutable, so the one reached by an attribute or an item is always the
         # same - it is made once and kept, instead of resolving its annotation again
         self.__children__: MutableMapping[Any, AttributePath[Root, Any]]
-        assign(
-            self,
-            "__children__",
-            {},
-        )
-
-    def __setattr__(
-        self,
-        name: str,
-        value: Any,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be modified"
-        )
-
-    def __delattr__(
-        self,
-        name: str,
-    ) -> NoReturn:
-        raise AttributeError(
-            f"Can't modify immutable {self.__class__.__qualname__}"
-            f" attribute - '{name}' cannot be deleted"
-        )
+        assign(self, "__children__", {})
 
     @property
     def components(self) -> Sequence[str]:
@@ -860,36 +675,23 @@ class AttributePath[Root, Attribute]:
         except AttributeError, KeyError:
             pass  # continue
 
-        assert not name.startswith(  # nosec: B101
-            "_"
-        ), f"Accessing private/special attribute paths ({name}) is forbidden"
+        if name.startswith("_"):
+            raise AttributeError(f"Accessing private/special attribute paths ({name}) is forbidden")
 
+        component: AttributePathComponent
+        node: AttributeAnnotation
         try:
-            annotation: Any
-            key: str
-            annotation, key = _attribute_annotation(
-                self.__attribute__,
-                name=name,
-            )
+            component, node = _attribute_step(self.__node__, name, self)
 
-        except Exception as exc:
-            raise AttributeError(
-                f"Failed to prepare AttributePath caused by inaccessible"
-                f" type annotation for '{name}' within '{self.__attribute__.__name__}'"
-            ) from exc
+        except TypeError as exc:
+            # an attribute which can't be reached is an AttributeError, as `hasattr` expects
+            raise AttributeError(str(exc), name=name, obj=self) from exc
 
         extended: AttributePath[Root, Any] = AttributePath(
             self.__root__,
-            *(
-                *self.__components__,
-                PropertyAttributePathComponent(
-                    root=self.__attribute__,
-                    attribute=annotation,
-                    name=name,
-                    key=key,
-                ),
-            ),
-            attribute=annotation,
+            *self.__components__,
+            component,
+            attribute=node,
         )
         # the first of several threads to get here decides, all of them get its path
         return children.setdefault(name, extended)
@@ -929,7 +731,15 @@ class AttributePath[Root, Attribute]:
         if (known := children.get(item)) is not None:
             return known
 
-        extended: AttributePath[Root, Any] = _extended_by_item(self, key)
+        component: AttributePathComponent
+        node: AttributeAnnotation
+        component, node = _item_step(self.__node__, key, self)
+        extended: AttributePath[Root, Any] = AttributePath(
+            self.__root__,
+            *self.__components__,
+            component,
+            attribute=node,
+        )
         # the keys of items are whatever the code indexes with, so what is kept is bounded -
         # the attributes of a class are not, they can't outgrow its annotations. the bound
         # is checked before keeping, so threads keeping at the same time may overshoot it
@@ -983,9 +793,6 @@ class AttributePath[Root, Attribute]:
 
         Raises
         ------
-        AssertionError
-            If ``root``, or a subject along the path, is not of the type the
-            path declares for it or lacks the attribute it names.
         ValidationError
             If ``updated`` is refused by the validation of the State attribute
             it replaces - reported at its whole path from ``root``. Values
@@ -993,28 +800,33 @@ class AttributePath[Root, Attribute]:
             taken as their own ``__replace__`` or attribute assignment takes
             them.
         AttributeError
-            If an attribute component cannot be resolved on the current
-            subject.
+            If the current subject lacks an attribute the path names.
         KeyError
             If a mapping key component is missing from the current subject.
         IndexError
             If a sequence index component is out of bounds for the current
             subject.
         TypeError
-            If updating a path component requires an unsupported subject or
-            value type.
+            If ``root``, or a subject along the path, is not of the type the
+            path declares for it, if the path of the root itself is given a
+            value which is not a root, or if updating a path component requires
+            an unsupported subject or value type.
         """
-        assert isinstance(root, _unaliased_origin(self.__root__)), (  # nosec: B101
-            f"AttributePath '{self.__repr__()}' used on unexpected root of "
-            f"'{type(root).__name__}' instead of '{self.__root__.__name__}'"
-        )
+        if not isinstance(root, _nominal(self.__root__)):
+            raise TypeError(
+                f"AttributePath '{self.__repr__()}' used on unexpected root of "
+                f"'{type(root).__name__}' instead of '{self.__root__.__name__}'"
+            )
 
         if updated is not Missing:
             if not self.__components__:  # the path is the root itself - it is what replaces it
-                assert isinstance(updated, _unaliased_origin(self.__root__)), (  # nosec: B101
-                    f"AttributePath '{self.__repr__()}' used with unexpected value of "
-                    f"'{type(updated).__name__}' instead of '{self.__root__.__name__}'"
-                )
+                # the value replaces the root, so all of it is checked - not only its class
+                if not isinstance(updated, self.__root__):
+                    raise TypeError(
+                        f"AttributePath '{self.__repr__()}' used with unexpected value of "
+                        f"'{type(updated).__name__}' instead of '{self.__root__.__name__}'"
+                    )
+
                 return updated
 
             resolved: Any = root
@@ -1059,165 +871,214 @@ def _segment(component: AttributePathComponent, /) -> str:
 _ITEM_PATHS_KEPT: Final[int] = 256
 
 
-def _extended_by_item(
+def _present(
+    node: AttributeAnnotation,
+    /,
     path: AttributePath[Any, Any],
+) -> AttributeAnnotation:
+    # what a subject of `node` is when the path goes on through it - read from the tree
+    # the class resolved, never from typing forms again
+    match node:
+        case AliasAttribute():
+            return _present(node.resolved, path)
+
+        case ValidableAttribute():
+            return _present(node.attribute, path)
+
+        case UnionAttribute():
+            # only an optional is gone through - absent values have nothing to reach, any
+            # other alternative would make the attribute reached depend on the value
+            present: Sequence[AttributeAnnotation] = tuple(
+                alternative
+                for alternative in node.alternatives
+                if not isinstance(alternative, NoneAttribute | MissingAttribute)
+            )
+            if len(present) != 1:
+                raise TypeError(
+                    f"AttributePath '{path!r}' can't be extended through '{node.type_name}'"
+                    " - only an optional of a single type can be gone through"
+                )
+
+            return _present(present[0], path)
+
+        case _:
+            return node
+
+
+def _attribute_step(
+    node: AttributeAnnotation,
+    name: str,
+    /,
+    path: AttributePath[Any, Any],
+) -> tuple[AttributePathComponent, AttributeAnnotation]:
+    # the component reaching the attribute `name` of a subject of `node`, together with
+    # the attribute it reaches
+    match _present(node, path):
+        case ObjectAttribute() as present:
+            attribute: AttributeAnnotation | None = present.attributes.get(name)
+            if attribute is None:
+                raise AttributeError(
+                    f"AttributePath '{path!r}' can't be extended - '{present.type_name}'"
+                    f" has no attribute '{name}'"
+                )
+
+            return (
+                PropertyAttributePathComponent(
+                    subject=present.base,
+                    name=name,
+                    key=name if attribute.alias is None else attribute.alias,
+                ),
+                attribute,
+            )
+
+        case CustomAttribute() as present:
+            return (
+                PropertyAttributePathComponent(
+                    subject=present.base,
+                    name=name,
+                    key=name,
+                ),
+                _custom_attribute(present, name, path),
+            )
+
+        case TypedDictAttribute() as present:
+            raise AttributeError(
+                f"AttributePath '{path!r}' can't be extended by attribute '{name}'"
+                f" of '{present.type_name}' - keys of a TypedDict are reached as items,"
+                f" ['{name}']"
+            )
+
+        case present:
+            raise AttributeError(
+                f"AttributePath '{path!r}' can't be extended by attribute '{name}'"
+                f" of '{present.type_name}'"
+            )
+
+
+def _item_step(
+    node: AttributeAnnotation,
     key: str | int,
     /,
-) -> AttributePath[Any, Any]:
-    unaliased_attribute: Any = _unaliased_required(path.__attribute__)
-
-    match get_origin(unaliased_attribute) or unaliased_attribute:
-        case collections_abc.Mapping | typing.Mapping | builtins.dict:
-            match get_args(unaliased_attribute):
-                case (builtins.str | builtins.int, element_annotation):
-                    return AttributePath(
-                        path.__root__,
-                        *(
-                            *path.__components__,
-                            MappingItemAttributePathComponent(
-                                root=path.__attribute__,
-                                attribute=element_annotation,
-                                key=key,
-                            ),
-                        ),
-                        attribute=element_annotation,
-                    )
-
-                case other:
-                    raise TypeError(
-                        "Unsupported Mapping type annotation",
-                        path.__attribute__.__name__,
-                    )
-
-        case builtins.tuple:
-            if not isinstance(key, int):
+    path: AttributePath[Any, Any],
+) -> tuple[AttributePathComponent, AttributeAnnotation]:
+    # the component reaching the item `key` of a subject of `node`, together with the
+    # attribute it reaches
+    match _present(node, path), key:
+        case TypedDictAttribute() as present, str():
+            item: AttributeAnnotation | None = present.attributes.get(key)
+            if item is None:
                 raise TypeError(
-                    "Unsupported tuple type annotation",
-                    path.__attribute__.__name__,
+                    f"AttributePath '{path!r}' can't be extended - '{present.type_name}'"
+                    f" has no key '{key}'"
                 )
 
-            match get_args(unaliased_attribute):
-                case (element_annotation, builtins.Ellipsis | types.EllipsisType):
-                    return AttributePath(
-                        path.__root__,
-                        *(
-                            *path.__components__,
-                            SequenceItemAttributePathComponent(
-                                root=path.__attribute__,
-                                attribute=element_annotation,
-                                index=key,
-                            ),
-                        ),
-                        attribute=element_annotation,
-                    )
+            return (
+                MappingItemAttributePathComponent(
+                    subject=Mapping,
+                    key=key,
+                ),
+                item,
+            )
 
-                case other:
-                    return AttributePath(
-                        path.__root__,
-                        *(
-                            *path.__components__,
-                            SequenceItemAttributePathComponent(
-                                root=path.__attribute__,
-                                attribute=other[key],
-                                index=key,
-                            ),
-                        ),
-                        attribute=other[key],
-                    )
+        case MappingAttribute() as present, _:
+            return (
+                MappingItemAttributePathComponent(
+                    subject=get_origin(present.base) or present.base,
+                    key=key,
+                ),
+                present.values,
+            )
 
-        case collections_abc.Sequence | typing.Sequence | builtins.list:
-            if not isinstance(key, int):
-                raise TypeError(
-                    "Unsupported Sequence type annotation",
-                    path.__attribute__.__name__,
-                )
+        case SequenceAttribute() as present, int():
+            return (
+                SequenceItemAttributePathComponent(
+                    subject=get_origin(present.base) or present.base,
+                    index=key,
+                ),
+                present.values,
+            )
 
-            match get_args(unaliased_attribute):
-                case (element_annotation,):
-                    return AttributePath(
-                        path.__root__,
-                        *(
-                            *path.__components__,
-                            SequenceItemAttributePathComponent(
-                                root=path.__attribute__,
-                                attribute=element_annotation,
-                                index=key,
-                            ),
-                        ),
-                        attribute=element_annotation,
-                    )
+        case TupleAttribute() as present, int() if (
+            -len(present.values) <= key < len(present.values)
+        ):
+            return (
+                SequenceItemAttributePathComponent(
+                    subject=get_origin(present.base) or present.base,
+                    index=key,
+                ),
+                present.values[key],
+            )
 
-                case other:
-                    raise TypeError(
-                        "Unsupported Seqence type annotation",
-                        path.__attribute__.__name__,
-                    )
+        case OpenTupleAttribute() as present, int():
+            return (
+                SequenceItemAttributePathComponent(
+                    subject=get_origin(present.base) or present.base,
+                    index=key,
+                ),
+                _open_tuple_element(present, key, path),
+            )
 
-        case other:
-            raise TypeError("Unsupported type annotation", other)
+        case SetAttribute(), _:
+            raise TypeError(f"AttributePath '{path!r}' can't reach items of a set by position")
+
+        case present, _:
+            raise TypeError(
+                f"AttributePath '{path!r}' can't be extended by item [{key!r}]"
+                f" of '{present.type_name}'"
+            )
 
 
-def _attribute_annotation(
-    subject: Any,
+def _open_tuple_element(
+    node: OpenTupleAttribute,
+    index: int,
     /,
-    name: str,
-) -> tuple[Any, str]:
-    # an optional attribute is traversed through the type it holds when present,
-    # the same way an optional container is indexed through its element type
-    required: Any = _unaliased_required(subject)
-    # a `State` resolved every annotation it declares or inherits when it was
-    # created - reading that resolution instead of `__annotations__` reaches an
-    # inherited attribute, never yields an unevaluated forward reference, and
-    # names the type the attribute actually holds rather than the one it was
-    # declared with, `list[int]` being stored as a tuple above all
-    self_attribute: ObjectAttribute | None = getattr(required, "__SELF_ATTRIBUTE__", None)
-    if self_attribute is not None:
-        annotation: AttributeAnnotation = self_attribute.attributes[name]
-        return annotation.base, name if annotation.alias is None else annotation.alias
+    path: AttributePath[Any, Any],
+) -> AttributeAnnotation:
+    # a position counted from the side of the elements which are always there - from the
+    # other side, the elements around the variadic part could all be at it
+    if 0 <= index < len(node.leading):
+        return node.leading[index]
 
-    # anything else - a TypedDict or a plain class reached through a container -
-    # is left to answer for its own annotations
-    return required.__annotations__[name], name
+    if -len(node.trailing) <= index < 0:
+        return node.trailing[index]
 
+    if (index >= 0 and not node.trailing) or (index < 0 and not node.leading):
+        return node.variadic
 
-def _unaliased_required(base: Any) -> Any:
-    unaliased: Any = _unaliased(base)
-    if not isinstance(unaliased, types.UnionType) and get_origin(unaliased) is not typing.Union:
-        return unaliased
-
-    required: tuple[Any, ...] = tuple(
-        argument for argument in get_args(unaliased) if argument is not types.NoneType
+    raise TypeError(
+        f"AttributePath '{path!r}' can't tell the element at [{index}]"
+        f" of '{node.type_name}' - it depends on the length of the tuple"
     )
-    # a union of several types has no single one to traverse into - only an
-    # optional is resolved here, everything else is ambiguous
-    if len(required) != 1:
-        raise TypeError(
-            "Unsupported Union type annotation",
-            getattr(base, "__name__", str(base)),
+
+
+def _custom_attribute(
+    node: CustomAttribute,
+    name: str,
+    /,
+    path: AttributePath[Any, Any],
+) -> AttributeAnnotation:
+    # a class validation does not look into answers for its own annotations - resolved
+    # the way any annotation is, its type parameters bound to the arguments it was given
+    try:
+        return resolve_annotation_attribute(
+            get_type_hints(node.base, include_extras=True)[name],
+            module=node.base.__module__,
+            resolved_parameters={
+                parameter.__name__: argument
+                for parameter, argument in zip(
+                    type_parameters_of(node.base),
+                    node.parameters,
+                    strict=False,
+                )
+            },
+            recursion_guard={},
         )
 
-    return _unaliased(required[0])
-
-
-def _unaliased(base: Any) -> Any:
-    while True:
-        if isinstance(base, TypeAliasType):
-            base = base.__value__
-            continue
-
-        if get_origin(base) is typing.Annotated:
-            base = get_args(base)[0]
-            continue
-
-        return base
-
-
-def _unaliased_origin(base: Any) -> Any:
-    base = _unaliased(base)
-    if isinstance(base, types.UnionType) or get_origin(base) is typing.Union:
-        return tuple(_unaliased_origin(arg) for arg in get_args(base))
-
-    return get_origin(base) or base
+    except (KeyError, NameError) as exc:
+        raise AttributeError(
+            f"AttributePath '{path!r}' can't be extended - the annotation of '{name}'"
+            f" within '{node.type_name}' is not accessible"
+        ) from exc
 
 
 class _Replaceable(Protocol):

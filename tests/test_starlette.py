@@ -46,6 +46,9 @@ from haiway.starlette import context as server_context_module
 from haiway.starlette.middleware import _MountTemplates  # pyright: ignore[reportPrivateUsage]
 from tests.asgi import (
     TRACE_ID_HEADER,
+    DisposableState,
+    ExampleDisposable,
+    ExampleState,
     LogCapture,
     Result,
     http_scope,
@@ -59,37 +62,8 @@ from tests.job_helpers import MemoryStore
 _TRACE_ID: UUID = UUID("0af7651916cd43dd8448eb211c80319c")
 
 
-class ExampleState(State):
-    value: str = "example"
-
-
-class DisposableState(State):
-    value: str = "disposable"
-
-
 class PresetState(State):
     value: str = "preset"
-
-
-class ExampleDisposable:
-    def __init__(
-        self,
-        log: MutableSequence[str],
-        /,
-    ) -> None:
-        self.log: MutableSequence[str] = log
-
-    async def __aenter__(self) -> Iterable[State]:
-        self.log.append("enter")
-        return (DisposableState(),)
-
-    async def __aexit__(
-        self,
-        exc_type: Any,
-        exc_val: Any,
-        exc_tb: Any,
-    ) -> None:
-        self.log.append("exit")
 
 
 @mark.asyncio
@@ -323,6 +297,21 @@ async def test_lifespan_can_not_be_entered_twice() -> None:
     with raises(AssertionError):
         async with context.lifespan():
             pass
+
+    assert log == ["enter", "exit"]
+
+
+@mark.asyncio
+async def test_lifespans_started_together_are_not_both_entered() -> None:
+    log: MutableSequence[str] = []
+    context = ServerContext(disposables=(ExampleDisposable(log),))
+
+    # the second one is started while the first one is still preparing the disposables
+    first: Task[None] = create_task(_entering(context))
+    second: Task[None] = create_task(_entering(context))
+    await first
+    with raises(AssertionError):
+        await second
 
     assert log == ["enter", "exit"]
 
@@ -977,6 +966,19 @@ async def test_prepared_logger_records_request_scopes() -> None:
 
     assert any("recorded" in record for record in records)
     assert any("Entering scope: GET" in record for record in records)
+
+
+@mark.asyncio
+async def test_state_stays_readable_after_shutdown() -> None:
+    context = ServerContext(ExampleState(value="declared"))
+
+    assert not hasattr(context, "state")
+
+    async with context.lifespan():
+        serving = context.state
+
+    assert context.state == serving
+    assert context.request_state == serving
 
 
 @mark.asyncio

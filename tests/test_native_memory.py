@@ -587,6 +587,10 @@ class _Linking(State):
     ("make", "linked"),
     [
         pytest.param(lambda: _Linking(sequence=_names("a")), "sequence", id="sequence"),
+        pytest.param(
+            lambda: _Linking(sequence=[_Linked("a")]), "sequence", id="sequence kept as it is"
+        ),
+        pytest.param(lambda: _Linking(open=[_Linked("a")]), "open", id="open tuple kept as it is"),
         pytest.param(lambda: _Linking(open=_names("a")), "open", id="open tuple"),
         pytest.param(lambda: _Linking(pair=_names("a", "b")), "pair", id="fixed tuple"),
         pytest.param(lambda: _Linking.validate({"sequence": ["a"]}), "sequence", id="validate"),
@@ -1312,3 +1316,150 @@ def test_functions_are_checked_from_many_threads_at_once() -> None:
         thread.join()
 
     assert failures == []
+
+
+# What code of the user can reach while the extension builds a container: everything the
+# collector tracks. A container with slots not filled yet must not be among it - reading an
+# empty slot crashes - nor one the extension still changes, as a snapshot it changes in place.
+
+
+def _read_every_tracked_container() -> None:
+    for found in gc.get_objects():
+        if type(found) is tuple or type(found) is list:
+            for _ in found:
+                pass
+
+
+def _reading_int(value: Any) -> int:
+    _read_every_tracked_container()
+    return int(value)
+
+
+class _ReadingValue(State):
+    value: Annotated[int, Validator(_reading_int)]
+
+
+class _ReadingElements(State):
+    values: tuple[_ReadingValue, ...]
+
+
+class _Reading:
+    def to_mapping(self) -> Mapping[str, Any]:
+        _read_every_tracked_container()
+        return {}
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _Reading:
+        _read_every_tracked_container()
+        return _Reading()
+
+    def __hash__(self) -> int:
+        _read_every_tracked_container()
+        return 0
+
+
+class _ReadingKey(str):
+    def __str__(self) -> str:
+        _read_every_tracked_container()
+        return str.__str__(self)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            lambda: _ReadingElements(values=({"value": 1}, {"value": 2}, {"value": 3})),
+            id="validated elements",
+        ),
+        pytest.param(lambda: _Loose(value=(_Reading(), 1, 2)).to_json(indent=2), id="basic object"),
+        pytest.param(lambda: _Loose(value=(_Reading(), 1, 2)).to_mapping(), id="mapping"),
+        pytest.param(
+            lambda: _Loose(value={_ReadingKey("a"): {_ReadingKey("b"): _Reading()}}).to_json(
+                indent=2
+            ),
+            id="path of a key",
+        ),
+        pytest.param(lambda: copy.deepcopy(_Loose(value=(_Reading(), 1, 2))), id="deep copy"),
+        pytest.param(lambda: hash(_Loose(value=[_Reading(), 1, 2])), id="hash"),
+    ],
+)
+def test_containers_being_filled_are_not_reachable_by_code_of_the_user(
+    build: Callable[[], Any],
+) -> None:
+    build()
+
+
+def test_attributes_being_compiled_are_not_reachable_through_the_collector() -> None:
+    # validating a default while the attributes are compiled allocates what it makes of it,
+    # which can collect - and the callbacks of the collector are code of the user
+    def reading(phase: str, info: Mapping[str, int]) -> None:
+        if phase == "start":
+            _read_every_tracked_container()
+
+    thresholds: tuple[int, int, int] = gc.get_threshold()
+    gc.callbacks.append(reading)
+    gc.set_threshold(1)
+    try:
+
+        class Defaults(State):
+            first: Mapping[str, Mapping[str, int]] = frozendict(
+                a=frozendict(b=1),
+                c=frozendict(d=2),
+            )
+            second: str = "second"
+            third: float = 3.0
+
+    finally:
+        gc.set_threshold(*thresholds)
+        gc.callbacks.remove(reading)
+
+    assert Defaults().third == 3.0
+
+
+def test_snapshot_changed_in_place_is_not_reachable_by_code_of_the_user() -> None:
+    seen: list[tuple[Any, ...]] = []
+
+    def remembering(value: Any) -> int:
+        for found in gc.get_objects():
+            if type(found) is tuple and len(found) == len(given) and found[0] is given[0]:
+                seen.append(found)
+
+        return int(value)
+
+    class Remembered(State):
+        value: Annotated[int, Validator(remembering)]
+
+    class Remembering(State):
+        values: Sequence[Remembered]
+
+    given: list[Any] = [{"value": 1}, {"value": 2}]
+    assert Remembering(values=given).values == (Remembered(value=1), Remembered(value=2))
+    assert seen == []
+
+
+def test_snapshot_hashed_and_released_by_code_of_the_user_keeps_its_hash() -> None:
+    # a tuple keeps its hash once computed - a snapshot code of the user hashed, then let go
+    # of, is held by nothing else again, and changing it in place would leave the hash stale
+    hashed: list[int] = []
+
+    class Hashing(type):
+        def __instancecheck__(cls, instance: Any) -> bool:
+            for found in gc.get_objects():
+                if type(found) is tuple and len(found) == 2 and found[0] is instance:
+                    hashed.append(hash(found))
+
+            return type.__instancecheck__(cls, instance)
+
+    class Probe(metaclass=Hashing):
+        pass
+
+    class Probed(Probe):
+        pass
+
+    class Holding(State):
+        values: tuple[Probe, UUID]
+
+    probe = Probed()
+    identifier = UUID("12345678-1234-5678-1234-567812345678")
+    held = Holding(values=[probe, str(identifier)])
+    assert held.values == (probe, identifier)
+    assert hash(held.values) == hash((probe, identifier))

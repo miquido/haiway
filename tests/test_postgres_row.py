@@ -1,6 +1,8 @@
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 import pytest
 from pytest import fail, fixture
@@ -191,3 +193,30 @@ def test_postgres_row_get_float_accepts_int_as_numeric() -> None:
     row: PostgresRow = PostgresRow(record)
 
     assert row.get_float("amount") == 7.0
+
+
+@pytest.mark.parametrize(
+    ("accessor", "default"),
+    [
+        pytest.param("get_uuid", UUID(int=1), id="uuid"),
+        pytest.param("get_datetime", datetime(2026, 1, 1), id="datetime"),
+        pytest.param("get_str", "text", id="str"),
+        pytest.param("get_int", 1, id="int"),
+        pytest.param("get_float", 1.5, id="float"),
+        pytest.param("get_decimal", Decimal("1"), id="decimal"),
+        pytest.param("get_bool", False, id="bool"),
+    ],
+)
+def test_postgres_row_accessors_share_the_contract_of_absent_values(
+    accessor: str,
+    default: Any,
+) -> None:
+    row: PostgresRow = PostgresRow(FakeAsyncpgRecord((("null", None),)))
+    for key in ("null", "missing"):
+        read: Callable[..., Any] = getattr(row, accessor)
+        assert read(key) is None
+        assert read(key, default=default) == default
+        # a default wins over required
+        assert read(key, default=default, required=True) == default
+        with pytest.raises(ValueError, match=f"Missing required value for '{key}'"):
+            read(key, required=True)

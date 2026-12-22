@@ -15,7 +15,6 @@ import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from math import inf, nan
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -1317,16 +1316,6 @@ async def test_query_accepts_a_limit_within_the_range(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [0, -1, 1001])
-async def test_query_refuses_a_limit_out_of_the_range(
-    session: JobsStoreSession,
-    limit: int,
-) -> None:
-    with pytest.raises(ValueError):
-        await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("token", ["garbage", "", "e30=", 5])
 async def test_query_refuses_a_malformed_token(
     session: JobsStoreSession,
@@ -1500,44 +1489,6 @@ async def test_origin_stays_with_the_job_across_its_claims(session: JobsStoreSes
 
 
 # validation
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [nan, inf, -inf, 0.0, -1.0, 0, MAXIMUM_TIME_LIMIT + 1.0])
-async def test_claim_refuses_a_time_limit_out_of_range(
-    session: JobsStoreSession,
-    limit: float,
-) -> None:
-    await record(session)
-
-    with pytest.raises(ValueError):
-        await session.claim(JobClaim(runner=uuid4(), limits={NAME: limit}))
-
-    with pytest.raises(ValueError):  # also for a name which matches no job
-        await session.claim(JobClaim(runner=uuid4(), limits={NAME: LONG, "other": limit}))
-
-    assert await claim(session) is not None  # nothing was claimed by the refused calls
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("delay", [nan, inf, -inf, -1.0, -0.001, MAXIMUM_TIME_LIMIT + 1.0])
-async def test_release_refuses_a_retry_delay_out_of_range(
-    session: JobsStoreSession,
-    delay: float,
-) -> None:
-    runner: UUID = uuid4()
-    request: JobRequest = await claimed(session, runner)
-
-    with pytest.raises(ValueError):
-        await session.release(
-            JobRelease(
-                runner=runner,
-                identifier=request.identifier,
-                outcome=JobRetry(delay=delay, detail="ValueError"),
-            )
-        )
-
-    assert (await summary(session, request.identifier)).attempts[-1].end is Missing
 
 
 @pytest.mark.asyncio
@@ -2772,16 +2723,6 @@ async def test_schedules_token_of_the_last_schedule_continues_with_an_empty_page
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [0, -1, 1001])
-async def test_schedules_refuse_a_limit_out_of_the_range(
-    session: JobsStoreSession,
-    limit: int,
-) -> None:
-    with pytest.raises(ValueError):
-        await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=limit)))
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("token", ["", 5])
 async def test_schedules_refuse_a_malformed_token(
     session: JobsStoreSession,
@@ -2789,37 +2730,6 @@ async def test_schedules_refuse_a_malformed_token(
 ) -> None:
     with pytest.raises(ValueError):
         await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=10, token=token)))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "changes",
-    [
-        pytest.param({"key": ""}, id="empty-key"),
-        *(
-            pytest.param({"period": period}, id=f"period-{period}")
-            for period in (nan, inf, -inf, 0.0, -1.0, MINIMUM_SCHEDULE_PERIOD / 2)
-        ),
-        pytest.param({"period": MAXIMUM_TIME_LIMIT + 1.0}, id="period-above-maximum"),
-        *(
-            pytest.param({"delay": delay}, id=f"delay-{delay}")
-            for delay in (nan, inf, -inf, -0.001)
-        ),
-        pytest.param({"delay": MAXIMUM_TIME_LIMIT + 1.0}, id="delay-above-maximum"),
-    ],
-)
-async def test_schedule_refuses_a_key_period_or_delay_out_of_range(
-    session: JobsStoreSession,
-    changes: dict[str, Any],
-) -> None:
-    held_before: JobSchedule = await schedule(session)
-
-    with pytest.raises(ValueError):
-        await schedule(session, **changes)
-
-    assert await listed_schedules(session) == [KEY]
-    assert await held(session) == held_before
-    assert len(await unsettled(session)) == 1
 
 
 @pytest.mark.asyncio

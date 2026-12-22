@@ -269,7 +269,7 @@ async def test_invalid_retry_delay_fails_the_job() -> None:
     _, stored, outcome = await run_job(failing, Request())
 
     assert isinstance(outcome, JobError)
-    assert outcome.detail == "ValueError"
+    assert outcome.detail == "ValidationError"
     assert stored.retries == []
 
 
@@ -748,7 +748,7 @@ async def test_result_the_store_rejects_fails_the_job_without_running_it_again()
 
 
 @mark.asyncio
-async def test_retry_delay_above_the_maximum_fails_the_job_with_value_error() -> None:
+async def test_retry_delay_above_the_maximum_fails_the_job_with_validation_error() -> None:
     def beyond(attempt: int, exc: Exception) -> float:
         return MAXIMUM_TIME_LIMIT + 1.0
 
@@ -759,7 +759,7 @@ async def test_retry_delay_above_the_maximum_fails_the_job_with_value_error() ->
     _, stored, outcome = await run_job(failing, Request())
 
     assert isinstance(outcome, JobError)
-    assert outcome.detail == "ValueError"
+    assert outcome.detail == "ValidationError"
     assert stored.retries == []
     assert len(stored.claims) == 1
 

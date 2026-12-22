@@ -1,4 +1,4 @@
-from asyncio import CancelledError, sleep
+from asyncio import sleep
 from collections.abc import Callable, Coroutine
 from functools import wraps
 from inspect import iscoroutinefunction
@@ -185,9 +185,6 @@ def _wrap_sync[**Args, Result](
             try:
                 return function(*args, **kwargs)
 
-            except CancelledError:
-                raise
-
             except Exception as exc:
                 if attempt < limit and catching(exc):
                     attempt += 1
@@ -225,9 +222,6 @@ def _wrap_async[**Args, Result](
         while True:
             try:
                 return await function(*args, **kwargs)
-
-            except CancelledError:
-                raise
 
             except Exception as exc:
                 if attempt < limit and catching(exc):

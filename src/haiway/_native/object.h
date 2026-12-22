@@ -172,13 +172,14 @@ rebuilt_form(ModuleState *state, PyObject *value, int kind)
         PyObject *snapshot = PySequence_Tuple(value);  /* what another thread changes is not read */
         if (snapshot == NULL) return NULL;
         Py_ssize_t n = PyTuple_GET_SIZE(snapshot);
-        PyObject *form = PyTuple_New(n);
+        PyObject *form = untracked_tuple(n);
         for (Py_ssize_t i = 0; form != NULL && i < n; i++) {
             PyObject *element = hashable_form(state, PyTuple_GET_ITEM(snapshot, i));
             if (element == NULL) Py_CLEAR(form);
             else PyTuple_SET_ITEM(form, i, element);
         }
         Py_DECREF(snapshot);
+        if (form != NULL) track_whole(form);
         return form;
     }
     case FORM_MAPPING: {

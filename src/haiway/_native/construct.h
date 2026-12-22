@@ -678,7 +678,7 @@ static PyObject *
 tuple_deep_copy(ModuleState *state, PyObject *value, PyObject *memo)
 {
     Py_ssize_t n = PyTuple_GET_SIZE(value);
-    PyObject *copied = PyTuple_New(n);
+    PyObject *copied = untracked_tuple(n);
     if (copied == NULL) return NULL;
     int same = 1;
     for (Py_ssize_t i = 0; i < n; i++) {
@@ -705,6 +705,7 @@ tuple_deep_copy(ModuleState *state, PyObject *value, PyObject *memo)
         Py_DECREF(copied);
         return Py_NewRef(value);
     }
+    track_whole(copied);
     if (memo_store(memo, value, copied) < 0) {
         Py_DECREF(copied);
         return NULL;

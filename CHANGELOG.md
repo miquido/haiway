@@ -2,6 +2,125 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.75.0
+
+### Breaking changes
+
+Migration notes follow each item.
+
+- `DefaultValue` is the type alias `ConstantDefault | ComputedDefault`, two frozen records: the
+  value of a constant default (`ConstantDefault.value`) and the factory a default is computed by
+  for each instance (`ComputedDefault.factory`). The `DefaultValue(source, constant)` constructor,
+  the `.constant` attribute and `isinstance(x, DefaultValue)` are gone. Migration: build defaults
+  with `Default`, `DefaultFactory` or `DefaultEnv` as before; match on, or `isinstance` against,
+  `ConstantDefault` and `ComputedDefault` instead of reading `.constant`. Calling a default with no
+  arguments still gives its value.
+- `AttributeRequirement` holds one typed `condition`, a closed union `RequirementCondition` of
+  eight frozen records: `RequirementEqual`, `RequirementNotEqual`, `RequirementTextMatch`,
+  `RequirementContains`, `RequirementContainsAny`, `RequirementContainedIn` (each with a `path`
+  and a `value` or `values`) and `RequirementAnd`, `RequirementOr` (with `left` and `right`).
+  `.operator`, `.lhs`, `.rhs` and the four-argument constructor are removed; the constructors
+  (`equal`, `contained_in`, ...), `&`, `|`, `check`, `filter` and `str()` are unchanged, and
+  `AttributeRequirement(condition)` builds one from a record. `contained_in` keeps its path first,
+  its operands are no longer swapped. Migration: replace `match requirement.operator` with
+  `match requirement.condition` over the record classes; pyright strict reports a missing case.
+- `AttributePath` (`State._`): a subject of the wrong type raises `TypeError`, a missing attribute
+  the `AttributeError` of the subject, instead of `AssertionError` - also under `python -O`, which
+  skipped the checks before. Keys of a TypedDict are items (`path["key"]`); attribute access
+  through a TypedDict, which built a path that failed when used, is refused when the path is
+  built. A path continues through a union only when one alternative is left after `None` and
+  `Missing`; other unions, items of a set and tuple positions out of range raise `TypeError` when
+  the path is built - an attribute reached that way raises `AttributeError` instead, so `hasattr`
+  gives `False`. Reaching a private name through a path raises `AttributeError` (was
+  `AssertionError`). Migration: catch `TypeError`/`AttributeError`, use `["key"]` for TypedDict
+  members.
+- Generic `State` and type alias parameters: bounds and constraints are checked with the rule
+  validation uses, so `bool` (also `Literal[True]`) no longer satisfies an `int` bound or
+  constraint, and `datetime` no longer satisfies a `date` bound. Migration: specialize with `int`
+  or `date`, or bind the parameter to `bool` or `datetime`.
+- `ctx.disposables(...)` exits as a scope does: when joining its tasks fails and the disposal fails
+  too, both are raised together as an `ExceptionGroup("Disposables exit errors")` (one failure is
+  raised as it is), where only the disposal error was raised before. A cancellation still wins, see
+  Fixed. A failure while entering exits the disposables already entered. The state the
+  disposables provide is restored before they are released, as in a scope, so a disposable no
+  longer reads its own state through `ctx.state` while it exits. Migration: handle
+  `ExceptionGroup` (`except*`) where both can fail; a disposable needing its state on exit keeps a
+  reference to it.
+- Jobs: `JobRetry`, `JobClaim`, `JobSchedulePut`, `JobQuery` and `JobSchedulesQuery` check their
+  ranges (retry delay, claim time limits, schedule key, period and delay, page limit) when they
+  are built and raise `ValidationError`, so `Jobs.schedule`, `Jobs.query` and `Jobs.schedules`
+  raise `ValidationError` instead of `ValueError` for an out-of-range value. Registration and
+  malformed pagination tokens still raise `ValueError`. A retry-delay callable returning a bad
+  delay still fails the job, now recorded with the detail `ValidationError`. The in-memory and
+  Postgres stores no longer check these ranges and the `JobsStoreSession` contract no longer
+  raises for them. Migration: catch `ValidationError` for these values; custom stores may drop
+  their range checks.
+- `OpenTelemetry.autoconfigure()` takes no arguments: `service`, `version` and `environment` could
+  not change the identity of a pipeline installed by other code, and are removed together with
+  the `OpenTelemetryException` `autoconfigure()` raised for an empty service (`configure()` keeps
+  its own check). The write-only class attributes
+  `OpenTelemetry.service`, `.version` and `.environment` are removed. `configure()` is unchanged
+  and writes the three values into the resource of the providers it builds. Migration: drop the
+  arguments and set the identity on the providers you install, for example with
+  `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`.
+
+### Added
+
+- `ConstantDefault` and `ComputedDefault`, exported from `haiway` and `haiway.types`.
+- `RequirementCondition` and its eight records, exported from `haiway` and `haiway.attributes`.
+
+### Fixed
+
+- Attribute paths reach attributes through bound generic parameters (`Box[Inner]` with
+  `many: Sequence[T]`), optional type aliases (`type Opt[T] = T | None`), `X | None | Missing`,
+  the variadic part of open tuples and TypedDict keys.
+- Native validation: a TypedDict with a `NotRequired` key which is present with a value it would
+  have to convert no longer counts as accepting the value as it is. In a union another alternative
+  taking the value as it is now wins: `TD{x: NotRequired[float]} | Mapping[str, int]` given
+  `{"x": 1}` gives the mapping with `1` instead of the TypedDict with `1.0`. This may change which
+  union member wins for such values.
+- `DefaultValue` records are immutable; assigning `.constant` used to succeed.
+- `ctx.scope` and `ctx.disposables` finish their exit before a cancellation goes on: every exit
+  step (tasks, disposables, the state restored) runs to its end, then the cancellation (or the
+  expiry of `asyncio.timeout`) is raised as the `CancelledError` itself, also when tasks or
+  disposals failed meanwhile, instead of a `BaseExceptionGroup` mixing them: the task ends
+  cancelled and `asyncio.timeout` raises `TimeoutError`. A body ended by a cancellation keeps it
+  when an exit step then fails, where the failure replaced it before. The failures are logged.
+- `ServerContext`: `state` and `request_state` are available as soon as the disposables are
+  prepared, also while the jobs store opens; when the jobs runtime fails to start, the state stays
+  readable and the context cannot be entered again. A lifespan started while another one prepares
+  the disposables is refused (debug builds) instead of entering them a second time.
+- `left | right` requirements try `right` whenever `left` fails as `check` counts failures,
+  including a path meeting no subject (`None`), where only a `ValueError` did before.
+- Native: a tuple or list being filled is out of the collector's reach while code of the user runs
+  (validators, `__instancecheck__`, `gc.callbacks`), so `gc.get_objects()` can no longer hand out a
+  container with unfilled slots, which crashed the interpreter.
+- Native: a `RecursionError` or `MemoryError` raised by an alternative of a union is raised as it
+  is, instead of counting as that alternative refusing the value and ending in an
+  `ExceptionGroup`.
+
+### Changed
+
+- The JSON schema dispatch handles every attribute class explicitly: callables, custom classes
+  and objects which are not serializable have no schema (as before), and an attribute class
+  nobody handles raises `TypeError` instead of silently yielding no schema.
+- Immutable records share their refusal guards. `Map` and `Meta` keep their messages;
+  `HTTPResponse`, `PostgresRow`, `ContextPresets`, `Observability`, `AttributePath` and
+  `AttributeRequirement` now say `Can't modify immutable X, attribute - 'a' cannot be modified`
+  (a comma more than before). The exception stays `AttributeError`.
+- `HTTPXClient.request` translates errors through the classifier streaming uses; messages are
+  unchanged.
+- Documentation: `method` and `url` are optional on `HTTPClientError`; `ObservabilityLink` names
+  the `ValidationError` it raises; the OpenTelemetry page says
+  where the service identity comes from.
+- Internal, no behaviour change: annotation resolution carries one typed resolution context
+  (`resolve_attribute` keeps and ignores `recursion_guard`); the constant attribute classes share
+  one base; the native validation checks and builds a value in one walker; native descriptions
+  are built by one helper; the concurrency helpers share one bounded-spawn core and
+  `ContextTaskGroup.run` is an instance method; the RabbitMQ
+  client keeps its connection and settings as records and has no internal base class; the
+  Starlette and FastAPI factories share one middleware stack builder.
+
 ## 0.74.4
 
 ### Fixed

@@ -2,6 +2,8 @@ import inspect
 import operator
 import os
 import random
+import subprocess  # nosec: B404
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from datetime import date, datetime, time, timedelta
 from enum import IntEnum, StrEnum
@@ -277,6 +279,22 @@ def test_union_attempts_each_alternative_once() -> None:
     cause = exc.value.cause
     assert isinstance(cause, ExceptionGroup)
     assert len(cause.exceptions) == 2
+
+
+class _OptionalFloat(TypedDict):
+    x: NotRequired[float]
+
+
+def test_typed_dict_with_an_optional_key_not_matching_is_not_matched_by_a_union() -> None:
+    # a key which is not required, but given with a value it would convert, makes the
+    # TypedDict convert the value - an alternative taking it as it is wins
+    validated: Any = Holder[_OptionalFloat | Mapping[str, int]](value={"x": 1}).value
+    assert validated == {"x": 1}
+    assert type(validated["x"]) is int
+    spec = Holder[_OptionalFloat].__FIELDS__[0].spec
+    assert not nstruct.check(spec, {"x": 1})
+    assert nstruct.check(spec, {"x": 1.0})
+    assert nstruct.check(spec, {})
 
 
 class _PairsAsLists(Mapping[str, int]):
@@ -1031,3 +1049,31 @@ def test_a_value_refused_deep_in_a_document_is_reported_at_its_path() -> None:
         "'bytes' is not matching any of the allowed alternatives:"
         " str | float | int | bool | None (5 sub-exceptions)",
     ]
+
+
+@pytest.mark.parametrize(
+    "aliases",
+    [
+        "type A = A",
+        "type A = B\ntype B = A",
+    ],
+)
+def test_alias_referring_only_to_aliases_ends_instead_of_spinning(aliases: str) -> None:
+    # run apart - a walk spinning forever holds the interpreter it runs in. It ends in a
+    # RecursionError, which the union passes on rather than trying the next alternative
+    program = (
+        f"{aliases}\n"
+        "from haiway.attributes.function import Function\n"
+        "def checked(value: A | int) -> int:\n"
+        "    return value\n"
+        "print(Function(checked)(1))\n"
+    )
+    finished = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert finished.returncode == 1, finished.stderr
+    assert "RecursionError" in finished.stderr

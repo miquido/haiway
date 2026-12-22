@@ -1,12 +1,23 @@
 import threading
 from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass
+from enum import IntEnum, StrEnum
 from typing import Annotated, Any, Literal, TypedDict, cast
 
 import pytest
 from pytest import raises
 
-from haiway import Alias, AttributePath, Map, Missing, State, ValidationError, Verifier
+from haiway import (
+    Alias,
+    AttributePath,
+    Map,
+    Missing,
+    State,
+    ValidationError,
+    Verifier,
+)
+from haiway.attributes import annotations
+from haiway.attributes import path as path_module
 
 
 class SequenceState(State):
@@ -383,7 +394,7 @@ class _SerializedRoot(State):
         (_SerializedRoot._.items[0].field, ("its", 0, "f")),
         (_SerializedRoot._.pair[2].field, ("pair", 2, "f")),
         (_SerializedRoot._.mapping["key"].field, ("mapping", "key", "f")),
-        (_SerializedRoot._.typed.value, ("typed", "value")),
+        (_SerializedRoot._.typed["value"], ("typed", "value")),
         (_SerializedRoot._.aliased[1].field, ("aliased", 1, "f")),
     ),
     ids=(
@@ -453,8 +464,9 @@ def test_serialized_components_locate_values_in_to_mapping() -> None:
             f"{path!r} not found under {path.serialized_components}"
         )
 
-    # reading a value through a TypedDict is not supported by paths, locating it is
-    assert _resolved_in_mapping(mapping, _SerializedRoot._.typed.value.serialized_components) == 5
+    # a TypedDict is read by its keys, as a mapping is
+    typed: Any = _SerializedRoot._.typed["value"]
+    assert _resolved_in_mapping(mapping, typed.serialized_components) == typed(value) == 5
 
 
 def test_serialized_components_use_alias_not_python_name() -> None:
@@ -697,5 +709,269 @@ def test_path_of_the_root_replaces_it_with_a_root() -> None:
 
 
 def test_path_of_the_root_refuses_what_is_not_a_root() -> None:
-    with raises(AssertionError, match="unexpected value of 'str'"):
+    with raises(TypeError, match="unexpected value of 'str'"):
         _Shaped._(_Shaped(), cast(Any, "bad"))
+
+
+# paths walk the attribute tree the class resolved
+
+type _Optional[T] = T | None
+
+
+class _Item(State):
+    name: str = "item"
+
+
+class _Box[T](State):
+    many: Sequence[T] = ()
+
+
+class _ItemDict(TypedDict):
+    inner: _Item
+
+
+@dataclass(frozen=True)
+class _HoldingItem:
+    inner: _Item
+
+
+class _Tree(State):
+    box: _Box[_Item] = _Box[_Item]()
+    optional: _Optional[_Item] = None
+    present: _Item | Missing | None = Missing
+    either: _Item | _Box[_Item] = _Item()
+    open_tuple: tuple[int, *tuple[_Item, ...]] = (0,)
+    closed: tuple[int, *tuple[_Item, ...], str] = (0, "end")
+    typed: _ItemDict | None = None
+    tags: Set[str] = frozenset()
+    holding: _HoldingItem | None = None
+
+
+_tree: _Tree = _Tree(
+    box=_Box[_Item](many=(_Item(name="boxed"),)),
+    optional=_Item(name="optional"),
+    present=_Item(name="present"),
+    open_tuple=(0, _Item(name="first"), _Item(name="second")),
+    typed={"inner": _Item(name="typed")},
+    tags={"tag"},
+    holding=_HoldingItem(inner=_Item(name="held")),
+)
+
+
+def test_path_reaches_items_of_a_bound_type_parameter() -> None:
+    path = _Tree._.box.many[0].name
+    assert path(_tree) == "boxed"
+    assert path(_tree, "updated").box.many[0].name == "updated"
+
+
+def test_path_continues_through_an_optional_alias() -> None:
+    assert _Tree._.optional.name(_tree) == "optional"
+
+
+def test_path_continues_through_an_optional_with_missing() -> None:
+    assert _Tree._.present.name(_tree) == "present"
+
+
+def test_path_refuses_a_union_of_several_types_when_built() -> None:
+    # an attribute which can't be reached is an AttributeError, as `hasattr` expects -
+    # an item which can't be reached is a TypeError
+    with raises(AttributeError, match="either"):
+        _ = _Tree._.either.name
+
+    assert not hasattr(_Tree._.either, "name")
+    with raises(TypeError, match="either"):
+        _ = _Tree._.either[0]
+
+
+def test_path_reaches_variadic_elements_of_an_open_tuple() -> None:
+    assert _Tree._.open_tuple[1].name(_tree) == "first"
+    assert _Tree._.open_tuple[0](_tree) == 0
+    updated: _Tree = _Tree._.open_tuple[2].name(_tree, "changed")
+    assert updated.open_tuple[2] == _Item(name="changed")
+
+
+def test_path_refuses_ambiguous_positions_of_an_open_tuple() -> None:
+    assert _Tree._.closed[0](_tree) == 0
+    assert _Tree._.closed[-1](_tree) == "end"
+    with raises(TypeError, match="closed"):
+        _ = _Tree._.closed[1]
+
+    with raises(TypeError, match="closed"):
+        _ = _Tree._.closed[-2]
+
+    # the last element is the leading one of a tuple holding nothing else
+    with raises(TypeError, match="open_tuple"):
+        _ = _Tree._.open_tuple[-1]
+
+
+def test_path_reaches_typed_dict_keys_as_items() -> None:
+    path = _Tree._.typed["inner"].name
+    assert path(_tree) == "typed"
+    assert path.serialized_components == ("typed", "inner", "name")
+    updated: _Tree = path(_tree, "changed")
+    assert updated.typed == {"inner": _Item(name="changed")}
+
+
+def test_path_refuses_typed_dict_keys_as_attributes() -> None:
+    with raises(AttributeError, match=r"reached as items, \['inner'\]"):
+        _ = _Tree._.typed.inner
+
+    with raises(TypeError, match="missing"):
+        _ = _Tree._.typed["missing"]
+
+
+def test_path_refuses_items_of_a_set_naming_the_attribute() -> None:
+    with raises(TypeError, match="tags"):
+        _ = _Tree._.tags[0]
+
+
+def test_path_reaches_attributes_of_other_objects_through_their_hints() -> None:
+    path = _Tree._.holding.inner.name
+    assert path(_tree) == "held"
+    assert path(_tree, "changed").holding == _HoldingItem(inner=_Item(name="changed"))
+
+
+def test_path_refuses_private_attributes_when_built() -> None:
+    with raises(AttributeError, match="forbidden"):
+        _ = _Tree._._private  # pyright: ignore[reportPrivateUsage]
+
+
+# subjects of another type are refused whether or not assertions run - this module is also
+# run with `python -O`
+
+
+def test_path_refuses_a_root_of_another_type() -> None:
+    with raises(TypeError, match="unexpected root of '_Item'"):
+        _Tree._.optional(cast(Any, _Item()))
+
+    with raises(TypeError, match="unexpected root of '_Item'"):
+        _Tree._.optional(cast(Any, _Item()), None)
+
+
+def test_path_refuses_a_subject_of_another_type_along_the_way() -> None:
+    misplaced: _Tree = _Tree(holding=_HoldingItem(inner=cast(Any, "text")))
+    with raises(TypeError, match="unexpected subject of 'str' instead of '_Item'"):
+        _Tree._.holding.inner.name(misplaced)
+
+    with raises(TypeError, match="unexpected subject of 'str' instead of '_Item'"):
+        _Tree._.holding.inner.name(misplaced, "changed")
+
+
+def test_path_lets_a_missing_attribute_raise_its_own_error() -> None:
+    incomplete: _HoldingItem = object.__new__(_HoldingItem)
+    holding: _Tree = _Tree(holding=incomplete)
+    with raises(AttributeError, match="inner"):
+        _Tree._.holding.inner(holding)
+
+
+def _resolved_alias() -> annotations.AliasAttribute:
+    alias = annotations.AliasAttribute(type_alias="Alias", module=__name__)
+    alias.resolve(annotations.IntegerAttribute())
+    return alias
+
+
+class _Color(StrEnum):
+    RED = "red"
+
+
+class _Size(IntEnum):
+    SMALL = 1
+
+
+_EVERY_ATTRIBUTE: Sequence[Any] = (
+    _resolved_alias(),
+    annotations.AnyAttribute(),
+    annotations.BoolAttribute(),
+    annotations.BytesAttribute(),
+    annotations.CustomAttribute(base=_HoldingItem),
+    annotations.DateAttribute(),
+    annotations.DatetimeAttribute(),
+    annotations.FloatAttribute(),
+    annotations.FunctionAttribute(base=Callable[[], None]),
+    annotations.IntEnumAttribute(base=_Size),
+    annotations.IntegerAttribute(),
+    annotations.LiteralAttribute(base=Literal["a"], values=("a",)),
+    annotations.MappingAttribute(
+        base=Mapping[str, int],
+        keys=annotations.StringAttribute(),
+        values=annotations.IntegerAttribute(),
+    ),
+    annotations.MetaAttribute(),
+    annotations.MissingAttribute(),
+    annotations.NoneAttribute(),
+    _Item.__SELF_ATTRIBUTE__,
+    annotations.OpenTupleAttribute(
+        base=tuple[int, *tuple[int, ...]],
+        leading=(annotations.IntegerAttribute(),),
+        variadic=annotations.IntegerAttribute(),
+        trailing=(),
+    ),
+    annotations.PathAttribute(),
+    annotations.SequenceAttribute(base=Sequence[int], values=annotations.IntegerAttribute()),
+    annotations.SetAttribute(base=Set[int], values=annotations.IntegerAttribute()),
+    annotations.StrEnumAttribute(base=_Color),
+    annotations.StringAttribute(),
+    annotations.TimeAttribute(),
+    annotations.TimedeltaAttribute(),
+    annotations.TupleAttribute(base=tuple[int], values=(annotations.IntegerAttribute(),)),
+    annotations.TypedDictAttribute(base=_ItemDict, attributes={"inner": _Item.__SELF_ATTRIBUTE__}),
+    annotations.UUIDAttribute(),
+    annotations.UnionAttribute(
+        base=int | str,
+        alternatives=(annotations.IntegerAttribute(), annotations.StringAttribute()),
+    ),
+    annotations.ValidableAttribute(
+        attribute=annotations.IntegerAttribute(),
+        validating=lambda value: value,
+    ),
+)
+
+
+def test_every_attribute_class_is_extended_or_refused() -> None:
+    covered: set[str] = {type(attribute).__name__ for attribute in _EVERY_ATTRIBUTE}
+    assert covered == {name for name in annotations.__all__ if name.endswith("Attribute")}
+
+    steps: Sequence[Callable[[Any], object]] = (
+        lambda attribute: path_module._attribute_step(attribute, "name", _Tree._),  # pyright: ignore[reportPrivateUsage]
+        lambda attribute: path_module._item_step(attribute, 0, _Tree._),  # pyright: ignore[reportPrivateUsage]
+        lambda attribute: path_module._item_step(attribute, "inner", _Tree._),  # pyright: ignore[reportPrivateUsage]
+    )
+    for attribute in _EVERY_ATTRIBUTE:
+        for step in steps:
+            try:
+                step(attribute)
+
+            except TypeError, AttributeError:
+                pass  # refused when built
+
+
+class _Held[T](State):
+    value: T
+
+
+class _Counting(type):
+    checks: int = 0
+
+    def __instancecheck__(cls, instance: Any) -> bool:
+        _Counting.checks += 1
+        return super().__instancecheck__(instance)
+
+
+class _Counted(metaclass=_Counting):
+    pass
+
+
+class _CountedSub(_Counted):
+    pass
+
+
+def test_path_reads_do_not_validate_the_content_of_a_generic_subject() -> None:
+    held: _Held[Any] = _Held[Any](value=_CountedSub())
+    path = _Held[_Counted]._.value
+    _Counting.checks = 0
+
+    assert path(held) is held.value
+    assert path(held, _Counted()).value is not held.value
+    assert _Counting.checks == 0
+    with raises(TypeError):
+        path(_Item())

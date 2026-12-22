@@ -8,7 +8,7 @@ from asyncio import (
     sleep,
     timeout,
 )
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from contextvars import ContextVar
 from inspect import CORO_CLOSED, getcoroutinestate
 
@@ -289,14 +289,19 @@ async def test_closes_coroutines_left_without_task(monkeypatch: MonkeyPatch):
     original = ContextTaskGroup.run
     calls: list[int] = []
 
-    def failing_run(coro: Coroutine[None, None, int], /) -> Task[int]:
+    def failing_run(
+        group: ContextTaskGroup,
+        # typed as this union, a coroutine leaves no arguments of `run` unsolved
+        coro: Callable[[], Coroutine[None, None, int]] | Coroutine[None, None, int],
+        /,
+    ) -> Task[int]:
         calls.append(1)
         if len(calls) == 2:
             raise RuntimeError("no task")
 
-        return original(coro)
+        return original(group, coro)
 
-    monkeypatch.setattr(ContextTaskGroup, "run", staticmethod(failing_run))
+    monkeypatch.setattr(ContextTaskGroup, "run", failing_run)
 
     async def value(result: int) -> int:
         return result

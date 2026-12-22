@@ -1,4 +1,4 @@
-from asyncio import Task, ensure_future, get_running_loop, sleep, timeout
+from asyncio import CancelledError, Task, ensure_future, get_running_loop, sleep, timeout
 from collections.abc import Iterator, Mapping, MutableSequence
 from contextvars import Context
 from datetime import UTC, datetime
@@ -751,11 +751,17 @@ async def test_settling_translates_driver_errors(
                 channel.basic_ack = failing  # pyright: ignore[reportAttributeAccessIssue]
                 channel.basic_reject = failing  # pyright: ignore[reportAttributeAccessIssue]
 
-                with raises(RabbitMQException, match="Failed to acknowledge"):
+                with raises(RabbitMQException, match="Failed to acknowledge") as acknowledged:
                     await received[0].acknowledge()
 
-                with raises(RabbitMQException, match="Failed to reject"):
+                with raises(RabbitMQException, match="Failed to reject message") as rejected:
                     await received[0].reject()
+
+    for error, operation in ((acknowledged, "acknowledge"), (rejected, "reject")):
+        assert error.value.operation == operation
+        assert error.value.queue == "jobs"
+        assert error.value.retryable is False
+        assert isinstance(error.value.__cause__, RuntimeError)
 
 
 @mark.asyncio
@@ -1196,8 +1202,9 @@ async def test_disconnect_tolerates_a_closed_connection(
     async with ctx.scope("test"):
         client = _client()
         async with client:
-            connection = client._connection
-            assert connection is not None
+            link = client._link
+            assert link is not None
+            connection = link.connection
             connection.is_open = False
             connection.is_closed = True
 
@@ -1440,6 +1447,82 @@ async def test_declare_queue_rejects_unsupported_options(
             await RabbitMQ.declare_queue("jobs", durabel=True)  # pyright: ignore[reportCallIssue]
 
     assert [record for channel in channels for record in channel.declared] == []
+
+
+@mark.asyncio
+@mark.parametrize(
+    ("operation", "method"),
+    [
+        ("declare_queue", "queue_declare"),
+        ("purge_queue", "queue_purge"),
+        ("delete_queue", "queue_delete"),
+    ],
+)
+async def test_queue_management_translates_driver_errors(
+    channels: MutableSequence[FakeChannel],
+    monkeypatch: MonkeyPatch,
+    operation: str,
+    method: str,
+) -> None:
+    failure = ChannelWrongStateError("Channel is closed.")
+
+    def failing(self: FakeChannel, *args: Any, **kwargs: Any) -> None:
+        raise failure
+
+    monkeypatch.setattr(FakeChannel, method, failing)
+
+    async def managing() -> None:
+        match operation:
+            case "declare_queue":
+                await RabbitMQ.declare_queue("jobs")
+
+            case "purge_queue":
+                await RabbitMQ.purge_queue("jobs")
+
+            case _:
+                await RabbitMQ.delete_queue("jobs")
+
+    async with ctx.scope("test"), _client() as mq, ctx.scope("mq", mq):
+        with raises(RabbitMQException, match=f"Failed to {operation}") as error:
+            await managing()
+
+        assert error.value.operation == operation
+        assert error.value.queue == "jobs"
+        assert error.value.retryable is True
+        assert error.value.__cause__ is failure
+        assert channels[-1].closed is True
+
+        async with leaving_no_cycles():
+            await raised(managing, RabbitMQException)
+
+
+@mark.asyncio
+async def test_queue_management_keeps_its_own_failures_and_cancellation(
+    channels: MutableSequence[FakeChannel],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    def silent(self: FakeChannel, queue: str, callback: Any = None, **kwargs: Any) -> None:
+        self.declared.append({"queue": queue, **kwargs})  # no Queue.DeclareOk
+
+    monkeypatch.setattr(FakeChannel, "queue_declare", silent)
+
+    async with ctx.scope("test"), _client(operation_timeout=0.01) as mq, ctx.scope("mq", mq):
+        with raises(RabbitMQException, match="Timed out during declare_queue") as error:
+            await RabbitMQ.declare_queue("jobs")
+
+        assert error.value.retryable is True
+        assert error.value.__cause__ is None
+        assert channels[-1].closed is True
+
+        declaring: Task[None] = ensure_future(RabbitMQ.declare_queue("jobs"))
+        while len(channels) < 2 or not channels[-1].declared:
+            await sleep(0)
+
+        declaring.cancel()
+        with raises(CancelledError):
+            await declaring
+
+        assert channels[-1].closed is True
 
 
 @mark.asyncio

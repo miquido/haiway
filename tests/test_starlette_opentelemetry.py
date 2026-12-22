@@ -10,14 +10,11 @@ pytest.importorskip("httpx2")
 from httpx2 import ConnectError, MockTransport
 from httpx2 import Request as HTTPXRequest
 from httpx2 import Response as HTTPXResponse
-from opentelemetry import trace
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.sdk.trace.sampling import ALWAYS_ON
-from opentelemetry.trace import SpanKind, StatusCode, Tracer
+from opentelemetry.trace import SpanKind, StatusCode
 from pytest import MonkeyPatch, fixture, mark, raises
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -45,16 +42,7 @@ from tests.asgi import (
     send_request,
     websocket_scope,
 )
-
-_CONFIGURATION_ATTRIBUTES: Sequence[str] = (
-    "service",
-    "version",
-    "environment",
-    "_logger",
-    "_logger_provider",
-    "_meter_provider",
-    "_tracer_provider",
-)
+from tests.opentelemetry_helpers import in_memory_spans, isolated_configuration
 
 REMOTE_TRACE_ID: str = "4bf92f3577b34da6a3ce929d0e0e4736"
 REMOTE_SPAN_ID: str = "00f067aa0ba902b7"
@@ -64,43 +52,13 @@ REQUEST_SPAN_NAME: str = "GET /example"
 
 
 @fixture(autouse=True)
-def isolated_configuration() -> Iterator[None]:
-    """Keep `OpenTelemetry` process wide configuration from leaking between tests."""
-    snapshot = {name: getattr(OpenTelemetry, name) for name in _CONFIGURATION_ATTRIBUTES}
-    yield
-    for name, value in snapshot.items():
-        setattr(OpenTelemetry, name, value)
+def isolated_opentelemetry_configuration() -> Iterator[None]:
+    yield from isolated_configuration()
 
 
 @fixture
 def spans(monkeypatch: MonkeyPatch) -> Iterator[InMemorySpanExporter]:
-    """Install an in-memory tracer provider for the duration of one test."""
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
-    monkeypatch.delenv("OTEL_TRACES_SAMPLER_ARG", raising=False)
-
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider(sampler=ALWAYS_ON, shutdown_on_exit=False)
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-
-    def get_tracer_provider() -> TracerProvider:
-        return provider
-
-    def get_tracer(*args: object, **kwargs: object) -> Tracer:
-        return provider.get_tracer("test")
-
-    monkeypatch.setattr(trace, "get_tracer_provider", get_tracer_provider)
-    monkeypatch.setattr(trace, "get_tracer", get_tracer)
-
-    OpenTelemetry.autoconfigure(
-        service="test-service",
-        version="1.2.3",
-        environment="test",
-    )
-
-    yield exporter
-
-    exporter.clear()
+    yield from in_memory_spans(monkeypatch)
 
 
 def _request_span(
@@ -500,7 +458,7 @@ def logs(
     provider = LoggerProvider(shutdown_on_exit=False)
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     monkeypatch.setattr(observability, "get_logger_provider", lambda: provider)
-    OpenTelemetry.autoconfigure(service="test-service", version="1.2.3", environment="test")
+    OpenTelemetry.autoconfigure()
 
     yield exporter
 

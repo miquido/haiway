@@ -987,53 +987,34 @@ class OpenTelemetry:
     OpenTelemetry.
     """
 
-    service: ClassVar[str] = ""
-    version: ClassVar[str] = ""
-    environment: ClassVar[str] = ""
     _logger: ClassVar[Logger | None] = None
     _logger_provider: ClassVar[LoggerProvider | None] = None
     _meter_provider: ClassVar[SdkMeterProvider | None] = None
     _tracer_provider: ClassVar[TracerProvider | None] = None
 
     @classmethod
-    def autoconfigure(
-        cls,
-        *,
-        service: str,
-        version: str = "",
-        environment: str = "",
-    ) -> type[Self]:
+    def autoconfigure(cls) -> type[Self]:
         """
         Bind Haiway observability to already configured global OpenTelemetry providers.
 
         This method does not create exporters or install SDK providers. It only
-        stores service metadata used by the Haiway bridge, retains the process
-        global providers so they can be flushed, and enables
+        retains the process global providers so they can be flushed, and enables
         ``OpenTelemetry.observability()`` to consume providers configured
         externally through the OpenTelemetry SDK, environment variables, or
         auto-instrumentation.
-
-        Parameters
-        ----------
-        service : str
-            The name of the service
-        version : str, default=""
-            The version of the service
-        environment : str, default=""
-            The deployment environment (e.g., "production", "staging")
 
         Returns
         -------
         type[Self]
             The OpenTelemetry class, for method chaining
 
-        Raises
-        ------
-        OpenTelemetryException
-            If ``service`` is empty.
-
         Notes
         -----
+        The service identity (name, version, environment) is whatever the
+        installed providers carry, for example through ``OTEL_SERVICE_NAME`` and
+        ``OTEL_RESOURCE_ATTRIBUTES`` or the code which built them. It can not be
+        changed on an installed provider, so it is not a parameter here.
+
         When no SDK provider is installed for any signal, every global provider
         is still a non-exporting proxy. That is reported as a warning rather than
         raised, since providers may be installed later, but until then telemetry
@@ -1043,13 +1024,6 @@ class OpenTelemetry:
         were installed after the first call. It can not tell a provider which was
         shut down from a live one, so avoid it after ``shutdown()``.
         """
-        if not service:
-            raise OpenTelemetryException("OpenTelemetry autoconfigure requires a non-empty service")
-
-        cls.service = service
-        cls.version = version
-        cls.environment = environment
-
         # adopted providers have to be retained as well, otherwise force_flush
         # and shutdown would silently skip buffered telemetry
         tracer_provider: Any = trace.get_tracer_provider()
@@ -1101,8 +1075,11 @@ class OpenTelemetry:
         Configure the OpenTelemetry integration.
 
         This installs global OpenTelemetry logger, meter, and tracer providers
-        for the current process. Call it during application startup before
-        creating OpenTelemetry-backed observability scopes.
+        for the current process. ``service``, ``version``, ``environment`` and
+        ``instance`` are written into the resource of the providers it builds;
+        a provider it adopts keeps its own resource. Call it during
+        application startup before creating OpenTelemetry-backed observability
+        scopes.
 
         Parameters
         ----------
@@ -1188,10 +1165,6 @@ class OpenTelemetry:
                 **(attributes if attributes is not None else {}),
             },
         )
-        cls.service = service
-        cls.version = version
-        cls.environment = environment
-
         cls._tracer_provider = _resolved_tracer_provider(
             resource=resource,
             otlp_endpoint=otlp_endpoint,

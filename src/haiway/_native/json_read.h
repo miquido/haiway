@@ -1141,6 +1141,21 @@ decode_spec(Decoder *d, Spec *spec)
     return validated != NULL ? validated : decline_failure();
 }
 
+/* the value kept pending for an attribute, validated or computed - a new reference */
+static PyObject *
+pending_value(Decoder *d, const Pending *item)
+{
+    switch (item->kind) {
+        case PENDING_VALIDATE:
+            return validate_spec(d->state, item->validate.spec, item->validate.value, d->ignore_extra);
+        case PENDING_COMPUTE:
+            return field_default(&PLAN_OF(Py_TYPE(item->owner))->fields[item->compute.index]);
+        case PENDING_FINISH:
+            break;
+    }
+    Py_UNREACHABLE();
+}
+
 /* what was kept pending, in the order of the attributes - 1 when all of it is applied, and -1 with
  * the failure of the first which fails, reported at its attribute as validating the instance
  * reports it: the code which ran for the ones before it is not to run again, by the document
@@ -1150,20 +1165,9 @@ apply_pending(Decoder *d)
 {
     for (Py_ssize_t i = 0; i < d->pending_count; i++) {
         Pending *item = &d->pending[i];
-        PyObject *validated;
-        Py_ssize_t index;
-        switch (item->kind) {
-            case PENDING_FINISH:
-                continue;
-            case PENDING_VALIDATE:
-                index = item->validate.index;
-                validated = validate_spec(d->state, item->validate.spec, item->validate.value, d->ignore_extra);
-                break;
-            case PENDING_COMPUTE:
-                index = item->compute.index;
-                validated = field_default(&PLAN_OF(Py_TYPE(item->owner))->fields[index]);
-                break;
-        }
+        if (item->kind == PENDING_FINISH) continue;
+        Py_ssize_t index = pending_index(item);
+        PyObject *validated = pending_value(d, item);
         if (validated == NULL) {
             PyTypeObject *type = Py_TYPE(item->owner);
             report_failure(d->state, type, NULL, PLAN_OF(type)->fields[index].name);

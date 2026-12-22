@@ -110,16 +110,24 @@ async def test_schedule_refuses_an_argument_the_job_refuses() -> None:
     ),
     ids=("empty-key", "period-below-minimum", "negative-delay"),
 )
-async def test_schedule_passes_on_the_limits_of_the_store(
+async def test_schedule_refuses_values_out_of_their_range(
     key: str,
     period: float,
     delay: float,
 ) -> None:
     async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=0):
-        with raises(ValueError):
+        with raises(ValidationError):
             await Jobs.schedule(double, Request(), key=key, period=period, delay=delay)
 
         await stored_nothing()
+
+
+@mark.asyncio
+@mark.parametrize("limit", (0, 1001))
+async def test_schedules_refuses_a_page_limit_out_of_its_range(limit: int) -> None:
+    async with Jobs.scope(store=InMemoryJobsStore(), concurrency_limit=0):
+        with raises(ValidationError):
+            await Jobs.schedules(pagination=Pagination.of(limit=limit))
 
 
 @mark.asyncio

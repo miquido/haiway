@@ -7,14 +7,6 @@ from heapq import heappop, heappush
 from typing import Final, Literal, final
 from uuid import UUID, uuid7
 
-from haiway.context.jobs.checks import (
-    check_page_limit,
-    check_retry_delay,
-    check_schedule_delay,
-    check_schedule_key,
-    check_schedule_period,
-    check_time_limit,
-)
 from haiway.context.jobs.store import JobsStore, JobsStoreSession
 from haiway.context.jobs.types import (
     JobAttempt,
@@ -330,9 +322,6 @@ class _InMemoryJobs:
         claim: JobClaim,
     ) -> JobRequest | None:
         limits = claim.limits
-        for name, time_limit in limits.items():
-            check_time_limit(name, time_limit)
-
         now: datetime = datetime.now(UTC)
         head: tuple[datetime, UUID] | None = self._head(limits)
         if head is None or head[0] > now:
@@ -398,9 +387,6 @@ class _InMemoryJobs:
         release: JobRelease,
     ) -> None:
         outcome: JobReleaseOutcome = release.outcome
-        if isinstance(outcome, JobRetry):
-            check_retry_delay(outcome.delay)
-
         job: _Job | None = self._jobs.get(release.identifier)
         index: int | None = None if job is None else job.unreleased(release.runner)
         if job is None or index is None:
@@ -506,7 +492,6 @@ class _InMemoryJobs:
         statuses = query.statuses
         pagination: Pagination = query.pagination
         limit: int = pagination.limit
-        check_page_limit(limit)
         after: UUID | None = _decode_token(pagination.token)
         summaries: list[JobSummary] = []
         for identifier, job in self._jobs.items():
@@ -542,9 +527,6 @@ class _InMemoryJobs:
         key: str = put.key
         period: float = put.period
         delay: float = put.delay
-        check_schedule_key(key)
-        check_schedule_period(period)
-        check_schedule_delay(delay)
         now: datetime = datetime.now(UTC)
         held: _Schedule | None = self._schedules.get(key)
         if held is None:
@@ -620,7 +602,6 @@ class _InMemoryJobs:
         keys = query.keys
         pagination: Pagination = query.pagination
         limit: int = pagination.limit
-        check_page_limit(limit)
         after: str | None = _decode_key_token(pagination.token)
         schedules: list[JobSchedule] = []
         for key in sorted(self._schedules):
@@ -824,13 +805,9 @@ def InMemoryJobsStore() -> JobsStore:
     Raises
     ------
     ValueError
-        From the operations of its session: for a time limit which is not finite, above 0 and
-        at most ``MAXIMUM_TIME_LIMIT`` (365 days) in ``claim``, for a retry delay which is not
-        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT`` in ``release``, for a limit
-        outside 1 to 1000 or a malformed pagination token in ``query`` and ``schedules`` - one
+        From ``query`` and ``schedules`` of its session, for a malformed pagination token - one
         which is not the text of an identifier in ``query``, and one which is not a string or is
-        empty in ``schedules``, where any other is taken as the key to list after - and for an
-        empty key, a period or a delay out of its range in ``schedule``.
+        empty in ``schedules``, where any other is taken as the key to list after.
 
     Examples
     --------

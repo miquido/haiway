@@ -1,5 +1,5 @@
 from asyncio import Queue, Task, create_task
-from collections.abc import AsyncGenerator, MutableMapping, MutableSequence, Sequence
+from collections.abc import AsyncGenerator, Iterable, MutableMapping, MutableSequence, Sequence
 from contextlib import asynccontextmanager
 from logging import Handler, Logger, LogRecord
 from types import TracebackType
@@ -7,8 +7,13 @@ from typing import Any, Final
 
 from starlette.types import ASGIApp, Message, Send
 
+from haiway import State
+
 __all__ = (
     "TRACE_ID_HEADER",
+    "DisposableState",
+    "ExampleDisposable",
+    "ExampleState",
     "LogCapture",
     "Result",
     "http_scope",
@@ -20,6 +25,35 @@ __all__ = (
 
 # the header `ServerContext.response_headers` reports the trace identifier through
 TRACE_ID_HEADER: Final[str] = "trace-id"
+
+
+class ExampleState(State):
+    value: str = "example"
+
+
+class DisposableState(State):
+    value: str = "disposable"
+
+
+class ExampleDisposable:
+    def __init__(
+        self,
+        log: MutableSequence[str],
+        /,
+    ) -> None:
+        self.log: MutableSequence[str] = log
+
+    async def __aenter__(self) -> Iterable[State]:
+        self.log.append("enter")
+        return (DisposableState(),)
+
+    async def __aexit__(
+        self,
+        exc_type: Any,
+        exc_val: Any,
+        exc_tb: Any,
+    ) -> None:
+        self.log.append("exit")
 
 
 def http_scope(

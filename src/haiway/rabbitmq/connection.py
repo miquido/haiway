@@ -14,7 +14,7 @@ from contextlib import AbstractAsyncContextManager
 from functools import partial
 from time import monotonic
 from types import TracebackType
-from typing import Any, Final, final
+from typing import Any, Final, NamedTuple, final
 
 from pika import BaseConnection, BasicProperties, DeliveryMode, URLParameters
 from pika.adapters.asyncio_connection import AsyncioConnection
@@ -37,32 +37,122 @@ from haiway.rabbitmq.observability import (
     SENT_MESSAGES_METRIC,
     SYSTEM_NAME,
 )
+from haiway.rabbitmq.state import RabbitMQ
 from haiway.rabbitmq.types import RabbitMQException
 from haiway.types import FlatObject, Meta
 from haiway.utils import AsyncQueue, AsyncQueueEmpty, getenv_int, getenv_str
 
-__all__ = ("RabbitMQConnection",)
+__all__ = ("RabbitMQClient",)
 
 # bounded by default - unlimited prefetch lets the broker push the whole
 # backlog into the in-memory consumer queue
 RABBITMQ_PREFETCH_DEFAULT: Final[int] = 8
 
 
-class RabbitMQConnection:
+@final
+class _Settings(NamedTuple):
+    operation_timeout: float
+    publish_timeout: float
+    publisher_confirms: bool
+    mandatory: bool
+    persistent: bool
+    recovery_attempts: int
+    recovery_delay: float
+
+
+@final
+class _Link(NamedTuple):
+    connection: BaseConnection
+    # resolved when the broker acknowledges the close of `connection`
+    disconnected: Future[None]
+
+
+@final
+class RabbitMQClient:
+    """Async context-managed RabbitMQ client.
+
+    Parameters
+    ----------
+    url : str | None, default=None
+        AMQP connection URL. ``None`` resolves it from the ``RABBITMQ_URL``
+        environment variable when the client is created.
+    connection_timeout : float, default=5.0
+        Seconds allowed for opening the broker connection.
+    operation_timeout : float, default=5.0
+        Seconds allowed for a channel operation, such as opening a channel,
+        declaring a queue, or starting a consumer.
+    publish_timeout : float, default=30.0
+        Seconds allowed for a publish confirmation. Kept apart from
+        ``operation_timeout`` because a broker under load can take far longer to
+        confirm a persistent write than to answer a channel operation.
+    publisher_confirms : bool, default=True
+        Whether ``publish`` waits for the broker to acknowledge the message.
+    mandatory : bool, default=True
+        Whether an unroutable message fails the publish instead of being
+        discarded by the broker. Requires ``publisher_confirms``.
+    persistent : bool, default=True
+        Whether messages are published with persistent delivery mode.
+    recovery_attempts : int, default=3
+        How many times a consumer is re-established after the broker takes it
+        away - a channel or connection that dropped, or a cancellation the
+        broker initiated. ``0`` disables recovery, ending the iteration with a
+        retryable ``RabbitMQException`` instead.
+    recovery_delay : float, default=1.0
+        Seconds before the second recovery attempt, doubling for each further
+        one. The first attempt runs immediately.
+
+    Returns
+    -------
+    RabbitMQ
+        State handle yielded by ``__aenter__`` that exposes queue access helpers.
+
+    Raises
+    ------
+    RabbitMQException
+        If ``mandatory`` is requested without ``publisher_confirms``, if the
+        recovery settings are out of range, or if the broker connection cannot
+        be opened, including on timeout. The originating ``pika`` error, where
+        there is one, is preserved as ``__cause__`` - a timeout has none.
+
+    Notes
+    -----
+    Every failure carries ``retryable``, telling a transient broker-side
+    condition from one repeating cannot fix. A broker under a resource alarm is
+    reported as flow control rather than as an opaque publish timeout, since the
+    confirmation cannot arrive until the alarm clears.
+
+    Recovery re-establishes the subscription, not the work in flight: the broker
+    requeues everything left unacknowledged, so a message being processed when
+    the channel dropped is delivered again. Settle operations on the lost
+    channel fail, and ``meta["attempt"]`` counts the redeliveries.
+
+    Examples
+    --------
+    The client is an async context manager; entering opens the connection and exiting
+    closes it safely, even on error::
+
+        async with RabbitMQClient() as mq:
+            queue_access = await mq.queue(
+                "jobs",
+                content_encoder=encode,
+                content_decoder=decode,
+            )
+            async with queue_access as queue:
+                await queue.publish({"task": "refresh"})
+
+                async with await queue.consume() as messages:
+                    async for message in messages:
+                        async with message as payload:
+                            await handle(payload)
+    """
+
     __slots__ = (
         "_blocked",
-        "_connection",
         "_connection_timeout",
-        "_disconnected",
+        "_link",
         "_lock",
-        "_mandatory",
-        "_operation_timeout",
         "_parameters",
-        "_persistent",
-        "_publish_timeout",
-        "_publisher_confirms",
-        "_recovery_attempts",
-        "_recovery_delay",
+        "_settings",
     )
 
     def __init__(
@@ -114,20 +204,38 @@ class RabbitMQConnection:
                 operation="connect",
             ) from exc
 
-        self._connection: BaseConnection | None = None
-        # resolved when the broker acknowledges the close of `_connection`
-        self._disconnected: Future[None] | None = None
+        self._link: _Link | None = None
         # reason reported by the broker while it refuses to read from us, kept
         # so a publish stalling on flow control is not reported as a dead broker
         self._blocked: str | None = None
         self._connection_timeout: float = connection_timeout
-        self._operation_timeout: float = operation_timeout
-        self._publish_timeout: float = publish_timeout
-        self._publisher_confirms: bool = publisher_confirms
-        self._mandatory: bool = mandatory
-        self._persistent: bool = persistent
-        self._recovery_attempts: int = recovery_attempts
-        self._recovery_delay: float = recovery_delay
+        self._settings: _Settings = _Settings(
+            operation_timeout=operation_timeout,
+            publish_timeout=publish_timeout,
+            publisher_confirms=publisher_confirms,
+            mandatory=mandatory,
+            persistent=persistent,
+            recovery_attempts=recovery_attempts,
+            recovery_delay=recovery_delay,
+        )
+
+    async def __aenter__(self) -> RabbitMQ:
+        await self._ensure_connection()
+
+        return RabbitMQ(
+            queue_accessing=self._queue_access,
+            queue_declaring=self._queue_declare,
+            queue_purging=self._queue_purge,
+            queue_deleting=self._queue_delete,
+        )
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self._disconnect()
 
     def _blocked_reason(self) -> str | None:
         return self._blocked
@@ -161,13 +269,13 @@ class RabbitMQConnection:
         prefetch: int | None = None,
         **extra: Any,
     ) -> AbstractAsyncContextManager[MQQueue[Content]]:
-        if extra:
-            # silently dropping options is what this parameter used to do
-            raise RabbitMQException(
-                f"Unsupported queue access options: {', '.join(sorted(extra))}",
-                operation="queue",
-                queue=queue,
-            )
+        # silently dropping options is what this parameter used to do
+        _refuse_extra(
+            extra,
+            options="queue access",
+            operation="queue",
+            queue=queue,
+        )
 
         return _QueueAccess[Content](
             queue=queue,
@@ -184,13 +292,7 @@ class RabbitMQConnection:
                 queue=queue,
             ),
             blocked=self._blocked_reason,
-            operation_timeout=self._operation_timeout,
-            publish_timeout=self._publish_timeout,
-            publisher_confirms=self._publisher_confirms,
-            mandatory=self._mandatory,
-            persistent=self._persistent,
-            recovery_attempts=self._recovery_attempts,
-            recovery_delay=self._recovery_delay,
+            settings=self._settings,
         )
 
     async def _queue_declare(
@@ -203,14 +305,14 @@ class RabbitMQConnection:
         arguments: Mapping[str, Any] | None = None,
         **extra: Any,
     ) -> None:
-        if extra:
-            # AMQP arguments belong in `arguments` - accepting them here would
-            # turn a misspelled declare option into a queue argument
-            raise RabbitMQException(
-                f"Unsupported queue declare options: {', '.join(sorted(extra))}",
-                operation="declare_queue",
-                queue=queue,
-            )
+        # AMQP arguments belong in `arguments` - accepting them here would
+        # turn a misspelled declare option into a queue argument
+        _refuse_extra(
+            extra,
+            options="queue declare",
+            operation="declare_queue",
+            queue=queue,
+        )
 
         def declare(
             channel: Channel,
@@ -289,25 +391,20 @@ class RabbitMQConnection:
         )
 
         try:
-            result: Future[Any] = get_running_loop().create_future()
-            invoke(state.channel, _resolver_for(result))
-            await state.reply(
-                result,
-                limit=self._operation_timeout,
-                message=f"Timed out during {operation}",
-                operation=operation,
-            )
-
-        except RabbitMQException:
-            raise
-
-        except Exception as exc:
-            raise RabbitMQException(
+            with _Translating(
                 f"Failed to {operation}",
                 operation=operation,
                 queue=queue,
                 retryable=True,
-            ) from exc
+            ):
+                result: Future[Any] = get_running_loop().create_future()
+                invoke(state.channel, _resolver_for(result))
+                await state.reply(
+                    result,
+                    limit=self._settings.operation_timeout,
+                    message=f"Timed out during {operation}",
+                    operation=operation,
+                )
 
         finally:
             _close_channel(state.channel)
@@ -349,7 +446,7 @@ class RabbitMQConnection:
                 opened,
                 # the connection is already established, so opening a channel on
                 # it is an ordinary channel operation
-                limit=self._operation_timeout,
+                limit=self._settings.operation_timeout,
                 message="Timed out opening RabbitMQ channel",
                 operation="channel",
             )
@@ -379,7 +476,12 @@ class RabbitMQConnection:
         # basic_qos and confirm_delivery validate and dispatch synchronously, so
         # their failures - a broker without Confirm.Select in particular - would
         # escape as driver errors rather than through the adapter's own type
-        try:
+        with _Translating(
+            "Failed to prepare RabbitMQ channel",
+            operation="channel",
+            queue=state.queue,
+            retryable=True,
+        ):
             if prefetch:
                 ready: Future[Any] = loop.create_future()
                 channel.basic_qos(
@@ -388,12 +490,12 @@ class RabbitMQConnection:
                 )
                 await state.reply(
                     ready,
-                    limit=self._operation_timeout,
+                    limit=self._settings.operation_timeout,
                     message="Timed out applying RabbitMQ prefetch",
                     operation="channel",
                 )
 
-            if not (confirms and self._publisher_confirms):
+            if not (confirms and self._settings.publisher_confirms):
                 return  # nothing more to prepare
 
             confirmed: Future[Any] = loop.create_future()
@@ -401,41 +503,30 @@ class RabbitMQConnection:
                 ack_nack_callback=state.settle,
                 callback=_resolver_for(confirmed),
             )
-            if self._mandatory:
+            if self._settings.mandatory:
                 channel.add_on_return_callback(
                     partial(_publish_returned, state),
                 )
 
             await state.reply(
                 confirmed,
-                limit=self._operation_timeout,
+                limit=self._settings.operation_timeout,
                 message="Timed out enabling RabbitMQ publisher confirms",
                 operation="channel",
             )
 
-        except RabbitMQException:
-            raise
-
-        except Exception as exc:
-            raise RabbitMQException(
-                "Failed to prepare RabbitMQ channel",
-                operation="channel",
-                queue=state.queue,
-                retryable=True,
-            ) from exc
-
     async def _ensure_connection(self) -> BaseConnection:
         loop: AbstractEventLoop = get_running_loop()
         async with self._lock:
-            if self._connection is not None and self._connection.is_open:
-                return self._connection  # connection already available
+            current: _Link | None = self._link
+            if current is not None and current.connection.is_open:
+                return current.connection  # connection already available
 
-            if self._connection is not None:
+            if current is not None:
                 # replace a connection which is closed or closing - it is
                 # already unusable, so its teardown is not worth waiting for
-                _close_connection(self._connection)
-                self._connection = None
-                self._disconnected = None
+                _close_connection(current.connection)
+                self._link = None
                 self._blocked = None
 
             ctx.log_info("Opening rabbitmq connection...")
@@ -495,8 +586,10 @@ class RabbitMQConnection:
                 _close_connection(connection)
                 raise
 
-            self._connection = connection
-            self._disconnected = disconnected
+            self._link = _Link(
+                connection=connection,
+                disconnected=disconnected,
+            )
             self._blocked = None
             ctx.log_info("...rabbitmq connection open!")
 
@@ -504,25 +597,81 @@ class RabbitMQConnection:
 
     async def _disconnect(self) -> None:
         async with self._lock:
-            connection: BaseConnection | None = self._connection
-            disconnected: Future[None] | None = self._disconnected
-            self._connection = None
-            self._disconnected = None
+            link: _Link | None = self._link
+            self._link = None
             self._blocked = None
-            if connection is None:
+            if link is None:
                 return  # no connection available
 
-            if not _close_connection(connection) or disconnected is None:
+            if not _close_connection(link.connection):
                 return  # closed elsewhere, nothing to wait for
 
             # pika only initiates the close, so returning here without waiting
             # would leave the socket open and the broker seeing an abrupt
             # disconnect instead of the Connection.Close handshake
             await _closure(
-                disconnected,
+                link.disconnected,
                 limit=self._connection_timeout,
                 message="Timed out closing RabbitMQ connection",
             )
+
+
+def _refuse_extra(
+    extra: Mapping[str, Any],
+    /,
+    *,
+    options: str,
+    operation: str,
+    queue: str,
+) -> None:
+    if not extra:
+        return  # nothing unsupported
+
+    raise RabbitMQException(
+        f"Unsupported {options} options: {', '.join(sorted(extra))}",
+        operation=operation,
+        queue=queue,
+    )
+
+
+# translates a failure of the driver into a RabbitMQException - one raised by
+# the adapter itself passes through unchanged, as does cancellation
+@final
+class _Translating:
+    __slots__ = ("_message", "_operation", "_queue", "_retryable")
+
+    def __init__(
+        self,
+        message: str,
+        /,
+        *,
+        operation: str,
+        queue: str | None,
+        retryable: bool = False,
+    ) -> None:
+        self._message: str = message
+        self._operation: str = operation
+        self._queue: str | None = queue
+        self._retryable: bool = retryable
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if not isinstance(exc_val, Exception) or isinstance(exc_val, RabbitMQException):
+            return  # nothing to translate
+
+        raise RabbitMQException(
+            self._message,
+            operation=self._operation,
+            queue=self._queue,
+            retryable=self._retryable,
+        ) from exc_val
 
 
 # RabbitMQ reports redelivery attempts through the AMQP 1.0 aligned name
@@ -766,46 +915,38 @@ def _delivery_settling(
     async def acknowledge(
         **extra: Any,
     ) -> None:
-        if extra:
-            raise RabbitMQException(
-                f"Unsupported acknowledge options: {', '.join(sorted(extra))}",
-                operation="acknowledge",
-                queue=queue,
-            )
-
-        try:
+        _refuse_extra(
+            extra,
+            options="acknowledge",
+            operation="acknowledge",
+            queue=queue,
+        )
+        with _Translating(
+            "Failed to acknowledge message",
+            operation="acknowledge",
+            queue=queue,
+        ):
             channel.basic_ack(delivery_tag=delivery_tag)
-
-        except Exception as exc:
-            raise RabbitMQException(
-                "Failed to acknowledge message",
-                operation="acknowledge",
-                queue=queue,
-            ) from exc
 
     async def reject(
         requeue: bool | None = None,
         **extra: Any,
     ) -> None:
-        if extra:
-            raise RabbitMQException(
-                f"Unsupported reject options: {', '.join(sorted(extra))}",
-                operation="reject",
-                queue=queue,
-            )
-
-        try:
+        _refuse_extra(
+            extra,
+            options="reject",
+            operation="reject",
+            queue=queue,
+        )
+        with _Translating(
+            "Failed to reject message",
+            operation="reject",
+            queue=queue,
+        ):
             channel.basic_reject(
                 delivery_tag=delivery_tag,
                 requeue=requeue if requeue is not None else requeue_rejected,
             )
-
-        except Exception as exc:
-            raise RabbitMQException(
-                "Failed to reject message",
-                operation="reject",
-                queue=queue,
-            ) from exc
 
     return (acknowledge, reject)
 
@@ -1068,16 +1209,10 @@ class _QueueAccess[Content]:
         "_content_decoder",
         "_content_encoder",
         "_lock",
-        "_mandatory",
         "_opening",
-        "_operation_timeout",
-        "_persistent",
-        "_publish_timeout",
-        "_publisher_confirms",
         "_queue",
         "_recoveries",
-        "_recovery_attempts",
-        "_recovery_delay",
+        "_settings",
     )
 
     def __init__(
@@ -1088,26 +1223,14 @@ class _QueueAccess[Content]:
         content_decoder: Callable[[bytes], Content],
         opening: Callable[[], Coroutine[None, None, _ChannelState]],
         blocked: Callable[[], str | None],
-        operation_timeout: float,
-        publish_timeout: float,
-        publisher_confirms: bool,
-        mandatory: bool,
-        persistent: bool,
-        recovery_attempts: int,
-        recovery_delay: float,
+        settings: _Settings,
     ) -> None:
         self._queue: str = queue
         self._content_encoder: Callable[[Content], bytes] = content_encoder
         self._content_decoder: Callable[[bytes], Content] = content_decoder
         self._opening: Callable[[], Coroutine[None, None, _ChannelState]] = opening
         self._blocked: Callable[[], str | None] = blocked
-        self._operation_timeout: float = operation_timeout
-        self._publish_timeout: float = publish_timeout
-        self._publisher_confirms: bool = publisher_confirms
-        self._mandatory: bool = mandatory
-        self._persistent: bool = persistent
-        self._recovery_attempts: int = recovery_attempts
-        self._recovery_delay: float = recovery_delay
+        self._settings: _Settings = settings
         self._lock: Lock = Lock()
         self._channel: _ChannelState | None = None
         self._consumers: list[_Consumer[Content]] = []
@@ -1151,7 +1274,7 @@ class _QueueAccess[Content]:
                 # a delete or a redeclare right after this block from racing them
                 await _closure(
                     channel.closed,
-                    limit=self._operation_timeout,
+                    limit=self._settings.operation_timeout,
                     message="Timed out closing RabbitMQ channel",
                 )
 
@@ -1262,7 +1385,7 @@ class _QueueAccess[Content]:
             # the deliveries it holds are already on their way back to the queue
             consumer.reset()
 
-        if not (self._closed or self._recovery_attempts < 1):
+        if not (self._closed or self._settings.recovery_attempts < 1):
             try:
                 recovery: Task[None] = create_task(
                     self._recover(
@@ -1345,9 +1468,9 @@ class _QueueAccess[Content]:
         cause: Exception | None,
     ) -> None:
         ctx.log_warning(f"{message}, recovering rabbitmq consumers...")
-        delay: float = self._recovery_delay
+        delay: float = self._settings.recovery_delay
         failure: Exception | None = cause
-        for attempt in range(self._recovery_attempts):
+        for attempt in range(self._settings.recovery_attempts):
             if attempt:
                 await sleep(delay)
                 delay *= 2
@@ -1392,7 +1515,7 @@ class _QueueAccess[Content]:
 
             ctx.log_warning(
                 f"...rabbitmq consumer recovery attempt {attempt + 1}"
-                f" of {self._recovery_attempts} failed",
+                f" of {self._settings.recovery_attempts} failed",
                 exception=failure,
             )
 
@@ -1457,12 +1580,12 @@ class _QueueAccess[Content]:
         routing_key: str | None = None,
         **extra: Any,
     ) -> None:
-        if extra:
-            raise RabbitMQException(
-                f"Unsupported publish options: {', '.join(sorted(extra))}",
-                operation="publish",
-                queue=self._queue,
-            )
+        _refuse_extra(
+            extra,
+            options="publish",
+            operation="publish",
+            queue=self._queue,
+        )
 
         # encode before claiming a delivery tag - an encoding failure must not
         # consume a tag the broker will never see
@@ -1563,7 +1686,7 @@ class _QueueAccess[Content]:
         }
         publish_id: int | None = None
         confirmation: Future[None] | None = None
-        if self._publisher_confirms:
+        if self._settings.publisher_confirms:
             publish_id = channel.next_tag()
             confirmation = get_running_loop().create_future()
             channel.confirms[publish_id] = confirmation
@@ -1573,16 +1696,16 @@ class _QueueAccess[Content]:
                 exchange=exchange if exchange is not None else "",
                 routing_key=routing_key,
                 body=body,
-                mandatory=self._mandatory,
+                mandatory=self._settings.mandatory,
                 properties=BasicProperties(
                     headers=headers or None,
                     # an unroutable message comes back with its properties
                     # intact, which is the only way to tell which publish it was
                     message_id=str(publish_id)
-                    if publish_id is not None and self._mandatory
+                    if publish_id is not None and self._settings.mandatory
                     else None,
                     delivery_mode=DeliveryMode.Persistent
-                    if self._persistent
+                    if self._settings.persistent
                     else DeliveryMode.Transient,
                 ),
             )
@@ -1603,7 +1726,7 @@ class _QueueAccess[Content]:
             return  # fire and forget
 
         try:
-            async with timeout(self._publish_timeout):
+            async with timeout(self._settings.publish_timeout):
                 await confirmation
 
             return
@@ -1638,13 +1761,13 @@ class _QueueAccess[Content]:
         arguments: Mapping[str, Any] | None = None,
         **extra: Any,
     ) -> AbstractAsyncContextManager[AsyncGenerator[MQMessage[Content]]]:
-        if extra:
-            # auto_ack in particular would invalidate every ack/reject
-            raise RabbitMQException(
-                f"Unsupported consume options: {', '.join(sorted(extra))}",
-                operation="consume",
-                queue=self._queue,
-            )
+        # auto_ack in particular would invalidate every ack/reject
+        _refuse_extra(
+            extra,
+            options="consume",
+            operation="consume",
+            queue=self._queue,
+        )
 
         # a dedicated queue per consumer, since AsyncQueue supports a
         # single active iterator
@@ -1690,7 +1813,12 @@ class _QueueAccess[Content]:
         """
         channel: _ChannelState = await self._locked_channel()
         started: Future[Any] = get_running_loop().create_future()
-        try:
+        with _Translating(
+            "Failed to start consuming",
+            operation="consume",
+            queue=self._queue,
+            retryable=True,
+        ):
             consumer.channel = channel.channel
             consumer.tag = channel.channel.basic_consume(
                 queue=self._queue,
@@ -1704,21 +1832,10 @@ class _QueueAccess[Content]:
             self._consumers.append(consumer)
             await channel.reply(
                 started,
-                limit=self._operation_timeout,
+                limit=self._settings.operation_timeout,
                 message="Timed out starting consumer",
                 operation="consume",
             )
-
-        except RabbitMQException:
-            raise
-
-        except Exception as exc:
-            raise RabbitMQException(
-                "Failed to start consuming",
-                operation="consume",
-                queue=self._queue,
-                retryable=True,
-            ) from exc
 
     async def _stop_consumer(
         self,
@@ -1764,7 +1881,7 @@ class _QueueAccess[Content]:
         # the block that was already on its way out
         await _closure(
             cancelled,
-            limit=self._operation_timeout,
+            limit=self._settings.operation_timeout,
             message="Timed out cancelling RabbitMQ consumer",
         )
 

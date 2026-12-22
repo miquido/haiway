@@ -887,3 +887,13 @@ def test_recorded_host_reads_only_the_authority_of_the_url_itself(
     expected: object,
 ) -> None:
     assert _recorded_location(url)[1] == expected
+
+
+def test_http_response_refuses_assignment_and_deletion() -> None:
+    response = HTTPResponse(status_code=200, headers={}, body=b"payload")
+
+    with raises(AttributeError):
+        response.status_code = 500
+
+    with raises(AttributeError):
+        del response.headers

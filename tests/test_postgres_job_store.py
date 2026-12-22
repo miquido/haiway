@@ -22,8 +22,7 @@ from asyncpg.exceptions import (
     UntranslatableCharacterError,
 )
 
-from haiway import Pagination
-from haiway.context.jobs.checks import MAXIMUM_TIME_LIMIT, MINIMUM_SCHEDULE_PERIOD
+from haiway import Pagination, ValidationError
 from haiway.context.jobs.store import JobsStore
 from haiway.context.jobs.types import (
     JobAttemptFailed,
@@ -65,30 +64,11 @@ from haiway.postgres.jobs import store as store_module
 from haiway.postgres.jobs import waking as waking_module
 from haiway.types import Missing
 
-# every POSTGRES_* variable resolves when a pool is constructed
-POSTGRES_VARIABLES = (
-    "POSTGRES_ACQUIRE_TIMEOUT",
-    "POSTGRES_CLOSE_TIMEOUT",
-    "POSTGRES_COMMAND_TIMEOUT",
-    "POSTGRES_CONNECTIONS",
-    "POSTGRES_DATABASE",
-    "POSTGRES_HOST",
-    "POSTGRES_PASSWORD",
-    "POSTGRES_PORT",
-    "POSTGRES_SSLMODE",
-    "POSTGRES_STATEMENT_CACHE",
-    "POSTGRES_USER",
-)
-
 RUNNER = UUID(int=1)
 IDENTIFIER = UUID(int=2)
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
 
-
-@pytest.fixture(autouse=True)
-def clear_postgres_environment(monkeypatch: MonkeyPatch) -> None:
-    for name in POSTGRES_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
+pytestmark = pytest.mark.usefixtures("clear_postgres_environment")
 
 
 class _Record:
@@ -326,21 +306,6 @@ async def test_a_token_nested_too_deeply_to_decode_is_refused(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [0, -5, 1001])
-async def test_query_refuses_a_limit_out_of_range_before_any_statement(
-    monkeypatch: MonkeyPatch,
-    limit: int,
-) -> None:
-    store, pool = _store(monkeypatch)
-    async with store.open() as session:
-        before = len(pool.connection.calls)
-        with raises(ValueError, match="limit"):
-            await session.query(JobQuery(pagination=Pagination.of(limit=limit)))
-
-        assert len(pool.connection.calls) == before
-
-
-@pytest.mark.asyncio
 async def test_query_refuses_an_invalid_token_before_any_statement(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -363,26 +328,6 @@ async def test_query_with_an_empty_filter_matches_nothing_without_a_statement(
         page = await session.query(JobQuery(names=set(), pagination=Pagination.of(limit=10)))
         assert len(page) == 0
         assert page.token is None
-        assert len(pool.connection.calls) == before
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "time_limit",
-    [0.0, -1.0, float("inf"), float("nan"), MAXIMUM_TIME_LIMIT + 1.0],
-)
-@pytest.mark.parametrize("others", [{}, {"fine": 60.0}])
-async def test_claim_refuses_a_time_limit_before_any_statement(
-    monkeypatch: MonkeyPatch,
-    time_limit: float,
-    others: Mapping[str, float],
-) -> None:
-    store, pool = _store(monkeypatch)
-    async with store.open() as session:
-        before = len(pool.connection.calls)
-        with raises(ValueError, match="time limit of 'job'"):
-            await session.claim(JobClaim(runner=RUNNER, limits={**others, "job": time_limit}))
-
         assert len(pool.connection.calls) == before
 
 
@@ -475,26 +420,6 @@ async def test_claim_reports_a_value_it_cannot_decode_as_a_storage_failure(
 
     assert isinstance(caught.value.__cause__, ValueError)
     assert caught.value.sqlstate is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "delay",
-    [-1.0, -0.001, float("inf"), float("-inf"), float("nan"), MAXIMUM_TIME_LIMIT + 1.0],
-)
-async def test_release_refuses_a_retry_delay_before_any_statement(
-    monkeypatch: MonkeyPatch,
-    delay: float,
-) -> None:
-    store, pool = _store(monkeypatch)
-    async with store.open() as session:
-        before = len(pool.connection.calls)
-        with raises(ValueError, match="retry delay"):
-            await session.release(
-                JobRelease(runner=RUNNER, identifier=IDENTIFIER, outcome=JobRetry(delay=delay))
-            )
-
-        assert len(pool.connection.calls) == before
 
 
 @pytest.mark.asyncio
@@ -900,19 +825,14 @@ async def test_query_writes_the_int_a_subclass_holds_as_its_limit(
     assert page.token is None
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [0, 1001, 10**30])
-async def test_query_refuses_the_int_a_subclass_holds_out_of_range(
-    monkeypatch: MonkeyPatch,
-    limit: int,
-) -> None:
-    store, pool = _store(monkeypatch)
-    async with store.open() as session:
-        before = len(pool.connection.calls)
-        with raises(ValueError, match="limit"):
-            await session.query(JobQuery(pagination=Pagination.of(limit=_HostileLimit(limit))))
+def test_queries_refuse_the_int_a_subclass_holds_out_of_range(limit: int) -> None:
+    pagination = Pagination.of(limit=_HostileLimit(limit))
+    with raises(ValidationError, match=f"limit has to be between 1 and 1000: {limit}$"):
+        JobQuery(pagination=pagination)
 
-        assert len(pool.connection.calls) == before
+    with raises(ValidationError, match=f"limit has to be between 1 and 1000: {limit}$"):
+        JobSchedulesQuery(pagination=pagination)
 
 
 @pytest.mark.asyncio
@@ -1744,32 +1664,6 @@ async def test_cancel_chains_in_its_transaction_only_a_job_of_a_schedule_it_canc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "put",
-    (
-        JobSchedulePut(key="", name="job", argument="{}", period=60.0),
-        JobSchedulePut(key="k", name="job", argument="{}", period=MINIMUM_SCHEDULE_PERIOD / 2),
-        JobSchedulePut(key="k", name="job", argument="{}", period=float("nan")),
-        JobSchedulePut(key="k", name="job", argument="{}", period=MAXIMUM_TIME_LIMIT + 1.0),
-        JobSchedulePut(key="k", name="job", argument="{}", period=60.0, delay=-1.0),
-        JobSchedulePut(key="k", name="job", argument="{}", period=60.0, delay=float("inf")),
-    ),
-    ids=("key", "period-below", "period-nan", "period-above", "delay-below", "delay-inf"),
-)
-async def test_schedule_refuses_a_definition_out_of_range_before_any_statement(
-    monkeypatch: MonkeyPatch,
-    put: JobSchedulePut,
-) -> None:
-    store, pool = _store(monkeypatch)
-    async with store.open() as session:
-        before = len(pool.connection.calls)
-        with raises(ValueError, match="schedule"):
-            await session.schedule(put)
-
-        assert len(pool.connection.calls) == before
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     "token",
     [
         "",
@@ -1837,10 +1731,6 @@ async def test_schedules_bind_the_int_a_subclass_holds_as_its_limit(
         page = await session.schedules(
             JobSchedulesQuery(pagination=Pagination.of(limit=_HostileLimit(7)))
         )
-        with raises(ValueError, match="limit"):
-            await session.schedules(
-                JobSchedulesQuery(pagination=Pagination.of(limit=_HostileLimit(1001)))
-            )
 
     _, arguments = pool.connection.calls[-1]
     assert arguments == (None, None, 7)

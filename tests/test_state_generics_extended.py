@@ -1,10 +1,12 @@
 import json
 from collections.abc import Callable, Mapping, Sequence, Set
+from datetime import date, datetime
 from typing import (
     Annotated,
     Any,
     Concatenate,
     Generic,
+    Literal,
     NotRequired,
     Required,
     TypedDict,
@@ -70,6 +72,54 @@ def test_default_respects_the_bound() -> None:
 
     with pytest.raises(TypeError, match="bound to"):
         Bounded[int]  # pyright: ignore[reportInvalidTypeArguments]
+
+
+# bounds and constraints relate types as validation does - a bool is no int and a datetime
+# no date to an annotation, though both are subclasses to the language
+
+
+class IntegerBound[T: int](State):
+    value: T
+
+
+class IntegerOrTextConstraint[T: (int, str)](State):
+    value: T
+
+
+class DateBound[T: date](State):
+    value: T
+
+
+class BoolBound[T: bool](State):
+    value: T
+
+
+@pytest.mark.parametrize(
+    ("specializing", "refusal"),
+    [
+        (lambda: IntegerBound[bool], "with 'bool' - 'T' is bound to 'int'"),
+        (lambda: IntegerBound[Literal[True]], "is bound to 'int'"),
+        (lambda: IntegerBound[int | bool], "is bound to 'int'"),
+        (lambda: IntegerOrTextConstraint[bool], "with 'bool' - 'T' is constrained to 'int', 'str'"),
+        (lambda: DateBound[datetime], "with 'datetime' - 'T' is bound to 'date'"),
+    ],
+    ids=["bool", "true literal", "union with bool", "constraint", "datetime"],
+)
+def test_bounds_refuse_what_validation_refuses(
+    specializing: Callable[[], Any],
+    refusal: str,
+) -> None:
+    with pytest.raises(TypeError, match=refusal):
+        specializing()
+
+
+def test_bounds_accept_what_validation_accepts() -> None:
+    assert IntegerBound[int](value=1).value == 1
+    assert IntegerBound[Literal[1]](value=1).value == 1
+    assert IntegerOrTextConstraint[str](value="a").value == "a"
+    assert DateBound[date](value=date(2026, 1, 1)).value == date(2026, 1, 1)
+    assert BoolBound[bool](value=True).value is True
+    assert BoolBound[Literal[True]](value=True).value is True
 
 
 # PEP 646 - variadic parameters

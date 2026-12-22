@@ -167,10 +167,11 @@ class JobsStoreSession(State):
     claim, then the deadline of each claim - its time limit added to the time of the claim -
     unless a release before that deadline gives it back, to the time of its retry or of its
     return. Each time is by the clock of the store. Every operation takes one record, so a field
-    with a default can be added to a record later without breaking a store. A time limit and a
-    retry delay are at most ``MAXIMUM_TIME_LIMIT`` seconds, 365 days. A wait - ``claim_awaiting``
-    and ``outcome_awaiting`` - in progress when its session closes ends at once by raising, as
-    does one made after: the runtime raises ``JobsMissing`` instead.
+    with a default can be added to a record later without breaking a store. The records check
+    the ranges of their values when they are made - a time limit and a retry delay are at most
+    ``MAXIMUM_TIME_LIMIT`` seconds, 365 days - so a store does not check them again. A wait -
+    ``claim_awaiting`` and ``outcome_awaiting`` - in progress when its session closes ends at
+    once by raising, as does one made after: the runtime raises ``JobsMissing`` instead.
 
     A schedule holds its definition - key, name, argument as JSON text, period and delay - its
     current occurrence and the time ``following``. The occurrence is a job the schedule
@@ -204,8 +205,7 @@ class JobsStoreSession(State):
         deadline of the claim: the seconds mapped to its name added to the time of the claim.
         A claim past its deadline counts as a try which timed out, and the job is claimable
         again. The request carries the number of tries of the job, this claim included: claims
-        which ended returned are not counted. It raises ``ValueError`` for a time limit which is
-        not finite, above 0 and at most ``MAXIMUM_TIME_LIMIT``.
+        which ended returned are not counted.
     claim_awaiting : JobClaimAwaiting
         Returns once a pending job of any of the names given may be claimable: at once when
         one is claimable now, otherwise once the earliest claimable time among the pending
@@ -230,8 +230,7 @@ class JobsStoreSession(State):
         as finished; a late ``JobFail`` or ``JobRetry`` ends it as failed with its detail,
         without a retry; a late ``JobReturn`` records nothing, the claim stays counted as a
         try. It raises ``JobContentRejected`` when the store cannot hold the content of a
-        ``JobFinish``, and ``ValueError`` for a retry delay which is not finite, at least 0 and
-        at most ``MAXIMUM_TIME_LIMIT``. A release which settles the current occurrence of a
+        ``JobFinish``. A release which settles the current occurrence of a
         schedule records its successor in the same step, as described above.
     fetching : JobFetching
         Returns the outcome of a job: a ``JobResult`` when it finished, a ``JobError`` when it
@@ -256,9 +255,8 @@ class JobsStoreSession(State):
     querying : JobQuerying
         Lists jobs matching every given filter, oldest first. ``None`` does not filter, an empty
         set matches nothing. Pagination tokens are made by the store and opaque to callers. It
-        raises ``ValueError`` for a malformed token or a limit it does not accept: the
-        runtime passes it on to the caller. The statuses filtered are the ones
-        ``JobSummary.status`` derives, by the clock of the store.
+        raises ``ValueError`` for a malformed token: the runtime passes it on to the caller. The
+        statuses filtered are the ones ``JobSummary.status`` derives, by the clock of the store.
     scheduling : JobScheduling
         Stores a schedule and returns it. For a key the store does not hold, it records a
         pending job of the name and argument whose ``schedule`` is the key and which has no
@@ -280,10 +278,7 @@ class JobsStoreSession(State):
         after that time. A pending occurrence with an attempt runs to its end with what it was
         started with, and when the period or the delay changed ``following`` becomes the delay
         added to the time of the operation, so its successor starts the new grid. It raises
-        ``ValueError`` for an empty key, a period which is not finite, at least
-        ``MINIMUM_SCHEDULE_PERIOD`` and at most ``MAXIMUM_TIME_LIMIT``, or a delay which is not
-        finite, at least 0 and at most ``MAXIMUM_TIME_LIMIT``, and ``JobContentRejected`` when
-        the store cannot hold the argument.
+        ``JobContentRejected`` when the store cannot hold the argument.
     unscheduling : JobUnscheduling
         Removes a schedule and returns it as it was, ``Missing`` when the store does not hold
         the key. Its occurrence is cancelled when it has no attempt; one with an attempt runs
@@ -291,8 +286,8 @@ class JobsStoreSession(State):
     schedules_querying : JobSchedulesQuerying
         Lists the schedules matching every given filter in the order of their keys, by code
         point. ``None`` does not filter, an empty set matches nothing. Pagination tokens are
-        made by the store and opaque to callers. It raises ``ValueError`` for a malformed token
-        or a limit outside 1 to 1000.
+        made by the store and opaque to callers. It raises ``ValueError`` for a malformed
+        token.
     """
 
     recording: JobRecording

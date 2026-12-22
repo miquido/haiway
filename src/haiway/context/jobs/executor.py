@@ -20,7 +20,6 @@ from uuid import UUID, uuid7
 
 from haiway.attributes import State
 from haiway.context.access import ctx
-from haiway.context.jobs.checks import check_retry_delay
 from haiway.context.jobs.registration import JobFunction, JobsRegistry
 from haiway.context.jobs.store import JobsStoreSession
 from haiway.context.jobs.types import (
@@ -327,7 +326,7 @@ class JobsExecutor:
             detail: str = signal.__class__.__qualname__
             outcome = (
                 JobRetry(delay=0.0, detail=detail)
-                if request.attempt <= JobsRegistry.job(request.name)._retry_limit  # pyright: ignore[reportPrivateUsage]
+                if _tries_remain(request, JobsRegistry.job(request.name))
                 else JobFail(detail=detail)
             )
 
@@ -729,17 +728,23 @@ class JobsExecutor:
         failure: BaseException = TimeoutError() if expired else exception
         if (
             isinstance(failure, Exception)  # anything else is never retried
-            and request.attempt <= job._retry_limit  # pyright: ignore[reportPrivateUsage]
+            and _tries_remain(request, job)
             and job._retry_catching(failure)  # pyright: ignore[reportPrivateUsage]
         ):
-            delay: float = job._retry_delay(request.attempt, failure)  # pyright: ignore[reportPrivateUsage]
-            check_retry_delay(delay)
             return JobRetry(
-                delay=delay,
+                delay=job._retry_delay(request.attempt, failure),  # pyright: ignore[reportPrivateUsage]
                 detail=failure.__class__.__qualname__,
             )
 
         return JobFail(detail=failure.__class__.__qualname__)
+
+
+def _tries_remain(
+    request: JobRequest,
+    job: JobFunction[Any, Any],
+    /,
+) -> bool:
+    return request.attempt <= job._retry_limit  # pyright: ignore[reportPrivateUsage]
 
 
 def _requested(

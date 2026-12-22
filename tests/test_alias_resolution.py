@@ -333,7 +333,7 @@ def _none() -> int:
         pytest.param(_SignatureDefault, [_two], [_one, _none], id="signature-default"),
         pytest.param(_Boxed[int], [{"value": 1}], [{"value": "a"}], id="state"),
         pytest.param(_Items[_Box[int]], [({"value": 1},)], [({"value": "a"},)], id="of-state"),
-        pytest.param(_Number[bool], [(True,)], [("a",)], id="bound-satisfied"),
+        pytest.param(_Number[int], [(1,)], [("a",)], id="bound-satisfied"),
         pytest.param(_IntTree, [(1, (2,))], [("a",)], id="bound-satisfied-recursive"),
         pytest.param(_IntTreeOf, [(1, (2,))], [("a",)], id="bound-satisfied-recursive-passed"),
         pytest.param(_NestedTree[int], [(1, (2,))], [("a",)], id="bound-satisfied-generic"),
@@ -530,6 +530,11 @@ def test_a_generic_alias_given_a_parameter_of_the_class_against_its_bound() -> N
     ("annotation", "message"),
     [
         pytest.param(_Number[str], "_Number can't be specialized with 'str'", id="bound"),
+        pytest.param(
+            _Number[bool],
+            "_Number can't be specialized with 'bool' - 'T' is bound to 'int'",
+            id="bound-refusing-bool",
+        ),
         pytest.param(_Number[_Text], "_Number can't be specialized with '_Text'", id="bound-alias"),
         pytest.param(
             _Number[_DescribedText],

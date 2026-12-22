@@ -18,11 +18,7 @@ from starlette.routing import Route
 
 from haiway import Sensitive, State, ctx
 from haiway.starlette import ServerContext, StateResponse, application
-from tests.asgi import Result, running, send_request
-
-
-class ExampleState(State):
-    value: str = "example"
+from tests.asgi import ExampleState, Result, running, send_request
 
 
 class Item(State):

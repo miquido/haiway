@@ -17,69 +17,23 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.trace import ProxyTracerProvider, SpanContext, SpanKind, StatusCode, Tracer
 from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises
 
 from haiway import Observability, ObservabilityLevel, ObservabilityLink, ScopeKind, ctx
 from haiway.context.identifier import ContextIdentifier
 from haiway.opentelemetry import OpenTelemetry, OpenTelemetryException, observability
-
-_CONFIGURATION_ATTRIBUTES: Sequence[str] = (
-    "service",
-    "version",
-    "environment",
-    "_logger",
-    "_logger_provider",
-    "_meter_provider",
-    "_tracer_provider",
-)
+from tests.opentelemetry_helpers import in_memory_spans, isolated_configuration
 
 
 @fixture(autouse=True)
-def isolated_configuration() -> Iterator[None]:
-    """Keep `OpenTelemetry` process wide configuration from leaking between tests."""
-    snapshot = {name: getattr(OpenTelemetry, name) for name in _CONFIGURATION_ATTRIBUTES}
-    yield
-    for name, value in snapshot.items():
-        setattr(OpenTelemetry, name, value)
+def isolated_opentelemetry_configuration() -> Iterator[None]:
+    yield from isolated_configuration()
 
 
 @fixture
 def spans(monkeypatch: MonkeyPatch) -> Iterator[InMemorySpanExporter]:
-    """Install an in-memory tracer provider for the duration of one test."""
-
-    # OTEL_* in the ambient environment must not decide whether spans are
-    # recorded - an always-on sampler keeps the test independent of the shell
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
-    monkeypatch.delenv("OTEL_TRACES_SAMPLER_ARG", raising=False)
-
-    exporter = InMemorySpanExporter()
-    # shutdown_on_exit=False - the provider is per test, an atexit hook per test
-    # would pile up for the whole session
-    provider = TracerProvider(sampler=ALWAYS_ON, shutdown_on_exit=False)
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-
-    def get_tracer_provider() -> TracerProvider:
-        return provider
-
-    def get_tracer(*args: object, **kwargs: object) -> Tracer:
-        return provider.get_tracer("test")
-
-    # the global tracer provider is set-once, so patch the lookup instead
-    monkeypatch.setattr(trace, "get_tracer_provider", get_tracer_provider)
-    monkeypatch.setattr(trace, "get_tracer", get_tracer)
-
-    OpenTelemetry.autoconfigure(
-        service="test-service",
-        version="1.2.3",
-        environment="test",
-    )
-
-    yield exporter
-
-    exporter.clear()
+    yield from in_memory_spans(monkeypatch)
 
 
 def _named(
@@ -124,9 +78,7 @@ async def test_autoconfigure_allows_using_global_providers(spans: InMemorySpanEx
             kind="counter",
         )
 
-    assert OpenTelemetry.service == "test-service"
-    assert OpenTelemetry.version == "1.2.3"
-    assert OpenTelemetry.environment == "test"
+    assert len(spans.get_finished_spans()) == 1
 
 
 @mark.asyncio
@@ -503,10 +455,11 @@ async def test_observability_requires_configuration(monkeypatch: MonkeyPatch) ->
         OpenTelemetry.observability()
 
 
-def test_autoconfigure_rejects_empty_service(monkeypatch: MonkeyPatch) -> None:
+def test_autoconfigure_takes_no_service_details() -> None:
+    autoconfigure: Any = OpenTelemetry.autoconfigure
 
-    with raises(OpenTelemetryException):
-        OpenTelemetry.autoconfigure(service="")
+    with raises(TypeError):
+        autoconfigure(service="x")
 
 
 def test_configure_adopts_already_installed_providers(monkeypatch: MonkeyPatch) -> None:
@@ -539,7 +492,6 @@ def test_configure_adopts_already_installed_providers(monkeypatch: MonkeyPatch) 
         environment="staging",
     )
 
-    assert OpenTelemetry.service == "adopting"
     # adoption installs no providers of its own, but has to retain the existing
     # ones so force_flush and shutdown still reach spans and metrics
     assert OpenTelemetry._tracer_provider is installed_tracing
@@ -609,6 +561,58 @@ def test_configure_installs_providers_missing_from_a_partial_setup(
 
         if isinstance(metering, MeterProvider):
             metering.shutdown()
+
+
+def test_configure_puts_service_details_into_the_exported_resource(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # the ambient environment would otherwise decide whether the span is sampled at all
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER_ARG", raising=False)
+    # and whether the span is sent somewhere when the provider shuts down
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    monkeypatch.setattr(OpenTelemetry, "_tracer_provider", None)
+    monkeypatch.setattr(OpenTelemetry, "_meter_provider", None)
+    monkeypatch.setattr(OpenTelemetry, "_logger_provider", None)
+
+    tracing: Any = ProxyTracerProvider()
+
+    def get_tracer_provider() -> Any:
+        return tracing
+
+    def set_tracer_provider(provider: TracerProvider) -> None:
+        nonlocal tracing
+        tracing = provider
+
+    monkeypatch.setattr(trace, "get_tracer_provider", get_tracer_provider)
+    monkeypatch.setattr(trace, "set_tracer_provider", set_tracer_provider)
+    monkeypatch.setattr(metrics, "get_meter_provider", NoOpMeterProvider)
+    monkeypatch.setattr(metrics, "set_meter_provider", lambda provider: None)
+    monkeypatch.setattr(observability, "get_logger_provider", NoOpLoggerProvider)
+    monkeypatch.setattr(observability, "set_logger_provider", lambda provider: None)
+
+    OpenTelemetry.configure(
+        service="resourced",
+        version="4.5.6",
+        environment="staging",
+    )
+
+    try:
+        assert isinstance(tracing, TracerProvider)
+        exporter = InMemorySpanExporter()
+        tracing.add_span_processor(SimpleSpanProcessor(exporter))
+        tracing.get_tracer("test").start_span("exported").end()
+
+        (span,) = exporter.get_finished_spans()
+        assert span.resource.attributes["service.name"] == "resourced"
+        assert span.resource.attributes["service.version"] == "4.5.6"
+        assert span.resource.attributes["deployment.environment.name"] == "staging"
+
+    finally:
+        if isinstance(tracing, TracerProvider):
+            tracing.shutdown()
 
 
 def test_configure_releases_providers_it_could_not_install(
@@ -692,7 +696,7 @@ def test_shutdown_requires_reconfiguration(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(OpenTelemetry, "_meter_provider", None)
     monkeypatch.setattr(OpenTelemetry, "_logger_provider", None)
 
-    OpenTelemetry.autoconfigure(service="stopping")
+    OpenTelemetry.autoconfigure()
     OpenTelemetry.shutdown()
 
     # providers no longer export anything, so adapters must not be handed out
@@ -711,7 +715,7 @@ def test_autoconfigure_warns_without_installed_providers(
     monkeypatch.setattr(metrics, "get_meter_provider", NoOpMeterProvider)
     monkeypatch.setattr(observability, "get_logger_provider", NoOpLoggerProvider)
 
-    OpenTelemetry.autoconfigure(service="unconfigured")
+    OpenTelemetry.autoconfigure()
 
     # binding to proxies exports nothing, which must not pass unnoticed
     assert any(record.levelname == "WARNING" for record in caplog.records)
@@ -740,11 +744,7 @@ def logs(
     # the global logger provider is set-once, so patch the lookup instead
     monkeypatch.setattr(observability, "get_logger_provider", lambda: provider)
     # re-resolve the bridge logger now that the provider lookup is patched
-    OpenTelemetry.autoconfigure(
-        service="test-service",
-        version="1.2.3",
-        environment="test",
-    )
+    OpenTelemetry.autoconfigure()
 
     yield exporter
 
@@ -962,7 +962,7 @@ def test_configured_reports_whether_observability_can_be_prepared(
 
     assert OpenTelemetry.configured() is False
 
-    OpenTelemetry.autoconfigure(service="checking")
+    OpenTelemetry.autoconfigure()
 
     # what a resource entered on each application startup guards its own
     # configuration with - the provider slots are claimed once per process
@@ -1217,7 +1217,7 @@ async def test_internal_span_keeps_its_name_when_attributes_describe_a_request(
 
 @mark.asyncio
 async def test_malformed_traceparent_warning_is_bounded(caplog: LogCaptureFixture) -> None:
-    OpenTelemetry.autoconfigure(service="test-service")
+    OpenTelemetry.autoconfigure()
 
     with caplog.at_level("WARNING", logger="OpenTelemetry"):
         OpenTelemetry.observability(traceparent="x" * 100_000)
