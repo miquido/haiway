@@ -589,7 +589,6 @@ def test_unbounded_tuple_has_one_representation() -> None:
             localns=None,
             module=__name__,
             resolved_parameters={},
-            recursion_guard={},
         )
         for annotation in (tuple[int, ...], tuple[*tuple[int, ...]], tuple[*tuple[Any, ...]])
     ]
@@ -701,7 +700,6 @@ def test_recursion_keys_of_specializations_are_stable() -> None:
                     Sequence[int],
                     module=__name__,
                     resolved_parameters={},
-                    recursion_guard={},
                 ),
             ),
         )
@@ -779,21 +777,6 @@ def test_annotated_parameter_keeps_its_description() -> None:
         "type": "integer",
         "description": "the value",
     }
-
-
-class _Payload(TypedDict):
-    name: str
-
-
-def test_typed_dict_resolution_leaves_no_self_behind() -> None:
-    guard: dict[Any, Any] = {}
-    annotations.resolve_attribute(
-        _Payload,
-        module=__name__,
-        resolved_parameters={},
-        recursion_guard=guard,
-    )
-    assert "Self" not in guard
 
 
 class _Partial[T](TypedDict):

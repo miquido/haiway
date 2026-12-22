@@ -4,6 +4,7 @@ import math
 import os
 import signal
 import sys
+import time
 from asyncio import (
     CancelledError,
     ReadTransport,
@@ -232,9 +233,12 @@ if sys.platform != "win32":
 
     if sys.platform == "darwin":
         _PROC_PIDTBSDINFO: Final[int] = 3  # <sys/proc_info.h>
+        _PROC_PIDT_SHORTBSDINFO: Final[int] = 13  # <sys/proc_info.h>
         _SZOMB: Final[int] = 5  # <sys/proc.h>
         _CTL_KERN: Final[int] = 1  # <sys/sysctl.h>
         _KERN_PROCARGS2: Final[int] = 49  # <sys/sysctl.h>
+        # how long the area of a process still completing its exec is read again
+        _ARGUMENTS_SETTLING: Final[float] = 0.02
 
         class _ProcBsdInfo(ctypes.Structure):
             # struct proc_bsdinfo of <sys/proc_info.h>, PROC_PIDTBSDINFO
@@ -261,6 +265,25 @@ if sys.platform != "win32":
                 ("pbi_nice", ctypes.c_int32),
                 ("pbi_start_tvsec", ctypes.c_uint64),
                 ("pbi_start_tvusec", ctypes.c_uint64),
+            )
+
+        class _ProcBsdShortInfo(ctypes.Structure):
+            # struct proc_bsdshortinfo of <sys/proc_info.h>, PROC_PIDT_SHORTBSDINFO - unlike
+            # PROC_PIDTBSDINFO readable for processes of every user, but without the start time
+            _fields_ = (
+                ("pbsi_pid", ctypes.c_uint32),
+                ("pbsi_ppid", ctypes.c_uint32),
+                ("pbsi_pgid", ctypes.c_uint32),
+                ("pbsi_status", ctypes.c_uint32),
+                ("pbsi_comm", ctypes.c_char * 16),
+                ("pbsi_flags", ctypes.c_uint32),
+                ("pbsi_uid", ctypes.c_uint32),
+                ("pbsi_gid", ctypes.c_uint32),
+                ("pbsi_ruid", ctypes.c_uint32),
+                ("pbsi_rgid", ctypes.c_uint32),
+                ("pbsi_svuid", ctypes.c_uint32),
+                ("pbsi_svgid", ctypes.c_uint32),
+                ("pbsi_rfu", ctypes.c_uint32),
             )
 
         @cache
@@ -328,6 +351,28 @@ if sys.platform != "win32":
                 zombie=info.pbi_status == _SZOMB,
             )
 
+        def _parent(
+            pid: int,
+            /,
+        ) -> int | None:
+            # None once gone, or when even this information is refused
+            info = _ProcBsdShortInfo()
+            size: int = _libproc().proc_pidinfo(
+                pid, _PROC_PIDT_SHORTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            if size <= 0:
+                match ctypes.get_errno():
+                    case errno.ESRCH | errno.EPERM:
+                        return None
+
+                    case _:
+                        raise _libproc_error()
+
+            if size != ctypes.sizeof(info):
+                raise ValueError(f"Unexpected information of process {pid}")
+
+            return info.pbsi_ppid
+
         def _pids() -> Sequence[int]:
             library: ctypes.CDLL = _libproc()
             count: int = library.proc_listallpids(None, 0)
@@ -388,14 +433,26 @@ if sys.platform != "win32":
         ) -> set[bytes]:
             # The given entries found in the environment area of the process.
             name = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
-            # the size of the buffer on every call: the kernel replaces it with the size read
-            size = ctypes.c_size_t(len(buffer))
-            if _libproc().sysctl(name, len(name), buffer, ctypes.byref(size), None, 0) != 0:
-                if ctypes.get_errno() == errno.EINVAL:
-                    # gone, exiting or not dumpable (setuid) - the kernel does not tell which
-                    raise PermissionError(errno.EINVAL, os.strerror(errno.EINVAL))
+            deadline: float = time.monotonic() + _ARGUMENTS_SETTLING
+            while True:
+                # the size of the buffer on every call: the kernel replaces it with the size read
+                size = ctypes.c_size_t(len(buffer))
+                if _libproc().sysctl(name, len(name), buffer, ctypes.byref(size), None, 0) == 0:
+                    break
 
-                raise _libproc_error()
+                match ctypes.get_errno():
+                    case errno.EIO if time.monotonic() < deadline:
+                        # the kernel fails to copy the area of a process which is still
+                        # completing its exec for a few milliseconds - a program which exits
+                        # right after starting one would otherwise leave it unread
+                        time.sleep(0.001)
+
+                    case errno.EINVAL:
+                        # gone, exiting or not dumpable (setuid) - the kernel does not tell which
+                        raise PermissionError(errno.EINVAL, os.strerror(errno.EINVAL))
+
+                    case _:
+                        raise _libproc_error()
 
             if size.value >= len(buffer):
                 # an area filling the buffer may be the end of a larger one
@@ -466,6 +523,18 @@ if sys.platform != "win32":
                 case "gone" | "denied":
                     return False
 
+        def _parent(
+            pid: int,
+            /,
+        ) -> int | None:
+            # None once gone or refused
+            match _entry(pid):
+                case _Entry(ppid=parent):
+                    return parent
+
+                case "gone" | "denied":
+                    return None
+
         def _pids() -> Sequence[int]:
             if not _own_namespace():
                 raise _ForeignProcessTable()
@@ -482,15 +551,10 @@ if sys.platform != "win32":
         # everything which must never be signalled: this process, its group and its ancestors,
         # up to init whatever the group is
         visited: set[int] = set()
-        pid: int = os.getppid()
-        while pid > 1 and pid not in visited:
+        pid: int | None = os.getppid()
+        while pid is not None and pid > 1 and pid not in visited:
             visited.add(pid)
-            match _entry(pid):
-                case _Entry(ppid=parent):
-                    pid = parent
-
-                case "gone" | "denied":
-                    pid = 0
+            pid = _parent(pid)
 
         return {os.getpid(), os.getpgrp(), *visited}
 

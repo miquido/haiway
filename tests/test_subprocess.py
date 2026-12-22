@@ -1470,6 +1470,46 @@ def test_failed_environment_read_is_counted(
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
+def test_environment_read_failing_while_the_exec_completes_is_read_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the kernel fails to copy the area of a process completing its exec with EIO for a moment
+    library = processes_module._libproc()
+    failures = [errno.EIO, errno.EIO]
+
+    class Settling:
+        proc_pidinfo = library.proc_pidinfo
+
+        @staticmethod
+        def sysctl(*args: Any) -> int:
+            if failures:
+                ctypes.set_errno(failures.pop())
+                return -1
+
+            return library.sysctl(*args)
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; print(flush=True); time.sleep(60)"],
+        env={**ENVIRONMENT, "HAIWAY_SUBPROCESS": "settling"},
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout is not None
+        child.stdout.readline()  # started, its exec completed
+        monkeypatch.setattr(processes_module, "_libproc", Settling)
+        monkeypatch.setattr(processes_module, "_pids", lambda: (child.pid,))
+        found = processes_module._table(frozenset({"settling"}))
+        assert [identity.pid for identity in found.marked["settling"]] == [child.pid]
+        assert (failures, found.refused, found.unreadable) == ([], 0, 0)
+
+    finally:
+        child.kill()
+        child.wait()
+        if child.stdout is not None:
+            child.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
 def test_environment_area_filling_the_buffer_is_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
     # the kernel fills a buffer too small for the area with its end: not taken as the area
     library = processes_module._libproc()
@@ -2344,16 +2384,21 @@ def test_every_ancestor_is_protected_whatever_leads_the_group() -> None:
         [sys.executable, "-c", leading], capture_output=True, check=True, start_new_session=True
     )
     ancestry: list[int] = []
-    pid = os.getpid()
-    while pid > 1:
+    pid: int | None = os.getpid()
+    while pid is not None and pid > 1:
         ancestry.append(pid)
-        entry = processes_module._entry(pid)
-        assert isinstance(entry, processes_module._Entry)
-        pid = entry.ppid
+        pid = processes_module._parent(pid)
 
+    assert pid is not None  # read up to init, whoever owns the ancestors
     protected = {int(pid) for pid in reported.stdout.split()}
     assert set(ancestry) <= protected
     assert len(ancestry) >= 2
+
+
+@inspectable
+def test_parent_of_a_process_of_another_user_is_read() -> None:
+    # init belongs to root: an ancestor of another user (login on macOS) does not end the walk
+    assert processes_module._parent(1) == 0
 
 
 @pytest.mark.asyncio

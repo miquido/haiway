@@ -90,7 +90,6 @@ class JobFunction[Argument: State, Result: State](
                 get_type_hints(function, include_extras=True).get("return"),
                 module=function.__module__,
                 resolved_parameters={},
-                recursion_guard={},
             )
         )
 

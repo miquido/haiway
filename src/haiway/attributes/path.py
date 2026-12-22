@@ -1071,7 +1071,6 @@ def _custom_attribute(
                     strict=False,
                 )
             },
-            recursion_guard={},
         )
 
     except (KeyError, NameError) as exc:

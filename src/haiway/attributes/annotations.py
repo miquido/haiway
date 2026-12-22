@@ -3344,8 +3344,6 @@ def resolve_annotation_attribute(
     /,
     module: str,
     resolved_parameters: Mapping[str, AttributeAnnotation],
-    # not used - kept for the callers passing it, each resolution keeps its own tables
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
     localns: Mapping[str, Any] | None = None,
 ) -> AttributeAnnotation:
     return _resolve_annotation_attribute(
@@ -3359,8 +3357,6 @@ def resolve_attribute(
     /,
     module: str,
     resolved_parameters: Mapping[str, AttributeAnnotation],
-    # not used - kept for the callers passing it, each resolution keeps its own tables
-    recursion_guard: MutableMapping[Any, AttributeAnnotation],
     localns: Mapping[str, Any] | None = None,
 ) -> AttributeAnnotation:
     return _resolve_attribute(
