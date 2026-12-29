@@ -22,6 +22,7 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from pathlib import Path
 from time import perf_counter
+from typing import override
 
 import httpx2
 
@@ -37,6 +38,7 @@ CHUNK: bytes = b"x" * 64
 
 
 class _ChunkedBody(httpx2.AsyncByteStream):
+    @override
     async def __aiter__(self) -> AsyncGenerator[bytes]:
         for _ in range(CHUNKS):
             yield CHUNK
@@ -190,7 +192,7 @@ async def main() -> int:
     parser.add_argument("--budget", type=float, default=0.5)
     arguments = parser.parse_args()
 
-    baseline: Mapping[str, float] = (
+    baseline: Mapping[str, float] = (  # ty: ignore[unsound-assignment]
         json.loads(arguments.compare.read_text()) if arguments.compare else {}
     )
     results: dict[str, float] = {}

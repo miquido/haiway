@@ -106,7 +106,7 @@ async def test_incoming_traceparent_is_continued(spans: InMemorySpanExporter) ->
     assert span.parent is not None
     assert f"{span.parent.trace_id:032x}" == REMOTE_TRACE_ID
     assert f"{span.parent.span_id:016x}" == REMOTE_SPAN_ID
-    assert f"{span.context.trace_id:032x}" == REMOTE_TRACE_ID  # pyright: ignore[reportOptionalMemberAccess]
+    assert f"{span.context.trace_id:032x}" == REMOTE_TRACE_ID
     assert span.parent.trace_state.get("vendor") == "value"
 
     # the response reports the very same trace, in both forms
@@ -185,7 +185,7 @@ async def test_concurrent_requests_keep_their_traces_apart(spans: InMemorySpanEx
     assert first.headers[TRACE_ID_HEADER] == REMOTE_TRACE_ID
     assert second.headers[TRACE_ID_HEADER] == other_trace_id
     assert {
-        f"{span.context.trace_id:032x}"  # pyright: ignore[reportOptionalMemberAccess]
+        f"{span.context.trace_id:032x}"
         for span in spans.get_finished_spans()
         if span.name == REQUEST_SPAN_NAME
     } == {REMOTE_TRACE_ID, other_trace_id}
@@ -341,12 +341,11 @@ async def test_streamed_response_records_within_the_request_trace(
     for span in chunk_spans:
         assert span.parent is not None
         assert span.parent.span_id == request_span.context.span_id
-        assert f"{span.context.trace_id:032x}" == REMOTE_TRACE_ID  # pyright: ignore[reportOptionalMemberAccess]
+        assert f"{span.context.trace_id:032x}" == REMOTE_TRACE_ID
 
     # and the requests it made carry that same trace onwards
     assert [request.headers["traceparent"] for request in captured] == [
-        f"00-{REMOTE_TRACE_ID}-{span.context.span_id:016x}-01"  # pyright: ignore[reportOptionalMemberAccess]
-        for span in chunk_spans
+        f"00-{REMOTE_TRACE_ID}-{span.context.span_id:016x}-01" for span in chunk_spans
     ]
 
 

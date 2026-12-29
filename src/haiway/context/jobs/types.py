@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence, Set
 from datetime import UTC, datetime
-from typing import Annotated, Literal, Protocol, final
+from typing import Annotated, Literal, Protocol, final, override
 from uuid import UUID
 
 from haiway.attributes import State, Verifier
@@ -100,6 +100,7 @@ class JobException(Exception):
         self.identifier: UUID = identifier
         self.detail: str | Missing = detail
 
+    @override
     def __str__(self) -> str:
         if self.detail is Missing:
             return f"Job {self.name} {self.identifier} failed"
@@ -130,6 +131,7 @@ class JobCancelledException(Exception):
         self.name: str = name
         self.identifier: UUID = identifier
 
+    @override
     def __str__(self) -> str:
         return f"Job {self.name} {self.identifier} was cancelled"
 

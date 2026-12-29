@@ -16,7 +16,7 @@ class FakeException(Exception):
 
 
 @mark.asyncio
-async def test_closing_releases_the_generator_on_early_exit():
+async def test_closing_releases_the_generator_on_early_exit() -> None:
     released: list[str] = []
 
     async def generator() -> AsyncGenerator[int]:
@@ -38,7 +38,7 @@ async def test_closing_releases_the_generator_on_early_exit():
 
 
 @mark.asyncio
-async def test_closing_provides_the_wrapped_generator():
+async def test_closing_provides_the_wrapped_generator() -> None:
     async def generator() -> AsyncGenerator[int]:
         yield 1
         yield 2
@@ -49,7 +49,7 @@ async def test_closing_provides_the_wrapped_generator():
 
 
 @mark.asyncio
-async def test_closing_closes_on_error():
+async def test_closing_closes_on_error() -> None:
     released: list[str] = []
 
     async def generator() -> AsyncGenerator[int]:

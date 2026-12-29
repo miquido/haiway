@@ -150,7 +150,7 @@ class TypedDictWrapperState(State):
     wrapper: WrapperPayload
 
 
-RecursiveMap: TypeAliasType = TypeAliasType(
+RecursiveMap = TypeAliasType(  # noqa: UP040 - the spelling under test
     "RecursiveMap",
     Mapping[str, "RecursiveMap"],
 )
@@ -160,7 +160,7 @@ class RecursiveMapState(State):
     data: RecursiveMap
 
 
-RecursiveJsonValue: TypeAliasType = TypeAliasType(
+RecursiveJsonValue = TypeAliasType(  # noqa: UP040 - the spelling under test
     "RecursiveJsonValue",
     str | int | Mapping[str, "RecursiveJsonValue"],
 )
@@ -277,13 +277,13 @@ def test_basic_types_validation_errors(field: str, value: object, expected: str)
     payload = dict(BASIC_PAYLOAD)
     payload[field] = value
     with pytest.raises(ValidationError) as exc:
-        BasicTypes(**payload)
+        BasicTypes(**payload)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (f".{field}",)
     assert expected in str(exc.value.cause)
 
 
 def test_basic_types_validation_success() -> None:
-    instance = BasicTypes(**BASIC_PAYLOAD)
+    instance = BasicTypes(**BASIC_PAYLOAD)  # ty: ignore[invalid-argument-type]
     assert instance.string_val == "text"
     assert instance.int_val == 7
     assert instance.float_val == 1.5
@@ -294,14 +294,14 @@ def test_basic_types_validation_success() -> None:
 def test_none_type_validation() -> None:
     assert NoneState(value=None).value is None
     with pytest.raises(ValidationError) as exc:
-        NoneState(value="invalid")
+        NoneState(value="invalid")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".value",)
 
 
 def test_missing_type_validation() -> None:
     assert ContextStateMissingExc(value=Missing).value is Missing
     with pytest.raises(ValidationError) as exc:
-        ContextStateMissingExc(value=None)
+        ContextStateMissingExc(value=None)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".value",)
 
 
@@ -310,7 +310,7 @@ def test_literal_validation() -> None:
     assert instance.mode == "read"
 
     with pytest.raises(ValidationError) as exc:
-        LiteralState(mode="invalid")
+        LiteralState(mode="invalid")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".mode",)
 
 
@@ -321,7 +321,7 @@ def test_literal_non_string_values() -> None:
     assert NumericLiteralState(count=1).count == 1
 
     with pytest.raises(ValidationError):
-        NumericLiteralState(count=4)
+        NumericLiteralState(count=4)  # ty: ignore[invalid-argument-type]
 
 
 def test_enum_validation() -> None:
@@ -330,18 +330,18 @@ def test_enum_validation() -> None:
     assert instance.status is Status.ACTIVE
 
     with pytest.raises(ValidationError) as exc:
-        EnumState(color=123, status=Status.ACTIVE)
+        EnumState(color=123, status=Status.ACTIVE)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".color",)
 
     with pytest.raises(ValidationError) as exc:
-        EnumState(color="red", status=Status.ACTIVE)
+        EnumState(color="red", status=Status.ACTIVE)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".color",)
 
-    status_instance = EnumState(color=Color.RED, status="active")
+    status_instance = EnumState(color=Color.RED, status="active")  # ty: ignore[invalid-argument-type]
     assert status_instance.status is Status.ACTIVE
 
     with pytest.raises(ValidationError) as exc:
-        EnumState(color=Color.RED, status="invalid")
+        EnumState(color=Color.RED, status="invalid")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".status",)
 
 
@@ -351,7 +351,7 @@ def test_sequence_validation() -> None:
     assert instance.numbers == (1, 2, 3)
 
     with pytest.raises(ValidationError) as exc:
-        SequenceState(items=["ok", 3], numbers=[1, 2, 3])
+        SequenceState(items=["ok", 3], numbers=[1, 2, 3])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".items", "[1]")
 
     with pytest.raises(ValidationError) as exc:
@@ -365,30 +365,30 @@ def test_set_validation() -> None:
     assert instance.ids == frozenset({1, 2})
 
     with pytest.raises(ValidationError) as exc:
-        SetState(tags=[1], ids=[1, 2])
+        SetState(tags=[1], ids=[1, 2])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".tags", "[0]")
 
     with pytest.raises(ValidationError) as exc:
-        SetState(tags=["x"], ids="not-set")
+        SetState(tags=["x"], ids="not-set")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".ids",)
 
 
 def test_frozen_set_validation() -> None:
-    instance = FrozenSetState(tags={"x", "y"}, ids={1, 2})
+    instance = FrozenSetState(tags={"x", "y"}, ids={1, 2})  # ty: ignore[invalid-argument-type]
     assert instance.tags == frozenset({"x", "y"})
     assert instance.ids == frozenset({1, 2})
 
     # any iterable of matching elements is normalized to a frozenset
-    converted = FrozenSetState(tags=["x", "x"], ids=(1, 1))
+    converted = FrozenSetState(tags=["x", "x"], ids=(1, 1))  # ty: ignore[invalid-argument-type]
     assert converted.tags == frozenset({"x"})
     assert converted.ids == frozenset({1})
 
     with pytest.raises(ValidationError) as exc:
-        FrozenSetState(tags=[1], ids=[1, 2])
+        FrozenSetState(tags=[1], ids=[1, 2])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".tags", "[0]")
 
     with pytest.raises(ValidationError) as exc:
-        FrozenSetState(tags=["x"], ids="not-set")
+        FrozenSetState(tags=["x"], ids="not-set")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".ids",)
 
 
@@ -403,7 +403,7 @@ def test_iterable_validation() -> None:
     assert snapshot.values == ("a",)
 
     with pytest.raises(ValidationError) as exc:
-        IterableState(items=["a"], values=["a"])
+        IterableState(items=["a"], values=["a"])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".items", "[0]")
 
     with pytest.raises(ValidationError) as exc:
@@ -416,15 +416,15 @@ def test_mapping_validation() -> None:
     assert instance.data == {"a": 1, "b": 2}
 
     with pytest.raises(ValidationError) as exc:
-        MappingState(data={1: 1})
+        MappingState(data={1: 1})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".data", "[1]")
 
     with pytest.raises(ValidationError) as exc:
-        MappingState(data={"a": "x"})
+        MappingState(data={"a": "x"})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".data", "[a]")
 
     with pytest.raises(ValidationError) as exc:
-        MappingState(data="not-mapping")
+        MappingState(data="not-mapping")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".data",)
 
 
@@ -435,15 +435,15 @@ def test_concrete_collection_validation() -> None:
     assert instance.tags == frozenset({"x"})
 
     with pytest.raises(ValidationError) as exc:
-        ConcreteCollections(items=["a"], mapping={"a": 1}, tags={"x"})
+        ConcreteCollections(items=["a"], mapping={"a": 1}, tags={"x"})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".items", "[0]")
 
     with pytest.raises(ValidationError) as exc:
-        ConcreteCollections(items=[1], mapping={"a": "x"}, tags={"x"})
+        ConcreteCollections(items=[1], mapping={"a": "x"}, tags={"x"})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".mapping", "[a]")
 
     with pytest.raises(ValidationError) as exc:
-        ConcreteCollections(items=[1], mapping={"a": 1}, tags=[1])
+        ConcreteCollections(items=[1], mapping={"a": 1}, tags=[1])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".tags", "[0]")
 
 
@@ -457,7 +457,7 @@ def test_nested_collection_validation() -> None:
 
     with pytest.raises(ValidationError) as exc:
         NestedCollections(
-            matrix=[[1, 2], [3, "bad"]],
+            matrix=[[1, 2], [3, "bad"]],  # ty: ignore[invalid-argument-type]
             payload={"left": {"inner": 1}},
         )
     assert exc.value.path == (".matrix", "[1]", "[1]")
@@ -465,22 +465,22 @@ def test_nested_collection_validation() -> None:
     with pytest.raises(ValidationError) as exc:
         NestedCollections(
             matrix=[[1, 2], [3, 4]],
-            payload={"left": {"inner": "bad"}},
+            payload={"left": {"inner": "bad"}},  # ty: ignore[invalid-argument-type]
         )
     assert exc.value.path == (".payload", "[left]", "[inner]")
 
 
 def test_tuple_validation() -> None:
-    instance = TupleState(fixed=["ok", 3, True], variable=[1, 2, 3])
+    instance = TupleState(fixed=["ok", 3, True], variable=[1, 2, 3])  # ty: ignore[invalid-argument-type]
     assert instance.fixed == ("ok", 3, True)
     assert instance.variable == (1, 2, 3)
 
     with pytest.raises(ValidationError) as exc:
-        TupleState(fixed=["ok", "no", True], variable=[1])
+        TupleState(fixed=["ok", "no", True], variable=[1])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".fixed", "[1]")
 
     with pytest.raises(ValidationError) as exc:
-        TupleState(fixed=["ok", 3, True], variable=[1, "bad"])
+        TupleState(fixed=["ok", 3, True], variable=[1, "bad"])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".variable", "[1]")
 
 
@@ -514,7 +514,7 @@ _UNPACKED_TUPLES = pytest.mark.parametrize(
 
 
 @_UNPACKED_TUPLES
-def test_unpacked_tuple_validation(cls: Any, given: Any, expected: Any) -> None:
+def test_unpacked_tuple_validation(cls: type[State], given: list[object], expected: object) -> None:
     instance: Any = cls.from_mapping({"elements": given})
     assert instance.elements == expected
     assert cls(elements=tuple(given) if cls is not UnpackedLeading else expected) == instance
@@ -544,7 +544,7 @@ def test_unpacked_tuple_validation(cls: Any, given: Any, expected: Any) -> None:
         pytest.param(UnpackedLeading, 1, (".elements",), id="not-a-sequence"),
     ],
 )
-def test_unpacked_tuple_validation_failures(cls: Any, given: Any, path: Any) -> None:
+def test_unpacked_tuple_validation_failures(cls: type[State], given: object, path: object) -> None:
     with pytest.raises(ValidationError) as exc:
         cls.from_mapping({"elements": given})
     assert exc.value.path == path
@@ -560,7 +560,7 @@ def test_unpacked_tuple_too_short_message() -> None:
 
 
 def test_unpacked_tuple_json_schema() -> None:
-    def schema_of(cls: Any) -> Any:
+    def schema_of(cls: type[State]) -> object:
         return json.loads(cls.json_schema())["properties"]["elements"]
 
     assert schema_of(UnpackedOnly) == {"type": "array", "items": {"type": "integer"}}
@@ -671,7 +671,7 @@ def test_union_validation() -> None:
     assert instance.optional is None
 
     with pytest.raises(ValidationError) as exc:
-        UnionState(value=["bad"], optional="x")
+        UnionState(value=["bad"], optional="x")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".value",)
 
 
@@ -686,11 +686,11 @@ def test_callable_validation() -> None:
     assert instance.processor("ok") == "OK"
 
     with pytest.raises(ValidationError) as exc:
-        CallableState(func="not callable", processor=upper)
+        CallableState(func="not callable", processor=upper)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".func",)
 
     with pytest.raises(ValidationError) as exc:
-        CallableState(func=noop, processor="not callable")
+        CallableState(func=noop, processor="not callable")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".processor",)
 
 
@@ -718,7 +718,7 @@ def test_typed_dict_preserves_false_values() -> None:
 
 def test_typed_dict_requires_required_fields() -> None:
     with pytest.raises(ValidationError):
-        TypedDictState(user={"name": "Eve", "age": 30})
+        TypedDictState(user={"name": "Eve", "age": 30})  # ty: ignore[invalid-argument-type]
 
 
 def test_typed_dict_nested_validation() -> None:
@@ -732,7 +732,7 @@ def test_typed_dict_nested_validation() -> None:
 
     with pytest.raises(ValidationError) as exc:
         TypedDictWrapperState(
-            wrapper={
+            wrapper={  # ty: ignore[invalid-argument-type]
                 "profile": {"name": "Ana", "age": 20, "active": True},
                 "tags": ["one", 2],
             },
@@ -741,7 +741,7 @@ def test_typed_dict_nested_validation() -> None:
 
     with pytest.raises(ValidationError) as exc:
         TypedDictWrapperState(
-            wrapper={
+            wrapper={  # ty: ignore[invalid-argument-type]
                 "profile": {
                     "name": "Ana",
                     "age": 20,
@@ -759,7 +759,7 @@ def test_recursive_type_alias_validation() -> None:
     assert instance.data["child"] == {}
 
     with pytest.raises(ValidationError) as exc:
-        RecursiveMapState(data={"child": 1})
+        RecursiveMapState(data={"child": 1})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".data", "[child]")
 
 
@@ -768,10 +768,10 @@ def test_recursive_union_alias_validation() -> None:
     assert instance.value == "leaf"
 
     instance = RecursiveJsonState(value={"child": {"grand": "leaf"}})
-    assert instance.value["child"]["grand"] == "leaf"
+    assert instance.value["child"]["grand"] == "leaf"  # ty: ignore[invalid-argument-type, not-subscriptable]
 
     with pytest.raises(ValidationError) as exc:
-        RecursiveJsonState(value={"child": {"grand": ["bad"]}})
+        RecursiveJsonState(value={"child": {"grand": ["bad"]}})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".value",)
 
 
@@ -780,11 +780,11 @@ def test_state_attribute_validation() -> None:
     assert instance.nested.value == "child"
 
     with pytest.raises(ValidationError) as exc:
-        ParentState(nested={"value": 123})
+        ParentState(nested={"value": 123})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".nested", ".value")
 
     with pytest.raises(ValidationError) as exc:
-        ParentState(nested="not-a-state")
+        ParentState(nested="not-a-state")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".nested",)
 
 
@@ -804,7 +804,7 @@ def test_complex_type_validation() -> None:
 
     with pytest.raises(ValidationError) as exc:
         ComplexState(
-            uuid_val="not-uuid",
+            uuid_val="not-uuid",  # ty: ignore[invalid-argument-type]
             date_val=date.today(),
             datetime_val=datetime.now(tz=UTC),
             time_val=time(12),
@@ -832,11 +832,11 @@ def test_generic_state_validation() -> None:
     assert container.int_generic.value == 10
 
     with pytest.raises(ValidationError) as exc:
-        GenericState[str](value=1)
+        GenericState[str](value=1)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".value",)
 
     with pytest.raises(ValidationError) as exc:
-        ContainerState(string_generic="bad", int_generic=GenericState[int](value=10))
+        ContainerState(string_generic="bad", int_generic=GenericState[int](value=10))  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".string_generic",)
 
 
@@ -845,11 +845,11 @@ def test_generic_state_specialization_validation() -> None:
     assert specialized_instance.box.item == 1
 
     with pytest.raises(ValidationError) as exc:
-        BoxContainerState(box={"item": "oops"})
+        BoxContainerState(box={"item": "oops"})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".box", ".item")
 
     with pytest.raises(ValidationError) as exc:
-        GenericWrapperState[int](value="nope")
+        GenericWrapperState[int](value="nope")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".value",)
 
     generic_container = GenericContainerState(
@@ -861,29 +861,29 @@ def test_generic_state_specialization_validation() -> None:
 
     with pytest.raises(ValidationError) as exc:
         GenericContainerState(
-            int_value={"value": "wrong"},
+            int_value={"value": "wrong"},  # ty: ignore[invalid-argument-type]
             str_value=GenericWrapperState[str](value="ok"),
         )
     assert exc.value.path == (".int_value", ".value")
 
     with pytest.raises(ValidationError) as exc:
-        GenericContainerState(int_value=GenericWrapperState[int](value=5), str_value={"value": 7})
+        GenericContainerState(int_value=GenericWrapperState[int](value=5), str_value={"value": 7})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".str_value", ".value")
 
 
 def test_validation_error_messages() -> None:
     with pytest.raises(ValidationError) as exc:
-        ErrorState(string_val=42, literal_val="a", none_val=None)
+        ErrorState(string_val=42, literal_val="a", none_val=None)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".string_val",)
     assert "str" in str(exc.value.cause)
 
     with pytest.raises(ValidationError) as exc:
-        ErrorState(string_val="ok", literal_val="z", none_val=None)
+        ErrorState(string_val="ok", literal_val="z", none_val=None)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".literal_val",)
     assert "literal" in str(exc.value.cause)
 
     with pytest.raises(ValidationError) as exc:
-        ErrorState(string_val="ok", literal_val="a", none_val="nope")
+        ErrorState(string_val="ok", literal_val="a", none_val="nope")  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".none_val",)
     assert "None" in str(exc.value.cause)
 
@@ -913,14 +913,14 @@ def test_default_value_handling() -> None:
     assert override.optional_union == "present"
 
     with pytest.raises(ValidationError) as exc:
-        DefaultState(required="value", optional=123)
+        DefaultState(required="value", optional=123)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".optional",)
 
 
 def test_validation_error_paths() -> None:
     with pytest.raises(ValidationError) as exc:
         DeepNestedState(
-            items=["ok", 2],
+            items=["ok", 2],  # ty: ignore[invalid-argument-type]
             mapping={"key": 1},
             nested=NestedState(value="child"),
         )
@@ -929,7 +929,7 @@ def test_validation_error_paths() -> None:
     with pytest.raises(ValidationError) as exc:
         DeepNestedState(
             items=["ok"],
-            mapping={1: 1},
+            mapping={1: 1},  # ty: ignore[invalid-argument-type]
             nested=NestedState(value="child"),
         )
     assert exc.value.path == (".mapping", "[1]")
@@ -938,7 +938,7 @@ def test_validation_error_paths() -> None:
         DeepNestedState(
             items=["ok"],
             mapping={"key": 1},
-            nested={"value": 123},
+            nested={"value": 123},  # ty: ignore[invalid-argument-type]
         )
     assert exc.value.path == (".nested", ".value")
 
@@ -947,7 +947,7 @@ def test_validation_error_paths() -> None:
 
     with pytest.raises(ValidationError) as exc:
         Wrapped(
-            level1={
+            level1={  # ty: ignore[invalid-argument-type]
                 "items": ["ok"],
                 "mapping": {"key": 1},
                 "nested": {"value": 123},
@@ -978,11 +978,11 @@ def test_quoted_annotation_validation() -> None:
     assert instance.listed == ("a",)
 
     with pytest.raises(ValidationError) as exc:
-        QuotedState(plain="nope", listed=["a"])
+        QuotedState(plain="nope", listed=["a"])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".plain",)
 
     with pytest.raises(ValidationError) as exc:
-        QuotedState(plain=1, listed=[2])
+        QuotedState(plain=1, listed=[2])  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".listed", "[0]")
 
 
@@ -992,16 +992,16 @@ def test_quoted_self_reference_validation() -> None:
     assert instance.child.child is None
 
     with pytest.raises(ValidationError) as exc:
-        QuotedSelfReferenceState(child=42)
+        QuotedSelfReferenceState(child=42)  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".child",)
 
 
 def test_quoted_recursive_alias_validation() -> None:
     instance = QuotedAliasState(tree={"a": {"b": "c"}})
-    assert instance.tree["a"]["b"] == "c"
+    assert instance.tree["a"]["b"] == "c"  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError) as exc:
-        QuotedAliasState(tree={"a": 1})
+        QuotedAliasState(tree={"a": 1})  # ty: ignore[invalid-argument-type]
     assert exc.value.path == (".tree", "[a]")
 
 

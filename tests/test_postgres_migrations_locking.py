@@ -1,5 +1,5 @@
 from asyncio import CancelledError, Event, create_task
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from types import TracebackType
 
@@ -95,10 +95,10 @@ def _postgres(
     errors: Mapping[str, BaseException] | None = None,
 ) -> Postgres:
     @asynccontextmanager
-    async def acquire() -> AsyncIterator[PostgresConnection]:
+    async def acquire() -> AsyncGenerator[PostgresConnection]:
         yield _connection(executed, arguments, errors)
 
-    return Postgres(connection_acquiring=acquire)
+    return Postgres(connection_acquiring=acquire)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ from collections.abc import (
 from contextvars import Context, ContextVar, Token, copy_context
 from inspect import iscoroutine
 from types import CoroutineType, FunctionType, MethodType, TracebackType
-from typing import Any, ClassVar, Final, Self, cast, final
+from typing import Any, ClassVar, Final, Self, final
 
 from haiway.context.observability import ContextObservability, ObservabilityLevel
 from haiway.context.types import ContextMissing
@@ -35,15 +35,15 @@ def _coroutine[Result, **Arguments](
     # the coroutine a task runs - given, or made by calling what was given. a coroutine
     # and a function, what is given the most, are told apart by their type: a function
     # or a method is never a coroutine, and `iscoroutine` falls back to an abstract check
-    # for anything which is not one. the types are spelled for the checker alone, as
-    # they would be built anew on every call
+    # for anything which is not one
     if type(coro) is CoroutineType:
-        return cast("Coroutine[None, None, Result]", coro)
+        return coro
 
     if type(coro) in (FunctionType, MethodType) or not iscoroutine(coro):
-        return cast("Callable[Arguments, Coroutine[None, None, Result]]", coro)(*args, **kwargs)
+        # never a coroutine here, which the checker can't tell from these conditions
+        return coro(*args, **kwargs)  # ty: ignore[not-callable]
 
-    return cast("Coroutine[None, None, Result]", coro)
+    return coro
 
 
 # a scope living long, a server for instance, would otherwise keep every failure of its tasks
@@ -292,7 +292,7 @@ class ScopeTaskGroup:
                 if all(isinstance(error, Exception) for error in errors):
                     return ExceptionGroup(
                         message,
-                        cast(list[Exception], list(errors)),
+                        list(errors),  # ty: ignore[invalid-argument-type] - checked above
                     )
 
                 return BaseExceptionGroup(message, list(errors))
@@ -307,7 +307,7 @@ def _contains(
         return True
 
     if isinstance(failure, BaseExceptionGroup):
-        group: BaseExceptionGroup[BaseException] = cast(BaseExceptionGroup[BaseException], failure)
+        group: BaseExceptionGroup[BaseException] = failure
         return any(_contains(element, error) for element in group.exceptions)
 
     return False
@@ -419,7 +419,7 @@ class ContextTaskGroup:
                 if all(isinstance(error, Exception) for error in errors):
                     collected = ExceptionGroup(
                         "Context task group failed",
-                        cast(list[Exception], errors),
+                        errors,  # ty: ignore[invalid-argument-type] - checked above
                     )
 
                 else:

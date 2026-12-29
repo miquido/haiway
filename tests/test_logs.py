@@ -18,7 +18,7 @@ from logging import (
 )
 from logging import root as root_logger
 from sys import exc_info
-from typing import Any
+from typing import Any, override
 
 import pytest
 
@@ -38,6 +38,7 @@ class _CollectingHandler(Handler):
         super().__init__(level=DEBUG)
         self.records: list[LogRecord] = records
 
+    @override
     def emit(
         self,
         record: LogRecord,
@@ -109,9 +110,10 @@ def test_custom_formatter_subclass_formats_emitted_records(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     class CustomFormatter(Formatter):
+        @override
         def format(
             self,
-            record: Any,
+            record: LogRecord,
         ) -> str:
             return f"CUSTOM|{record.levelname}|{record.name}|{record.getMessage()}"
 
@@ -170,7 +172,7 @@ def test_debug_flag_controls_levels_with_custom_formatter(
 
 def test_time_argument_is_no_longer_accepted() -> None:
     with pytest.raises(TypeError):
-        setup_logging("test_logs_time", time=False)  # pyright: ignore[reportCallIssue]
+        setup_logging("test_logs_time", time=False)  # ty: ignore[unknown-argument]
 
 
 def test_json_formatter_renders_all_record_attributes(
@@ -223,7 +225,7 @@ def test_json_formatter_keeps_every_record_attribute_holding_a_value() -> None:
         "test.py",
         1,
         "message",
-        None,
+        None,  # ty: ignore[invalid-argument-type]
         None,
         extra={"request_id": "req-7"},
     )
@@ -287,7 +289,7 @@ def test_json_formatter_omits_falsy_exception_info() -> None:
         "test.py",
         1,
         "message",
-        None,
+        None,  # ty: ignore[invalid-argument-type]
         False,
     )
 
@@ -308,7 +310,7 @@ def test_json_formatter_renders_exception_info_of_a_record_holding_a_triple() ->
             "test.py",
             1,
             "message",
-            None,
+            None,  # ty: ignore[invalid-argument-type]
             exc_info(),
         )
 
@@ -353,6 +355,7 @@ def test_json_formatter_default_time_is_iso_with_milliseconds_and_offset(
 
 
 class Described:
+    @override
     def __str__(self) -> str:
         return "described-value"
 
@@ -455,7 +458,7 @@ def test_json_formatter_asserts_on_conflicting_fields_in_debug_builds() -> None:
                 "test.py",
                 1,
                 "conflicting",
-                None,
+                None,  # ty: ignore[invalid-argument-type]
                 None,
                 extra={"time": "MINE", "other": "kept"},
             )

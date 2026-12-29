@@ -12,7 +12,7 @@ class FakeException(Exception):
 
 
 @mark.asyncio
-async def test_returns_result_when_returning_value():
+async def test_returns_result_when_returning_value() -> None:
     @timeout(3)
     async def long_running() -> int:
         return 42
@@ -21,7 +21,7 @@ async def test_returns_result_when_returning_value():
 
 
 @mark.asyncio
-async def test_raises_with_error():
+async def test_raises_with_error() -> None:
     @timeout(3)
     async def long_running() -> int:
         raise FakeException()
@@ -31,7 +31,7 @@ async def test_raises_with_error():
 
 
 @mark.asyncio
-async def test_raises_with_cancel():
+async def test_raises_with_cancel() -> None:
     @timeout(3)
     async def long_running() -> int:
         await sleep(1)
@@ -45,7 +45,7 @@ async def test_raises_with_cancel():
 
 
 @mark.asyncio
-async def test_raises_with_timeout():
+async def test_raises_with_timeout() -> None:
     @timeout(0.01)
     async def long_running() -> int:
         await sleep(0.03)
@@ -59,7 +59,7 @@ async def test_raises_with_timeout():
 
 
 @mark.asyncio
-async def test_keeps_own_timeout_error_raised_past_the_limit():
+async def test_keeps_own_timeout_error_raised_past_the_limit() -> None:
     @timeout(0.01)
     async def long_running() -> int:
         try:
@@ -79,7 +79,7 @@ class BackendTimeout(TimeoutError):
 
 
 @mark.asyncio
-async def test_keeps_own_timeout_error_chained_to_the_cancellation():
+async def test_keeps_own_timeout_error_chained_to_the_cancellation() -> None:
     @timeout(0.01)
     async def long_running() -> int:
         try:
@@ -97,7 +97,7 @@ async def test_keeps_own_timeout_error_chained_to_the_cancellation():
 
 
 @mark.asyncio
-async def test_awaits_unwinding_before_raising_timeout():
+async def test_awaits_unwinding_before_raising_timeout() -> None:
     # the value of a timeout is knowing that the resources are released once it is
     # observed, which only holds when the cancellation is awaited before raising
     unwound: bool = False
@@ -121,7 +121,7 @@ async def test_awaits_unwinding_before_raising_timeout():
 
 
 @mark.asyncio
-async def test_raises_with_cancel_from_within():
+async def test_raises_with_cancel_from_within() -> None:
     @timeout(1)
     async def long_running() -> int:
         raise CancelledError()
@@ -132,7 +132,7 @@ async def test_raises_with_cancel_from_within():
 
 
 @mark.asyncio
-async def test_stays_a_coroutine_function_and_stacks():
+async def test_stays_a_coroutine_function_and_stacks() -> None:
     @throttle(limit=5, period=1)
     @timeout(3)
     async def stacked(value: int) -> int:
@@ -143,7 +143,7 @@ async def test_stays_a_coroutine_function_and_stacks():
 
 
 @mark.asyncio
-async def test_binds_as_a_method():
+async def test_binds_as_a_method() -> None:
     class Holder:
         @timeout(3)
         async def method(self, value: int) -> int:

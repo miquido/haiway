@@ -39,7 +39,7 @@ from haiway.rabbitmq.observability import (
 )
 from haiway.rabbitmq.state import RabbitMQ
 from haiway.rabbitmq.types import RabbitMQException
-from haiway.types import FlatObject, Meta
+from haiway.types import BasicValue, FlatObject, Meta
 from haiway.utils import AsyncQueue, AsyncQueueEmpty, getenv_int, getenv_str
 
 __all__ = ("RabbitMQClient",)
@@ -267,7 +267,7 @@ class RabbitMQClient:
         content_encoder: Callable[[Content], bytes],
         content_decoder: Callable[[bytes], Content],
         prefetch: int | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> AbstractAsyncContextManager[MQQueue[Content]]:
         # silently dropping options is what this parameter used to do
         _refuse_extra(
@@ -303,7 +303,7 @@ class RabbitMQClient:
         exclusive: bool = False,
         auto_delete: bool = False,
         arguments: Mapping[str, Any] | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         # AMQP arguments belong in `arguments` - accepting them here would
         # turn a misspelled declare option into a queue argument
@@ -323,7 +323,7 @@ class RabbitMQClient:
                 passive=passive,
                 durable=durable,
                 exclusive=exclusive,
-                arguments=dict(arguments) if arguments else None,
+                arguments=dict(arguments) if arguments is not None and len(arguments) > 0 else None,
                 auto_delete=auto_delete,
                 callback=callback,
             )
@@ -417,7 +417,7 @@ class RabbitMQClient:
         queue: str | None = None,
     ) -> _ChannelState:
         connection: BaseConnection = await self._ensure_connection()
-        opened: Future[Channel] = get_running_loop().create_future()
+        opened: Future[Channel] = get_running_loop().create_future()  # ty: ignore[unsound-assignment] - create_future is typed Any
         channel: Channel
         try:
             channel = connection.channel(on_open_callback=_resolver_for(opened))
@@ -530,10 +530,10 @@ class RabbitMQClient:
                 self._blocked = None
 
             ctx.log_info("Opening rabbitmq connection...")
-            connected: Future[None] = loop.create_future()
+            connected: Future[None] = loop.create_future()  # ty: ignore[unsound-assignment] - create_future is typed Any
             # pika reports the completed close through a callback, which is the
             # only way to tell an initiated close from a finished one
-            disconnected: Future[None] = loop.create_future()
+            disconnected: Future[None] = loop.create_future()  # ty: ignore[unsound-assignment] - create_future is typed Any
             connection: AsyncioConnection
             try:
                 connection = AsyncioConnection(
@@ -679,9 +679,9 @@ _DELIVERY_COUNT_HEADER: Final[str] = "x-delivery-count"
 
 
 def _meta_value(
-    value: Any,
+    value: object,
     /,
-) -> Any:
+) -> BasicValue:
     # pika decodes AMQP field-table types beyond what Meta accepts - timestamps
     # become datetime, decimals become Decimal, byte arrays become bytes - and
     # a header carrying one of those would otherwise fail the whole delivery
@@ -819,7 +819,7 @@ def _publish_returned(
     # the returned message, so the publish tag travels back in message_id -
     # application attributes are published as headers, leaving that field free
     message_id: str | None = None if properties.message_id is None else _text(properties.message_id)
-    if not message_id:
+    if message_id is None or message_id == "":
         return  # published by something else
 
     publish_id: int
@@ -913,7 +913,7 @@ def _delivery_settling(
     requeue_rejected: bool,
 ) -> tuple[MQMessageAcknowledging, MQMessageRejecting]:
     async def acknowledge(
-        **extra: Any,
+        **extra: object,
     ) -> None:
         _refuse_extra(
             extra,
@@ -930,7 +930,7 @@ def _delivery_settling(
 
     async def reject(
         requeue: bool | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         _refuse_extra(
             extra,
@@ -1025,7 +1025,7 @@ class _ChannelState:
         /,
     ) -> None:
         method: Any = frame.method
-        delivery_tag: int = method.delivery_tag
+        delivery_tag: int = method.delivery_tag  # ty: ignore[unsound-assignment] - pika frames are loosely typed
         acknowledged: bool = isinstance(method, Basic.Ack)
         tags: list[int]
         if method.multiple:
@@ -1578,7 +1578,7 @@ class _QueueAccess[Content]:
         attributes: FlatObject | None,
         exchange: str | None = None,
         routing_key: str | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         _refuse_extra(
             extra,
@@ -1644,7 +1644,7 @@ class _QueueAccess[Content]:
                 # it was attempted, which is what the counter reports
                 outcome: Mapping[str, str] = (
                     metric_attributes
-                    if failure is None
+                    if failure is None  # ty: ignore[redundant-condition-strict] - assigned by the except above
                     else {**metric_attributes, "error.type": failure}
                 )
                 ctx.record_info(
@@ -1680,7 +1680,7 @@ class _QueueAccess[Content]:
             **ctx.trace_context(),
             **(
                 {key: value for key, value in attributes.items() if value is not None}
-                if attributes
+                if attributes is not None
                 else {}
             ),
         }
@@ -1688,7 +1688,7 @@ class _QueueAccess[Content]:
         confirmation: Future[None] | None = None
         if self._settings.publisher_confirms:
             publish_id = channel.next_tag()
-            confirmation = get_running_loop().create_future()
+            confirmation = get_running_loop().create_future()  # ty: ignore[unsound-assignment] - create_future is typed Any
             channel.confirms[publish_id] = confirmation
 
         try:
@@ -1759,7 +1759,7 @@ class _QueueAccess[Content]:
         requeue_rejected: bool = True,
         exclusive: bool = False,
         arguments: Mapping[str, Any] | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> AbstractAsyncContextManager[AsyncGenerator[MQMessage[Content]]]:
         # auto_ack in particular would invalidate every ack/reject
         _refuse_extra(
@@ -1824,7 +1824,9 @@ class _QueueAccess[Content]:
                 queue=self._queue,
                 on_message_callback=partial(self._deliver, consumer),
                 exclusive=consumer.exclusive,
-                arguments=dict(consumer.arguments) if consumer.arguments else None,
+                arguments=dict(consumer.arguments)
+                if consumer.arguments is not None and len(consumer.arguments) > 0
+                else None,
                 callback=_resolver_for(started),
             )
             # tracked before awaiting, so a broker refusal closing the

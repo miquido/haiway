@@ -45,7 +45,7 @@ __all__ = (
 # the stored statuses, a job claimed is a pending one by the stored status
 type StoredStatus = Literal["pending", "failed", "finished", "cancelled"]
 type _SettledStatus = Literal["failed", "finished", "cancelled"]
-STORED_STATUSES: Final[tuple[StoredStatus, ...]] = get_args(StoredStatus.__value__)
+STORED_STATUSES: Final[tuple[StoredStatus, ...]] = get_args(StoredStatus.__value__)  # ty: ignore[unsound-assignment] - get_args is typed Any
 
 
 JOBS_SCHEMA_ADVISORY_LOCK_KEY: Final[int] = 1264456024

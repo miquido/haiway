@@ -1,7 +1,7 @@
 from asyncio import CancelledError, Future, ensure_future, gather, shield, sleep
 from collections.abc import Collection, Coroutine, Iterable, Iterator, MutableSequence, Sequence
 from types import TracebackType
-from typing import Final, Protocol, Self, cast, final, runtime_checkable
+from typing import Final, Protocol, Self, final, runtime_checkable
 
 from haiway.attributes import State
 from haiway.context.observability import ContextObservability, ObservabilityLevel
@@ -22,6 +22,13 @@ __all__ = (
 
 @runtime_checkable
 class Disposable(Protocol):
+    """
+    Async context manager giving a scope its state and cleaning up when the scope ends.
+
+    What ``__aexit__`` returns is ignored: unlike in ``async with``, a true value does not suppress
+    the exception the scope ends with.
+    """
+
     async def __aenter__(self) -> Iterable[State] | State: ...
     async def __aexit__(
         self,
@@ -29,7 +36,7 @@ class Disposable(Protocol):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
         /,
-    ) -> None: ...
+    ) -> bool | None: ...
 
 
 @runtime_checkable
@@ -90,8 +97,9 @@ class Disposables:
         *disposables: Disposable | None,
     ) -> Self:
         if not disposables:
-            # holding nothing it can't change - every scope without disposables shares it
-            return cast(Self, _NO_DISPOSABLES)
+            # holding nothing it can't change - every scope without disposables shares it.
+            # the class is final, so it is the only `Self` there is
+            return _NO_DISPOSABLES  # ty: ignore[invalid-explicit-return]
 
         return cls(disposables)
 
@@ -211,7 +219,7 @@ class Disposables:
     ) -> None:
         # disposal is never abandoned - it is waited for through any cancellation of
         # the caller, and the cancellation is delivered only once it completed
-        disposing: Future[list[BaseException | None]] = gather(
+        disposing: Future[list[BaseException | bool | None]] = gather(
             *(
                 disposable.__aexit__(
                     exc_type,

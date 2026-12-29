@@ -66,14 +66,14 @@ class PaymentEvent(State):
 
 
 @mark.asyncio
-async def test_basic_send_and_subscribe():
+async def test_basic_send_and_subscribe() -> None:
     async with ctx.scope("test"):
         received_events = []
 
         # Start subscriber
         subscription = ctx.subscribe(OrderCreated)
 
-        async def subscriber():
+        async def subscriber() -> None:
             async for event in subscription:
                 received_events.append(event)
                 if len(received_events) >= 2:
@@ -97,7 +97,7 @@ async def test_basic_send_and_subscribe():
 
 
 @mark.asyncio
-async def test_multiple_subscribers_same_type():
+async def test_multiple_subscribers_same_type() -> None:
     async with ctx.scope("test"):
         received_1 = []
         received_2 = []
@@ -106,12 +106,12 @@ async def test_multiple_subscribers_same_type():
         subscription_1 = ctx.subscribe(OrderCreated)
         subscription_2 = ctx.subscribe(OrderCreated)
 
-        async def subscriber_1():
+        async def subscriber_1() -> None:
             async for event in subscription_1:
                 received_1.append(event)
                 break
 
-        async def subscriber_2():
+        async def subscriber_2() -> None:
             async for event in subscription_2:
                 received_2.append(event)
                 break
@@ -134,7 +134,7 @@ async def test_multiple_subscribers_same_type():
 
 
 @mark.asyncio
-async def test_multiple_event_types():
+async def test_multiple_event_types() -> None:
     async with ctx.scope("test"):
         # Subscribers for different event types
         orders = []
@@ -144,13 +144,13 @@ async def test_multiple_event_types():
         order_subscription = ctx.subscribe(OrderCreated)
         activity_subscription = ctx.subscribe(UserActivity)
 
-        async def order_subscriber():
+        async def order_subscriber() -> None:
             async for event in order_subscription:
                 orders.append(event)
                 if len(orders) >= 2:
                     break
 
-        async def activity_subscriber():
+        async def activity_subscriber() -> None:
             async for event in activity_subscription:
                 activities.append(event)
                 if len(activities) >= 2:
@@ -179,14 +179,14 @@ async def test_multiple_event_types():
 
 
 @mark.asyncio
-async def test_event_ordering_is_fifo():
+async def test_event_ordering_is_fifo() -> None:
     async with ctx.scope("test"):
         received = []
 
         # Create subscription before spawning task
         subscription = ctx.subscribe(OrderCreated)
 
-        async def subscriber():
+        async def subscriber() -> None:
             async for event in subscription:
                 received.append(event.order_id)
                 if len(received) >= 10:
@@ -206,19 +206,19 @@ async def test_event_ordering_is_fifo():
 
 
 @mark.asyncio
-async def test_no_subscribers_no_memory_leak():
+async def test_no_subscribers_no_memory_leak() -> None:
     async with ctx.scope("test"):
-        events: ContextEvents = ContextEvents._context.get()
+        events: ContextEvents = ContextEvents._context.get()  # noqa: SLF001
 
         for i in range(10_000):
             ctx.send(OrderCreated(order_id=str(i), amount=float(i)))
 
         # events without subscribers are discarded instead of being retained
-        assert events._threads == {}
+        assert events._threads == {}  # noqa: SLF001
 
 
 @mark.asyncio
-async def test_context_isolation():
+async def test_context_isolation() -> None:
     # Test that events in different root contexts are isolated
     # First root context
     async with ctx.scope("context1"):
@@ -227,7 +227,7 @@ async def test_context_isolation():
         # Create subscription before spawning task
         subscription1 = ctx.subscribe(OrderCreated)
 
-        async def subscriber1():
+        async def subscriber1() -> None:
             async for event in subscription1:
                 context1_events.append(event)
                 if len(context1_events) >= 2:
@@ -247,7 +247,7 @@ async def test_context_isolation():
         # Create subscription before spawning task
         subscription2 = ctx.subscribe(OrderCreated)
 
-        async def subscriber2():
+        async def subscriber2() -> None:
             async for event in subscription2:
                 context2_events.append(event)
                 break  # Exit after first event
@@ -269,7 +269,7 @@ async def test_context_isolation():
 
 
 @mark.asyncio
-async def test_missing_context_errors():
+async def test_missing_context_errors() -> None:
     # Test send outside any context
     with raises(ContextMissing):
         ctx.send(OrderCreated(order_id="fail", amount=0.0))
@@ -283,9 +283,9 @@ async def test_missing_context_errors():
 
 
 @mark.asyncio
-async def test_subscription_cleanup_on_cancel():
+async def test_subscription_cleanup_on_cancel() -> None:
     async with ctx.scope("test"):
-        tasks: list[Task] = []
+        tasks: list[Task[None]] = []
         subscriptions = []
         primed: list[int] = []
 
@@ -294,7 +294,10 @@ async def test_subscription_cleanup_on_cancel():
             subscription = ctx.subscribe(OrderCreated)
             subscriptions.append(subscription)
 
-            async def subscriber(sub=subscription, index=index):
+            async def subscriber(
+                sub: EventsSubscription[OrderCreated] = subscription,
+                index: int = index,
+            ) -> None:
                 async for _ in sub:
                     primed.append(index)
 
@@ -321,23 +324,23 @@ async def test_subscription_cleanup_on_cancel():
 
 
 @mark.asyncio
-async def test_cancelled_subscriber_keeps_delivery_for_others():
+async def test_cancelled_subscriber_keeps_delivery_for_others() -> None:
     async with ctx.scope("test"):
         cancelled_subscription = ctx.subscribe(OrderCreated)
         kept_subscription = ctx.subscribe(OrderCreated)
         received: list[OrderCreated] = []
         cancelled_received: list[OrderCreated] = []
 
-        async def cancelled_subscriber():
+        async def cancelled_subscriber() -> None:
             async for event in cancelled_subscription:
                 cancelled_received.append(event)
 
-        async def kept_subscriber():
+        async def kept_subscriber() -> None:
             async for event in kept_subscription:
                 received.append(event)
 
-        cancelled_task: Task = ctx.spawn(cancelled_subscriber)
-        kept_task: Task = ctx.spawn(kept_subscriber)
+        cancelled_task: Task[None] = ctx.spawn(cancelled_subscriber)
+        kept_task: Task[None] = ctx.spawn(kept_subscriber)
 
         # a priming event both subscribers observe proves they are awaiting the
         # shared future before it gets cancelled out from under one of them
@@ -360,11 +363,11 @@ async def test_cancelled_subscriber_keeps_delivery_for_others():
 
 
 @mark.asyncio
-async def test_subscription_after_close_does_not_block():
+async def test_subscription_after_close_does_not_block() -> None:
     async def scope_with_late_subscriber() -> None:
         async with ctx.scope("test"):
 
-            async def late_subscriber():
+            async def late_subscriber() -> None:
                 # subscribe once the scope body already completed
                 await asyncio.sleep(0.01)
                 async for _ in ctx.subscribe(OrderCreated):
@@ -378,21 +381,21 @@ async def test_subscription_after_close_does_not_block():
 
 
 @mark.asyncio
-async def test_concurrent_send_and_receive():
+async def test_concurrent_send_and_receive() -> None:
     async with ctx.scope("test"):
         received_count = 0
 
         # Create subscription before spawning task
         subscription = ctx.subscribe(OrderCreated)
 
-        async def subscriber():
+        async def subscriber() -> None:
             nonlocal received_count
             async for _ in subscription:
                 received_count += 1
                 if received_count >= 100:
                     break
 
-        async def sender():
+        async def sender() -> None:
             for i in range(100):
                 ctx.send(OrderCreated(order_id=str(i), amount=float(i)))
                 if i % 10 == 0:
@@ -413,7 +416,7 @@ async def test_concurrent_send_and_receive():
 
 @mark.skipif(not __debug__, reason="assertions are stripped in optimized builds")
 @mark.asyncio
-async def test_reentrant_context_not_allowed():
+async def test_reentrant_context_not_allowed() -> None:
     events_ctx = ContextEvents(loop=get_running_loop())
 
     async with events_ctx:
@@ -424,7 +427,7 @@ async def test_reentrant_context_not_allowed():
 
 
 @mark.asyncio
-async def test_subscription_iterator_is_async():
+async def test_subscription_iterator_is_async() -> None:
     async with ctx.scope("test"):
         subscription = ctx.subscribe(OrderCreated)
 
@@ -436,7 +439,7 @@ async def test_subscription_iterator_is_async():
 
 
 @mark.asyncio
-async def test_events_with_subscribers_joining_late():
+async def test_events_with_subscribers_joining_late() -> None:
     async with ctx.scope("test"):
         early_events = []
         late_events = []
@@ -444,7 +447,7 @@ async def test_events_with_subscribers_joining_late():
         # Create early subscription before spawning task
         early_subscription = ctx.subscribe(OrderCreated)
 
-        async def early_subscriber():
+        async def early_subscriber() -> None:
             async for event in early_subscription:
                 early_events.append(event)
                 if len(early_events) >= 4:
@@ -465,7 +468,7 @@ async def test_events_with_subscribers_joining_late():
         late_subscription = ctx.subscribe(OrderCreated)
 
         # Start late subscriber
-        async def late_subscriber():
+        async def late_subscriber() -> None:
             async for event in late_subscription:
                 late_events.append(event)
                 if len(late_events) >= 2:
@@ -508,7 +511,7 @@ _SKIPPED_TIMEOUT: float = 0.25
 
 
 @mark.asyncio
-async def test_events_are_not_delivered_to_sibling_scopes():
+async def test_events_are_not_delivered_to_sibling_scopes() -> None:
     received: dict[str, OrderCreated | None] = {}
     subscribed = asyncio.Event()
 
@@ -530,7 +533,7 @@ async def test_events_are_not_delivered_to_sibling_scopes():
 
 
 @mark.asyncio
-async def test_broadcast_events_reach_sibling_scopes():
+async def test_broadcast_events_reach_sibling_scopes() -> None:
     received: dict[str, OrderCreated | None] = {}
     subscribed = asyncio.Event()
 
@@ -555,7 +558,7 @@ async def test_broadcast_events_reach_sibling_scopes():
 
 
 @mark.asyncio
-async def test_broadcast_events_do_not_cross_isolated_scopes():
+async def test_broadcast_events_do_not_cross_isolated_scopes() -> None:
     received: dict[str, OrderCreated | None] = {}
     subscribed = asyncio.Event()
 
@@ -582,7 +585,7 @@ async def test_broadcast_events_do_not_cross_isolated_scopes():
 
 
 @mark.asyncio
-async def test_events_are_delivered_to_enclosing_scopes():
+async def test_events_are_delivered_to_enclosing_scopes() -> None:
     async with ctx.scope("server"):
         subscription = ctx.subscribe(OrderCreated)
 
@@ -600,7 +603,7 @@ async def test_events_are_delivered_to_enclosing_scopes():
 
 
 @mark.asyncio
-async def test_events_are_not_delivered_to_nested_scopes():
+async def test_events_are_not_delivered_to_nested_scopes() -> None:
     received: dict[str, OrderCreated | None] = {}
     subscribed = asyncio.Event()
 
@@ -622,7 +625,7 @@ async def test_events_are_not_delivered_to_nested_scopes():
 
 
 @mark.asyncio
-async def test_events_are_delivered_within_spawned_tasks():
+async def test_events_are_delivered_within_spawned_tasks() -> None:
     async with ctx.scope("server"):
         subscription = ctx.subscribe(OrderCreated)
 
@@ -636,7 +639,7 @@ async def test_events_are_delivered_within_spawned_tasks():
 
 
 @mark.asyncio
-async def test_skipped_events_do_not_block_later_delivery():
+async def test_skipped_events_do_not_block_later_delivery() -> None:
     received: dict[str, OrderCreated | None] = {}
     subscribed = asyncio.Event()
 
@@ -663,7 +666,7 @@ async def test_skipped_events_do_not_block_later_delivery():
 
 
 @mark.asyncio
-async def test_subscription_ends_when_isolated_scope_exits():
+async def test_subscription_ends_when_isolated_scope_exits() -> None:
     # the nested scope owns both the bus and the task consuming the subscription,
     # so closing the bus on its exit is what lets the task group join that task
     subscribed = asyncio.Event()
@@ -686,7 +689,7 @@ async def test_subscription_ends_when_isolated_scope_exits():
 
 
 @mark.asyncio
-async def test_subscription_delivers_pending_event_before_ending():
+async def test_subscription_delivers_pending_event_before_ending() -> None:
     # a scope exiting must not discard an event which already arrived
     received: list[OrderCreated] = []
 
@@ -697,7 +700,7 @@ async def test_subscription_delivers_pending_event_before_ending():
     async with ctx.scope("root"):
         async with ctx.scope("nested", isolated=True):
             ctx.spawn(consumer)
-            await _until(lambda: ContextEvents._context.get()._threads != {})
+            await _until(lambda: ContextEvents._context.get()._threads != {})  # noqa: SLF001
             ctx.send(OrderCreated(order_id="delivered", amount=1.0))
 
     assert received == [OrderCreated(order_id="delivered", amount=1.0)]
@@ -731,7 +734,7 @@ async def test_subscription_is_bound_to_the_subscribing_scope() -> None:
 
     async with ctx.scope("scope"):
         task: Task[None] = ctx.spawn(consume)
-        await _until(lambda: bool(ContextEvents._context.get()._threads))
+        await _until(lambda: bool(ContextEvents._context.get()._threads))  # noqa: SLF001
         ctx.send(OrderCreated(order_id="order", amount=42.0))
         await task
 
@@ -966,7 +969,7 @@ async def test_cancelled_iteration_keeps_the_events_which_arrive_meanwhile() -> 
 
 
 @mark.asyncio
-async def test_send_from_another_thread_reaches_subscribers():
+async def test_send_from_another_thread_reaches_subscribers() -> None:
     async with ctx.scope("test"):
         subscription = ctx.subscribe(OrderCreated)
 

@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from contextvars import ContextVar, Token
 from random import Random
 from types import TracebackType
-from typing import Any, ClassVar, Literal, Self, final
+from typing import ClassVar, Literal, Self, final, override
 from uuid import UUID
 
 from haiway.context.types import ContextMissing
@@ -152,15 +152,18 @@ class ContextIdentifier:
     def is_root(self) -> bool:
         return self.scope_id == self.parent_id
 
+    @override
     def __str__(self) -> str:
         return self.unique_name
 
-    def __eq__(self, other: Any) -> bool:
+    @override
+    def __eq__(self, other: object) -> bool:
         if not isinstance(other, self.__class__):
             return False
 
         return self.scope_id == other.scope_id
 
+    @override
     def __hash__(self) -> int:
         return hash(self.scope_id)
 

@@ -29,12 +29,12 @@ from typing import (
     NoReturn,
     Protocol,
     TypeVar,
-    cast,
     final,
     get_args,
     get_origin,
     get_type_hints,
     is_typeddict,
+    override,
 )
 
 from haiway import types as haiway_types
@@ -125,7 +125,7 @@ def _slot_names(
     /,
 ) -> tuple[str, ...]:
     # the slots of the class and of its bases, the ones of a base first
-    return tuple(
+    return tuple(  # ty: ignore[unsound-return] - an untyped namespace
         name for cls in reversed(type(self).__mro__) for name in cls.__dict__.get("__slots__", ())
     )
 
@@ -228,7 +228,7 @@ class AttributeAnnotation(Protocol):
     def metadata(self) -> AttributeMetadata: ...
 
     @property
-    def base(self) -> Any: ...
+    def base(self) -> Any: ...  # noqa: ANN401 - a class, a special form or a generic alias
 
     @property
     def alias(self) -> str | None: ...
@@ -283,8 +283,8 @@ class _Composition:
 
     def __call__(
         self,
-        value: Any,
-    ) -> Any:
+        value: object,
+    ) -> object:
         for step in self.steps:
             value = step(value)
 
@@ -441,10 +441,10 @@ class AttributeMetadata:
                 required = False
 
             elif isinstance(annotation, Verifier):
-                verifiers.append(cast(Verifier[Any], annotation).verifier)
+                verifiers.append(annotation.verifier)
 
             elif isinstance(annotation, Validator):
-                validators.append(cast(Validator[Any], annotation).validator)
+                validators.append(annotation.validator)
 
             elif isinstance(annotation, Meta):
                 meta = annotation
@@ -522,7 +522,7 @@ class _MetadataAnnotation:
     ) -> AttributeAnnotation:
         if not annotations:
             # every class holding metadata is a complete annotation, this one is not
-            return cast(AttributeAnnotation, self)  # nothing to apply
+            return self  # ty: ignore[invalid-explicit-return] - nothing to apply
 
         metadata: AttributeMetadata
         validating: Validating[Any] | None
@@ -539,7 +539,7 @@ class _MetadataAnnotation:
     def _with_metadata(
         self,
         metadata: AttributeMetadata,
-    ) -> Any:
+    ) -> AttributeAnnotation:
         # the same annotation holding other metadata
         cls: type[Any] = type(self)
         annotation: Any = object.__new__(cls)
@@ -573,15 +573,15 @@ class _ConstantAttribute[Name: str](_MetadataAnnotation):
         assign(self, "metadata", metadata)
 
 
-def _iterable_snapshot(value: Any) -> Any:
+def _iterable_snapshot(value: object) -> object:
     # only unordered or single use iterables need normalization, anything else
     # is passed through to be validated (or rejected) as a sequence
     if isinstance(value, Iterable) and not isinstance(
         value, Sequence | str | bytes | bytearray | memoryview
     ):
-        return tuple(cast(Iterable[Any], value))
+        return tuple(value)
 
-    return cast(Any, value)
+    return value
 
 
 @final
@@ -597,7 +597,7 @@ class AnyAttribute(_ConstantAttribute[Literal["Any"]]):
         super().__init__(type_name=type_name, metadata=metadata)
 
     @property
-    def base(self) -> Any:
+    def base(self) -> object:
         return typing.Any
 
 
@@ -652,7 +652,7 @@ class AliasAttribute:
         return f"{self.module}.{self.type_alias}"
 
     @property
-    def base(self) -> Any:
+    def base(self) -> object:
         assert self._resolved is not None  # nosec: B101
         return self._resolved.base
 
@@ -755,7 +755,7 @@ class MissingAttribute(_ConstantAttribute[Literal["Missing"]]):
         super().__init__(type_name=type_name, metadata=metadata)
 
     @property
-    def base(self) -> Any:  # the sentinel - it is its own type
+    def base(self) -> object:  # the sentinel - it is its own type
         return haiway_types.Missing
 
 
@@ -790,7 +790,7 @@ class LiteralAttribute(_MetadataAnnotation):
     def __init__(
         self,
         *,
-        base: Any,
+        base: object,
         values: Sequence[Any],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
@@ -1181,7 +1181,7 @@ class ValidableAttribute:
         return self.attribute.type_name
 
     @property
-    def base(self) -> Any:
+    def base(self) -> object:
         return self.attribute.base
 
     @property
@@ -1241,7 +1241,7 @@ def _tuple_elements(
 
 @final
 class ObjectAttribute(_MetadataAnnotation):
-    base: Any
+    base: type
     parameters: Sequence[AttributeAnnotation]
     attributes: Mapping[str, AttributeAnnotation]
     metadata: AttributeMetadata
@@ -1255,7 +1255,7 @@ class ObjectAttribute(_MetadataAnnotation):
     def __init__(
         self,
         *,
-        base: Any,
+        base: type,
         parameters: Sequence[AttributeAnnotation] = (),
         attributes: Mapping[str, AttributeAnnotation],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
@@ -1272,7 +1272,7 @@ class ObjectAttribute(_MetadataAnnotation):
 
 @final
 class TypedDictAttribute(_MetadataAnnotation):
-    base: Any
+    base: type
     parameters: Sequence[AttributeAnnotation]
     attributes: Mapping[str, AttributeAnnotation]
     metadata: AttributeMetadata
@@ -1290,7 +1290,7 @@ class TypedDictAttribute(_MetadataAnnotation):
     def __init__(
         self,
         *,
-        base: Any,
+        base: type,
         parameters: Sequence[AttributeAnnotation] = (),
         attributes: Mapping[str, AttributeAnnotation],
         metadata: AttributeMetadata = _DEFAULT_METADATA,
@@ -1330,7 +1330,7 @@ class FunctionAttribute(_MetadataAnnotation):
     def __init__(
         self,
         *,
-        base: Any,
+        base: object,
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
         assign(self, "base", base)
@@ -1338,7 +1338,7 @@ class FunctionAttribute(_MetadataAnnotation):
 
     @property
     def type_name(self) -> str:
-        return self.base.__name__
+        return self.base.__name__  # ty: ignore[unsound-return] - a name is a str
 
     @property
     def signature(self) -> FunctionSignature | None:
@@ -1431,12 +1431,14 @@ class ProtocolSignature:
 type FunctionSignature = CallableSignature | ProtocolSignature
 
 
-def _unpacked(argument: Any, /) -> bool:
-    return get_origin(argument) is typing.Unpack or getattr(argument, "__unpacked__", False)
+def _unpacked(argument: object, /) -> bool:
+    return get_origin(argument) is typing.Unpack or getattr(  # ty: ignore[unsound-return] - a flag of a generic alias
+        argument, "__unpacked__", False
+    )
 
 
 def _function_signature(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> FunctionSignature | None:
     # only the shape of the signature is checked, argument types stay unresolved
@@ -1450,7 +1452,7 @@ def _function_signature(
 
     signature: Any = arguments[0]
     if isinstance(signature, list | tuple):
-        listed: Sequence[Any] = cast(Sequence[Any], signature)
+        listed: Sequence[Any] = signature
         # an unpacked TypeVarTuple stands for any number of further arguments
         fixed: int = sum(1 for argument in listed if not _unpacked(argument))
         return _callable_signature(fixed, extensible=fixed < len(listed))
@@ -1475,7 +1477,7 @@ def _callable_signature(
 
 
 def is_callback_protocol(
-    annotation: Any,
+    annotation: Any,  # noqa: ANN401 - whatever an annotation may be
     /,
 ) -> bool:
     """
@@ -1504,7 +1506,7 @@ def _protocol_signature(
     call: Any = inspect.getattr_static(protocol, "__call__")
     function: Any = call
     if isinstance(call, staticmethod | classmethod):
-        function = cast(Any, call).__func__
+        function = call.__func__
     parameters: tuple[inspect.Parameter, ...] = tuple(
         inspect.signature(
             function,
@@ -1546,7 +1548,7 @@ class UnionAttribute(_MetadataAnnotation):
     def __init__(
         self,
         *,
-        base: Any,
+        base: object,
         alternatives: Sequence[AttributeAnnotation] = (),
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
@@ -1573,7 +1575,7 @@ class CustomAttribute(_MetadataAnnotation):
     def __init__(
         self,
         *,
-        base: Any,
+        base: object,
         parameters: Sequence[AttributeAnnotation] = (),
         metadata: AttributeMetadata = _DEFAULT_METADATA,
     ) -> None:
@@ -1583,7 +1585,7 @@ class CustomAttribute(_MetadataAnnotation):
 
     @property
     def type_name(self) -> str:
-        return self.base.__qualname__
+        return self.base.__qualname__  # ty: ignore[unsound-return] - a name is a str
 
 
 @final
@@ -1659,6 +1661,7 @@ class _OwnReference:
             for argument, parameters in zip(arguments, self.standing_for, strict=True)
         )
 
+    @override
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, _OwnReference)
@@ -1666,6 +1669,7 @@ class _OwnReference:
             and self.standing_for == other.standing_for
         )
 
+    @override
     def __hash__(self) -> int:
         return hash((id(self.origin), self.standing_for))
 
@@ -1678,13 +1682,14 @@ class _TypeKey:
 
     def __init__(
         self,
-        origin: Any,
+        origin: object,
         arguments: Sequence[AttributeAnnotation] = (),
     ) -> None:
         self.origin: Any = origin
         # by their text - an argument resolved again is another record, holding the same
         self.arguments: str = ", ".join(str(argument) for argument in arguments)
 
+    @override
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, _TypeKey)
@@ -1692,6 +1697,7 @@ class _TypeKey:
             and self.arguments == other.arguments
         )
 
+    @override
     def __hash__(self) -> int:
         return hash((id(self.origin), self.arguments))
 
@@ -1714,6 +1720,7 @@ class _AliasUse:
         self.arguments: tuple[AttributeAnnotation, ...] = arguments
         self.references: frozenset[_OwnReference] = references
 
+    @override
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, _AliasUse)
@@ -1726,6 +1733,7 @@ class _AliasUse:
             )
         )
 
+    @override
     def __hash__(self) -> int:
         return hash(
             (
@@ -1900,8 +1908,8 @@ class _Resolution:
 
 
 def _equivalent(
-    left: Any,
-    right: Any,
+    left: Any,  # noqa: ANN401 - told apart below
+    right: Any,  # noqa: ANN401 - told apart below
     /,
     assumed: set[tuple[int, int]],
 ) -> bool:
@@ -1918,7 +1926,7 @@ def _equivalent(
             pairs = None
 
         case tuple() | list():
-            elements: Sequence[Any] = cast(Sequence[Any], left)
+            elements: Sequence[Any] = left
             pairs = zip(elements, right, strict=True) if len(elements) == len(right) else None
 
         case AliasAttribute():
@@ -1937,7 +1945,7 @@ def _equivalent(
             pairs = ((getattr(left, name), getattr(right, name)) for name in _slot_names(left))
 
         case _:
-            return left == right
+            return left == right  # ty: ignore[unsound-return] - told by the values compared
 
     assumed.add(compared)
     return pairs is not None and all(
@@ -1950,7 +1958,7 @@ def _generic_origin(cls: type[Any], /) -> type[Any]:
     return cls.__dict__.get("__origin__", cls)
 
 
-def _declared_parameter(argument: Any, /) -> Any | None:
+def _declared_parameter(argument: object, /) -> object | None:
     # the parameter an argument stands for, `*Ts` for the variadic one - nothing if it
     # is an argument of any other kind
     if get_origin(argument) is typing.Unpack:
@@ -2031,7 +2039,7 @@ def resolve_self_attribute(
 
 
 def _declared_self_attribute(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> ObjectAttribute | None:
     """The resolved attribute of a class, when it is the one that class declared.
@@ -2068,7 +2076,7 @@ def _declared_self_attribute(
     return self_attribute
 
 
-def _variadic_parameter(argument: Any, /) -> str | None:
+def _variadic_parameter(argument: object, /) -> str | None:
     # the name of the variadic parameter an unpacked argument stands for, `*Ts`
     if get_origin(argument) is typing.Unpack:
         unpacked: Any = get_args(argument)[0]
@@ -2078,7 +2086,7 @@ def _variadic_parameter(argument: Any, /) -> str | None:
     return None
 
 
-def _unpacked_tuple(argument: Any, /) -> Sequence[Any] | None:
+def _unpacked_tuple(argument: object, /) -> Sequence[Any] | None:
     # the arguments of an unpacked tuple, `*tuple[int, str]` or `*tuple[int, ...]` - also
     # as a type alias of one, `*IntTuple`
     unpacked: Any = argument
@@ -2106,7 +2114,7 @@ def _unpacked_tuple(argument: Any, /) -> Sequence[Any] | None:
 
 
 def _resolve_tuple(  # noqa: C901
-    annotation: Any,
+    annotation: Any,  # noqa: ANN401 - a tuple with its arguments, a runtime form
     resolution: _Resolution,
     /,
 ) -> AttributeAnnotation:
@@ -2197,7 +2205,7 @@ def _resolve_tuple(  # noqa: C901
         # any number of the one type is what `tuple[X, ...]` is
         assert variadic_base is not None  # nosec: B101
         return SequenceAttribute(
-            base=Sequence[variadic_base()],
+            base=Sequence[variadic_base()],  # ty: ignore[invalid-type-form] - a runtime form
             values=variadic,
         )
 
@@ -2211,7 +2219,7 @@ def _resolve_tuple(  # noqa: C901
 
 
 def _resolve_forward_reference(
-    resolved: Any,
+    resolved: object,
     resolution: _Resolution,
     /,
 ) -> AttributeAnnotation:
@@ -2244,7 +2252,7 @@ def _resolve_forward_reference(
 
 
 def _resolve_parameters(
-    annotation: Any,
+    annotation: object,
     resolution: _Resolution,
     /,
 ) -> Sequence[AttributeAnnotation]:
@@ -2255,7 +2263,7 @@ def _evaluate_forward_ref(
     annotation: ForwardRef | str,
     resolution: _Resolution,
     /,
-) -> Any:
+) -> object:
     try:
         if isinstance(annotation, ForwardRef):
             try:  # within what the reference was made in, when it knows that
@@ -2272,7 +2280,7 @@ def _evaluate_forward_ref(
 
 
 def _resolve_literal(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> AttributeAnnotation:
     return LiteralAttribute(
@@ -2346,7 +2354,7 @@ def _alias_scope(
 
 def _resolve_alias_value(
     annotation: typing.TypeAliasType,
-    value: Any,
+    value: object,
     resolution: _Resolution,
     /,
 ) -> AttributeAnnotation:
@@ -2398,7 +2406,9 @@ def _alias_parameters(
             unspecialized: _Resolution = resolution.within_alias(alias).given(parameters)
             for parameter, argument in unspecialized_bindings(alias):
                 parameters[parameter.__name__] = _resolve_attribute(
-                    tuple[*argument] if isinstance(parameter, typing.TypeVarTuple) else argument,
+                    tuple[*argument]  # ty: ignore[invalid-type-form] - a runtime form
+                    if isinstance(parameter, typing.TypeVarTuple)
+                    else argument,
                     unspecialized,
                 )
 
@@ -2447,7 +2457,7 @@ def _alias_parameters(
                     parameters[parameter.__name__] = _resolve_attribute(
                         # the arguments of a variadic one as the tuple of them, the parameter
                         # of an unspecialized class as what it stands for
-                        tuple[*argument]
+                        tuple[*argument]  # ty: ignore[invalid-type-form] - a runtime form
                         if isinstance(parameter, typing.TypeVarTuple)
                         else unspecialized_type(argument)
                         if isinstance(argument, typing.ParamSpec)
@@ -2466,7 +2476,7 @@ def _checked_type(
     given: AttributeAnnotation,
     pending_aliases: Mapping[AliasAttribute, typing.TypeAliasType | _AliasUse],
     /,
-) -> Any:
+) -> object:
     # what a bound is checked against - an alias still being resolved stands for nothing yet,
     # it is checked as the alias it is a placeholder of, given what that one was given
     if not isinstance(given, AliasAttribute) or given.is_resolved:
@@ -2568,11 +2578,11 @@ def _resolve_type_alias(
     # checked before the guards are asked, which hold what was resolved as a whole annotation
     _refuse_nested_annotated(annotation)
 
-    alias: typing.TypeAliasType = (
+    alias: typing.TypeAliasType = (  # ty: ignore[invalid-assignment] - a class by the stub
         annotation
         if isinstance(annotation, typing.TypeAliasType)
         # resolved here only when its origin is an alias
-        else cast(typing.TypeAliasType, get_origin(annotation))
+        else get_origin(annotation)
     )
     if alias.__type_params__:
         return _resolve_generic_type_alias(
@@ -2605,10 +2615,10 @@ def _resolve_type_alias(
 
 
 def _specialized_callable(
-    annotation: Any,
+    annotation: object,
     resolved_parameters: Mapping[str, AttributeAnnotation],
     /,
-) -> Any:
+) -> object:
     # a `Callable` taking the parameters of a `ParamSpec` is read as the one taking what
     # the specialization gave it - the signature is checked the same way a plain one is
     arguments: tuple[Any, ...] = get_args(annotation)
@@ -2629,7 +2639,7 @@ def _specialized_callable(
 
     taken: Any = given.base
     if isinstance(taken, tuple):
-        specialized: Any = [*leading, *cast(tuple[Any, ...], taken)]
+        specialized: Any = [*leading, *taken]
 
     elif not leading and (taken is Ellipsis or isinstance(taken, typing.ParamSpec)):
         specialized = taken
@@ -2645,10 +2655,10 @@ def _specialized_callable(
 
 
 def _given_type(
-    origin_type: Any,
+    origin_type: type[Any],
     given: AttributeAnnotation,
     /,
-) -> Any:
+) -> object:
     # an alias still being resolved stands for nothing a class can be specialized with yet -
     # it is given to the class within its own value, through another alias
     if isinstance(given, AliasAttribute) and not given.is_resolved:
@@ -2661,7 +2671,7 @@ def _given_type(
 
 
 def _resolved_alias_arguments(
-    origin_type: Any,
+    origin_type: type[Any],
     arguments: Sequence[Any],
     resolved_parameters: Mapping[str, AttributeAnnotation],
     /,
@@ -2694,7 +2704,7 @@ def _resolved_alias_arguments(
 
 
 def _own_attribute(
-    origin_type: Any,
+    origin_type: type[Any],
     annotation: GenericAlias,
     own_references: Mapping[_OwnReference, AttributeAnnotation],
     /,
@@ -2792,7 +2802,7 @@ def _resolve_generic_alias(  # noqa: PLR0911
 
 
 def _resolve_typeddict(
-    annotation: Any,
+    annotation: type[Any],
     arguments: Sequence[Any],
     resolution: _Resolution,
     /,
@@ -2896,7 +2906,7 @@ _CONSTANT_ATTRIBUTES: Final[Mapping[Any, AttributeAnnotation]] = {
 
 
 def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
-    annotation: Any,
+    annotation: object,
     resolution: _Resolution,
     /,
 ) -> AttributeAnnotation:
@@ -2912,7 +2922,7 @@ def _resolve_type(  # noqa: C901, PLR0911, PLR0912, PLR0915
 
     match subject:
         # what Self refers to within the class or TypedDict being resolved
-        case typing.Self if resolution.own is not None:  # pyright: ignore[reportUnknownMemberType]
+        case typing.Self if resolution.own is not None:
             return resolution.own
 
         case typeddict if any(check(typeddict) for check in _TYPEDDICT_CHECKS):
@@ -3089,7 +3099,7 @@ _PARAMETER_WRAPPING_FORMS: Final[frozenset[Any]] = frozenset(
 
 
 def refuse_nested_annotated(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> None:
     """
@@ -3114,7 +3124,7 @@ def refuse_nested_annotated(
 
 
 def _refuse_nested_annotated(
-    annotation: Any,
+    annotation: object,
     /,
     *,
     union: bool = False,
@@ -3124,7 +3134,7 @@ def _refuse_nested_annotated(
 
 
 def _nested_annotated(
-    annotation: Any,
+    annotation: object,
     /,
     *,
     union: bool = False,
@@ -3141,7 +3151,7 @@ def _nested_annotated(
 
 
 def _raise_nested_annotated(
-    annotation: Any,
+    annotation: object,
     /,
     reason: str,
     *,
@@ -3154,15 +3164,13 @@ def _raise_nested_annotated(
 
 
 def _nests_annotated(
-    annotation: Any,
+    annotation: object,
     /,
     visited: set[int],
 ) -> bool:
     # whether an `Annotated` stands anywhere within an annotation, through aliases
     if isinstance(annotation, list | tuple):
-        return any(
-            _nests_annotated(element, visited) for element in cast(Iterable[Any], annotation)
-        )
+        return any(_nests_annotated(element, visited) for element in annotation)
 
     if is_annotated(annotation):
         return True
@@ -3180,7 +3188,7 @@ def _nests_annotated(
 
 
 def _refuse_nested_annotated_in_callback(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> None:
     if _nests_annotated(get_args(annotation), set()):
@@ -3192,7 +3200,7 @@ def _refuse_nested_annotated_in_callback(
 
 
 def _declares_required(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> bool:
     # python knows `Required` of a key by looking at the annotation itself, through no
@@ -3211,7 +3219,7 @@ def _declares_required(
 
 
 def _qualified(
-    qualifier: Any,
+    qualifier: object,
     attribute: AttributeAnnotation,
     /,
 ) -> AttributeAnnotation:
@@ -3340,7 +3348,7 @@ def _typed_dict_has_sensitive_keys(
 
 
 def resolve_annotation_attribute(
-    annotation: Any,
+    annotation: object,
     /,
     module: str,
     resolved_parameters: Mapping[str, AttributeAnnotation],
@@ -3353,7 +3361,7 @@ def resolve_annotation_attribute(
 
 
 def resolve_attribute(
-    annotation: Any,
+    annotation: object,
     /,
     module: str,
     resolved_parameters: Mapping[str, AttributeAnnotation],
@@ -3366,7 +3374,7 @@ def resolve_attribute(
 
 
 def _resolve_annotation_attribute(
-    annotation: Any,
+    annotation: Any,  # noqa: ANN401 - whatever an annotation may be
     resolution: _Resolution,
     /,
 ) -> AttributeAnnotation:
@@ -3422,7 +3430,7 @@ def _resolve_annotation_attribute(
 
 
 def _resolve_attribute(  # noqa: C901, PLR0911, PLR0912
-    annotation: Any,
+    annotation: Any,  # noqa: ANN401 - whatever an annotation may be
     resolution: _Resolution,
     /,
 ) -> AttributeAnnotation:
@@ -3484,7 +3492,7 @@ def _resolve_attribute(  # noqa: C901, PLR0911, PLR0912
         case typing.Literal:
             return _resolve_literal(annotation)
 
-        case collections_abc.Callable | typing.Callable:  # pyright: ignore[reportUnknownMemberType]
+        case collections_abc.Callable | typing.Callable:
             if _nests_annotated(get_args(annotation), set()):
                 _raise_nested_annotated(
                     annotation,

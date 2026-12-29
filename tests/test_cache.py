@@ -1,5 +1,5 @@
 from asyncio import CancelledError, run, sleep
-from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Hashable
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Hashable
 from contextlib import asynccontextmanager
 from inspect import iscoroutinefunction
 from threading import Thread
@@ -36,7 +36,7 @@ async def _wait_for(condition: Callable[[], bool], attempts: int = 20) -> None:
 
 
 @mark.asyncio
-async def test_async_returns_cache_value_with_same_argument(fake_random: Callable[[], int]):
+async def test_async_returns_cache_value_with_same_argument(fake_random: Callable[[], int]) -> None:
     @cache
     async def randomized(_: str, /) -> int:
         return fake_random()
@@ -46,7 +46,9 @@ async def test_async_returns_cache_value_with_same_argument(fake_random: Callabl
 
 
 @mark.asyncio
-async def test_async_returns_fresh_value_with_different_argument(fake_random: Callable[[], int]):
+async def test_async_returns_fresh_value_with_different_argument(
+    fake_random: Callable[[], int],
+) -> None:
     @cache
     async def randomized(_: str, /) -> int:
         return fake_random()
@@ -56,7 +58,7 @@ async def test_async_returns_fresh_value_with_different_argument(fake_random: Ca
 
 
 @mark.asyncio
-async def test_async_returns_fresh_value_with_limit_exceed(fake_random: Callable[[], int]):
+async def test_async_returns_fresh_value_with_limit_exceed(fake_random: Callable[[], int]) -> None:
     @cache(limit=1)
     async def randomized(_: str, /) -> int:
         return fake_random()
@@ -67,7 +69,9 @@ async def test_async_returns_fresh_value_with_limit_exceed(fake_random: Callable
 
 
 @mark.asyncio
-async def test_async_returns_same_value_with_repeating_argument(fake_random: Callable[[], int]):
+async def test_async_returns_same_value_with_repeating_argument(
+    fake_random: Callable[[], int],
+) -> None:
     @cache(limit=2)
     async def randomized(_: str, /) -> int:
         return fake_random()
@@ -84,7 +88,7 @@ async def test_async_returns_same_value_with_repeating_argument(fake_random: Cal
 @mark.asyncio
 async def test_async_returns_fresh_value_with_expiration_time_exceed(
     fake_random: Callable[[], int],
-):
+) -> None:
     @cache(expiration=0.01)
     async def randomized(_: str, /) -> int:
         return fake_random()
@@ -96,7 +100,7 @@ async def test_async_returns_fresh_value_with_expiration_time_exceed(
 
 
 @mark.asyncio
-async def test_async_expiration_does_not_cancel_task():
+async def test_async_expiration_does_not_cancel_task() -> None:
     @cache(expiration=0.01)
     async def randomized(_: str, /) -> int:
         try:
@@ -109,7 +113,7 @@ async def test_async_expiration_does_not_cancel_task():
 
 
 @mark.asyncio
-async def test_async_fails_with_error():
+async def test_async_fails_with_error() -> None:
     @cache(expiration=0.02)
     async def randomized(_: str, /) -> int:
         raise FakeException()
@@ -119,7 +123,7 @@ async def test_async_fails_with_error():
 
 
 @mark.asyncio
-async def test_async_clear_cache_returns_fresh_value(fake_random: Callable[[], int]):
+async def test_async_clear_cache_returns_fresh_value(fake_random: Callable[[], int]) -> None:
     @cache
     async def randomized(_: str, /) -> int:
         return fake_random()
@@ -169,13 +173,13 @@ async def test_external_cache_persists_results_once() -> None:
 
 @mark.asyncio
 async def test_external_cache_clear_supports_key_and_global_flush() -> None:
-    backend: dict[str, int] = {}
+    backend: dict[str, str] = {}
     cleared_keys: list[str | None] = []
 
-    async def read_from_store(key: str) -> int | None:
+    async def read_from_store(key: str) -> str | None:
         return backend.get(key)
 
-    async def write_to_store(key: str, value: int) -> None:
+    async def write_to_store(key: str, value: str) -> None:
         backend[key] = value
 
     async def clear_from_store(key: str | None) -> None:
@@ -275,7 +279,7 @@ async def test_external_cache_writes_while_disposables_are_prepared() -> None:
     computed: list[int] = []
 
     @asynccontextmanager
-    async def preparing() -> AsyncIterator[tuple[()]]:
+    async def preparing() -> AsyncGenerator[tuple[()]]:
         # spawning scoped tasks is refused while disposables are prepared
         computed.append(await compute("alpha"))
         yield ()
@@ -311,7 +315,7 @@ async def test_external_cache_writes_before_returning_outside_of_any_scope() -> 
     assert backend == {"cache:alpha": 5}
 
 
-def test_local_cache_is_consistent_across_threads():
+def test_local_cache_is_consistent_across_threads() -> None:
     @cache(limit=4, expiration=0.0005)
     async def cached(value: int) -> int:
         return value

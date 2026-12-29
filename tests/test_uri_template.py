@@ -138,7 +138,7 @@ def test_template_is_immutable_hashable_and_printable() -> None:
     template = URITemplate.of("/items/{id}")
 
     with pytest.raises(AttributeError):
-        template.template = "/other"  # pyright: ignore[reportAttributeAccessIssue]
+        template.template = "/other"  # ty: ignore[invalid-assignment]
 
     assert hash(template) == hash(URITemplate.of("/items/{id}"))
     assert str(template) == "/items/{id}"
@@ -149,7 +149,7 @@ def test_match_result_is_immutable() -> None:
 
     assert matched is not None
     with pytest.raises(AttributeError):
-        matched["id"] = "2"  # pyright: ignore[reportIndexIssue]
+        matched["id"] = "2"
 
 
 @pytest.mark.parametrize(
@@ -473,15 +473,16 @@ def test_parameter_names_never_collide_with_undeclared_query_keys() -> None:
 
 
 def test_template_caches_are_bounded() -> None:
-    for index in range(template_module._CACHE_SIZE * 2):  # pyright: ignore[reportPrivateUsage]
+    for index in range(template_module._CACHE_SIZE * 2):  # noqa: SLF001
         URITemplate.of(f"/items/{index}/{{id}}").match(f"/items/{index}/1")
 
     for cache in (
-        template_module._parse,  # pyright: ignore[reportPrivateUsage]
-        template_module._pattern,  # pyright: ignore[reportPrivateUsage]
+        template_module._parse,  # noqa: SLF001
+        template_module._pattern,  # noqa: SLF001
     ):
         info = cache.cache_info()
-        assert info.maxsize == template_module._CACHE_SIZE  # pyright: ignore[reportPrivateUsage]
+        assert info.maxsize == template_module._CACHE_SIZE  # noqa: SLF001
+        assert info.maxsize is not None
         assert info.currsize <= info.maxsize
 
 

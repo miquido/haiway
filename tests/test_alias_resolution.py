@@ -1,6 +1,6 @@
 from collections.abc import Callable, Mapping, Sequence
 from types import new_class
-from typing import Annotated, Any, NotRequired, TypedDict
+from typing import Annotated, Any, NotRequired, TypeAliasType, TypedDict
 
 import pytest
 
@@ -147,10 +147,10 @@ def test_generic_typed_dict_validates_type_arguments() -> None:
     _GenericBoxes(number={"value": 1}, text={"value": "x"})
 
     with pytest.raises(ValidationError):
-        _GenericBoxes(number={"value": "x"}, text={"value": "x"})
+        _GenericBoxes(number={"value": "x"}, text={"value": "x"})  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        _GenericBoxes(number={"value": 1}, text={"value": 1})
+        _GenericBoxes(number={"value": 1}, text={"value": 1})  # ty: ignore[invalid-argument-type]
 
 
 # two TypedDicts of the same name in the same module, one holding the other
@@ -184,7 +184,7 @@ def test_a_class_of_the_same_name_as_the_state_holding_it_is_not_taken_for_it() 
     assert holder(v=value).v is value
 
 
-def _inner_value() -> Any:
+def _inner_value() -> TypeAliasType:
     type Value = str
     return Value
 
@@ -192,7 +192,7 @@ def _inner_value() -> Any:
 _InnerValue: Any = _inner_value()
 
 
-def _outer_value() -> Any:
+def _outer_value() -> TypeAliasType:
     type Value = int | Sequence[_InnerValue]
     return Value
 
@@ -254,10 +254,10 @@ type _DescribedText = Annotated[str, Description("text")]
 # recursive aliases given to a bounded parameter, directly or through a parameter of another
 # alias - each satisfies the bound only when what is not its recursive use does
 type _Nested[T: int | tuple[Any, ...]] = tuple[T, ...]
-type _NestedOf[X] = _Nested[X]
+type _NestedOf[X] = _Nested[X]  # ty: ignore[invalid-type-arguments]
 type _IntTree = int | _Nested[_IntTree]
 type _IntTreeOf = int | _NestedOf[_IntTreeOf]
-type _TextTree = str | _Nested[_TextTree]
+type _TextTree = str | _Nested[_TextTree]  # ty: ignore[invalid-type-arguments]
 type _TextTreeOf = str | _NestedOf[_TextTreeOf]
 type _NestedTree[T] = T | _NestedOf[_NestedTree[T]]
 type _IntRows[*Ts] = int | _NestedOf[_IntRows[*Ts]]
@@ -267,7 +267,7 @@ type _TextCalls[**P] = str | _NestedOf[_TextCalls[P]]
 type _Identity[T] = T
 
 
-def _holder(annotation: Any, /) -> Any:
+def _holder(annotation: object, /) -> Any:  # noqa: ANN401 - a class made at runtime
     def body(namespace: dict[str, Any]) -> None:
         namespace["__module__"] = __name__
         namespace["__annotations__"] = {"v": annotation}
@@ -275,7 +275,7 @@ def _holder(annotation: Any, /) -> Any:
     return new_class("Holder", (State,), {}, body)
 
 
-def _refuses(holder: Any, value: Any, /) -> bool:
+def _refuses(holder: Callable[..., object], value: object, /) -> bool:
     try:
         holder(v=value)
 
@@ -344,7 +344,7 @@ def _none() -> int:
     ],
 )
 def test_a_generic_alias_given_its_arguments(
-    annotation: Any,
+    annotation: object,
     accepted: Sequence[Any],
     refused: Sequence[Any],
 ) -> None:
@@ -379,28 +379,28 @@ def test_a_generic_alias_converts_what_it_is_given() -> None:
 
 
 # declared by the tests, which see what the declaration raises
-def _list_of() -> Any:
+def _list_of() -> Any:  # noqa: ANN401 - a class made at runtime
     class ListOf[V](State):
         f: _Items[V]
 
     return ListOf
 
 
-def _reordered() -> Any:
+def _reordered() -> Any:  # noqa: ANN401 - a class made at runtime
     class Reordered[T, U](State):
         f: _Pairs[U, T]
 
     return Reordered[int, str]
 
 
-def _mixed() -> Any:
+def _mixed() -> Any:  # noqa: ANN401 - a class made at runtime
     class Mixed[T](State):
         f: _Pairs[str, T]
 
     return Mixed[int]
 
 
-def _keyed_by() -> Any:
+def _keyed_by() -> Any:  # noqa: ANN401 - a class made at runtime
     class KeyedBy[K](State):  # named as the parameter of the alias
         f: _Pairs[str, K]
 
@@ -418,8 +418,8 @@ def _keyed_by() -> Any:
 )
 def test_a_generic_alias_given_a_parameter_of_the_class(
     declare: Callable[[], Any],
-    accepted: Any,
-    refused: Any,
+    accepted: object,
+    refused: object,
 ) -> None:
     specialized: Any = declare()
 
@@ -436,7 +436,7 @@ def test_a_generic_alias_given_a_parameter_of_an_unspecialized_class() -> None:
 
 def test_a_bare_alias_is_not_given_a_parameter_of_the_class_of_its_name() -> None:
     class Holder[K](State):
-        f: _PairDefault  # pyright: ignore[reportMissingTypeArgument]
+        f: _PairDefault
 
     specialized: Any = Holder[int]
 
@@ -488,7 +488,7 @@ def test_a_generic_alias_as_a_key_of_a_typed_dict() -> None:
 
     Holder(plain={"k": (1,)})
     with pytest.raises(ValidationError):
-        Holder(plain={"k": ("a",)})
+        Holder(plain={"k": ("a",)})  # ty: ignore[invalid-argument-type]
 
 
 def test_a_generic_alias_as_a_key_of_a_generic_typed_dict_given_other_arguments() -> None:
@@ -498,14 +498,17 @@ def test_a_generic_alias_as_a_key_of_a_generic_typed_dict_given_other_arguments(
 
     Holder(number={"k": (1,)}, text={"k": ("a",)})
     with pytest.raises(ValidationError):
-        Holder(number={"k": ("a",)}, text={"k": ("a",)})
+        Holder(number={"k": ("a",)}, text={"k": ("a",)})  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValidationError):
-        Holder(number={"k": (1,)}, text={"k": (1,)})
+        Holder(number={"k": (1,)}, text={"k": (1,)})  # ty: ignore[invalid-argument-type]
 
 
 def test_a_generic_alias_as_a_parameter_and_the_annotated_return_of_a_function() -> None:
-    def function(value: _Items[int], text: Any) -> Annotated[_Items[str], Description("out")]:
-        return (text,)
+    def function(
+        value: _Items[int],
+        text: Any,  # noqa: ANN401 - the signature under test
+    ) -> Annotated[_Items[str], Description("out")]:
+        return (text,)  # ty: ignore[unsound-return]
 
     validated: Any = Function(function)
 
@@ -518,7 +521,7 @@ def test_a_generic_alias_as_a_parameter_and_the_annotated_return_of_a_function()
 
 def test_a_generic_alias_given_a_parameter_of_the_class_against_its_bound() -> None:
     class Holder[V](State):
-        f: _Number[V]
+        f: _Number[V]  # ty: ignore[invalid-type-arguments]
 
     assert Holder[int](f=(1,)).f == (1,)
     with pytest.raises(TypeError, match="_Number can't be specialized with 'str' - 'T' is bound"):
@@ -528,15 +531,15 @@ def test_a_generic_alias_given_a_parameter_of_the_class_against_its_bound() -> N
 @pytest.mark.parametrize(
     ("annotation", "message"),
     [
-        pytest.param(_Number[str], "_Number can't be specialized with 'str'", id="bound"),
+        pytest.param(_Number[str], "_Number can't be specialized with 'str'", id="bound"),  # ty: ignore[invalid-type-arguments]
         pytest.param(
             _Number[bool],
             "_Number can't be specialized with 'bool' - 'T' is bound to 'int'",
             id="bound-refusing-bool",
         ),
-        pytest.param(_Number[_Text], "_Number can't be specialized with '_Text'", id="bound-alias"),
+        pytest.param(_Number[_Text], "_Number can't be specialized with '_Text'", id="bound-alias"),  # ty: ignore[invalid-type-arguments]
         pytest.param(
-            _Number[_DescribedText],
+            _Number[_DescribedText],  # ty: ignore[invalid-type-arguments]
             "_Number can't be specialized with '_DescribedText'",
             id="bound-annotated-alias",
         ),
@@ -566,13 +569,13 @@ def test_a_generic_alias_given_a_parameter_of_the_class_against_its_bound() -> N
             id="bound-recursive-signature-alias-passed",
         ),
         pytest.param(
-            _Number[_Identity[str]],
+            _Number[_Identity[str]],  # ty: ignore[invalid-type-arguments]
             "_Number can't be specialized with '_Identity'",
             id="bound-alias-of-its-parameter",
         ),
-        pytest.param(_Choice[float], "'T' is constrained to 'int', 'str'", id="constraints"),
-        pytest.param(_Pairs[str], "_Pairs takes 2 type arguments, 1 given", id="arity"),
-        pytest.param(_Variadic[int, ...], "can't be specialized with '...'", id="ellipsis"),
+        pytest.param(_Choice[float], "'T' is constrained to 'int', 'str'", id="constraints"),  # ty: ignore[invalid-type-arguments]
+        pytest.param(_Pairs[str], "_Pairs takes 2 type arguments, 1 given", id="arity"),  # ty: ignore[invalid-type-arguments]
+        pytest.param(_Variadic[int, ...], "can't be specialized with '...'", id="ellipsis"),  # ty: ignore[invalid-type-form]
         pytest.param(
             _Items[Annotated[int, Description("x")]],
             "Annotated is allowed only as the outermost annotation",
@@ -580,7 +583,7 @@ def test_a_generic_alias_given_a_parameter_of_the_class_against_its_bound() -> N
         ),
     ],
 )
-def test_a_generic_alias_given_wrong_arguments_is_refused(annotation: Any, message: str) -> None:
+def test_a_generic_alias_given_wrong_arguments_is_refused(annotation: object, message: str) -> None:
     with pytest.raises(TypeError, match=message) as error:
         _holder(annotation)
 

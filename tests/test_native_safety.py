@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from datetime import date, datetime
 from datetime import time as clock
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Never, override
 
 import pytest
 
@@ -26,7 +26,8 @@ from haiway.attributes.state import StateMeta
 class _Lowered(str):
     __slots__ = ()
 
-    def lower(self) -> Any:
+    @override
+    def lower(self) -> int:  # ty: ignore[incompatible-method-override]
         return 12345
 
 
@@ -74,22 +75,25 @@ def test_bool_refuses_a_str_which_is_not_a_boolean(
 
 
 class _SpelledDatetime(datetime):
-    def isoformat(self, *args: Any, **kwargs: Any) -> Any:
+    @override
+    def isoformat(self, *args: object, **kwargs: object) -> int:  # ty: ignore[incompatible-method-override]
         return 12345
 
 
 class _SpelledDate(date):
-    def isoformat(self) -> Any:
+    @override
+    def isoformat(self) -> int:  # ty: ignore[incompatible-method-override]
         return 12345
 
 
 class _SpelledTime(clock):
-    def isoformat(self, *args: Any, **kwargs: Any) -> Any:
+    @override
+    def isoformat(self, *args: object, **kwargs: object) -> int:  # ty: ignore[incompatible-method-override]
         return 12345
 
 
-class _SpelledPath(type(Path())):
-    def as_posix(self) -> Any:
+class _SpelledPath(type(Path())):  # ty: ignore[unsupported-base]
+    def as_posix(self) -> int:
         return 12345
 
 
@@ -106,7 +110,7 @@ class _Spelled(State):
         pytest.param(_SpelledPath("/a"), id="path"),
     ),
 )
-def test_spelling_which_is_no_str_is_refused(value: Any) -> None:
+def test_spelling_which_is_no_str_is_refused(value: object) -> None:
     given = _Spelled(value=value)
 
     with pytest.raises(ValueError, match="Failed to encode") as encoding:
@@ -120,7 +124,8 @@ def test_spelling_which_is_no_str_is_refused(value: Any) -> None:
 
 
 class _GoodDatetime(datetime):
-    def isoformat(self, *args: Any, **kwargs: Any) -> str:
+    @override
+    def isoformat(self, *args: object, **kwargs: object) -> str:
         return "custom"
 
 
@@ -141,17 +146,20 @@ class _Entries(Mapping[str, Any]):
     def __init__(self, entries: Mapping[str, Any]) -> None:
         self._entries: Mapping[str, Any] = entries
 
-    def __getitem__(self, key: str) -> Any:
+    @override
+    def __getitem__(self, key: str) -> object:
         return self._entries[key]
 
+    @override
     def __iter__(self) -> Iterator[str]:
         return iter(self._entries)
 
+    @override
     def __len__(self) -> int:
         return len(self._entries)
 
 
-def _returns(cls: Any, key: Any) -> None:
+def _returns(cls: object, key: object) -> None:
     return None
 
 
@@ -163,7 +171,7 @@ def _returns(cls: Any, key: Any) -> None:
     ),
 )
 def test_hook_of_unexpected_key_which_returns_still_refuses(
-    given: Any,
+    given: object,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hook: Any = vars(importlib.import_module("haiway.attributes.state"))["_unexpected_key"]
@@ -203,31 +211,31 @@ def _root(error: BaseException) -> BaseException:
     return error
 
 
-def _equal_to_blank(blank: Any) -> Any:
+def _equal_to_blank(blank: object) -> object:
     return blank == _Pair.__new__(_Pair)
 
 
-def _equal_to_made(blank: Any) -> Any:
+def _equal_to_made(blank: object) -> object:
     return blank == _Pair(first=1)
 
 
-def _made_equal_to(blank: Any) -> Any:
+def _made_equal_to(blank: object) -> object:
     return _Pair(first=1) == blank
 
 
-def _shallow_mapping(blank: Any) -> Any:
+def _shallow_mapping(blank: _Pair) -> object:
     return blank.to_mapping(recursive=False)
 
 
-def _updated(blank: Any) -> Any:
+def _updated(blank: _Pair) -> object:
     return blank.updating(first=1)
 
 
-def _native_basic(blank: Any) -> Any:
+def _native_basic(blank: _Pair) -> object:
     return nstruct.basic_object(blank, True, ())
 
 
-def _native_mapping(blank: Any) -> Any:
+def _native_mapping(blank: _Pair) -> object:
     return nstruct.to_mapping(blank, False)
 
 
@@ -303,11 +311,11 @@ def test_instance_being_initialized_is_never_read_half_bound() -> None:
         shared: Any = wide.__new__(wide)
         start = threading.Barrier(3)
 
-        def initialize(shared: Any = shared, start: threading.Barrier = start) -> None:
+        def initialize(shared: State = shared, start: threading.Barrier = start) -> None:
             start.wait()
             wide.__init__(shared, **values)
 
-        def read(shared: Any = shared, start: threading.Barrier = start) -> None:
+        def read(shared: State = shared, start: threading.Barrier = start) -> None:
             start.wait()
             for _ in range(20):
                 try:
@@ -350,7 +358,7 @@ def _constructed_whole(subclass: type[_Base], fields: int) -> bool | None:
     except TypeError, AttributeError:
         return None
 
-    return instance.f0 == 5 and instance.f29 == 29 and len(instance.to_mapping()) == fields
+    return instance.f0 == 5 and instance.f29 == 29 and len(instance.to_mapping()) == fields  # ty: ignore[unsound-return]
 
 
 def test_class_reached_while_it_is_being_created_is_usable_or_refused() -> None:
@@ -409,7 +417,7 @@ def _descriptions_for(
     original: Any = scope["_describe"]
     described: list[Any] = []
 
-    def counting(annotation: Any, /, active: Any) -> Any:
+    def counting(annotation: object, /, active: object) -> object:
         described.append(annotation)
         return original(annotation, active=active)
 
@@ -435,11 +443,11 @@ def _descriptions_for(
     return len(described)
 
 
-def _in_mapping(value: Any) -> Any:
+def _in_mapping(value: object) -> object:
     return {"k": value}
 
 
-def _in_mapping_of_sequence(value: Any) -> Any:
+def _in_mapping_of_sequence(value: object) -> object:
     return {"k": [value]}
 
 
@@ -498,7 +506,8 @@ def test_recursive_generic_alias_is_described_once_whatever_the_depth(
 class _Spelling(datetime):
     owner: Any
 
-    def isoformat(self, *args: Any, **kwargs: Any) -> str:
+    @override
+    def isoformat(self, *args: object, **kwargs: object) -> str:
         self.owner.add(object())  # what converting an element does to the set it is in
         return "spelled"
 
@@ -520,7 +529,7 @@ def test_elements_of_an_iterable_are_converted_from_a_snapshot() -> None:
 _runs: list[Any] = []
 
 
-def _counted(value: Any) -> Any:
+def _counted(value: object) -> object:
     _runs.append(value)
     return value
 
@@ -636,7 +645,7 @@ class _Checked(State):
     x: Annotated[int, Validator(_counted)]
 
 
-def _declared(value: Any) -> Any:
+def _declared[Value](value: Value) -> Value:
     return Default(value)
 
 
@@ -656,7 +665,7 @@ class _Converted(State):
 
 class _Mapped(State):
     # a mapping is built into `_Checked` by code of the user, so it is built every time
-    child: _Checked | None = _declared(Map({"x": 1}))
+    child: _Checked | None = _declared(Map({"x": 1}))  # ty: ignore[invalid-assignment]
 
 
 class _Validated(State):
@@ -701,10 +710,12 @@ class _Broken(Sequence[int]):
     def __init__(self, error: type[BaseException]) -> None:
         self._error: type[BaseException] = error
 
+    @override
     def __len__(self) -> int:
         return 1
 
-    def __getitem__(self, index: Any) -> Any:
+    @override
+    def __getitem__(self, index: object) -> Never:
         raise self._error("not a sequence of numbers")
 
 
@@ -724,16 +735,18 @@ class _CheckError(Exception):
 
 
 class _Refusing(StateMeta):
-    def __instancecheck__(cls, instance: Any) -> bool:
+    @override
+    def __instancecheck__(cls, instance: object) -> bool:
         raise _CheckError("the check of the class failed")
 
 
 class _Interrupting(StateMeta):
-    def __instancecheck__(cls, instance: Any) -> bool:
+    @override
+    def __instancecheck__(cls, instance: object) -> bool:
         raise KeyboardInterrupt
 
 
-def _kept(value: Any) -> Any:
+def _kept(value: object) -> object:
     return value
 
 
@@ -747,7 +760,7 @@ class _InterruptedByCheck(State, metaclass=_Interrupting):
 
 def test_default_of_state_whose_check_fails_is_left_to_fail_where_it_is_used() -> None:
     class Holder(State):
-        child: _RefusedByCheck = _declared(5)
+        child: _RefusedByCheck = _declared(5)  # ty: ignore[invalid-assignment]
 
     with pytest.raises(ValidationError):
         Holder()
@@ -858,7 +871,7 @@ def test_graph_reaching_more_classes_than_are_remembered_is_read_correctly_each_
 
 
 class _Adding(dict[Any, Any]):
-    def add(self, item: Any) -> None:
+    def add(self, item: object) -> None:
         self[object()] = item
 
 
@@ -931,6 +944,7 @@ def test_reading_a_signature_from_the_hash_of_its_owner_does_not_deadlock() -> N
         def __init__(self, value: int) -> None: ...
 
     class _Hashing(type):
+        @override
         def __hash__(cls) -> int:
             # user code run while the signature cache keys the owner - reading another
             # signature from here reaches the cache again

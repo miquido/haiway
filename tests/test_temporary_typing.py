@@ -23,7 +23,7 @@ def narrow_accessing(
     accessing: FileAccessing,
 ) -> TemporaryAccessing:
     # negative control: an opener of paths is not an opener of names within the directory
-    return accessing  # pyright: ignore[reportReturnType]
+    return accessing  # ty: ignore[invalid-explicit-return]
 
 
 def test_temporary_accessing_takes_a_name_within_the_directory() -> None:

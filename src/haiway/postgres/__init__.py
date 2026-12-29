@@ -1,5 +1,5 @@
 try:
-    import asyncpg  # pyright: ignore[reportUnusedImport]
+    import asyncpg
 
 except ImportError as exc:  # pragma: no cover
     raise ImportError(

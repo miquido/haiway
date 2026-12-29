@@ -1,4 +1,4 @@
-from typing import Any, final
+from typing import final
 
 from haiway._native import nstruct
 from haiway.attributes.annotations import AttributeAnnotation, attribute_redaction
@@ -53,7 +53,7 @@ class Attribute:
     name: str
     annotation: AttributeAnnotation
     default: DefaultValue | None
-    spec: Any
+    spec: nstruct.Spec
     redaction: str | None
     alias: str | None
     key: str
@@ -73,7 +73,7 @@ class Attribute:
         name: str,
         annotation: AttributeAnnotation,
         default: DefaultValue | None,
-        spec: Any,
+        spec: nstruct.Spec,
     ) -> None:
         assign(self, "name", name)
         assign(self, "annotation", annotation)
@@ -107,9 +107,9 @@ class Attribute:
 
     def validate(
         self,
-        value: Any,
+        value: object,
         /,
-    ) -> Any:
+    ) -> object:
         if value is Missing:
             return self._validated_default()
 
@@ -118,12 +118,12 @@ class Attribute:
 
     def _validate(
         self,
-        value: Any,
+        value: object,
         /,
-    ) -> Any:
+    ) -> object:
         return nstruct.validate(self.spec, value)
 
-    def _validated_default(self) -> Any:
+    def _validated_default(self) -> object:
         # narrowed rather than matched or called - a class pattern, or the frame of calling
         # the default, would cost more than the rest of resolving a computed default, which
         # happens for every instance
@@ -143,7 +143,7 @@ class Attribute:
 
 
 def declared_default(
-    value: DefaultValue | Any | Missing,
+    value: object,
     /,
 ) -> DefaultValue | None:
     # `Missing`, `Default()` and `Default(Missing)` all declare no default at all

@@ -1,5 +1,5 @@
 try:
-    import pika  # pyright: ignore[reportUnusedImport]
+    import pika
 
 except ImportError as exc:  # pragma: no cover
     raise ImportError(

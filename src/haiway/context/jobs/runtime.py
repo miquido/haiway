@@ -159,7 +159,7 @@ class JobsRuntime:
 
         # refused right here rather than by the run, which would never accept it - what
         # is stored is the argument as given, the run validates it again
-        job._validated_argument(argument)  # pyright: ignore[reportPrivateUsage]
+        job._validated_argument(argument)  # noqa: SLF001
         return argument.to_json()
 
     async def spawn[Argument: State, Result: State](
@@ -387,7 +387,7 @@ class JobsBinding:
             raise RuntimeError("JobsBinding exited in a context it was not entered in")
 
         try:
-            JobsRuntime._context.reset(tokens[-1])  # pyright: ignore[reportPrivateUsage]
+            JobsRuntime._context.reset(tokens[-1])  # noqa: SLF001
 
         except ValueError as exc:  # a token of another context
             raise RuntimeError("JobsBinding exited in a context it was not entered in") from exc
@@ -506,7 +506,7 @@ class Job[Result: State = State](State, serializable=False):
             case JobResult(content=content):
                 job: JobFunction[Any, Result] = JobsRegistry.job(self.name)
                 try:
-                    return job._result.from_json(  # pyright: ignore[reportPrivateUsage]
+                    return job._result.from_json(  # noqa: SLF001
                         content,
                         ignore_extra=True,
                     )
@@ -547,4 +547,5 @@ class Job[Result: State = State](State, serializable=False):
         if self.name != job.name:
             raise TypeError(f"Job {self.identifier} is {self.name!r}, not {job.name!r}")
 
-        return self  # pyright: ignore[reportReturnType]
+        # the same name is the same registered job, so its result is the one of this handle
+        return self  # ty: ignore[invalid-explicit-return]

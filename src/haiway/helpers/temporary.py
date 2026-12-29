@@ -28,7 +28,6 @@ from typing import (
     NoReturn,
     Protocol,
     final,
-    overload,
     runtime_checkable,
 )
 
@@ -69,14 +68,14 @@ _COPY_CHUNK: Final[int] = 1024 * 1024
 _CREATE_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | NO_FOLLOW | BINARY
 # a fifo swapped in after it was described must not block the open, nor a terminal
 # become the controlling one - either is refused afterwards
-_READ_FLAGS: Final[int] = (
+_READ_FLAGS: Final[int] = (  # ty: ignore[unsound-assignment] - not on every platform
     os.O_RDONLY | NO_FOLLOW | BINARY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
 )
 # Linux only - a handle naming an entry without opening it, usable without any
 # permission on the entry itself, and the folder resolving such handles to it
-_PATH_ONLY: Final[int | None] = getattr(os, "O_PATH", None)
+_PATH_ONLY: Final[int | None] = getattr(os, "O_PATH", None)  # ty: ignore[unsound-assignment] - not on every platform
 _DESCRIPTORS: Final[str] = "/proc/self/fd"
-_COPY_FILE_RANGE: Final[Callable[[int, int, int], int] | None] = getattr(
+_COPY_FILE_RANGE: Final[Callable[[int, int, int], int] | None] = getattr(  # ty: ignore[unsound-assignment] - not on every platform
     os, "copy_file_range", None
 )
 
@@ -1518,25 +1517,6 @@ class TemporaryDirectory(State):
             )
         )
 
-    @overload
-    @classmethod
-    async def write(
-        cls,
-        name: str,
-        content: str | bytes,
-        /,
-        *,
-        mode: int = 0o600,
-    ) -> Path: ...
-    @overload
-    async def write(
-        self,
-        name: str,
-        content: str | bytes,
-        /,
-        *,
-        mode: int = 0o600,
-    ) -> Path: ...
     @statemethod
     async def write(
         self,
@@ -1590,23 +1570,6 @@ class TemporaryDirectory(State):
         """
         return await self._writing(name, content, mode=mode)
 
-    @overload
-    @classmethod
-    async def copy(
-        cls,
-        source: Path | str,
-        /,
-        *,
-        name: str | None = None,
-    ) -> Path: ...
-    @overload
-    async def copy(
-        self,
-        source: Path | str,
-        /,
-        *,
-        name: str | None = None,
-    ) -> Path: ...
     @statemethod
     async def copy(
         self,
@@ -1666,25 +1629,6 @@ class TemporaryDirectory(State):
         """
         return await self._copying(source, name)
 
-    @overload
-    @classmethod
-    def access(  # pyright: ignore[reportInconsistentOverload]
-        cls,
-        name: str,
-        *,
-        create: bool = False,
-        exclusive: bool = False,
-        mode: int = 0o600,
-    ) -> FileAccess: ...
-    @overload
-    def access(
-        self,
-        name: str,
-        *,
-        create: bool = False,
-        exclusive: bool = False,
-        mode: int = 0o600,
-    ) -> FileAccess: ...
     @statemethod
     def access(
         self,

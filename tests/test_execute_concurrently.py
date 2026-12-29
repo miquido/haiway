@@ -1,6 +1,5 @@
 from asyncio import CancelledError, create_task, current_task, sleep
 from collections.abc import AsyncGenerator, Sequence
-from typing import Any
 
 from pytest import mark, raises
 
@@ -13,8 +12,8 @@ class FakeException(Exception):
 
 
 @mark.asyncio
-async def test_processes_all_elements():
-    results: Sequence[int] = []
+async def test_processes_all_elements() -> None:
+    results: Sequence[int] = []  # ty: ignore[unsound-assignment]
 
     async def handler(element: int) -> int:
         return element * 2
@@ -28,7 +27,7 @@ async def test_processes_all_elements():
 
 
 @mark.asyncio
-async def test_preserves_order():
+async def test_preserves_order() -> None:
     async def handler(element: int) -> int:
         # Simulate varying processing times
         await sleep(0.1 if element % 2 == 0 else 0.05)
@@ -41,7 +40,7 @@ async def test_preserves_order():
 
 
 @mark.asyncio
-async def test_handles_empty_collection():
+async def test_handles_empty_collection() -> None:
     async def handler(element: int) -> int:
         return element * 2
 
@@ -53,7 +52,7 @@ async def test_handles_empty_collection():
 
 
 @mark.asyncio
-async def test_propagates_handler_exceptions():
+async def test_propagates_handler_exceptions() -> None:
     async def handler(element: int) -> int:
         if element == 3:
             raise FakeException("Test exception")
@@ -68,7 +67,7 @@ async def test_propagates_handler_exceptions():
 
 
 @mark.asyncio
-async def test_cancelled_task_does_not_mask_failure():
+async def test_cancelled_task_does_not_mask_failure() -> None:
     async def handler(element: int) -> int:
         if element == 0:
             task = current_task()
@@ -85,7 +84,7 @@ async def test_cancelled_task_does_not_mask_failure():
 
 
 @mark.asyncio
-async def test_returns_exceptions_when_configured():
+async def test_returns_exceptions_when_configured() -> None:
     async def handler(element: int) -> int:
         if element == 3:
             raise FakeException("Test exception")
@@ -103,7 +102,7 @@ async def test_returns_exceptions_when_configured():
 
 
 @mark.asyncio
-async def test_return_exceptions_inside_scope_task_group():
+async def test_return_exceptions_inside_scope_task_group() -> None:
     async def handler(element: int) -> int:
         if element % 2 == 1:
             raise FakeException(f"odd {element}")
@@ -125,7 +124,7 @@ async def test_return_exceptions_inside_scope_task_group():
 
 
 @mark.asyncio
-async def test_cancels_running_tasks_on_cancellation():
+async def test_cancels_running_tasks_on_cancellation() -> None:
     started: list[int] = []
     completed: list[int] = []
 
@@ -155,7 +154,7 @@ async def test_cancels_running_tasks_on_cancellation():
 
 
 @mark.asyncio
-async def test_respects_concurrency_limit():
+async def test_respects_concurrency_limit() -> None:
     currently_running: set[int] = set()
     max_concurrent: int = 0
 
@@ -175,7 +174,7 @@ async def test_respects_concurrency_limit():
 
 
 @mark.asyncio
-async def test_works_with_different_types():
+async def test_works_with_different_types() -> None:
     async def handler(element: str) -> int:
         return len(element)
 
@@ -188,7 +187,7 @@ async def test_works_with_different_types():
 
 
 @mark.asyncio
-async def test_handles_mixed_success_and_failure():
+async def test_handles_mixed_success_and_failure() -> None:
     async def handler(element: int) -> str:
         if element % 3 == 0:
             raise FakeException(f"Failed on {element}")
@@ -206,7 +205,7 @@ async def test_handles_mixed_success_and_failure():
 
 
 @mark.asyncio
-async def test_works_with_sets_and_tuples():
+async def test_works_with_sets_and_tuples() -> None:
     async def handler(element: int) -> int:
         return element**2
 
@@ -229,13 +228,13 @@ async def test_works_with_sets_and_tuples():
 
 
 @mark.asyncio
-async def test_exception_details_preserved():
+async def test_exception_details_preserved() -> None:
     class CustomError(Exception):
-        def __init__(self, code: int, message: str):
+        def __init__(self, code: int, message: str) -> None:
             self.code = code
             super().__init__(message)
 
-    async def handler(element: int) -> Any:
+    async def handler(element: int) -> int:
         if element == 2:
             raise CustomError(404, "Not found")
         return element
@@ -250,7 +249,7 @@ async def test_exception_details_preserved():
 
 
 @mark.asyncio
-async def test_closes_the_source_when_exhausted():
+async def test_closes_the_source_when_exhausted() -> None:
     closed: list[str] = []
 
     async def tracked_elements() -> AsyncGenerator[int]:
@@ -269,7 +268,7 @@ async def test_closes_the_source_when_exhausted():
 
 
 @mark.asyncio
-async def test_closes_the_source_when_a_handler_fails():
+async def test_closes_the_source_when_a_handler_fails() -> None:
     closed: list[str] = []
 
     async def tracked_elements() -> AsyncGenerator[int]:
@@ -292,7 +291,7 @@ async def test_closes_the_source_when_a_handler_fails():
 
 
 @mark.asyncio
-async def test_rejects_elements_which_can_not_be_released():
+async def test_rejects_elements_which_can_not_be_released() -> None:
     class AsyncIterableSource:
         """An async source without `aclose`, which could not be released."""
 
@@ -309,12 +308,12 @@ async def test_rejects_elements_which_can_not_be_released():
     with raises(TypeError):
         await execute_concurrently(
             handler,
-            AsyncIterableSource(),  # pyright: ignore[reportArgumentType]
+            AsyncIterableSource(),  # ty: ignore[invalid-argument-type]
         )
 
 
 @mark.asyncio
-async def test_raises_handler_error_while_awaiting_a_slow_source():
+async def test_raises_handler_error_while_awaiting_a_slow_source() -> None:
     async def slow_source() -> AsyncGenerator[int]:
         for element in range(10):
             await sleep(0.01)  # suspends between the elements
@@ -334,7 +333,7 @@ async def test_raises_handler_error_while_awaiting_a_slow_source():
 
 
 @mark.asyncio
-async def test_rejects_no_concurrent_tasks_before_anything_starts():
+async def test_rejects_no_concurrent_tasks_before_anything_starts() -> None:
     pulled: list[int] = []
     handled: list[int] = []
 

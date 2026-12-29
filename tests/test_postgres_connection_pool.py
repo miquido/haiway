@@ -1,6 +1,6 @@
 from asyncio import CancelledError, sleep
 from collections.abc import Callable, Generator, MutableMapping
-from typing import Any, Literal
+from typing import Any, Literal, override
 
 import pytest
 from pytest import MonkeyPatch, raises
@@ -36,7 +36,7 @@ class _AcquireContext:
 
     async def __aexit__(
         self,
-        *args: Any,
+        *args: object,
     ) -> None:
         pass
 
@@ -62,7 +62,7 @@ def _fixed_create_pool(
 ) -> Callable[..., _FakePool]:
     def create_pool(
         dsn: str | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> _FakePool:
         return pool
 
@@ -75,7 +75,7 @@ def _recording_create_pool(
 ) -> Callable[..., _FakePool]:
     def create_pool(
         dsn: str | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> _FakePool:
         recorded.update(kwargs)
         recorded["dsn"] = dsn
@@ -302,7 +302,7 @@ async def test_synchronous_pool_rejection_arrives_as_postgres_exception() -> Non
 
     assert "Failed to create Postgres connection pool" in str(exc_info.value)
     assert isinstance(exc_info.value.__cause__, ValueError)
-    assert pool._pool is None  # pyright: ignore[reportPrivateUsage]
+    assert pool._pool is None  # noqa: SLF001
 
 
 @pytest.mark.asyncio
@@ -325,6 +325,7 @@ async def test_close_failure_is_reported_without_raising(
 ) -> None:
     # a failure closing the pool must not mask whatever is leaving the scope
     class _FailingPool(_FakePool):
+        @override
         async def close(self) -> None:
             raise RuntimeError("close boom")
 
@@ -334,7 +335,7 @@ async def test_close_failure_is_reported_without_raising(
     async with pool:  # must not raise on exit
         pass
 
-    assert pool._pool is None  # pyright: ignore[reportPrivateUsage]
+    assert pool._pool is None  # noqa: SLF001
 
 
 class _HangingPool(_FakePool):
@@ -343,6 +344,7 @@ class _HangingPool(_FakePool):
     def __init__(self) -> None:
         self.terminated: list[bool] = []
 
+    @override
     async def close(self) -> None:
         try:
             await sleep(30)
@@ -351,6 +353,7 @@ class _HangingPool(_FakePool):
             self.terminate()  # what asyncpg's own close() does
             raise
 
+    @override
     def terminate(self) -> None:
         self.terminated.append(True)
 
@@ -369,7 +372,7 @@ async def test_close_timeout_expires_without_raising(
         pass
 
     assert hanging_pool.terminated == [True]
-    assert pool._pool is None  # pyright: ignore[reportPrivateUsage]
+    assert pool._pool is None  # noqa: SLF001
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,4 @@
 from collections.abc import Mapping, Sequence
-from typing import Any
 from uuid import UUID
 
 from pytest import mark, raises
@@ -25,13 +24,15 @@ def _backend(
         /,
         level: ObservabilityLevel,
         message: str,
-        *args: Any,
+        *args: object,
         exception: BaseException | None,
     ) -> None:
         if logs is not None:
             logs.append(f"{level.name} {message % args if args else message}")
 
-    def noop(scope: ContextIdentifier, /, level: ObservabilityLevel, *_: Any, **__: Any) -> None:
+    def noop(
+        scope: ContextIdentifier, /, level: ObservabilityLevel, *_: object, **__: object
+    ) -> None:
         pass
 
     def scope_entering(scope: ContextIdentifier, /, *, links: Sequence[ObservabilityLink]) -> str:

@@ -1,5 +1,5 @@
 from haiway.types.alias import Alias
-from haiway.types.basic import BasicObject, BasicValue, FlatObject, RawValue
+from haiway.types.basic import BasicObject, BasicValue, ConvertibleValue, FlatObject, RawValue
 from haiway.types.default import (
     ComputedDefault,
     ConstantDefault,
@@ -22,6 +22,7 @@ __all__ = (
     "BasicValue",
     "ComputedDefault",
     "ConstantDefault",
+    "ConvertibleValue",
     "Default",
     "DefaultEnv",
     "DefaultFactory",

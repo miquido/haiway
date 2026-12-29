@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator, MutableSequence
 from json import loads
 from logging import Logger, getLogger
-from typing import Annotated, Any
+from typing import Annotated
 
 import pytest
 
@@ -235,7 +235,7 @@ async def test_exception_handlers_are_installed() -> None:
 
     async def handle_example_error(
         request: Request,
-        exc: Any,
+        exc: object,
     ) -> Response:
         return JSONResponse(
             {"detail": "handled"},
@@ -264,7 +264,7 @@ async def test_registered_server_error_handler_answers_the_request() -> None:
 
     async def handle_server_error(
         request: Request,
-        exception: Any,
+        exception: object,
     ) -> Response:
         return JSONResponse({"detail": "handled"}, status_code=503)
 

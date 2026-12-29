@@ -100,7 +100,7 @@ subprocesses or a client wrapper, and before adding a third-party dependency.
 3. Wire dependencies at the edges (application entry, request handler, test) with `ctx.scope`.
 4. Write tests with `pytest.mark.asyncio`; isolate state with `ctx.scope(...)`, install fakes as
    state, no network.
-5. Run the project's formatter, linter, type checker and tests (ruff, bandit, pyright strict,
+5. Run the project's formatter, linter, type checker and tests (ruff, bandit, ty,
    pytest - see `references/project.md`) and fix findings instead of silencing them; do not loosen
    types or add ignores.
 6. Public symbols get NumPy-style docstrings (Parameters/Returns/Raises); private helpers none.
@@ -134,5 +134,5 @@ Read the one that matches the task; each is self-contained.
   before writing any utility.
 - `references/style.md` - immutability, typing, functional style, errors, logging and documentation
   conventions in full. Read it before a larger piece of work or a review.
-- `references/project.md` - package layout and dependency direction, pyproject, ruff/pyright/pytest
+- `references/project.md` - package layout and dependency direction, pyproject, ruff/ty/pytest
   setup, make targets. Read it when creating a project or a new package.

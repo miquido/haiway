@@ -202,7 +202,7 @@ async def test_preserves_function_metadata() -> None:
     assert documented.__name__ == "documented"
     assert documented.__doc__ == "Docstring."
     assert documented.__module__ == __name__
-    assert documented.__wrapped__ is not None  # pyright: ignore[reportFunctionMemberAccess]
+    assert documented.__wrapped__ is not None  # ty: ignore[missing-attribute]
     assert documented.__annotations__["a"] is int
 
 
@@ -211,7 +211,7 @@ def test_rejects_coroutine_functions() -> None:
         return None
 
     with pytest.raises(AssertionError):
-        asynchronous(coroutine)  # pyright: ignore[reportArgumentType, reportCallIssue]
+        asynchronous(coroutine)
 
 
 @asynchronous
@@ -249,4 +249,4 @@ def test_wraps_callable_without_function_attributes() -> None:
 
     wrapped = asynchronous(partial(add, 1))
     assert inspect.iscoroutinefunction(wrapped)
-    assert wrapped.__wrapped__.func is add  # pyright: ignore[reportFunctionMemberAccess, reportAttributeAccessIssue]
+    assert wrapped.__wrapped__.func is add  # ty: ignore[missing-attribute]

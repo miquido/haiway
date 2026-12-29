@@ -10,7 +10,16 @@ from enum import IntEnum, StrEnum
 from functools import partial
 from pathlib import Path
 from time import perf_counter
-from typing import Annotated, Any, Concatenate, Literal, NotRequired, TypedDict, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Concatenate,
+    Literal,
+    NotRequired,
+    TypedDict,
+    get_origin,
+    override,
+)
 from uuid import UUID
 
 import pytest
@@ -51,14 +60,15 @@ class Selfish(State):
     value: int
 
     @classmethod
-    def validate(cls, value: Any) -> Selfish:
+    @override
+    def validate(cls, value: object) -> Selfish:
         if isinstance(value, int):
             return cls(value=value * 2)
 
         return super().validate(value)
 
 
-def _halve(value: Any) -> Any:
+def _halve(value: object) -> object:
     return value // 2 if isinstance(value, int) else value
 
 
@@ -76,14 +86,14 @@ class Holder[Value](State):
     value: Value
 
 
-def _holder(annotation: Any) -> type[State]:
+def _holder(annotation: object) -> Any:  # noqa: ANN401 - a class made at runtime
     if get_origin(annotation) is not Annotated:
-        return Holder[annotation]
+        return Holder[annotation]  # ty: ignore[invalid-type-form]
 
     # Annotated is the whole of the annotation of an attribute - a generic argument
     # could not be one
     class Held(State):
-        value: annotation  # pyright: ignore[reportInvalidTypeForm]
+        value: annotation  # ty: ignore[invalid-type-form]
 
     return Held
 
@@ -132,9 +142,11 @@ ACCEPTED: list[tuple[Any, Any, Any]] = [
 
 
 @pytest.mark.parametrize(("annotation", "value", "expected"), ACCEPTED)
-def test_accepted_values_are_converted_the_same(annotation: Any, value: Any, expected: Any) -> None:
+def test_accepted_values_are_converted_the_same(
+    annotation: object, value: object, expected: object
+) -> None:
     holder = _holder(annotation)
-    validated = holder(value=value).value  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    validated = holder(value=value).value
     assert validated == expected
     assert type(validated) is type(expected)
 
@@ -238,10 +250,12 @@ REFUSED: list[tuple[Any, Any, str]] = [
 
 
 @pytest.mark.parametrize(("annotation", "value", "message"), REFUSED)
-def test_refused_values_raise_the_same_error(annotation: Any, value: Any, message: str) -> None:
+def test_refused_values_raise_the_same_error(
+    annotation: object, value: object, message: str
+) -> None:
     holder = _holder(annotation)
     with pytest.raises(ValidationError) as exc:
-        holder(value=value)  # pyright: ignore[reportCallIssue]
+        holder(value=value)
 
     assert str(exc.value) == f"Validation of {message}"
 
@@ -249,7 +263,7 @@ def test_refused_values_raise_the_same_error(annotation: Any, value: Any, messag
 def test_union_failure_collects_every_alternative() -> None:
     holder = _holder(int | None)
     with pytest.raises(ValidationError) as exc:
-        holder(value="x")  # pyright: ignore[reportCallIssue]
+        holder(value="x")
 
     cause = exc.value.cause
     assert isinstance(cause, ExceptionGroup)
@@ -273,7 +287,7 @@ def test_union_attempts_each_alternative_once() -> None:
 
     holder = _holder(Rejecting | str)
     with pytest.raises(ValidationError) as exc:
-        holder(value={"value": 1})  # pyright: ignore[reportCallIssue]
+        holder(value={"value": 1})
 
     assert calls == [1]
     cause = exc.value.cause
@@ -299,16 +313,20 @@ def test_typed_dict_with_an_optional_key_not_matching_is_not_matched_by_a_union(
 
 class _PairsAsLists(Mapping[str, int]):
     # a mapping of the user may spell its items as anything - it is read through its keys
+    @override
     def __getitem__(self, key: str) -> int:
         return {"a": 1}[key]
 
+    @override
     def __iter__(self) -> Iterator[str]:
         return iter(("a",))
 
+    @override
     def __len__(self) -> int:
         return 1
 
-    def items(self) -> Any:
+    @override
+    def items(self) -> list[list[str | int]]:  # ty: ignore[incompatible-method-override]
         return [["a", 1]]
 
 
@@ -317,9 +335,9 @@ class _PairsAsLists(Mapping[str, int]):
     [Mapping[str, int], Mapping[str, int] | int],
     ids=["mapping", "union"],
 )
-def test_mapping_is_read_through_its_keys_rather_than_its_items(annotation: Any) -> None:
+def test_mapping_is_read_through_its_keys_rather_than_its_items(annotation: object) -> None:
     holder = _holder(annotation)
-    assert dict(holder(value=_PairsAsLists()).value) == {"a": 1}  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    assert dict(holder(value=_PairsAsLists()).value) == {"a": 1}
 
 
 @pytest.mark.parametrize(
@@ -338,25 +356,25 @@ def test_specs_of_kinds_the_module_does_not_have_are_refused(
 def test_validator_sees_the_raw_value_before_the_annotation() -> None:
     seen: list[Any] = []
 
-    def recording(value: Any) -> Any:
+    def recording(value: object) -> object:
         seen.append(value)
         return value
 
     holder = _holder(Annotated[int, Validator(recording)])
-    assert holder(value=3.0).value == 3  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    assert holder(value=3.0).value == 3
     assert seen == [3.0]
 
 
 def test_mapping_validation_accepts_the_mapping_it_was_given() -> None:
     holder = _holder(Mapping[str, int])
     given = Map({"a": 1})
-    assert holder(value=given).value is given  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    assert holder(value=given).value is given
 
 
 def test_frozenset_validation_accepts_the_set_it_was_given() -> None:
     holder = _holder(Set[int])
     given = frozenset({1, 2})
-    assert holder(value=given).value is given  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    assert holder(value=given).value is given
 
 
 def test_function_arguments_validate_the_same() -> None:
@@ -364,10 +382,10 @@ def test_function_arguments_validate_the_same() -> None:
         return value + sum(other)
 
     function = Function(add)
-    assert function(3.0, [1.0, 2]) == 6  # pyright: ignore[reportArgumentType]
+    assert function(3.0, [1.0, 2]) == 6  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError) as exc:
-        function("x")  # pyright: ignore[reportArgumentType]
+        function("x")  # ty: ignore[invalid-argument-type]
 
     assert str(exc.value) == (
         "Validation of .value failed: 'str' is not matching expected type of 'int'"
@@ -388,11 +406,11 @@ def test_function_arguments_validate_the_same() -> None:
     ],
 )
 def test_set_elements_are_converted_whatever_set_holds_them(
-    annotation: Any,
-    given: Any,
-    expected: Any,
+    annotation: object,
+    given: object,
+    expected: Set[object],
 ) -> None:
-    validated = _holder(annotation)(value=given).value  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    validated = _holder(annotation)(value=given).value
     assert validated == expected
     assert all(type(element) is type(next(iter(expected))) for element in validated)
 
@@ -401,7 +419,7 @@ def _two(first: int, second: str) -> None: ...
 def _three(first: int, second: str, third: bytes) -> None: ...
 def _three_defaulted(first: int, second: str, third: bytes = b"") -> None: ...
 def _one(first: int) -> None: ...
-def _variadic(*arguments: Any) -> None: ...
+def _variadic(*arguments: Any) -> None: ...  # noqa: ANN401 - a signature under test
 def _keyword_required(first: int, second: str, *, third: bytes) -> None: ...
 def _keyword_defaulted(first: int, second: str, *, third: bytes = b"") -> None: ...
 
@@ -418,7 +436,7 @@ class _Constructed:
 
 TAKING_TWO: list[tuple[str, Any, bool]] = [
     ("function", _two, True),
-    ("lambda", lambda first, second: None, True),  # pyright: ignore[reportUnknownLambdaType]
+    ("lambda", lambda first, second: None, True),
     ("too many", _three, False),
     ("defaulted", _three_defaulted, True),
     ("too few", _one, False),
@@ -439,14 +457,14 @@ TAKING_TWO: list[tuple[str, Any, bool]] = [
     ("value", "accepted"),
     [param(value, accepted, id=name) for name, value, accepted in TAKING_TWO],
 )
-def test_function_values_have_to_take_their_arguments(value: Any, accepted: bool) -> None:
+def test_function_values_have_to_take_their_arguments(value: object, accepted: bool) -> None:
     holder = _holder(Callable[[int, str], None])
     if accepted:
-        assert holder(value=value).value is value  # pyright: ignore[reportCallIssue]
+        assert holder(value=value).value is value
         return
 
     with pytest.raises(ValidationError) as exc:
-        holder(value=value)  # pyright: ignore[reportCallIssue]
+        holder(value=value)
 
     assert str(exc.value).endswith("it can't be called with 2 positional arguments")
 
@@ -463,17 +481,17 @@ def test_function_values_have_to_take_their_arguments(value: Any, accepted: bool
     ],
 )
 def test_function_values_take_what_the_annotation_tells(
-    annotation: Any,
-    value: Any,
+    annotation: object,
+    value: object,
     accepted: bool,
 ) -> None:
     holder = _holder(annotation)
     if accepted:
-        assert holder(value=value).value is value  # pyright: ignore[reportCallIssue]
+        assert holder(value=value).value is value
 
     else:
         with pytest.raises(ValidationError):
-            holder(value=value)  # pyright: ignore[reportCallIssue]
+            holder(value=value)
 
 
 def test_union_tells_functions_apart_by_their_arguments() -> None:
@@ -481,11 +499,11 @@ def test_union_tells_functions_apart_by_their_arguments() -> None:
         return value
 
     holder = _holder(Callable[[int, int], int] | Callable[[str], str])
-    assert holder(value=_one).value is _one  # pyright: ignore[reportCallIssue]
+    assert holder(value=_one).value is _one
     with pytest.raises(ValidationError):
-        holder(value=_three)  # pyright: ignore[reportCallIssue]
+        holder(value=_three)
 
-    assert holder(value=defaulted).value is defaulted  # pyright: ignore[reportCallIssue]
+    assert holder(value=defaulted).value is defaulted
 
 
 def test_replaced_defaults_are_read_when_validating() -> None:
@@ -493,10 +511,10 @@ def test_replaced_defaults_are_read_when_validating() -> None:
 
     holder = _holder(Callable[[int, str], None])
     with pytest.raises(ValidationError):
-        holder(value=function)  # pyright: ignore[reportCallIssue]
+        holder(value=function)
 
     function.__defaults__ = (b"",)
-    assert holder(value=function).value is function  # pyright: ignore[reportCallIssue]
+    assert holder(value=function).value is function
 
 
 def _random_function(generator: random.Random) -> Callable[..., None]:
@@ -529,7 +547,9 @@ def _random_function(generator: random.Random) -> Callable[..., None]:
     return namespace["function"]
 
 
-def _random_partial(generator: random.Random, function: Callable[..., None]) -> Any:
+def _random_partial(
+    generator: random.Random, function: Callable[..., None]
+) -> Callable[..., object]:
     names: list[str] = [*inspect.signature(function).parameters, "unknown"]
     keywords: dict[str, Any] = {
         name: 0 for name in names if not name.startswith("*") and generator.random() < 0.25
@@ -538,7 +558,7 @@ def _random_partial(generator: random.Random, function: Callable[..., None]) -> 
     return partial(function, *arguments, **keywords)
 
 
-def _calls(value: Any, positional: int, extensible: bool) -> bool:
+def _calls(value: Callable[..., object], positional: int, extensible: bool) -> bool:
     # the functions do nothing, so actually calling them is the reference - inspect handles
     # partials and positional only parameters passed by name differently. Arguments which may
     # follow are tried as more positional ones, and as every remaining parameter by name
@@ -590,7 +610,7 @@ def test_functions_are_accepted_exactly_when_their_signature_binds() -> None:
         for (positional, extensible), holder in holders.items():
             expected: bool = _calls(value, positional, extensible)
             try:
-                holder(value=value)  # pyright: ignore[reportCallIssue]
+                holder(value=value)
                 accepted = True
 
             except ValidationError:
@@ -617,7 +637,9 @@ class _Unpacking[*Arguments](State):
         param(lambda: None, False, id="the one told missing"),
     ],
 )
-def test_unpacked_arguments_stand_for_any_number_of_them(value: Any, accepted: bool) -> None:
+def test_unpacked_arguments_stand_for_any_number_of_them(
+    value: Callable[..., None], accepted: bool
+) -> None:
     if accepted:
         assert _Unpacking(function=value).function is value
 
@@ -651,21 +673,21 @@ class _InheritedCallee(_Callee):
         param(operator.itemgetter(0), False, id="object of a builtin class, taking one"),
     ],
 )
-def test_objects_are_called_the_way_their_class_tells(value: Any, accepted: bool) -> None:
+def test_objects_are_called_the_way_their_class_tells(value: object, accepted: bool) -> None:
     holder = _holder(Callable[[int, str], None])
     for _ in range(2):  # read once, then answered from the cache
         if accepted:
-            assert holder(value=value).value is value  # pyright: ignore[reportCallIssue]
+            assert holder(value=value).value is value
 
         else:
             with pytest.raises(ValidationError):
-                holder(value=value)  # pyright: ignore[reportCallIssue]
+                holder(value=value)
 
 
 def test_validation_from_a_mapping_reads_a_snapshot_of_it() -> None:
     given: dict[str, Any] = {}
 
-    def mutating(value: Any) -> Any:
+    def mutating(value: object) -> object:
         given["second"] = 2  # a validator changing the mapping being validated
         given["extra"] = True
         return value
@@ -687,14 +709,14 @@ def test_validation_from_a_mapping_reads_a_snapshot_of_it() -> None:
 # was.
 
 
-def _nested_mapping(depth: int, leaf: Any) -> Any:
+def _nested_mapping(depth: int, leaf: object) -> Any:  # noqa: ANN401 - nested as deep as told
     value = leaf
     for _ in range(depth):
         value = {"a": value}
     return value
 
 
-def _nested_mixed(depth: int, leaf: Any) -> Any:
+def _nested_mixed(depth: int, leaf: object) -> Any:  # noqa: ANN401 - nested as deep as told
     value = leaf
     for level in range(depth):
         value = {"a": value} if level % 2 else [value]
@@ -752,7 +774,7 @@ def test_deeply_nested_values_are_validated_into_immutable_shapes() -> None:
     assert value == "leaf"
 
 
-def _assert_same_shape(validated: Any, expected: Any) -> None:
+def _assert_same_shape(validated: Any, expected: object) -> None:  # noqa: ANN401 - as nested as the expected
     assert type(validated) is type(expected)
     if isinstance(expected, Map):
         assert list(validated) == list(expected)
@@ -816,8 +838,8 @@ NESTED_CHOICES: list[tuple[type[Holder[Any]], Any, Any]] = [
 @pytest.mark.parametrize(("holder", "value", "expected"), NESTED_CHOICES)
 def test_nested_unions_choose_the_same_alternative(
     holder: type[Holder[Any]],
-    value: Any,
-    expected: Any,
+    value: object,
+    expected: object,
 ) -> None:
     validated = holder(value=value).value
     _assert_same_shape(validated, expected)
@@ -831,7 +853,7 @@ def test_nested_unions_choose_the_same_alternative(
     ],
     ids=["map", "tuple"],
 )
-def test_nested_values_accepted_as_they_are_are_kept(given: Any) -> None:
+def test_nested_values_accepted_as_they_are_are_kept(given: BasicValue) -> None:
     assert Holder[BasicValue](value=given).value is given
 
 
@@ -839,7 +861,7 @@ def test_code_of_the_user_runs_once_for_values_nested_in_unions() -> None:
     validated: list[Any] = []
     verified: list[Any] = []
 
-    def validating(value: Any) -> Any:
+    def validating(value: object) -> object:
         validated.append(value)
         return value
 
@@ -868,7 +890,7 @@ def test_code_of_the_user_runs_once_for_values_nested_in_unions() -> None:
     verified.clear()
     given = {"x": [{"a": -1}]}
     with pytest.raises(ValidationError):
-        holder(value=given)
+        holder(value=given)  # ty: ignore[invalid-argument-type]
 
     assert validated == [-1]
     assert verified == [-1]
@@ -877,11 +899,11 @@ def test_code_of_the_user_runs_once_for_values_nested_in_unions() -> None:
 class _Converted:
     seen: list[Any]
 
-    def __init__(self, value: Any) -> None:
+    def __init__(self, value: object) -> None:
         self.value = value
 
     @classmethod
-    def validate(cls, value: Any) -> _Converted:
+    def validate(cls, value: object) -> _Converted:
         cls.seen.append(value)
         return value if isinstance(value, cls) else cls(value)
 
@@ -903,12 +925,15 @@ class _Iterated(Sequence[Any]):
         self.items = list(items)
         self.reads = reads
 
-    def __getitem__(self, index: Any) -> Any:
+    @override
+    def __getitem__(self, index: int | slice) -> Any:
         return self.items[index]
 
+    @override
     def __len__(self) -> int:
         return len(self.items)
 
+    @override
     def __iter__(self) -> Iterator[Any]:
         self.reads.append("iter")
         return iter(self.items)
@@ -928,10 +953,12 @@ class _Keyed(str):
     calls: list[str]
     hashed_as: int  # the hash of an int does not change with the seed of str hashes
 
+    @override
     def __hash__(self) -> int:
         self.calls.append("hash")
         return self.hashed_as
 
+    @override
     def __eq__(self, other: object) -> bool:
         self.calls.append("eq")
         return str.__eq__(self, other)

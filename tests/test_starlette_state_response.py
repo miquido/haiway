@@ -57,7 +57,7 @@ def test_state_response_writes_sequence_as_json_array(
     content: Sequence[Item],
     expected: Sequence[object],
 ) -> None:
-    assert loads(StateResponse(content).body) == expected
+    assert loads(StateResponse(content).body) == expected  # ty: ignore[invalid-argument-type] - rendered to bytes
 
 
 def test_state_response_keeps_headers_and_media_type() -> None:

@@ -2,7 +2,7 @@ import re
 from collections.abc import Mapping, Sequence, Set
 from functools import lru_cache
 from re import Pattern
-from typing import Annotated, Any, Literal, NamedTuple, Self, cast, final
+from typing import Annotated, Any, Literal, NamedTuple, Self, final, override
 from unicodedata import normalize
 from urllib.parse import parse_qs, quote, unquote
 
@@ -269,6 +269,7 @@ class URITemplate(State):
 
         return Map(values)
 
+    @override
     def __str__(self) -> str:
         return self.template
 
@@ -461,8 +462,9 @@ def _parse(template: str) -> tuple[_Part, ...]:
                 first=index == 0,
             )
             ended = ended or "#" in token
-            # the last of `?` and `#` decides where a literal leaves off
-            queried = token.rfind("?") > token.rfind("#") or (queried and "#" not in token)
+            # the last of `?` and `#` decides where a literal leaves off - `split` is typed as
+            # possibly giving anything, for the groups which did not match
+            queried = token.rfind("?") > token.rfind("#") or (queried and "#" not in token)  # ty: ignore[unsound-assignment]
             segmented = segmented and _DELIMITER.search(token) is None
             continue
 
@@ -563,13 +565,13 @@ def _decoded(
     return None if _unsafe(decoded, authority=authority) else decoded
 
 
-def _items(value: Any) -> Sequence[Any] | None:
+def _items(value: object) -> Sequence[object] | None:
     # the common scalar and builtin sequence types are decided without the abstract base
     if isinstance(value, (str, int, float)):
         return None
 
     if isinstance(value, (list, tuple)):
-        return cast(Sequence[Any], value)
+        return value
 
     if isinstance(value, (bytes, bytearray)):
         raise TypeError("URI template values can't be bytes")
@@ -578,12 +580,12 @@ def _items(value: Any) -> Sequence[Any] | None:
         raise TypeError("URI template values can't be mappings or sets")
 
     if isinstance(value, Sequence):
-        return cast(Sequence[Any], value)
+        return value
 
     return None
 
 
-def _text(value: Any) -> str:
+def _text(value: object) -> str:
     if isinstance(value, str):
         return value
 
@@ -596,7 +598,7 @@ def _text(value: Any) -> str:
     return str(value)
 
 
-def _texts(value: Any) -> tuple[str, ...]:
+def _texts(value: object) -> tuple[str, ...]:
     # a sequence gives its defined elements, a scalar itself
     if (elements := _items(value)) is None:
         return (_text(value),)
@@ -605,7 +607,7 @@ def _texts(value: Any) -> tuple[str, ...]:
 
 
 def _fragment(
-    value: Any,
+    value: object,
     name: str,
     /,
 ) -> str | None:

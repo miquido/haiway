@@ -156,10 +156,10 @@ def test_remaining_mutations_raise_attribute_error() -> None:
         mapping.__ior__({"b": 2})
 
     with pytest.raises(AttributeError):
-        mapping.attribute = 1  # pyright: ignore[reportAttributeAccessIssue]
+        mapping.attribute = 1  # ty: ignore[invalid-assignment]
 
     with pytest.raises(AttributeError):
-        del mapping.attribute  # pyright: ignore[reportAttributeAccessIssue]
+        del mapping.attribute  # ty: ignore[invalid-assignment, missing-attribute]
 
     assert mapping == {"a": 1}
 
@@ -168,10 +168,10 @@ def test_or_with_non_mapping_is_not_supported() -> None:
     mapping = Map({"a": 1})
 
     with pytest.raises(TypeError):
-        mapping | 1  # pyright: ignore[reportUnusedExpression, reportOperatorIssue]
+        mapping | 1
 
     with pytest.raises(TypeError):
-        1 | mapping  # pyright: ignore[reportUnusedExpression, reportOperatorIssue]
+        1 | mapping
 
 
 def test_or_merge_prefers_right_operand_and_keeps_originals() -> None:
@@ -196,7 +196,7 @@ def test_map_cannot_be_mutated_through_the_dict_methods() -> None:
     mapping = Map({"a": 1})
 
     with pytest.raises(TypeError):
-        dict.__setitem__(mapping, "b", 2)  # pyright: ignore[reportArgumentType]
+        dict.__setitem__(mapping, "b", 2)
 
     assert mapping == {"a": 1}
 

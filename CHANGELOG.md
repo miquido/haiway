@@ -2,6 +2,44 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Changed
+
+- Types are checked with [ty](https://docs.astral.sh/ty/), every rule an error, instead of pyright.
+  Ruff requires annotations (`ANN`, `Any` refused without a reason) and flags private access
+  (`SLF`). `# pyright: ignore` comments are gone.
+- Methods called on a `State` through `@statemethod` no longer declare a pair of overloads, ty reads
+  the decorator itself. `ConfigurationRepository.load` and `define`, and `RabbitMQ.queue`, declare
+  their calls with a protocol, which keeps the requested class and the content type.
+- `ConfigurationRepository.load` and `Configuration.load` are typed as giving the configuration,
+  never `None`, with a `default` or `required=True`. The first overload used to take both as extra
+  parameters.
+- The protocols `Disposable`, `PostgresConnectionContext`, `PostgresTransactionContext` and
+  `FileAccess` accept a context manager whose `__aexit__` returns `bool | None`, such as any made
+  with `asynccontextmanager`. `Validator` and `Verifier` accept a callable whatever its parameter is
+  named. Both were refused by type checkers only.
+- `TypeSpecification` declares the constraints of JSON Schema - `minimum`, `maximum`,
+  `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `pattern`,
+  `minItems`, `maxItems`, `uniqueItems`, `minProperties` and `maxProperties` - so type checkers
+  accept them in a `Specification`. Generated schemas are the same, except that an attribute
+  annotated with `TypeSpecification` itself describes and accepts these keywords as well.
+- `Meta.of`, `Meta.from_mapping`, `merged_with` and `updating` are typed as taking every value they
+  convert - such as a `datetime`, a `UUID`, a `Path` or `bytes` - through the new
+  `ConvertibleValue`. What `Meta` holds is typed as before.
+- `Missing` is declared without `Final`, which ty refuses in annotations
+  ([ty#4737](https://github.com/astral-sh/ty/issues/4737)).
+- Every `State` of Haiway declaring attributes is `@final` for type checkers, as it is at runtime.
+
+### Fixed
+
+- `retry` of an object whose `__call__` is asynchronous, or of a `functools.partial` of one, retries
+  it. It was taken for a synchronous function, so an error raised while awaiting was never retried.
+  Such a wrapped object is now a coroutine function: `limit`, `delay` and `catching` apply to it, and
+  it is called when awaited rather than right away.
+- `retry` of a `functools.partial` retries it. The log message of
+  the first failed attempt raised `AttributeError` instead.
+
 ## 0.75.1
 
 ### Breaking changes

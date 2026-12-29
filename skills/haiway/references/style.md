@@ -50,8 +50,8 @@ type Result = Success | Failure
 
 - Strictest typing syntax of Python 3.15: `type` aliases, PEP 695 generics (`class Box[T](State)`,
   `def first[T](items: Sequence[T]) -> T`), `X | None`, `Self`, `TypeIs`, `Literal`, `Final`.
-- Every public function, method and attribute is fully annotated; code passes `pyright` strict
-  with no ignores. No untyped public API, no loose `Any` except at third-party boundaries, no `cast`
+- Every public function, method and attribute is fully annotated; code passes `ty` with
+  every rule an error and no ignores. No untyped public API, no loose `Any` except at third-party boundaries, no `cast`
   unless provably safe and local.
 - Prefer explicit attribute access to `getattr`/`setattr`; use dynamic access only at narrow
   boundaries.

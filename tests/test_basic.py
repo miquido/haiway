@@ -1,11 +1,11 @@
 import json
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, override
 from uuid import UUID
 
 import pytest
@@ -306,7 +306,8 @@ def test_to_json_still_reaches_a_custom_encoder() -> None:
         amount: Decimal
 
     class DecimalEncoder(json.JSONEncoder):
-        def default(self, o: Any) -> Any:
+        @override
+        def default(self, o: object) -> object:
             if isinstance(o, Decimal):
                 return float(o)
 
@@ -386,13 +387,16 @@ class _Growing(Mapping[str, Any]):
     def __init__(self, holder: dict[str, Any]) -> None:
         self._holder = holder
 
-    def __getitem__(self, key: str) -> Any:
+    @override
+    def __getitem__(self, key: str) -> object:
         raise KeyError(key)
 
-    def __iter__(self) -> Any:
+    @override
+    def __iter__(self) -> Iterator[str]:
         self._holder["late"] = 1
         return iter(())
 
+    @override
     def __len__(self) -> int:
         return 0
 
@@ -402,12 +406,15 @@ class _Backed(Mapping[str, Any]):
     def __init__(self, items: dict[str, Any]) -> None:
         self._items = items
 
-    def __getitem__(self, key: str) -> Any:
+    @override
+    def __getitem__(self, key: str) -> object:
         return self._items[key]
 
-    def __iter__(self) -> Any:
+    @override
+    def __iter__(self) -> Iterator[str]:
         return iter(self._items)
 
+    @override
     def __len__(self) -> int:
         return len(self._items)
 
@@ -446,12 +453,12 @@ def test_non_strict_conversion_walks_a_snapshot_of_the_items() -> None:
         (Shade.RED, "red"),
     ],
 )
-def test_basic_key_spells_keys_like_json(key: Any, expected: str) -> None:
+def test_basic_key_spells_keys_like_json(key: object, expected: str) -> None:
     assert basic_key(key) == expected
 
 
 @pytest.mark.parametrize("key", [object(), (1, 2), frozenset({1})])
-def test_basic_key_rejects_unsupported_keys_when_strict(key: Any) -> None:
+def test_basic_key_rejects_unsupported_keys_when_strict(key: object) -> None:
     with pytest.raises(TypeError, match="key"):
         basic_key(key)
 

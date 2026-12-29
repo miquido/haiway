@@ -1,7 +1,7 @@
 import json
 import random
 from datetime import UTC, date, datetime, time, timedelta, timezone
-from typing import Any
+from typing import Any, override
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -18,13 +18,14 @@ class _Holder(State):
     value: Any
 
 
-def _spelled(value: Any) -> Any:
+def _spelled(value: object) -> object:
     basic: Any = _Holder(value=value).to_basic_object()["value"]
     assert json.loads(_Holder(value=value).to_json())["value"] == basic
     return basic
 
 
 class _SpelledDatetime(datetime):
+    @override
     def isoformat(self, sep: str = "T", timespec: str = "auto") -> str:
         return "custom"
 
@@ -32,6 +33,7 @@ class _SpelledDatetime(datetime):
 class _SpelledUUID(UUID):
     __slots__ = ()
 
+    @override
     def __str__(self) -> str:
         return "custom"
 

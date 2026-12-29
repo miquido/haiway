@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import FrameType, TracebackType
-from typing import Any
+from typing import Any, Never
 
 import pytest
 
@@ -35,7 +35,7 @@ from haiway.helpers import processes as processes_module
 from haiway.helpers import temporary as temporary_module
 from haiway.utils.exceptions import raise_collected
 from tests.job_helpers import MemoryStore
-from tests.test_subprocess import (
+from tests.process_helpers import (
     GRANDCHILD,
     SLEEPING,
     inspectable,
@@ -187,7 +187,7 @@ class FailingSynchronously:
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> Coroutine[Any, Any, None]:
+    ) -> Never:
         raise Failure("disposal")
 
 
@@ -371,7 +371,7 @@ async def test_subprocess_stop_failure(monkeypatch: pytest.MonkeyPatch) -> None:
 @inspectable
 @pytest.mark.asyncio
 async def test_subprocess_descendants_kill_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    def failing(*args: Any) -> int:
+    def failing(*args: object) -> Never:
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(processes_module, "_kill_verified", failing)
@@ -397,7 +397,7 @@ async def test_subprocess_descendants_kill_failure(monkeypatch: pytest.MonkeyPat
 async def test_subprocess_descendants_kill_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     release = threading.Event()
 
-    def blocked(*args: Any) -> Any:
+    def blocked(*args: object) -> Never:
         release.wait(5)  # past the grace, released once the stop gave up on it
         raise OSError(errno.EIO, "Input/output error")
 
@@ -423,7 +423,7 @@ async def test_subprocess_descendants_kill_timeout(monkeypatch: pytest.MonkeyPat
 @inspectable
 @pytest.mark.asyncio
 async def test_subprocess_discovery_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    def failing(markers: frozenset[str]) -> Any:
+    def failing(markers: frozenset[str]) -> Never:
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(processes_module, "_table", failing)
@@ -447,7 +447,10 @@ async def test_subprocess_start_cancelled(monkeypatch: pytest.MonkeyPatch) -> No
     original = processes_module.create_subprocess_exec
     pids: list[int] = []
 
-    async def delayed(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+    async def delayed(
+        *args: Any,  # noqa: ANN401 - handed over as received
+        **kwargs: Any,  # noqa: ANN401 - handed over as received
+    ) -> asyncio.subprocess.Process:
         process = await original(*args, **kwargs)
         pids.append(process.pid)
         started.set()
@@ -581,7 +584,7 @@ async def test_temporary_directory_write_cancelled(
     known: set[asyncio.Task[Any]] = asyncio.all_tasks()
     started = threading.Event()
     release = threading.Event()
-    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._write_all  # noqa: SLF001
 
     def slow(handle: int, content: bytes | memoryview, /) -> None:
         started.set()
@@ -637,7 +640,7 @@ async def test_temporary_directory_removal_cancelled(
 ) -> None:
     removing = threading.Event()
     release = threading.Event()
-    original = temporary_module._remove_contents  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._remove_contents  # noqa: SLF001
 
     def slow(handle: int, /) -> None:
         removing.set()
@@ -691,7 +694,7 @@ async def test_file_unlock_failure(
     async def scenario() -> None:
         async with files_module.FileAccessContext(
             tmp_path / "file.bin",
-            lambda: files_module._opened_file_handle(  # pyright: ignore[reportPrivateUsage]
+            lambda: files_module._opened_file_handle(  # noqa: SLF001
                 tmp_path / "file.bin", create=True, mode=0o600
             ),
             exclusive=True,
@@ -705,7 +708,7 @@ async def test_file_unlock_failure(
 @pytest.mark.asyncio
 async def test_file_open_failure(tmp_path: Path) -> None:
     async def scenario() -> None:
-        async with files_module._file_access(  # pyright: ignore[reportPrivateUsage]
+        async with files_module._file_access(  # noqa: SLF001
             tmp_path / "missing.bin", create=False, exclusive=False, mode=0o600
         ):
             pass
@@ -717,7 +720,7 @@ async def test_file_open_failure(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_file_read_failure(tmp_path: Path) -> None:
     async def scenario() -> None:
-        async with files_module._file_access(  # pyright: ignore[reportPrivateUsage]
+        async with files_module._file_access(  # noqa: SLF001
             tmp_path / "file.bin", create=True, exclusive=False, mode=0o600
         ) as file:
             await file.read(start=-1)  # refused by the platform
@@ -1021,7 +1024,7 @@ async def test_job_exit(signal: type[KeyboardInterrupt | SystemExit]) -> None:
 
 
 class BreachingStore(MemoryStore):
-    async def claim(self, claim: JobClaim) -> JobRequest | None:
+    async def claim(self, claim: JobClaim) -> JobRequest | None:  # ty: ignore[missing-override-decorator]
         request: JobRequest | None = await super().claim(claim)
         # a name which was not requested, a breach of the contract which stops the executor
         return None if request is None else request.updating(name="cycles_not_requested")
@@ -1035,7 +1038,7 @@ async def test_job_claim_breach() -> None:
 
     async def scenario() -> None:
         known: set[asyncio.Task[Any]] = asyncio.all_tasks()
-        async with Jobs.scope(store=BreachingStore()):
+        async with Jobs.scope(store=BreachingStore()):  # ty: ignore[invalid-argument-type] - a fake
             executor: set[asyncio.Task[Any]] = asyncio.all_tasks() - known
             await Jobs.spawn(claimed, Request())
             _, running = await asyncio.wait(executor, timeout=5)  # stopped by the breach
@@ -1247,7 +1250,7 @@ async def test_source_finished_iteration(
     async def scenario() -> None:
         finished: AsyncQueue[int] | AsyncStream[int] = source()
         if waiting:  # ended while the consumer waits for an element
-            asyncio.get_running_loop().call_soon(finished.finish)
+            asyncio.get_running_loop().call_soon(finished.finish)  # ty: ignore[invalid-argument-type] - a union of two signatures, each of which fits
 
         else:
             finished.finish()

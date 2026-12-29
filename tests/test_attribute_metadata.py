@@ -28,7 +28,7 @@ from haiway.attributes.annotations import (
     UUIDAttribute,
     ValidableAttribute,
 )
-from haiway.attributes.validation import ValidationError, Validator, Verifier
+from haiway.attributes.validation import ValidationError, Validator, Verifier, Verifying
 from haiway.types import Alias, Description, Meta, Sensitive, Specification
 
 
@@ -38,20 +38,20 @@ def attribute_of(cls: type[State], name: str) -> AttributeAnnotation:
     return self_attribute.attributes[name]
 
 
-def _specification(minimum: int, /) -> Any:
+def _specification(minimum: int, /) -> Any:  # noqa: ANN401 - with a keyword haiway doesn't declare
     return {"type": "integer", "minimum": minimum}
 
 
-def _recording(calls: list[str], name: str, /) -> Any:
-    def record(value: Any) -> Any:
+def _recording(calls: list[str], name: str, /) -> Verifying[object]:
+    def record(value: object) -> object:
         calls.append(name)
         return value
 
     return record
 
 
-def _adding(calls: list[str], name: str, amount: int, /) -> Any:
-    def add(value: Any) -> Any:
+def _adding(calls: list[str], name: str, amount: int, /) -> Verifying[int]:
+    def add(value: int) -> int:
         calls.append(name)
         return value + amount
 
@@ -140,11 +140,11 @@ def test_identical_declarations_read_the_same() -> None:
     assert "object at 0x" not in repr(make())
 
 
-def _validator(value: Any) -> Any:
+def _validator(value: object) -> object:
     return value
 
 
-def _other_validator(value: Any) -> Any:
+def _other_validator(value: object) -> object:
     return value
 
 
@@ -197,7 +197,7 @@ def test_validators_run_before_the_value_is_validated_and_verifiers_after() -> N
 
 
 def test_verifier_has_to_return_the_value() -> None:
-    def forgetful(value: Any) -> Any:
+    def forgetful(value: object) -> object:
         return None
 
     class Example(State):
@@ -267,10 +267,10 @@ def test_validators_of_one_annotation_are_one_validable() -> None:
 def test_failure_of_the_second_validator_is_reported_as_it_is() -> None:
     failure = ValueError("second refused")
 
-    def first(value: Any) -> Any:
+    def first(value: object) -> object:
         return value
 
-    def second(value: Any) -> Any:
+    def second(value: object) -> object:
         raise failure
 
     class Example(State):
@@ -286,10 +286,10 @@ def test_failure_of_the_second_validator_is_reported_as_it_is() -> None:
 def test_failure_of_the_second_verifier_is_reported_as_it_is() -> None:
     failure = ValueError("second refused")
 
-    def first(value: Any) -> Any:
+    def first(value: object) -> object:
         return value
 
-    def second(value: Any) -> Any:
+    def second(value: object) -> object:
         raise failure
 
     class Example(State):
@@ -305,7 +305,7 @@ def test_failure_of_the_second_verifier_is_reported_as_it_is() -> None:
 def test_second_validator_is_not_run_when_the_first_fails() -> None:
     calls: list[str] = []
 
-    def first(value: Any) -> Any:
+    def first(value: object) -> object:
         raise ValueError("first refused")
 
     class Example(State):
@@ -329,15 +329,15 @@ def test_second_validator_is_not_run_when_the_first_fails() -> None:
         ValidableAttribute(attribute=IntegerAttribute(), validating=_validator),
     ),
 )
-def test_annotations_refuse_assignment_and_deletion(annotation: Any) -> None:
+def test_annotations_refuse_assignment_and_deletion(annotation: AttributeAnnotation) -> None:
     with pytest.raises(AttributeError):
-        annotation.alias = "changed"
+        annotation.alias = "changed"  # ty: ignore[invalid-assignment]
 
     with pytest.raises(AttributeError):
-        annotation.metadata = None
+        annotation.metadata = None  # ty: ignore[invalid-assignment]
 
     with pytest.raises(AttributeError):
-        del annotation.alias
+        del annotation.alias  # ty: ignore[invalid-assignment]
 
 
 def test_attribute_refuses_assignment_and_deletion() -> None:
@@ -347,13 +347,13 @@ def test_attribute_refuses_assignment_and_deletion() -> None:
     attribute: Attribute = Example.__FIELDS__[0]
     spec = attribute.spec
     with pytest.raises(AttributeError):
-        attribute.spec = None  # replaced - would desync from the native plan
+        attribute.spec = None  # replaced - would desync from the native plan  # ty: ignore[invalid-assignment]
 
     with pytest.raises(AttributeError):
-        attribute.name = "other"
+        attribute.name = "other"  # ty: ignore[invalid-assignment]
 
     with pytest.raises(AttributeError):
-        del attribute.spec
+        del attribute.spec  # ty: ignore[invalid-assignment]
 
     assert attribute.spec is spec
     assert Example(value=1).value == 1
@@ -390,10 +390,10 @@ def _metadata_text(*, required: bool, description: str | None = None) -> str:
     ),
 )
 def test_single_type_annotations_keep_their_shape(
-    cls: Any,
-    annotation: Any,
+    cls: Any,  # noqa: ANN401 - a class of the parametrization
+    annotation: object,
     type_name: str,
-    base: Any,
+    base: object,
     required: bool,
 ) -> None:
     assert cls.__name__ in annotations.__all__

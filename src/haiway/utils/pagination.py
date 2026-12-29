@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Iterator, Sequence
-from typing import Self, final, overload
+from typing import Self, final, overload, override
 from uuid import UUID
 
 from haiway.attributes import State
@@ -230,22 +230,27 @@ class Paginated[Element](Sequence[Element]):
         index: slice[int | None],
     ) -> Sequence[Element]: ...
 
+    @override
     def __getitem__(
         self,
         index: int | slice[int | None],
     ) -> Element | Sequence[Element]:
         return self.items.__getitem__(index)
 
+    @override
     def __iter__(self) -> Iterator[Element]:
         return self.items.__iter__()
 
+    @override
     def __len__(self) -> int:
         return self.items.__len__()
 
+    @override
     def __str__(self) -> str:
         attributes: str = ", ".join(f"{name}: {getattr(self, name)}" for name in self.__slots__)
         return f"{self.__class__.__name__}({attributes})"
 
+    @override
     def __repr__(self) -> str:
         return str(self)
 

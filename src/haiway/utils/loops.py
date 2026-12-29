@@ -32,7 +32,7 @@ def loop_safe[Owner: LoopBound, **Args](
             # no loop running within this thread at all
             running = None
 
-        required: AbstractEventLoop = owner._loop  # pyright: ignore[reportPrivateUsage]
+        required: AbstractEventLoop = owner._loop  # noqa: SLF001
         if running is not required:
             required.call_soon_threadsafe(
                 partial(

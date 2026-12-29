@@ -7,6 +7,7 @@ from collections.abc import (
     MutableSequence,
 )
 from logging import Logger, getLogger
+from types import TracebackType
 from typing import Any
 from uuid import UUID
 
@@ -33,6 +34,7 @@ from haiway import (
     State,
     ctx,
 )
+from haiway.context import ContextIdentifier, ObservabilityLevel
 
 # where the backend recording a request is built out of a `Logger` - patched to
 # count how many of them a run of an application builds
@@ -43,7 +45,7 @@ from haiway.starlette import (
     request_trace_context,
 )
 from haiway.starlette import context as server_context_module
-from haiway.starlette.middleware import _MountTemplates  # pyright: ignore[reportPrivateUsage]
+from haiway.starlette.middleware import _MountTemplates
 from tests.asgi import (
     TRACE_ID_HEADER,
     DisposableState,
@@ -99,9 +101,9 @@ async def test_declared_state_takes_precedence_over_disposables() -> None:
 
         async def __aexit__(
             self,
-            exc_type: Any,
-            exc_val: Any,
-            exc_tb: Any,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
         ) -> None:
             pass
 
@@ -178,7 +180,7 @@ async def test_unhandled_exception_is_recorded_as_the_failure_of_its_request() -
 
     def observability() -> Observability:
         def scope_exiting(
-            scope: Any,
+            scope: ContextIdentifier,
             /,
             *,
             exception: BaseException | None,
@@ -186,9 +188,9 @@ async def test_unhandled_exception_is_recorded_as_the_failure_of_its_request() -
             failures.append(exception)
 
         def attributes_recording(
-            scope: Any,
+            scope: ContextIdentifier,
             /,
-            level: Any,
+            level: ObservabilityLevel,
             attributes: Mapping[str, Any],
         ) -> None:
             recorded.update(attributes)
@@ -343,9 +345,9 @@ async def test_failing_disposable_fails_startup() -> None:
 
         async def __aexit__(
             self,
-            exc_type: Any,
-            exc_val: Any,
-            exc_tb: Any,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
         ) -> None:
             pass
 
@@ -430,7 +432,7 @@ async def test_observability_preparing_receives_trace_context() -> None:
         return PlainTextResponse("done")
 
     app: Starlette = application(
-        ServerContext(observability=observability),
+        ServerContext(observability=observability),  # ty: ignore[invalid-argument-type] - records the trace context only
         routes=[Route("/example", endpoint)],
     )
 
@@ -463,7 +465,7 @@ async def test_conflicting_trace_context_is_discarded() -> None:
         return PlainTextResponse("done")
 
     app: Starlette = application(
-        ServerContext(observability=observability),
+        ServerContext(observability=observability),  # ty: ignore[invalid-argument-type] - records the trace context only
         routes=[Route("/example", endpoint)],
     )
 
@@ -548,7 +550,7 @@ async def test_denied_websocket_handshake_carries_trace_headers() -> None:
     # carries - sent renamed under the websocket prefix, yet a response
     assert outgoing[0]["type"] == "websocket.http.response.start"
     assert outgoing[0]["status"] == 403
-    headers: Mapping[str, str] = {
+    headers: Mapping[str, str] = {  # ty: ignore[unsound-assignment]
         name.decode(): value.decode() for name, value in outgoing[0]["headers"]
     }
     assert headers[TRACE_ID_HEADER]
@@ -740,7 +742,7 @@ async def test_http_exception_is_not_recorded_as_a_failure() -> None:
     class Records:
         def observability(self) -> Observability:
             def scope_exiting(
-                scope: Any,
+                scope: ContextIdentifier,
                 /,
                 *,
                 exception: BaseException | None,
@@ -783,7 +785,7 @@ async def test_client_disconnect_is_not_recorded_as_a_failure() -> None:
 
     def observability() -> Observability:
         def scope_exiting(
-            scope: Any,
+            scope: ContextIdentifier,
             /,
             *,
             exception: BaseException | None,
@@ -1030,7 +1032,7 @@ async def test_trace_context_headers_are_matched_case_insensitively() -> None:
         return PlainTextResponse("done")
 
     app: Starlette = application(
-        ServerContext(observability=observability),
+        ServerContext(observability=observability),  # ty: ignore[invalid-argument-type] - records the trace context only
         routes=[Route("/example", endpoint)],
     )
 
@@ -1062,9 +1064,9 @@ async def test_request_during_startup_is_refused() -> None:
 
         async def __aexit__(
             self,
-            exc_type: Any,
-            exc_val: Any,
-            exc_tb: Any,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
         ) -> None:
             pass
 
@@ -1232,9 +1234,9 @@ async def request_telemetry(
     metrics: MutableMapping[str, Any] = {}
 
     def record_metric(
-        scope: Any,
+        scope: ContextIdentifier,
         /,
-        level: Any,
+        level: ObservabilityLevel,
         *,
         metric: str,
         value: float,
@@ -1655,7 +1657,7 @@ async def test_websocket_disconnect_is_not_recorded_as_a_failure() -> None:
     recorded: MutableSequence[str | None] = []
 
     def scope_exiting(
-        scope: Any,
+        scope: ContextIdentifier,
         /,
         *,
         exception: BaseException | None,

@@ -692,7 +692,7 @@ async def _woken[Key](
     # pass when given - a future made for this wait on the running loop, registered only while
     # it waits
     loop = get_running_loop()
-    waiter: Future[None] = loop.create_future()
+    waiter: Future[None] = loop.create_future()  # ty: ignore[unsound-assignment] - a future of anything by its stub
     waits.add(waiter)
     timer: TimerHandle | None = None if after is None else loop.call_later(after, _wake, waiter)
     for key in keys:

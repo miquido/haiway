@@ -4,7 +4,6 @@ from collections.abc import Callable, Mapping, MutableMapping, MutableSequence, 
 from enum import Enum
 from typing import (
     Any,
-    cast,
 )
 
 from haiway._native import nstruct
@@ -133,7 +132,7 @@ def object_specification(
         "additionalProperties": False,
     }
 
-    if description:
+    if description is not None and description != "":
         specification["description"] = description
 
     if guard.referenced:
@@ -400,9 +399,9 @@ _NO_JSON_FORM: object = object()
 
 
 def _literal_json_value(
-    value: Any,
+    value: object,
     /,
-) -> Any:
+) -> object:
     # a member of an enum is read as its value, which is what both the encoder
     # writes and the decoder accepts - when it equals the member, an enum which
     # does not is not read from a JSON value at all
@@ -571,7 +570,7 @@ def _integer_key(
 
 
 def _literal_key(
-    value: Any,
+    value: object,
     /,
 ) -> str | None:
     # the key a literal is written as - and read from
@@ -748,19 +747,13 @@ def _prepare_specification_of_union(
 
     if compressible:
         if len(compressed_alternatives) == 1:  # alternatives of one and the same type
-            return cast(
-                TypeSpecification,
-                {
-                    "type": compressed_alternatives[0],
-                },
-            )
+            return {  # ty: ignore[invalid-explicit-return] - one of the compressible types
+                "type": compressed_alternatives[0],
+            }
 
-        return cast(
-            TypeSpecification,
-            {
-                "type": compressed_alternatives,
-            },
-        )
+        return {  # ty: ignore[invalid-explicit-return] - names compressible types only
+            "type": compressed_alternatives,
+        }
 
     # `anyOf` rather than `oneOf` - more than one alternative can accept the same
     # value, i.e. the empty array of `Sequence[int] | Sequence[str]`, which the
@@ -921,13 +914,19 @@ def _state_specification(
     annotation: AttributeAnnotation,
 ) -> TypeSpecification | None:
     # as the class holds it - its anchors are made unique once in the whole document
-    specification = cast(TypeSpecification | None, annotation.base.__JSON_SPECIFICATION__)
-    if specification is not None and annotation.description and "description" in specification:
+    specification: TypeSpecification | None = annotation.base.__JSON_SPECIFICATION__
+    description: str | None = annotation.description
+    if (
+        specification is not None
+        and description is not None
+        and description != ""
+        and "description" in specification
+    ):
         # the description of the attribute is more specific than the one of its type
-        return cast(
-            TypeSpecification,
-            {**specification, "description": annotation.description},
-        )
+        return {  # ty: ignore[invalid-explicit-return] - a key of every specification
+            **specification,
+            "description": description,
+        }
 
     return specification
 
@@ -937,29 +936,23 @@ def _with_description(
     description: str | None,
 ) -> TypeSpecification:
     # a declared specification describing itself keeps its own description
-    if not description or "description" in specification:
+    if description is None or description == "" or "description" in specification:
         return specification
 
-    return cast(
-        TypeSpecification,
-        {
-            **specification,
-            "description": description,
-        },
-    )
+    return {  # ty: ignore[invalid-explicit-return] - a key of every specification
+        **specification,
+        "description": description,
+    }
 
 
 def _with_anchor(
     specification: TypeSpecification,
     anchor: str,
 ) -> TypeSpecification:
-    return cast(
-        TypeSpecification,
-        {
-            **specification,
-            "$anchor": anchor,
-        },
-    )
+    return {  # ty: ignore[invalid-explicit-return] - a key of every specification
+        **specification,
+        "$anchor": anchor,
+    }
 
 
 def unique_anchors(
@@ -974,7 +967,7 @@ def unique_anchors(
     # or to one whose name is unique in the document
     anchors: _Anchors = _Anchors()
     anchors.reserve(specification)
-    return cast(TypeSpecification, anchors.renamed(specification, {}))
+    return anchors.renamed(specification, {})  # ty: ignore[invalid-explicit-return] - renaming keeps the shape
 
 
 class _Anchors:
@@ -989,13 +982,13 @@ class _Anchors:
         # reference to a name given once keeps reaching its definition wherever it is
         self.reserved: set[str] = set()
 
-    def reserve(self, node: Any) -> None:
+    def reserve(self, node: object) -> None:
         if isinstance(node, list):
-            for element in cast(list[Any], node):
+            for element in node:
                 self.reserve(element)
 
         elif isinstance(node, dict):
-            entries: dict[str, Any] = cast(dict[str, Any], node)
+            entries: dict[str, Any] = node  # ty: ignore[invalid-assignment] - json is keyed by text
             if isinstance(anchor := entries.get("$anchor"), str):
                 self.reserved.add(anchor)
 
@@ -1004,20 +997,20 @@ class _Anchors:
                     continue
 
                 if key in _ANCHOR_NAMED and isinstance(value, dict):
-                    for element in cast(dict[str, Any], value).values():
+                    for element in value.values():
                         self.reserve(element)
 
                 else:
                     self.reserve(value)
 
-    def renamed(self, node: Any, scope: Mapping[str, str]) -> Any:
+    def renamed(self, node: object, scope: Mapping[str, str]) -> object:
         if isinstance(node, list):
-            return [self.renamed(element, scope) for element in cast(list[Any], node)]
+            return [self.renamed(element, scope) for element in node]
 
         if not isinstance(node, dict):
             return node
 
-        entries: dict[str, Any] = cast(dict[str, Any], node)
+        entries: dict[str, Any] = node  # ty: ignore[invalid-assignment] - json is keyed by text
         anchor: Any = entries.get("$anchor")
         if isinstance(anchor, str):
             # bool and int are told apart, as their json is - and a definition is the same
@@ -1053,16 +1046,13 @@ class _Anchors:
         self.first.setdefault(anchor, (identity, unique))
         return unique
 
-    def renamed_entry(self, key: str, value: Any, scope: Mapping[str, str]) -> Any:
+    def renamed_entry(self, key: str, value: object, scope: Mapping[str, str]) -> object:
         if key in _ANCHOR_VALUES:
             return value
 
         if key in _ANCHOR_NAMED and isinstance(value, dict):
             # keys are names of attributes, not keywords - each value is a schema
-            return {
-                name: self.renamed(element, scope)
-                for name, element in cast(dict[str, Any], value).items()
-            }
+            return {name: self.renamed(element, scope) for name, element in value.items()}
 
         return self.renamed(value, scope)
 

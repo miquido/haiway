@@ -1,4 +1,5 @@
 import asyncio
+from typing import override
 from uuid import UUID, uuid4
 
 from pytest import mark, raises
@@ -26,11 +27,13 @@ async def double(request: Request) -> Output:
 
 
 class FailingRecord(MemoryStore):
+    @override
     async def record(self, spawn: JobSpawn) -> UUID:
         raise ConnectionError("record")
 
 
 class FailingFetch(MemoryStore):
+    @override
     async def fetch(self, fetch: JobFetch) -> JobResult | JobError | JobPending | Missing:
         raise ConnectionError("fetch")
 
@@ -41,6 +44,7 @@ class FailingOnce(MemoryStore):
         self.operation: str = operation
         self.failures: int = 0
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         if self.operation == "claim" and self.failures == 0:
             self.failures += 1
@@ -48,6 +52,7 @@ class FailingOnce(MemoryStore):
 
         return await super().claim(claim)
 
+    @override
     async def release(self, release: JobRelease) -> None:
         if self.operation == "release" and self.failures == 0:
             self.failures += 1

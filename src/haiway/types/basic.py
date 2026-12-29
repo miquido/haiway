@@ -1,6 +1,6 @@
 import base64
 import re
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence, Set, ValuesView
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -13,6 +13,7 @@ from haiway.types.map import Map
 __all__ = (
     "BasicObject",
     "BasicValue",
+    "ConvertibleValue",
     "FlatObject",
     "RawValue",
 )
@@ -21,6 +22,32 @@ type RawValue = str | float | int | bool | None
 type BasicValue = Mapping[str, BasicValue] | Sequence[BasicValue] | RawValue
 type BasicObject = Mapping[str, BasicValue]
 type FlatObject = Mapping[str, RawValue]
+# not `Iterable` - a mapping is one of its keys, which would let any values of it through.
+# the keys of a mapping are not told, as it is invariant in them: a union of what a key is
+# converted from would refuse a mapping keyed by just one of these
+type ConvertibleValue = (
+    RawValue
+    | UUID
+    | date
+    | time
+    | timedelta
+    | Path
+    | bytes
+    | bytearray
+    | memoryview
+    | Mapping[Any, ConvertibleValue]
+    | Sequence[ConvertibleValue]
+    | Set[ConvertibleValue]
+    | ValuesView[ConvertibleValue]
+    | Iterator[ConvertibleValue]
+)
+"""
+Value which has a basic - json compatible - spelling, or is made of values which do.
+
+It is what the functions building ``Meta`` accept and convert to ``BasicValue``, which is what
+``Meta`` holds. A ``datetime`` is a ``date``, a ``StrEnum`` is a ``str`` and an ``IntEnum`` is an
+``int``, so these are accepted as well.
+"""
 
 
 # Conversion of a value to its basic - json compatible - representation. Each
@@ -110,7 +137,7 @@ def parse_duration(
 
 
 def basic_value(  # noqa: C901, PLR0911
-    value: Any,
+    value: object,
     /,
     *,
     strict: bool = True,
@@ -166,8 +193,7 @@ def basic_value(  # noqa: C901, PLR0911
         )
 
     # left to the caller - i.e. a custom json encoder handling the remainder
-    unsupported: Any = value
-    return unsupported
+    return value  # ty: ignore[invalid-explicit-return] - only an encoder asks for it, not strict
 
 
 def basic_object(
@@ -191,12 +217,12 @@ def basic_object(
 # them - which is also what `json.dumps` does to them on its own, so an already
 # encodable mapping keeps the output it had.
 def basic_key(
-    key: Any,
+    key: object,
     /,
     *,
     strict: bool = True,
     path: tuple[str, ...] = (),
-) -> Any:
+) -> object:
     # never strict - an unsupported key is reported as a key below instead of as
     # a value from within the conversion
     basic: Any = basic_value(key, strict=False, path=path)
@@ -223,12 +249,12 @@ def basic_key(
 class _BasicConversion(Protocol):
     def __call__(
         self,
-        value: Any,
+        value: object,
         /,
         *,
         strict: bool,
         path: tuple[str, ...],
-    ) -> Any: ...
+    ) -> object: ...
 
 
 def basic_items(
@@ -262,7 +288,7 @@ def basic_items(
         )
 
 
-def _reported_type(value: Any) -> str:
+def _reported_type(value: object) -> str:
     # a sentinel is its own type - `Missing` above all - while every sentinel's type is the same
     if isinstance(value, sentinel):
         return repr(value)

@@ -1,5 +1,5 @@
 from asyncio import CancelledError, Task, ensure_future, get_running_loop, sleep, timeout
-from collections.abc import Iterator, Mapping, MutableSequence
+from collections.abc import Callable, Generator, Mapping, MutableSequence
 from contextvars import Context
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -30,7 +30,7 @@ class _Frame:
 
     def __init__(
         self,
-        method: Any,
+        method: object,
     ) -> None:
         self.method = method
 
@@ -72,13 +72,13 @@ class FakeChannel:
 
     # --- pika surface ---
 
-    def add_on_close_callback(self, callback: Any) -> None:
+    def add_on_close_callback(self, callback: Callable[..., object]) -> None:
         self._close_callbacks.append(callback)
 
-    def add_on_return_callback(self, callback: Any) -> None:
+    def add_on_return_callback(self, callback: Callable[..., object]) -> None:
         self._return_callback = callback
 
-    def add_on_cancel_callback(self, callback: Any) -> None:
+    def add_on_cancel_callback(self, callback: Callable[..., object]) -> None:
         self._cancel_callback = callback
 
     def basic_qos(
@@ -86,7 +86,7 @@ class FakeChannel:
         prefetch_size: int = 0,
         prefetch_count: int = 0,
         global_qos: bool = False,
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> None:
         self.qos = prefetch_count
         if callback is not None:
@@ -94,8 +94,8 @@ class FakeChannel:
 
     def confirm_delivery(
         self,
-        ack_nack_callback: Any,
-        callback: Any = None,
+        ack_nack_callback: Callable[..., object],
+        callback: Callable[..., object] | None = None,
     ) -> None:
         self.confirms_enabled = True
         self._ack_nack_callback = ack_nack_callback
@@ -123,12 +123,12 @@ class FakeChannel:
     def basic_consume(
         self,
         queue: str,
-        on_message_callback: Any,
+        on_message_callback: Callable[..., object],
         auto_ack: bool = False,
         exclusive: bool = False,
         consumer_tag: str | None = None,
         arguments: dict[str, Any] | None = None,
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> str:
         self._consumer_counter += 1
         tag = consumer_tag or f"ctag-{self._consumer_counter}"
@@ -138,7 +138,9 @@ class FakeChannel:
 
         return tag
 
-    def basic_cancel(self, consumer_tag: str = "", callback: Any = None) -> None:
+    def basic_cancel(
+        self, consumer_tag: str = "", callback: Callable[..., object] | None = None
+    ) -> None:
         self.cancelled.append(consumer_tag)
         # no delivery reaches a cancelled consumer once the broker answered
         self.consumer_callbacks.pop(consumer_tag, None)
@@ -161,12 +163,14 @@ class FakeChannel:
         if not self.is_open:
             raise ChannelWrongStateError("Channel is closed.")
 
-    def queue_declare(self, queue: str, callback: Any = None, **kwargs: Any) -> None:
+    def queue_declare(
+        self, queue: str, callback: Callable[..., object] | None = None, **kwargs: object
+    ) -> None:
         self.declared.append({"queue": queue, **kwargs})
         if callback is not None:
             get_running_loop().call_soon(callback, _Frame(object()))
 
-    def queue_purge(self, queue: str, callback: Any = None) -> None:
+    def queue_purge(self, queue: str, callback: Callable[..., object] | None = None) -> None:
         if callback is not None:
             get_running_loop().call_soon(callback, _Frame(object()))
 
@@ -175,7 +179,7 @@ class FakeChannel:
         queue: str,
         if_unused: bool = False,
         if_empty: bool = False,
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> None:
         self.deleted.append((queue, if_unused, if_empty))
         if callback is not None:
@@ -215,7 +219,7 @@ class FakeChannel:
         self.consumer_callbacks[consumer_tag](
             self,
             _Deliver(delivery_tag, redelivered),
-            BasicProperties(headers=dict(headers) if headers else None),
+            BasicProperties(headers=dict(headers) if headers else None),  # ty: ignore[truthiness-test-of-none-union]
             body,
         )
 
@@ -248,7 +252,7 @@ class FakeConnection:
         *,
         channels: MutableSequence[FakeChannel],
         fail: BaseException | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401 - whatever pika's connection takes
     ) -> None:
         self.is_open = fail is None
         self.is_closing = False
@@ -268,10 +272,10 @@ class FakeConnection:
         elif on_open is not None:
             loop.call_soon(on_open, self)
 
-    def add_on_connection_blocked_callback(self, callback: Any) -> None:
+    def add_on_connection_blocked_callback(self, callback: Callable[..., object]) -> None:
         self._on_blocked = callback
 
-    def add_on_connection_unblocked_callback(self, callback: Any) -> None:
+    def add_on_connection_unblocked_callback(self, callback: Callable[..., object]) -> None:
         self._on_unblocked = callback
 
     def block(self, reason: str = "low on disk space") -> None:
@@ -281,7 +285,7 @@ class FakeConnection:
     def unblock(self) -> None:
         self._on_unblocked(self, _Frame(Connection.Unblocked()))
 
-    def channel(self, on_open_callback: Any = None) -> FakeChannel:
+    def channel(self, on_open_callback: Callable[..., object] | None = None) -> FakeChannel:
         created = FakeChannel()
         self._channels.append(created)
         if on_open_callback is not None:
@@ -319,10 +323,12 @@ def clear_rabbitmq_environment(monkeypatch: MonkeyPatch) -> None:
 
 
 @fixture
-def broker(monkeypatch: MonkeyPatch) -> Iterator[FakeBroker]:
+def broker(monkeypatch: MonkeyPatch) -> Generator[FakeBroker]:
     created: FakeBroker = FakeBroker()
 
-    def build(**kwargs: Any) -> FakeConnection:
+    def build(
+        **kwargs: Any,  # noqa: ANN401 - whatever pika's connection takes
+    ) -> FakeConnection:
         connection = FakeConnection(channels=created.channels, **kwargs)
         created.connections.append(connection)
         return connection
@@ -348,7 +354,9 @@ async def _recovered(
     return channels[-1]
 
 
-def _client(**kwargs: Any) -> RabbitMQClient:
+def _client(
+    **kwargs: Any,  # noqa: ANN401 - the settings of the client, as each test gives them
+) -> RabbitMQClient:
     return RabbitMQClient(url="amqp://guest:guest@localhost:5672/%2F", **kwargs)
 
 
@@ -514,15 +522,15 @@ async def test_publish_keeps_confirm_sequence_aligned_after_channel_error(
         async with await mq.queue("jobs", bytes, bytes) as queue:
             channel = channels[-1]
 
-            def failing_publish(**kwargs: Any) -> None:
+            def failing_publish(**kwargs: object) -> None:
                 raise RuntimeError("channel write failed")
 
             original = channel.basic_publish
-            channel.basic_publish = failing_publish  # pyright: ignore[reportAttributeAccessIssue]
+            channel.basic_publish = failing_publish  # ty: ignore[invalid-assignment]
             with raises(RabbitMQException, match="Failed to publish"):
                 await queue.publish(b"payload")
 
-            channel.basic_publish = original  # pyright: ignore[reportAttributeAccessIssue]
+            channel.basic_publish = original
             task: Task[None] = ensure_future(queue.publish(b"payload"))
             await sleep(0)
             channel.confirm(1)
@@ -745,11 +753,11 @@ async def test_settling_translates_driver_errors(
                     received.append(message)
                     break
 
-                def failing(**kwargs: Any) -> None:
+                def failing(**kwargs: object) -> None:
                     raise RuntimeError("channel is closed")
 
-                channel.basic_ack = failing  # pyright: ignore[reportAttributeAccessIssue]
-                channel.basic_reject = failing  # pyright: ignore[reportAttributeAccessIssue]
+                channel.basic_ack = failing  # ty: ignore[invalid-assignment]
+                channel.basic_reject = failing  # ty: ignore[invalid-assignment]
 
                 with raises(RabbitMQException, match="Failed to acknowledge") as acknowledged:
                     await received[0].acknowledge()
@@ -850,10 +858,10 @@ async def test_channel_close_drops_the_consumers_it_ended(
         access: Any = queue_access
         async with queue_access as queue:
             async with await queue.consume(), await queue.consume():
-                assert len(access._consumers) == 2
+                assert len(access._consumers) == 2  # noqa: SLF001
 
                 channels[-1].force_close(AMQPConnectionError("channel gone"))
-                assert access._consumers == []
+                assert access._consumers == []  # noqa: SLF001
 
 
 @mark.asyncio
@@ -912,12 +920,12 @@ async def test_consume_reports_a_broker_refusal(
     def refusing(
         self: FakeChannel,
         queue: str,
-        on_message_callback: Any,
+        on_message_callback: Callable[..., object],
         auto_ack: bool = False,
         exclusive: bool = False,
         consumer_tag: str | None = None,
         arguments: dict[str, Any] | None = None,
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> str:
         get_running_loop().call_soon(self.force_close, AMQPConnectionError("NOT_FOUND"))
         return "ctag-refused"
@@ -1065,7 +1073,7 @@ async def test_channel_setup_failure_closes_the_channel(
         prefetch_size: int = 0,
         prefetch_count: int = 0,
         global_qos: bool = False,
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> None:
         self.qos = prefetch_count  # no callback, so the setup times out
 
@@ -1090,7 +1098,7 @@ async def test_operation_timeout_leaves_no_cycles(
         prefetch_size: int = 0,
         prefetch_count: int = 0,
         global_qos: bool = False,
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> None:
         pass  # no callback, so the setup times out
 
@@ -1146,7 +1154,7 @@ async def test_prefetch_reads_the_environment_when_accessed(
 def test_url_reads_the_environment_when_connecting(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setenv("RABBITMQ_URL", "amqp://user:pass@broker.internal:5673/vhost")
 
-    parameters = RabbitMQClient()._parameters  # pyright: ignore[reportPrivateUsage]
+    parameters = RabbitMQClient()._parameters  # noqa: SLF001
 
     assert parameters.host == "broker.internal"
     assert parameters.port == 5673
@@ -1154,7 +1162,7 @@ def test_url_reads_the_environment_when_connecting(monkeypatch: MonkeyPatch) -> 
 
 
 def test_url_defaults_to_a_local_broker() -> None:
-    parameters = RabbitMQClient()._parameters  # pyright: ignore[reportPrivateUsage]
+    parameters = RabbitMQClient()._parameters  # noqa: SLF001
 
     assert parameters.host == "localhost"
     assert parameters.port == 5672
@@ -1180,7 +1188,9 @@ async def test_connection_failure_reports_the_cause(monkeypatch: MonkeyPatch) ->
     created: MutableSequence[FakeChannel] = []
     failure = AMQPConnectionError("broker unreachable")
 
-    def build(**kwargs: Any) -> FakeConnection:
+    def build(
+        **kwargs: Any,  # noqa: ANN401 - whatever pika's connection takes
+    ) -> FakeConnection:
         return FakeConnection(channels=created, fail=failure, **kwargs)
 
     monkeypatch.setattr(connection_module, "AsyncioConnection", build)
@@ -1202,13 +1212,13 @@ async def test_disconnect_tolerates_a_closed_connection(
     async with ctx.scope("test"):
         client = _client()
         async with client:
-            link = client._link
+            link = client._link  # noqa: SLF001
             assert link is not None
             connection = link.connection
-            connection.is_open = False
-            connection.is_closed = True
+            connection.is_open = False  # ty: ignore[invalid-assignment]
+            connection.is_closed = True  # ty: ignore[invalid-assignment]
 
-        assert connection.close_calls == 0
+        assert connection.close_calls == 0  # ty: ignore[missing-attribute]
 
 
 @mark.asyncio
@@ -1235,12 +1245,12 @@ async def test_consumer_that_never_starts_is_discarded(
     def silent(
         self: FakeChannel,
         queue: str,
-        on_message_callback: Any,
+        on_message_callback: Callable[..., object],
         auto_ack: bool = False,
         exclusive: bool = False,
         consumer_tag: str | None = None,
         arguments: dict[str, Any] | None = None,
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> str:
         self.consumer_callbacks["ctag-silent"] = on_message_callback
         return "ctag-silent"  # no Basic.ConsumeOk, so the start times out
@@ -1255,7 +1265,7 @@ async def test_consumer_that_never_starts_is_discarded(
                     async with await queue.consume():
                         pass
 
-            assert access._consumers == []
+            assert access._consumers == []  # noqa: SLF001
             assert channels[-1].cancelled == ["ctag-silent"]
 
 
@@ -1278,7 +1288,7 @@ async def test_broker_cancellation_ends_the_iteration(
                     async for _ in messages:
                         raise AssertionError("the delivery is already back on the queue")
 
-                assert access._consumers == []
+                assert access._consumers == []  # noqa: SLF001
 
 
 @mark.asyncio
@@ -1323,7 +1333,7 @@ async def test_channel_setup_reports_driver_errors(
     monkeypatch: MonkeyPatch,
 ) -> None:
     # a broker without Confirm.Select fails synchronously inside pika
-    def unsupported(self: FakeChannel, *args: Any, **kwargs: Any) -> None:
+    def unsupported(self: FakeChannel, *args: object, **kwargs: object) -> None:
         raise MethodNotImplemented("Confirm.Select not Supported by Server")
 
     monkeypatch.setattr(FakeChannel, "confirm_delivery", unsupported)
@@ -1345,7 +1355,9 @@ async def test_channel_allocation_reports_driver_errors(
 ) -> None:
     # allocating a channel is synchronous, so its failures never reach the
     # future the rest of the open awaits
-    def exhausted(self: FakeConnection, on_open_callback: Any = None) -> FakeChannel:
+    def exhausted(
+        self: FakeConnection, on_open_callback: Callable[..., object] | None = None
+    ) -> FakeChannel:
         raise ConnectionWrongStateError("No free channels")
 
     monkeypatch.setattr(FakeConnection, "channel", exhausted)
@@ -1373,7 +1385,7 @@ async def test_a_channel_that_never_opens_is_closed(
 
     def never_opening(
         self: FakeConnection,
-        on_open_callback: Any = None,
+        on_open_callback: Callable[..., object] | None = None,
     ) -> FakeChannel:
         channel = FakeChannel()
         channel.is_open = False  # no Channel.OpenOk is coming
@@ -1444,7 +1456,7 @@ async def test_declare_queue_rejects_unsupported_options(
     # the broker accepts without complaint
     async with ctx.scope("test"), _client() as mq, ctx.scope("mq", mq):
         with raises(RabbitMQException, match="Unsupported queue declare options: durabel"):
-            await RabbitMQ.declare_queue("jobs", durabel=True)  # pyright: ignore[reportCallIssue]
+            await RabbitMQ.declare_queue("jobs", durabel=True)
 
     assert [record for channel in channels for record in channel.declared] == []
 
@@ -1466,7 +1478,7 @@ async def test_queue_management_translates_driver_errors(
 ) -> None:
     failure = ChannelWrongStateError("Channel is closed.")
 
-    def failing(self: FakeChannel, *args: Any, **kwargs: Any) -> None:
+    def failing(self: FakeChannel, *args: object, **kwargs: object) -> None:
         raise failure
 
     monkeypatch.setattr(FakeChannel, method, failing)
@@ -1501,7 +1513,12 @@ async def test_queue_management_keeps_its_own_failures_and_cancellation(
     channels: MutableSequence[FakeChannel],
     monkeypatch: MonkeyPatch,
 ) -> None:
-    def silent(self: FakeChannel, queue: str, callback: Any = None, **kwargs: Any) -> None:
+    def silent(
+        self: FakeChannel,
+        queue: str,
+        callback: Callable[..., object] | None = None,
+        **kwargs: object,
+    ) -> None:
         self.declared.append({"queue": queue, **kwargs})  # no Queue.DeclareOk
 
     monkeypatch.setattr(FakeChannel, "queue_declare", silent)
@@ -1570,7 +1587,9 @@ async def test_disconnect_waits_for_the_connection_close(monkeypatch: MonkeyPatc
     created: MutableSequence[FakeChannel] = []
     connections: MutableSequence[FakeConnection] = []
 
-    def build(**kwargs: Any) -> FakeConnection:
+    def build(
+        **kwargs: Any,  # noqa: ANN401 - whatever pika's connection takes
+    ) -> FakeConnection:
         connection = FakeConnection(channels=created, **kwargs)
         connections.append(connection)
         return connection
@@ -1599,7 +1618,9 @@ async def test_a_connection_close_that_stalls_does_not_fail_teardown(
         self.is_open = False
         self.is_closing = True  # no Connection.CloseOk is coming
 
-    def build(**kwargs: Any) -> FakeConnection:
+    def build(
+        **kwargs: Any,  # noqa: ANN401 - whatever pika's connection takes
+    ) -> FakeConnection:
         return FakeConnection(channels=created, **kwargs)
 
     monkeypatch.setattr(FakeConnection, "close", stalling_close)
@@ -1632,7 +1653,7 @@ async def test_leaving_the_consumption_cancels_the_consumer(
                     break
 
             assert channel.cancelled == ["ctag-1"]
-            assert access._consumers == []
+            assert access._consumers == []  # noqa: SLF001
             # the channel stays available for publishing and further consumers
             assert channel.is_open is True
 
@@ -1667,7 +1688,7 @@ async def test_a_finished_consumption_stops_delivering(
             async with await queue.consume() as messages:
                 pass
 
-            assert messages.is_finished is True
+            assert messages.is_finished is True  # ty: ignore[missing-attribute]
             assert channels[-1].cancelled == ["ctag-1"]
 
 
@@ -1682,11 +1703,11 @@ async def test_consumptions_are_cancelled_independently(
             channel = channels[-1]
             async with await queue.consume() as first:
                 async with await queue.consume():
-                    assert len(access._consumers) == 2
+                    assert len(access._consumers) == 2  # noqa: SLF001
 
                 # only the inner one is gone, the outer keeps receiving
                 assert channel.cancelled == ["ctag-2"]
-                assert len(access._consumers) == 1
+                assert len(access._consumers) == 1  # noqa: SLF001
                 channel.deliver(b"payload", delivery_tag=1, tag="ctag-1")
                 async for message in first:
                     await message.acknowledge()
@@ -1703,7 +1724,7 @@ async def test_a_stalled_cancel_does_not_fail_the_consumption_exit(
     def stalling_cancel(
         self: FakeChannel,
         consumer_tag: str = "",
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> None:
         self.cancelled.append(consumer_tag)  # no Basic.CancelOk is coming
 
@@ -1736,7 +1757,7 @@ async def test_consumers_are_re_established_after_a_channel_close(
                 assert len(second.consumer_callbacks) == 1
 
                 # the iteration never ended, it just runs on the new channel
-                assert messages.is_finished is False
+                assert messages.is_finished is False  # ty: ignore[missing-attribute]
                 second.deliver(b"payload", delivery_tag=1)
                 async for message in messages:
                     await message.acknowledge()
@@ -1759,7 +1780,7 @@ async def test_consumers_are_re_established_after_a_broker_cancellation(
                     while "ctag-2" not in channel.consumer_callbacks:
                         await sleep(0)
 
-                assert messages.is_finished is False
+                assert messages.is_finished is False  # ty: ignore[missing-attribute]
                 channel.deliver(b"payload", delivery_tag=1, tag="ctag-2")
                 async for message in messages:
                     await message.acknowledge()
@@ -1798,7 +1819,7 @@ async def test_recovery_gives_up_after_the_configured_attempts(
             channel = channels[-1]
             async with await queue.consume() as messages:
 
-                def refusing(self: FakeChannel, *args: Any, **kwargs: Any) -> str:
+                def refusing(self: FakeChannel, *args: object, **kwargs: object) -> str:
                     raise ChannelWrongStateError("Channel is closed.")
 
                 monkeypatch.setattr(FakeChannel, "basic_consume", refusing)
@@ -1829,10 +1850,10 @@ async def test_a_recovery_which_raises_discards_its_consumers_and_is_retrieved(
                 channel = channels[-1]
                 async with await queue.consume() as messages:
 
-                    def refusing(self: FakeChannel, *args: Any, **kwargs: Any) -> str:
+                    def refusing(self: FakeChannel, *args: object, **kwargs: object) -> str:
                         raise ChannelWrongStateError("Channel is closed.")
 
-                    def detaching(self: Any, consumer: Any, /) -> None:
+                    def detaching(self: object, consumer: object, /) -> None:
                         raise RuntimeError("detaching failed")
 
                     monkeypatch.setattr(FakeChannel, "basic_consume", refusing)
@@ -1846,7 +1867,7 @@ async def test_a_recovery_which_raises_discards_its_consumers_and_is_retrieved(
 
                     assert error.value.retryable is True
                     assert isinstance(error.value.__cause__, RuntimeError)
-                    assert access._recoveries == set()
+                    assert access._recoveries == set()  # noqa: SLF001
 
         collect()
         assert unretrieved == []
@@ -1870,9 +1891,9 @@ async def test_recovery_stops_when_the_consumption_is_abandoned(
             channels[-1].force_close(AMQPConnectionError("channel gone"))
             await consumption.__aexit__(None, None, None)
 
-            assert messages.is_finished is True
+            assert messages.is_finished is True  # ty: ignore[missing-attribute]
             await sleep(0.05)  # long enough for a recovery attempt to run
-            assert access._consumers == []
+            assert access._consumers == []  # noqa: SLF001
 
 
 @mark.asyncio
@@ -1893,7 +1914,7 @@ async def test_recovery_runs_when_the_channel_closes_outside_of_any_scope(
                 second = await _recovered(channels, first)
                 assert second is not first
                 assert len(second.consumer_callbacks) == 1
-                assert messages.is_finished is False
+                assert messages.is_finished is False  # ty: ignore[missing-attribute]
 
 
 @mark.asyncio
@@ -1908,10 +1929,10 @@ async def test_closing_the_access_cancels_a_running_recovery(
             consumption = await queue.consume()
             messages = await consumption.__aenter__()
             channels[-1].force_close(AMQPConnectionError("channel gone"))
-            assert len(access._recoveries) == 1
+            assert len(access._recoveries) == 1  # noqa: SLF001
 
-        assert access._recoveries == set()
-        assert messages.is_finished is True
+        assert access._recoveries == set()  # noqa: SLF001
+        assert messages.is_finished is True  # ty: ignore[missing-attribute]
 
 
 @mark.asyncio
@@ -1924,22 +1945,22 @@ async def test_a_recovery_finding_the_access_closed_ends_the_consumers_quietly(
         async with queue_access as queue:
             consumption = await queue.consume()
             messages = await consumption.__aenter__()
-            consumers = list(access._consumers)
+            consumers = list(access._consumers)  # noqa: SLF001
             assert len(consumers) == 1
             # as the channel loss leaves them, while the teardown is still waiting
-            access._consumers.clear()
-            access._closed = True
+            access._consumers.clear()  # noqa: SLF001
+            access._closed = True  # noqa: SLF001
 
-            await access._recover(consumers, message="channel gone", cause=None)
+            await access._recover(consumers, message="channel gone", cause=None)  # noqa: SLF001
 
-            assert messages.is_finished is True
+            assert messages.is_finished is True  # ty: ignore[missing-attribute]
             async with timeout(1):
                 # the iteration ends without raising
                 assert [message async for message in messages] == []
 
 
 def test_short_text_left_as_bytes_is_decoded_leniently() -> None:
-    text = connection_module._text  # pyright: ignore[reportPrivateUsage]
+    text = connection_module._text  # noqa: SLF001
     assert text("plain") == "plain"
     assert text(b"caf\xc3\xa9") == "caf\u00e9"
     assert text(b"bad\xff") == "bad\ufffd"
@@ -2095,7 +2116,7 @@ async def test_a_failing_cancel_does_not_fail_the_consumption_exit(
     def refusing_cancel(
         self: FakeChannel,
         consumer_tag: str = "",
-        callback: Any = None,
+        callback: Callable[..., object] | None = None,
     ) -> None:
         raise ChannelWrongStateError("Channel is closed.")
 
@@ -2104,7 +2125,7 @@ async def test_a_failing_cancel_does_not_fail_the_consumption_exit(
             async with await queue.consume() as messages:
                 monkeypatch.setattr(FakeChannel, "basic_cancel", refusing_cancel)
 
-            assert messages.is_finished is True
+            assert messages.is_finished is True  # ty: ignore[missing-attribute]
 
         assert channels[-1].closed is True
 
@@ -2123,12 +2144,14 @@ async def test_a_failing_release_leaves_the_rest_to_the_broker(
             channel.deliver(b"first", delivery_tag=1)
             channel.deliver(b"second", delivery_tag=2)
 
-            def dying_cancel(consumer_tag: str = "", callback: Any = None) -> None:
+            def dying_cancel(
+                consumer_tag: str = "", callback: Callable[..., object] | None = None
+            ) -> None:
                 channel.cancelled.append(consumer_tag)
                 channel.is_open = False
-                get_running_loop().call_soon(callback, _Frame(object()))
+                get_running_loop().call_soon(callback, _Frame(object()))  # ty: ignore[invalid-argument-type] - pika cancels with a callback
 
-            channel.basic_cancel = dying_cancel  # pyright: ignore[reportAttributeAccessIssue]
+            channel.basic_cancel = dying_cancel
             await consumption.__aexit__(None, None, None)
 
             # neither could be released, both are back on the queue instead
@@ -2148,7 +2171,7 @@ async def test_a_cancelled_iteration_still_has_its_buffer_released(
             messages = await consumption.__aenter__()
             channel.deliver(b"payload", delivery_tag=1)
             # the application ended the iteration on its own
-            messages.cancel()
+            messages.cancel()  # ty: ignore[missing-attribute]
 
             await consumption.__aexit__(None, None, None)
             assert channel.rejected == [(1, True)]

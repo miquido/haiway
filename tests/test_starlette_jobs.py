@@ -2,7 +2,6 @@ import asyncio
 from collections.abc import AsyncGenerator, Iterable, MutableSequence
 from contextlib import asynccontextmanager, nullcontext
 from logging import Logger, getLogger
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -48,7 +47,7 @@ class Pool:
         self.log.append("pool enter")
         return (PoolState(),)
 
-    async def __aexit__(self, *_: Any) -> None:
+    async def __aexit__(self, *_: object) -> None:
         self.log.append("pool exit")
 
 

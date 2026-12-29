@@ -4,7 +4,7 @@ from collections.abc import AsyncGenerator, Collection, Set
 from contextlib import asynccontextmanager
 from contextvars import Context
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, override
 from uuid import UUID, uuid4
 
 from pytest import LogCaptureFixture, mark, raises
@@ -15,6 +15,7 @@ from haiway.context.jobs import (
     JobAttemptRetried,
     JobAttemptReturned,
     JobError,
+    JobFetchOutcome,
     JobResult,
     Jobs,
     JobsStore,
@@ -26,7 +27,6 @@ from haiway.context.jobs.registration import JobFunction
 from haiway.context.jobs.runtime import JobsBinding, JobsRuntime
 from haiway.context.jobs.types import (
     JobFetch,
-    JobPending,
     JobQuery,
     JobSpawn,
 )
@@ -46,6 +46,7 @@ class QueryingStore(MemoryStore):
         self.queries: list[tuple[Set[UUID] | None, Collection[str] | None, Any, Pagination]] = []
         self.failing: Exception | None = failing
 
+    @override
     async def query(self, query: JobQuery) -> Paginated[JobSummary]:
         self.queries.append((query.identifiers, query.names, query.statuses, query.pagination))
         if self.failing is not None:
@@ -78,7 +79,7 @@ async def failing(request: Request) -> Output:
     raise ValueError("failing")
 
 
-def _doubled(value: Any) -> Any:
+def _doubled(value: Request) -> Request:
     return Request(n=value.n * 2)
 
 
@@ -259,7 +260,7 @@ async def test_handle_is_missing_for_an_unknown_job() -> None:
 
 @mark.asyncio
 @mark.parametrize("job", (double, failing), ids=("finished", "failed"))
-async def test_handle_of_a_settled_job_names_it(job: Any) -> None:
+async def test_handle_of_a_settled_job_names_it(job: JobFunction[Request, Output]) -> None:
     store: MemoryStore = MemoryStore()
     async with Jobs.scope(store=opening(store)):
         spawned: Job[Output] = await Jobs.spawn(job, Request())
@@ -395,16 +396,16 @@ async def test_operations_outside_a_scope_raise_jobs_missing() -> None:
 async def test_scope_yields_none_and_binds_the_runtime_to_the_context() -> None:
     async with Jobs.scope(store=opening(MemoryStore())) as yielded:
         assert yielded is None
-        assert isinstance(JobsRuntime._context.get(), JobsRuntime)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(JobsRuntime._context.get(), JobsRuntime)  # noqa: SLF001
 
-    assert JobsRuntime._context.get(None) is None  # pyright: ignore[reportPrivateUsage]
+    assert JobsRuntime._context.get(None) is None  # noqa: SLF001
 
 
 @mark.asyncio
 async def test_runtime_binding_makes_jobs_available_where_the_scope_is_not_entered() -> None:
     store: MemoryStore = MemoryStore()
     async with Jobs.scope(store=opening(store)):
-        runtime: JobsRuntime = JobsRuntime._context.get()  # pyright: ignore[reportPrivateUsage]
+        runtime: JobsRuntime = JobsRuntime._context.get()  # noqa: SLF001
 
         # as a request scope of a server runs, in a context the scope is not bound in
         async def requesting() -> Job[Output]:
@@ -426,12 +427,12 @@ async def test_runtime_binding_makes_jobs_available_where_the_scope_is_not_enter
 @mark.asyncio
 async def test_nested_bindings_of_one_runtime_restore_each_other() -> None:
     async with Jobs.scope(store=opening(MemoryStore())):
-        runtime: JobsRuntime = JobsRuntime._context.get()  # pyright: ignore[reportPrivateUsage]
+        runtime: JobsRuntime = JobsRuntime._context.get()  # noqa: SLF001
         with JobsBinding(runtime):
             with JobsBinding(runtime):
-                assert JobsRuntime._context.get() is runtime  # pyright: ignore[reportPrivateUsage]
+                assert JobsRuntime._context.get() is runtime  # noqa: SLF001
 
-            assert JobsRuntime._context.get() is runtime  # pyright: ignore[reportPrivateUsage]
+            assert JobsRuntime._context.get() is runtime  # noqa: SLF001
 
 
 @mark.asyncio
@@ -517,7 +518,7 @@ async def test_a_failing_body_still_unbinds_the_runtime_and_closes_the_store() -
             raise KeyError("body")
 
     assert closed == ["close"]
-    assert JobsRuntime._context.get(None) is None  # pyright: ignore[reportPrivateUsage]
+    assert JobsRuntime._context.get(None) is None  # noqa: SLF001
 
 
 @mark.asyncio
@@ -540,9 +541,7 @@ async def outcome_of(
     # a session of its own sees the jobs of the store the scope runs on
     async with store.open() as session, asyncio.timeout(3):
         while True:
-            fetched: JobResult | JobError | JobPending | Missing = await session.fetch(
-                JobFetch(identifier=identifier)
-            )
+            fetched: JobFetchOutcome = await session.fetch(JobFetch(identifier=identifier))
             if isinstance(fetched, JobResult | JobError):
                 return fetched
 
@@ -665,7 +664,7 @@ async def test_spawn_refuses_another_state_class_before_its_validators_convert_i
     store: MemoryStore = MemoryStore()
     async with Jobs.scope(store=opening(store)):
         with raises(ValidationError):
-            await Jobs.spawn(annotated, Output(n=2))  # pyright: ignore[reportArgumentType]
+            await Jobs.spawn(annotated, Output(n=2))  # ty: ignore[invalid-argument-type]
 
     assert store.jobs == {}
 
@@ -732,7 +731,7 @@ async def test_stored_argument_refused_at_execution_is_logged_without_its_messag
 @mark.parametrize("concurrency_limit", (-1, True, False))
 @mark.asyncio
 async def test_concurrency_limit_out_of_range_is_refused_before_the_store_opens(
-    concurrency_limit: Any,
+    concurrency_limit: object,
 ) -> None:
     opened: list[bool] = []
 
@@ -745,7 +744,7 @@ async def test_concurrency_limit_out_of_range_is_refused_before_the_store_opens(
     with raises(ValueError, match="concurrency_limit"):
         async with Jobs.scope(
             store=JobsStore(opening=opening_store),
-            concurrency_limit=concurrency_limit,
+            concurrency_limit=concurrency_limit,  # ty: ignore[invalid-argument-type]
         ):
             pass
 

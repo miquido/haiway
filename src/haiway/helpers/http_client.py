@@ -9,7 +9,7 @@ from re import Pattern
 from re import compile as compile_pattern
 from time import monotonic
 from types import TracebackType
-from typing import Any, NoReturn, Protocol, Self, cast, final, overload, runtime_checkable
+from typing import Any, NoReturn, Protocol, Self, final, override, runtime_checkable
 
 from haiway.attributes import State
 from haiway.context import ctx
@@ -62,12 +62,15 @@ class _ConsumedBody(AsyncGenerator[bytes]):
 
     __slots__ = ()
 
+    @override
     def __aiter__(self) -> Self:
         return self
 
+    @override
     async def __anext__(self) -> NoReturn:
         raise HTTPBodyConsumedError()
 
+    @override
     async def asend(
         self,
         value: None = None,
@@ -75,6 +78,7 @@ class _ConsumedBody(AsyncGenerator[bytes]):
     ) -> NoReturn:
         raise HTTPBodyConsumedError()
 
+    @override
     async def athrow(
         self,
         typ: type[BaseException] | BaseException,
@@ -84,6 +88,7 @@ class _ConsumedBody(AsyncGenerator[bytes]):
     ) -> NoReturn:
         raise HTTPBodyConsumedError()
 
+    @override
     async def aclose(self) -> None:
         pass  # there is nothing left to release
 
@@ -120,14 +125,17 @@ class _StreamedBody(AsyncGenerator[bytes]):
     ) -> None:
         self._generator: AsyncGenerator[bytes] = generator
 
+    @override
     def __aiter__(self) -> Self:
         return self
 
+    @override
     def __anext__(self) -> Coroutine[Any, Any, bytes]:
         # the coroutine of `asend` itself, rather than one awaiting it - a frame less on
         # every chunk, which is what a stream of many small chunks pays the most for
         return self.asend(None)
 
+    @override
     async def asend(
         self,
         value: None = None,
@@ -140,6 +148,7 @@ class _StreamedBody(AsyncGenerator[bytes]):
             await self._generator.aclose()
             raise
 
+    @override
     async def athrow(
         self,
         typ: type[BaseException] | BaseException,
@@ -154,6 +163,7 @@ class _StreamedBody(AsyncGenerator[bytes]):
             await self._generator.aclose()
             raise
 
+    @override
     async def aclose(self) -> None:
         await self._generator.aclose()
 
@@ -253,6 +263,7 @@ class HTTPResponse:
     __setattr__ = refuse_assignment
     __delattr__ = refuse_deletion
 
+    @override
     def __repr__(self) -> str:
         return f"HTTPResponse(status_code: {self.status_code}, headers: {self.headers})"
 
@@ -293,12 +304,13 @@ class HTTPResponse:
         finally:  # release the backend also when the read is abandoned
             await generator.aclose()
 
+        content: bytes = b"".join(parts)
         assign(
             self,
             "_body",
-            b"".join(parts),
+            content,
         )
-        return cast(bytes, self._body)
+        return content
 
     def stream_body(self) -> AsyncGenerator[bytes]:
         """Iterate over response body chunks.
@@ -727,31 +739,6 @@ class HTTPClient(State):
     >>> response = await HTTPClient.put(url="/upload", body=chunks())
     """
 
-    @overload
-    @classmethod
-    async def get(
-        cls,
-        *,
-        url: str,
-        query: HTTPQueryParams | None = None,
-        headers: HTTPHeaders | None = None,
-        timeout: float | None = None,
-        follow_redirects: bool | None = None,
-        trace_propagation: bool = False,
-        stream: bool = False,
-    ) -> HTTPResponse: ...
-    @overload
-    async def get(
-        self,
-        *,
-        url: str,
-        query: HTTPQueryParams | None = None,
-        headers: HTTPHeaders | None = None,
-        timeout: float | None = None,
-        follow_redirects: bool | None = None,
-        trace_propagation: bool = False,
-        stream: bool = False,
-    ) -> HTTPResponse: ...
     @statemethod
     async def get(
         self,
@@ -807,33 +794,6 @@ class HTTPClient(State):
             stream=stream,
         )
 
-    @overload
-    @classmethod
-    async def put(
-        cls,
-        *,
-        url: str,
-        query: HTTPQueryParams | None = None,
-        headers: HTTPHeaders | None = None,
-        body: HTTPBody | None = None,
-        timeout: float | None = None,
-        follow_redirects: bool | None = None,
-        trace_propagation: bool = False,
-        stream: bool = False,
-    ) -> HTTPResponse: ...
-    @overload
-    async def put(
-        self,
-        *,
-        url: str,
-        query: HTTPQueryParams | None = None,
-        headers: HTTPHeaders | None = None,
-        body: HTTPBody | None = None,
-        timeout: float | None = None,
-        follow_redirects: bool | None = None,
-        trace_propagation: bool = False,
-        stream: bool = False,
-    ) -> HTTPResponse: ...
     @statemethod
     async def put(
         self,
@@ -896,33 +856,6 @@ class HTTPClient(State):
             stream=stream,
         )
 
-    @overload
-    @classmethod
-    async def post(
-        cls,
-        *,
-        url: str,
-        query: HTTPQueryParams | None = None,
-        headers: HTTPHeaders | None = None,
-        body: HTTPBody | None = None,
-        timeout: float | None = None,
-        follow_redirects: bool | None = None,
-        trace_propagation: bool = False,
-        stream: bool = False,
-    ) -> HTTPResponse: ...
-    @overload
-    async def post(
-        self,
-        *,
-        url: str,
-        query: HTTPQueryParams | None = None,
-        headers: HTTPHeaders | None = None,
-        body: HTTPBody | None = None,
-        timeout: float | None = None,
-        follow_redirects: bool | None = None,
-        trace_propagation: bool = False,
-        stream: bool = False,
-    ) -> HTTPResponse: ...
     @statemethod
     async def post(
         self,
@@ -985,37 +918,6 @@ class HTTPClient(State):
             stream=stream,
         )
 
-    @overload
-    @classmethod
-    async def request(
-        cls,
-        method: str,
-        /,
-        *,
-        url: str,
-        query: HTTPQueryParams | None = None,
-        headers: HTTPHeaders | None = None,
-        body: HTTPBody | None = None,
-        timeout: float | None = None,
-        follow_redirects: bool | None = None,
-        trace_propagation: bool = False,
-        stream: bool = False,
-    ) -> HTTPResponse: ...
-    @overload
-    async def request(
-        self,
-        method: str,
-        /,
-        *,
-        url: str,
-        query: HTTPQueryParams | None = None,
-        headers: HTTPHeaders | None = None,
-        body: HTTPBody | None = None,
-        timeout: float | None = None,
-        follow_redirects: bool | None = None,
-        trace_propagation: bool = False,
-        stream: bool = False,
-    ) -> HTTPResponse: ...
     @statemethod
     async def request(
         self,

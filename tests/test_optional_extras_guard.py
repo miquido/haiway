@@ -1,6 +1,8 @@
 import builtins
 import importlib
 import sys
+from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -17,7 +19,7 @@ import pytest
     ],
 )
 def test_optional_extra_guard_message(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     haiway_module: str,
     dependency: str,
     extra_name: str,
@@ -30,7 +32,11 @@ def test_optional_extra_guard_message(
 
     real_import = builtins.__import__
 
-    def fake_import(name, *args, **kwargs):
+    def fake_import(
+        name: str,
+        *args: Any,  # noqa: ANN401 - forwarded to __import__
+        **kwargs: Any,  # noqa: ANN401 - forwarded to __import__
+    ) -> ModuleType:
         if name == dependency:
             raise ImportError(f"{dependency} missing")
         return real_import(name, *args, **kwargs)

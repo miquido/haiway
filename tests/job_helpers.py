@@ -77,7 +77,6 @@ class Stored:
         return sum(1 for claim in self.claims if claim.returned)
 
 
-@final
 class MemoryStore:
     """A store of the test, claimable after a give back once its delay passed."""
 
@@ -232,7 +231,7 @@ async def settled(
 ) -> JobResult | JobError:
     async with asyncio.timeout(5):
         while True:
-            outcome: Any = store.jobs[identifier].outcome
+            outcome: JobResult | JobError | None = store.jobs[identifier].outcome
             if outcome is not None:
                 return outcome
 
@@ -254,10 +253,10 @@ async def settled_result[Result: State](
             await asyncio.sleep(0.005)
 
 
-async def wait_for(
-    awaitable: Awaitable[Any],
+async def wait_for[Result](
+    awaitable: Awaitable[Result],
     timeout: float = 2.0,
-) -> Any:
+) -> Result:
     async with asyncio.timeout(timeout):
         return await awaitable
 
@@ -270,7 +269,7 @@ class PostgresSchema:
         self,
         name: str,
         dsn: str,
-        admin: Any,  # asyncpg is untyped
+        admin: Any,  # noqa: ANN401 - asyncpg is untyped
     ) -> None:
         self.name: str = name
         # points every connection at the schema through search_path, and tells the connections

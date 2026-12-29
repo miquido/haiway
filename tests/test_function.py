@@ -1,7 +1,7 @@
 import asyncio
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from functools import wraps
-from typing import Annotated, Any
+from typing import Annotated
 
 import pytest
 
@@ -31,7 +31,7 @@ def test_validate_arguments_with_positional_only_and_keyword() -> None:
     assert parametrized(5, label="text", weight=2.5) == (5, "text", 2.5)
 
     with pytest.raises(TypeError):
-        parametrized(user_id=3, label="x")
+        parametrized(user_id=3, label="x")  # ty: ignore[positional-only-parameter-as-kwarg]
 
 
 def test_validate_arguments_with_variadic_positional() -> None:
@@ -50,7 +50,7 @@ def test_validate_arguments_raises_on_duplicate_positional_keyword() -> None:
     parametrized = Function(foo)
 
     with pytest.raises(TypeError):
-        parametrized(1, value=2)
+        parametrized(1, value=2)  # ty: ignore[parameter-already-assigned]
 
 
 def test_validate_arguments_rejects_unexpected_keyword_without_variadic() -> None:
@@ -60,7 +60,7 @@ def test_validate_arguments_rejects_unexpected_keyword_without_variadic() -> Non
     parametrized = Function(foo)
 
     with pytest.raises(TypeError):
-        parametrized(value=1, other=2)
+        parametrized(value=1, other=2)  # ty: ignore[unknown-argument]
 
 
 def test_validate_arguments_missing_required_positional_raises_type_error() -> None:
@@ -70,7 +70,7 @@ def test_validate_arguments_missing_required_positional_raises_type_error() -> N
     parametrized = Function(foo)
 
     with pytest.raises(TypeError):
-        parametrized()
+        parametrized()  # ty: ignore[missing-argument]
 
 
 def test_validate_arguments_missing_required_keyword_only_raises_type_error() -> None:
@@ -80,7 +80,7 @@ def test_validate_arguments_missing_required_keyword_only_raises_type_error() ->
     parametrized = Function(foo)
 
     with pytest.raises(TypeError):
-        parametrized()
+        parametrized()  # ty: ignore[missing-argument]
 
 
 def test_validate_arguments_variadic_positional_type_error_is_wrapped() -> None:
@@ -90,7 +90,7 @@ def test_validate_arguments_variadic_positional_type_error_is_wrapped() -> None:
     parametrized = Function(foo)
 
     with pytest.raises(ValidationError) as excinfo:
-        parametrized(1, "oops", 3)
+        parametrized(1, "oops", 3)  # ty: ignore[invalid-argument-type]
 
     assert excinfo.value.path[-1] == ".values"
 
@@ -121,7 +121,7 @@ def test_validate_arguments_extra_positional_without_variadic_raises_type_error(
     parametrized = Function(foo)
 
     with pytest.raises(TypeError):
-        parametrized(1, 2, 3)
+        parametrized(1, 2, 3)  # ty: ignore[too-many-positional-arguments]
 
 
 def test_validate_arguments_supports_aliases_for_keywords() -> None:
@@ -134,7 +134,7 @@ def test_validate_arguments_supports_aliases_for_keywords() -> None:
 
     parametrized = Function(foo)
 
-    assert parametrized(user=7, label="green") == (7, "green")
+    assert parametrized(user=7, label="green") == (7, "green")  # ty: ignore[missing-argument, unknown-argument]
     assert parametrized(user_id=8, tag="blue") == (8, "blue")
 
 
@@ -148,7 +148,7 @@ def test_validate_arguments_accepts_alias_and_canonical_for_different_params() -
 
     parametrized = Function(foo)
 
-    assert parametrized(user=7, tag="blue") == (7, "blue")
+    assert parametrized(user=7, tag="blue") == (7, "blue")  # ty: ignore[missing-argument, unknown-argument]
 
 
 def test_validate_arguments_fails_with_conflicting_alias_and_keyword() -> None:
@@ -160,10 +160,10 @@ def test_validate_arguments_fails_with_conflicting_alias_and_keyword() -> None:
     parametrized = Function(foo)
 
     with pytest.raises(TypeError):
-        assert parametrized(user_id=1, user=2) == 2
+        assert parametrized(user_id=1, user=2) == 2  # ty: ignore[unknown-argument]
 
     with pytest.raises(TypeError):
-        assert parametrized(user=2, user_id=1) == 1
+        assert parametrized(user=2, user_id=1) == 1  # ty: ignore[unknown-argument]
 
 
 def test_validate_arguments_fails_with_alias_and_canonical_for_same_param() -> None:
@@ -177,10 +177,10 @@ def test_validate_arguments_fails_with_alias_and_canonical_for_same_param() -> N
     parametrized = Function(foo)
 
     with pytest.raises(TypeError):
-        assert parametrized(user=7, user_id=8, tag="blue") == (8, "blue")
+        assert parametrized(user=7, user_id=8, tag="blue") == (8, "blue")  # ty: ignore[unknown-argument]
 
     with pytest.raises(TypeError):
-        assert parametrized(7, tag="blue", label="green") == (7, "green")
+        assert parametrized(7, tag="blue", label="green") == (7, "green")  # ty: ignore[unknown-argument]
 
 
 def test_resolves_literal_default_marker() -> None:
@@ -250,11 +250,11 @@ def test_resolves_aliased_default_marker() -> None:
     parametrized = Function(foo)
 
     assert parametrized() == 3
-    assert parametrized(val=5) == 5
+    assert parametrized(val=5) == 5  # ty: ignore[unknown-argument]
 
 
 def test_validates_resolved_default_marker() -> None:
-    def foo(value: int = Default("not an int")) -> int:  # pyright: ignore[reportArgumentType]
+    def foo(value: int = Default("not an int")) -> int:  # ty: ignore[invalid-parameter-default]
         return value
 
     parametrized = Function(foo)
@@ -340,7 +340,7 @@ def test_return_verifier_rejects_sync_result() -> None:
 
 def test_return_type_is_validated() -> None:
     def foo() -> Annotated[int, Validator(lambda value: value)]:
-        return "text"  # pyright: ignore[reportReturnType]
+        return "text"  # ty: ignore[invalid-explicit-return]
 
     with pytest.raises(ValidationError):
         Function(foo)()
@@ -368,7 +368,7 @@ async def test_return_validated_for_async_function() -> None:
 
 def test_plain_return_is_not_checked() -> None:
     def foo() -> int:
-        return "text"  # pyright: ignore[reportReturnType]
+        return "text"  # ty: ignore[invalid-explicit-return]
 
     parametrized = Function(foo)
 
@@ -438,9 +438,11 @@ def _positive(value: int) -> int:
     return value
 
 
-def _wrapped(function: Any) -> Any:
+def _wrapped[**Arguments, Result](
+    function: Callable[Arguments, Result],
+) -> Callable[Arguments, Result]:
     @wraps(function)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
+    def wrapper(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
         return function(*args, **kwargs)
 
     return wrapper
@@ -486,8 +488,8 @@ type _PositiveAgain = _Positive
 
 
 @pytest.mark.parametrize("alias", [_Positive, _PositiveAgain])
-def test_return_typed_as_alias_of_annotated_is_validated(alias: Any) -> None:
-    def foo(value: int) -> alias:
+def test_return_typed_as_alias_of_annotated_is_validated(alias: object) -> None:
+    def foo(value: int) -> alias:  # ty: ignore[invalid-type-form]
         return value
 
     parametrized = Function(foo)

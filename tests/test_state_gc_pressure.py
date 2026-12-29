@@ -2,7 +2,7 @@ import gc
 import json
 import sys
 from collections.abc import Callable, Generator, Mapping, Sequence
-from typing import Any, NotRequired, Required, Self, TypedDict
+from typing import Any, NotRequired, Required, Self, TypedDict, override
 
 import pytest
 
@@ -28,12 +28,15 @@ class _Key:
     def __init__(self, name: str) -> None:
         self.name: str = name
 
+    @override
     def __hash__(self) -> int:
         return hash(self.name)
 
+    @override
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _Key) and other.name == self.name
 
+    @override
     def __str__(self) -> str:
         return f"K{self.name}"
 
@@ -41,6 +44,7 @@ class _Key:
 class _UnprintableKey(_Key):
     __slots__ = ()
 
+    @override
     def __str__(self) -> str:
         raise RuntimeError("no text for this key")
 
@@ -48,6 +52,7 @@ class _UnprintableKey(_Key):
 class _InterruptingKey(_Key):
     __slots__ = ()
 
+    @override
     def __str__(self) -> str:
         raise KeyboardInterrupt
 
@@ -109,23 +114,23 @@ def _case_id(case: tuple[type[State], str, Any, Sequence[str]]) -> str:
     return f"{case[0].__name__}-{''.join(case[3])}"
 
 
-def _constructed(cls: type[State], name: str, value: Any) -> None:
+def _constructed(cls: type[State], name: str, value: object) -> None:
     cls(**{name: value})
 
 
-def _validated(cls: type[State], name: str, value: Any) -> None:
+def _validated(cls: type[State], name: str, value: object) -> None:
     cls.validate({name: value})
 
 
-def _from_mapping(cls: type[State], name: str, value: Any) -> None:
+def _from_mapping(cls: type[State], name: str, value: object) -> None:
     cls.from_mapping({name: value})
 
 
-def _updated(cls: type[State], name: str, value: Any) -> None:
+def _updated(cls: type[State], name: str, value: object) -> None:
     cls().updating(**{name: value})
 
 
-def _from_json(cls: type[State], name: str, value: Any) -> None:
+def _from_json(cls: type[State], name: str, value: object) -> None:
     try:
         cls.from_json(json.dumps({name: value}))
 

@@ -17,6 +17,7 @@ from typing import (
     Required,
     Self,
     TypedDict,
+    override,
     runtime_checkable,
 )
 from uuid import UUID, uuid4
@@ -265,10 +266,10 @@ def test_state_can_not_be_combined_with_another_base(other: type) -> None:
     # a State is not a building block of objects - and a base with a layout of its
     # own would overlap the values the native storage keeps inline
     with raises(TypeError, match="inherits from a single State"):
-        new_class("Combined", (_AttributeLessState, other))
+        new_class("Combined", (_AttributeLessState, other))  # ty: ignore[unsupported-dynamic-base]
 
     with raises(TypeError, match="inherits from a single State"):
-        new_class("Combined", (State, other))
+        new_class("Combined", (State, other))  # ty: ignore[unsupported-dynamic-base]
 
 
 def test_generic_state_keeps_generic_as_its_second_base() -> None:
@@ -421,18 +422,18 @@ def test_initialization_refuses_alias_and_field_together() -> None:
         value: Annotated[int, Alias("external")]
 
     with raises(TypeError, match="Duplicate attribute 'value' with alias 'external'"):
-        Example(value=1, external=2)  # pyright: ignore[reportCallIssue]
+        Example(value=1, external=2)  # ty: ignore[unknown-argument]
 
     with raises(TypeError, match="Duplicate attribute"):
-        Example(external=2, value=1)  # pyright: ignore[reportCallIssue]
+        Example(external=2, value=1)  # ty: ignore[unknown-argument]
 
     with raises(TypeError, match="Duplicate attribute"):
-        Example(value=1).updating(value=2, external=3)  # pyright: ignore[reportCallIssue]
+        Example(value=1).updating(value=2, external=3)
 
     with raises(TypeError, match="Duplicate attribute"):
         Example.validate({"value": 1, "external": 2})
 
-    assert Example(external=2).value == 2
+    assert Example(external=2).value == 2  # ty: ignore[missing-argument, unknown-argument]
     assert Example(value=1).updating(external=5).value == 5
 
 
@@ -443,7 +444,7 @@ def test_initialization_allows_missing_properties() -> None:
 
     assert Basics(**{"string": "a", "integer": 1}) == Basics(string="a", integer=1)
     assert Basics(**{"string": "a", "integer": None}) == Basics(string="a", integer=None)
-    assert Basics(**{"string": "a"}) == Basics(string="a", integer=Missing)
+    assert Basics(**{"string": "a"}) == Basics(string="a", integer=Missing)  # ty: ignore[missing-argument]
 
 
 def test_updating_clears_attribute_with_missing() -> None:
@@ -470,7 +471,7 @@ def test_updating_rejects_missing_for_required_attribute() -> None:
         Basics(integer=1).updating(integer=Missing)
 
     with raises(ValidationError):
-        Basics(integer=Missing)  # pyright: ignore[reportArgumentType]
+        Basics(integer=Missing)  # ty: ignore[invalid-argument-type]
 
 
 def test_generic_subtypes_validation() -> None:
@@ -498,13 +499,13 @@ def test_generic_subtypes_validation() -> None:
     assert isinstance(Generic(nested=NestedGeneric(value="ok")), Generic[str])
 
     with raises(ValidationError):
-        _ = Generic[int](nested=NestedGeneric[str](value="ok"))
+        _ = Generic[int](nested=NestedGeneric[str](value="ok"))  # ty: ignore[invalid-argument-type]
 
     with raises(ValidationError):
-        _ = Container(generic=Generic(nested=NestedGeneric(value=42)))
+        _ = Container(generic=Generic(nested=NestedGeneric(value=42)))  # ty: ignore[invalid-argument-type]
 
     with raises(ValidationError):
-        _ = Container(generic=Generic[int](nested=NestedGeneric[str](value="ok")))
+        _ = Container(generic=Generic[int](nested=NestedGeneric[str](value="ok")))  # ty: ignore[invalid-argument-type]
 
     # not raises
     _ = Container(generic=Generic(nested=NestedGeneric(value="ok")))
@@ -583,9 +584,10 @@ def test_updating_only_validates_provided_attributes() -> None:
         value: int
 
         @classmethod
+        @override
         def validate(
             cls,
-            value: Any,
+            value: object,
         ) -> Self:
             counter["calls"] += 1
             return super().validate(value)
@@ -616,8 +618,8 @@ def test_hash_consistency_with_missing_values() -> None:
 
     # Test that hash is consistent regardless of how Missing values are specified
     obj1 = HashTest(required="test", optional=Missing, nullable=None)
-    obj2 = HashTest(required="test", nullable=None)  # optional omitted
-    obj3 = HashTest(**{"required": "test", "nullable": None})  # optional missing from dict
+    obj2 = HashTest(required="test", nullable=None)  # optional omitted  # ty: ignore[missing-argument]
+    obj3 = HashTest(**{"required": "test", "nullable": None})  # optional missing from dict  # ty: ignore[missing-argument]
 
     assert hash(obj1) == hash(obj2) == hash(obj3)
     assert obj1 == obj2 == obj3
@@ -921,15 +923,15 @@ def test_specialized_generic_reuses_slots_of_its_origin() -> None:
 def test_attribute_named_after_its_type_resolves_to_the_type() -> None:
     class Shadowing(State):
         date: date
-        str: str = "text"
+        str: str = "text"  # ty: ignore[invalid-type-form]
 
-    instance = Shadowing(date="2026-08-24")
+    instance = Shadowing(date="2026-08-24")  # ty: ignore[invalid-argument-type]
 
     assert instance.date == date(2026, 8, 24)
     assert instance.str == "text"
 
     with raises(ValidationError):
-        Shadowing(date=42)
+        Shadowing(date=42)  # ty: ignore[invalid-argument-type]
 
 
 def test_to_json_failure_does_not_expose_values() -> None:
@@ -949,34 +951,34 @@ def test_to_json_failure_does_not_expose_values() -> None:
     assert isinstance(exc.value.__cause__, TypeError)
 
 
-def test_init_rejects_unknown_attributes():
+def test_init_rejects_unknown_attributes() -> None:
     class Selected(State):
         name: str = "anon"
         value: int = 0
 
     with raises(TypeError):
-        Selected(nmae="typo")  # pyright: ignore[reportCallIssue]
+        Selected(nmae="typo")  # ty: ignore[unknown-argument]
 
     with raises(TypeError):
-        Selected(name="ok", extra=1)  # pyright: ignore[reportCallIssue]
+        Selected(name="ok", extra=1)  # ty: ignore[unknown-argument]
 
     # the error names every unexpected key, not only the first
     with raises(TypeError, match=r"'first'.*'second'"):
-        Selected(first=1, second=2)  # pyright: ignore[reportCallIssue]
+        Selected(first=1, second=2)  # ty: ignore[unknown-argument]
 
 
-def test_init_accepts_aliases_and_names():
+def test_init_accepts_aliases_and_names() -> None:
     class Aliased(State):
         identifier: Annotated[str, Alias("id")] = "none"
 
     assert Aliased(identifier="a").identifier == "a"
-    assert Aliased(id="b").identifier == "b"  # pyright: ignore[reportCallIssue]
+    assert Aliased(id="b").identifier == "b"  # ty: ignore[unknown-argument]
 
     with raises(TypeError):
-        Aliased(ident="c")  # pyright: ignore[reportCallIssue]
+        Aliased(ident="c")  # ty: ignore[unknown-argument]
 
 
-def test_declaring_alias_colliding_with_a_name_fails():
+def test_declaring_alias_colliding_with_a_name_fails() -> None:
     # an attribute and an alias share the keys a class is constructed with, so
     # a collision would silently make one attribute answer for another
     with raises(TypeError, match="both"):
@@ -1003,13 +1005,13 @@ def test_declaring_alias_colliding_with_a_name_fails():
             identifier: Annotated[str, Alias("identifier")]
 
 
-def test_init_rejection_matches_validate_rejection():
+def test_init_rejection_matches_validate_rejection() -> None:
     class Checked(State):
         name: str = "anon"
 
     # both construction paths have to refuse the same input
     with raises(TypeError):
-        Checked(nmae="typo")  # pyright: ignore[reportCallIssue]
+        Checked(nmae="typo")  # ty: ignore[unknown-argument]
 
     with raises(TypeError):
         Checked.validate({"nmae": "typo"})
@@ -1021,7 +1023,7 @@ def test_attribute_shadowing_inherited_attribute_is_rejected() -> None:
     with raises(TypeError, match="shadowing the inherited"):
 
         class Shadowing(State):
-            validate: str = "text"
+            validate: str = "text"  # ty: ignore[incompatible-attribute-override]
 
 
 def test_specialization_can_not_be_inherited() -> None:

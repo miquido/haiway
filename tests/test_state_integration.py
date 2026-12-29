@@ -283,7 +283,7 @@ async def test_states_and_records_are_shared_by_threads_and_tasks_as_they_are() 
     assert ctx.state(Snapshot, default=snapshot) is snapshot  # nothing left behind
     assert record.value == 3
     with pytest.raises(AttributeError):
-        record.value = 4  # pyright: ignore[reportAttributeAccessIssue]
+        record.value = 4  # ty: ignore[invalid-assignment]
 
 
 # --- states made by the helpers ---------------------------------------------------

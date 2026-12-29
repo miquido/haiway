@@ -770,7 +770,7 @@ class ctx:
     def log_error(
         message: str,
         /,
-        *args: Any,
+        *args: object,
         exception: BaseException | None = None,
     ) -> None:
         """
@@ -783,7 +783,7 @@ class ctx:
         message: str
             message to be written to log
 
-        *args: Any
+        *args: object
             message format arguments
 
         exception: BaseException | None = None
@@ -805,7 +805,7 @@ class ctx:
     def log_warning(
         message: str,
         /,
-        *args: Any,
+        *args: object,
         exception: BaseException | None = None,
     ) -> None:
         """
@@ -818,7 +818,7 @@ class ctx:
         message: str
             message to be written to log
 
-        *args: Any
+        *args: object
             message format arguments
 
         exception: BaseException | None = None
@@ -840,7 +840,7 @@ class ctx:
     def log_info(
         message: str,
         /,
-        *args: Any,
+        *args: object,
     ) -> None:
         """
         Log using INFO level within current scope context.
@@ -852,7 +852,7 @@ class ctx:
         message: str
             message to be written to log
 
-        *args: Any
+        *args: object
             message format arguments
 
         Returns
@@ -871,7 +871,7 @@ class ctx:
     def log_debug(
         message: str,
         /,
-        *args: Any,
+        *args: object,
         exception: BaseException | None = None,
     ) -> None:
         """
@@ -884,7 +884,7 @@ class ctx:
         message: str
             message to be written to log
 
-        *args: Any
+        *args: object
             message format arguments
 
         exception: BaseException | None = None

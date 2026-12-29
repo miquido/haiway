@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Mapping
-from typing import Any, cast, overload
+from typing import Any, overload
 
 from haiway.types import Map, Missing
 
@@ -52,7 +52,7 @@ def as_list[T](
         return None
 
     elif isinstance(iterable, list):
-        return iterable
+        return iterable  # ty: ignore[invalid-explicit-return] - holds what was given
 
     else:
         return list(iterable)
@@ -142,7 +142,7 @@ def as_set[T](
         return None
 
     elif isinstance(collection, set):
-        return collection
+        return collection  # ty: ignore[invalid-explicit-return] - holds what was given
 
     else:
         return set(collection)
@@ -187,7 +187,7 @@ def as_dict[K, V](
         return None
 
     elif isinstance(mapping, dict):
-        return mapping
+        return mapping  # ty: ignore[invalid-explicit-return] - holds what was given
 
     else:
         return dict(mapping)
@@ -232,7 +232,7 @@ def as_map[K, V](
         return None
 
     elif isinstance(mapping, Map):
-        return mapping
+        return mapping  # ty: ignore[invalid-explicit-return] - holds what was given
 
     else:
         return Map(mapping)
@@ -279,4 +279,4 @@ def without_missing[T: Mapping[str, Any]](
     """
     # `typed` narrows the static type only - a `TypedDict` or an abstract `Mapping` can't
     # be built from the items, the result is the plain mapping either way
-    return cast(T, {key: value for key, value in mapping.items() if value is not Missing})
+    return {key: value for key, value in mapping.items() if value is not Missing}

@@ -117,7 +117,7 @@ def _no_trace_context(
     /,
 ) -> Mapping[str, str]:
     """Trace context of a backend which can not propagate one - always empty."""
-    return {}
+    return {}  # ty: ignore[unsound-return] - an empty literal, of unknown values
 
 
 @runtime_checkable
@@ -176,7 +176,7 @@ class ObservabilityLogRecording(Protocol):
         /,
         level: ObservabilityLevel,
         message: str,
-        *args: Any,
+        *args: object,
         exception: BaseException | None,
     ) -> None: ...
 
@@ -350,7 +350,7 @@ class ObservabilityLink(State):
                 "Trace context is outside the stored origin limits, linking with ids alone",
                 exception=None,
             )
-            trace_context = {}
+            trace_context = dict[str, str]()
 
         return cls(
             trace_id=trace_id,
@@ -685,7 +685,7 @@ def LoggerObservability(  # noqa: C901, PLR0915
         /,
         level: ObservabilityLevel,
         message: str,
-        *args: Any,
+        *args: object,
         exception: BaseException | None,
     ) -> None:
         store: ScopeStore | None = scopes.get(scope.scope_id.int)
@@ -746,7 +746,7 @@ def LoggerObservability(  # noqa: C901, PLR0915
             return  # nothing to summarize and nothing to write - skip formatting
 
         metric_name: str = escape_controls(metric)
-        metric_unit: str = escape_controls(unit) if unit else ""
+        metric_unit: str = "" if unit is None else escape_controls(unit)
         metric_str: str
         if attributes:
             metric_str = f"Metric: {metric_name} = {value} {metric_unit}\n{format_str(attributes)}"
@@ -1027,10 +1027,10 @@ class ContextObservability:
         """
         current: Self | None = cls._context.get(None)
         if current is None:
-            return {}  # no observability out of context - nothing to propagate
+            return {}  # ty: ignore[unsound-return] - an empty literal, of unknown values  # no observability out of context - nothing to propagate
 
         try:  # catch exceptions - we don't want to blow up on observability
-            return current.observability.trace_context_encoding(current._scope)
+            return current.observability.trace_context_encoding(current._scope)  # noqa: SLF001
 
         except Exception as exc:
             cls.record_log(
@@ -1038,7 +1038,7 @@ class ContextObservability:
                 "Failed to encode trace context",
                 exception=exc,
             )
-            return {}
+            return {}  # ty: ignore[unsound-return] - an empty literal, of unknown values
 
     @classmethod
     def record_log(
@@ -1064,12 +1064,12 @@ class ContextObservability:
             return
 
         try:
-            keeping: Callable[[ObservabilityLevel], bool] | None = current._keeping
+            keeping: Callable[[ObservabilityLevel], bool] | None = current._keeping  # noqa: SLF001
             if keeping is not None and not keeping(level):
                 return  # discarded by the backend
 
             current.observability.log_recording(
-                current._scope,
+                current._scope,  # noqa: SLF001
                 level,
                 message,
                 *args,
@@ -1145,14 +1145,14 @@ class ContextObservability:
             return  # no observability out of context - nothing to record within
 
         try:  # catch exceptions - we don't want to blow up on observability
-            keeping: Callable[[ObservabilityLevel], bool] | None = current._keeping
+            keeping: Callable[[ObservabilityLevel], bool] | None = current._keeping  # noqa: SLF001
             if keeping is not None and not keeping(level):
                 return  # discarded by the backend - before anything is passed on
 
             if event is not None:
                 assert metric is None  # nosec: B101
                 current.observability.event_recording(
-                    current._scope,
+                    current._scope,  # noqa: SLF001
                     level=level,
                     event=event,
                     attributes=attributes or {},
@@ -1162,7 +1162,7 @@ class ContextObservability:
                 assert value is not None  # nosec: B101
                 assert kind is not None  # nosec: B101
                 current.observability.metric_recording(
-                    current._scope,
+                    current._scope,  # noqa: SLF001
                     level=level,
                     metric=metric,
                     value=value,
@@ -1173,7 +1173,7 @@ class ContextObservability:
 
             else:
                 current.observability.attributes_recording(
-                    current._scope,
+                    current._scope,  # noqa: SLF001
                     level=level,
                     attributes=attributes or {},
                 )

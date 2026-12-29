@@ -50,11 +50,11 @@ dev = [
   "haiway[opentelemetry,httpx,postgres,rabbitmq,starlette,fastapi]",
   "bandit~=1.9",
   "jsonschema~=4.26",
-  "pyright~=1.1",
   "pytest~=9.2",
   "pytest-asyncio~=1.5",
   "pytest-cov~=7.1",
   "ruff~=0.17.8",
+  "ty~=1.5.0",
   # optional at runtime - its TypedDicts are recognized when it is installed
   "typing-extensions~=4.16",
 ]
@@ -90,30 +90,46 @@ asyncio_default_fixture_loop_scope = "function"
 target-version = "py315"
 line-length = 100
 extend-exclude = [".venv", ".git", ".cache"]
-lint.select = ["E", "F", "A", "I", "B", "PL", "W", "C", "RUF", "UP"]
-lint.ignore = ["A005"]
+lint.select = ["E", "F", "A", "ANN", "I", "B", "PGH", "PL", "PYI", "SLF", "TID251", "W", "C", "RUF", "UP"]
+lint.ignore = [
+  "A005",
+  "PYI025", # `Set` of collections.abc is told apart from `set` by its name already
+  "PYI041", # `int | float` and `float` are different attributes of a State - the latter converts
+]
 
 [tool.ruff.lint.pylint]
 max-args = 12
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.cast".msg = "Annotate the value precisely, or use a rule-named `# ty: ignore` with a reason - a cast is evaluated on each call."
+"typing.no_type_check".msg = "Everything is type checked."
+"typing.no_type_check_decorator".msg = "Everything is type checked."
+"ty_extensions".msg = "Types have to be understood by any type checker."
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401", "E402"]
 "./tests/*.py" = ["PLR2004"]
 "./benchmarks/*.py" = ["PLR2004"]
 
-[tool.pyright]
-pythonVersion = "3.15"
-venvPath = "."
-venv = ".venv"
-include = ["./src", "./tests/test_job_typing.py", "./tests/test_temporary_typing.py", "./tests/test_requirement_typing.py"]
-exclude = ["**/node_modules", "**/__pycache__"]
-ignore = []
-stubPath = "./stubs"
-reportMissingImports = true
-reportMissingTypeStubs = false
-useLibraryCodeForTypes = true
-typeCheckingMode = "strict"
-reportUnnecessaryTypeIgnoreComment = "error"
+[tool.ty.environment]
+python-version = "3.15"
+python = ".venv"
+
+[tool.ty.src]
+include = ["src", "tests", "benchmarks"]
+
+[tool.ty.terminal]
+error-on-warning = true
+
+# the strictest settings there are - a rule is disabled only for a proven false positive
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.analysis]
+return-type-inference = "never"
+strict-generic-narrowing = true
+strict-equality-semantics = true
+respect-type-ignore-comments = false
 
 [tool.setuptools]
 package-dir = { "" = "src" }

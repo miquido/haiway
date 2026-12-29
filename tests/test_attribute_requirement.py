@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -145,7 +145,7 @@ class OptionalExample(State):
 def test_or_requirement_tries_the_right_side_when_the_left_path_meets_no_subject() -> None:
     # the path of the left side can't go through None - a failed alternative, as for
     # `check` and `filter`, not a failure of the whole requirement
-    req = AttributeRequirement.equal(1, OptionalExample._.inner.value) | AttributeRequirement.equal(
+    req = AttributeRequirement.equal(1, OptionalExample._.inner.value) | AttributeRequirement.equal(  # ty: ignore[missing-union-attribute]
         2, OptionalExample._.x
     )
     assert req.check(OptionalExample(inner=None, x=2))
@@ -169,14 +169,14 @@ def test_filter() -> None:
 
 
 def test_immutability() -> None:
-    path = cast(AttributePath[Example, int], Example._.x)
+    path: AttributePath[Example, int] = Example._.x  # ty: ignore[invalid-assignment]
     req = AttributeRequirement.equal(1, path)
     with pytest.raises(AttributeError):
-        req.condition = req.condition  # pyright: ignore[reportAttributeAccessIssue]
+        req.condition = req.condition  # ty: ignore[invalid-assignment]
     with pytest.raises(AttributeError):
-        del req.condition  # pyright: ignore[reportAttributeAccessIssue]
+        del req.condition  # ty: ignore[invalid-assignment]
     with pytest.raises(AttributeError):
-        req.condition.path = path  # pyright: ignore[reportAttributeAccessIssue]
+        req.condition.path = path  # ty: ignore[invalid-assignment]
 
 
 def test_text_match_requirement_holds_its_term() -> None:

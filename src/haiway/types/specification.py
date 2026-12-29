@@ -25,8 +25,44 @@ AnchoredSpecification = TypedDict(
 )
 
 
+# the constraints of JSON Schema for each kind of a value - haiway generates few of them, the rest
+# is there for a declared `Specification`
+class NumberConstraints(TypedDict, total=False):
+    minimum: NotRequired[int | float]
+    maximum: NotRequired[int | float]
+    exclusiveMinimum: NotRequired[int | float]
+    exclusiveMaximum: NotRequired[int | float]
+    multipleOf: NotRequired[int | float]
+
+
+class StringConstraints(TypedDict, total=False):
+    minLength: NotRequired[int]
+    maxLength: NotRequired[int]
+    pattern: NotRequired[str]
+
+
+class ArrayConstraints(TypedDict, total=False):
+    minItems: NotRequired[int]
+    maxItems: NotRequired[int]
+    uniqueItems: NotRequired[bool]
+
+
+class ObjectConstraints(TypedDict, total=False):
+    minProperties: NotRequired[int]
+    maxProperties: NotRequired[int]
+
+
+# each constraint applies to the values of its own kind, so any of them may stand next to
+# many types
 @final
-class AlternativesSpecification(AnchoredSpecification, total=False):
+class AlternativesSpecification(
+    AnchoredSpecification,
+    NumberConstraints,
+    StringConstraints,
+    ArrayConstraints,
+    ObjectConstraints,
+    total=False,
+):
     type: Required[
         Sequence[Literal["string", "number", "integer", "boolean", "null", "object", "array"]]
     ]
@@ -46,19 +82,19 @@ class BoolSpecification(AnchoredSpecification, total=False):
 
 
 @final
-class IntegerSpecification(AnchoredSpecification, total=False):
+class IntegerSpecification(AnchoredSpecification, NumberConstraints, total=False):
     type: Required[Literal["integer"]]
     description: NotRequired[str]
 
 
 @final
-class NumberSpecification(AnchoredSpecification, total=False):
+class NumberSpecification(AnchoredSpecification, NumberConstraints, total=False):
     type: Required[Literal["number"]]
     description: NotRequired[str]
 
 
 @final
-class StringSpecification(AnchoredSpecification, total=False):
+class StringSpecification(AnchoredSpecification, StringConstraints, total=False):
     type: Required[Literal["string"]]
     format: NotRequired[
         Literal[
@@ -72,7 +108,6 @@ class StringSpecification(AnchoredSpecification, total=False):
         ]
     ]
     contentEncoding: NotRequired[Literal["base64"]]
-    pattern: NotRequired[str]
     description: NotRequired[str]
 
 
@@ -117,12 +152,9 @@ class UnionSpecification(AnchoredSpecification, total=False):
 
 
 @final
-class ArraySpecification(AnchoredSpecification, total=False):
+class ArraySpecification(AnchoredSpecification, ArrayConstraints, total=False):
     type: Required[Literal["array"]]
     items: NotRequired[TypeSpecification]
-    uniqueItems: NotRequired[bool]
-    minItems: NotRequired[int]
-    maxItems: NotRequired[int]
     description: NotRequired[str]
 
 
@@ -133,20 +165,20 @@ class TupleSpecification(AnchoredSpecification, total=False):
     items: Required[Literal[False]]
     minItems: Required[int]
     maxItems: Required[int]
+    uniqueItems: NotRequired[bool]
     description: NotRequired[str]
 
 
 @final
-class OpenTupleSpecification(AnchoredSpecification, total=False):
+class OpenTupleSpecification(AnchoredSpecification, ArrayConstraints, total=False):
     type: Required[Literal["array"]]
     prefixItems: Required[Sequence[TypeSpecification]]
     items: Required[TypeSpecification]
-    minItems: NotRequired[int]
     description: NotRequired[str]
 
 
 @final
-class DictSpecification(AnchoredSpecification, total=False):
+class DictSpecification(AnchoredSpecification, ObjectConstraints, total=False):
     type: Required[Literal["object"]]
     additionalProperties: Required[TypeSpecification]
     propertyNames: NotRequired[TypeSpecification]
@@ -155,7 +187,7 @@ class DictSpecification(AnchoredSpecification, total=False):
 
 
 @final
-class ObjectSpecification(AnchoredSpecification, total=False):
+class ObjectSpecification(AnchoredSpecification, ObjectConstraints, total=False):
     type: Required[Literal["object"]]
     properties: Required[Mapping[str, TypeSpecification]]
     additionalProperties: Required[Literal[False]]
@@ -165,7 +197,7 @@ class ObjectSpecification(AnchoredSpecification, total=False):
 
 
 @final
-class AnyObjectSpecification(AnchoredSpecification, total=False):
+class AnyObjectSpecification(AnchoredSpecification, ObjectConstraints, total=False):
     type: Required[Literal["object"]]
     additionalProperties: Required[Literal[True]]
     description: NotRequired[str]
@@ -237,7 +269,8 @@ class Specification:
         specification: TypeSpecification,
         /,
     ) -> None:
-        if not specification:
+        # an empty one is no valid type, an untyped caller can still give it
+        if not specification:  # ty: ignore[redundant-condition] - checked at runtime
             raise ValueError("Specification can't be empty")
 
         self.specification: TypeSpecification

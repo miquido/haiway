@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Mapping
 from types import TracebackType
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Never
 from uuid import UUID, uuid4
 
 from pytest import mark, raises
@@ -15,6 +15,7 @@ from haiway.context import (
     ObservabilityMetricKind,
 )
 from haiway.helpers.http_client import (
+    HTTPBody,
     HTTPBodyConsumedError,
     HTTPClient,
     HTTPClientError,
@@ -227,8 +228,10 @@ async def test_http_response_body_releases_backend_when_read() -> None:
 async def test_http_client_forwards_streamed_body() -> None:
     captured: list[str | bytes | AsyncGenerator[bytes] | None] = []
 
-    async def capturing_request(method: str, /, **kwargs: Any) -> HTTPResponse:
-        captured.append(kwargs["body"])
+    async def capturing_request(
+        method: str, /, *, body: HTTPBody | None, **kwargs: object
+    ) -> HTTPResponse:
+        captured.append(body)
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     client = HTTPClient(requesting=capturing_request)
@@ -246,8 +249,8 @@ async def test_http_client_forwards_streamed_body() -> None:
 async def test_http_client_forwards_stream_option() -> None:
     captured: list[bool] = []
 
-    async def capturing_request(method, /, **kwargs) -> HTTPResponse:
-        captured.append(kwargs["stream"])
+    async def capturing_request(method: str, /, *, stream: bool, **kwargs: object) -> HTTPResponse:
+        captured.append(stream)
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     client = HTTPClient(requesting=capturing_request)
@@ -263,7 +266,7 @@ async def test_http_client_forwards_stream_option() -> None:
 
 @mark.asyncio
 async def test_http_client_error_contains_context() -> None:
-    async def failing_request(*args, **kwargs):
+    async def failing_request(*args: object, **kwargs: object) -> Never:
         raise RuntimeError("boom")
 
     client = HTTPClient(requesting=failing_request)
@@ -280,7 +283,7 @@ async def test_http_client_error_contains_context() -> None:
 
 @mark.asyncio
 async def test_http_client_request_preserves_context_for_custom_method() -> None:
-    async def failing_request(*args, **kwargs):
+    async def failing_request(*args: object, **kwargs: object) -> Never:
         raise RuntimeError("boom")
 
     client = HTTPClient(requesting=failing_request)
@@ -307,7 +310,9 @@ async def test_http_client_passes_typed_errors_through_unchanged() -> None:
         HTTPBodyConsumedError(),
     ):
 
-        async def failing(*args: Any, _error: Exception = error, **kwargs: Any) -> HTTPResponse:
+        async def failing(
+            *args: object, _error: Exception = error, **kwargs: object
+        ) -> HTTPResponse:
             raise _error
 
         client = HTTPClient(requesting=failing)
@@ -326,7 +331,7 @@ async def test_http_client_passes_typed_errors_through_unchanged() -> None:
 
 @mark.asyncio
 async def test_http_client_wraps_untyped_errors_for_every_method() -> None:
-    async def failing(*args: Any, **kwargs: Any) -> HTTPResponse:
+    async def failing(*args: object, **kwargs: object) -> HTTPResponse:
         raise RuntimeError("boom")
 
     client = HTTPClient(requesting=failing)
@@ -403,7 +408,7 @@ def _recording_observability(
 
 @mark.asyncio
 async def test_http_client_records_request_and_response_events() -> None:
-    async def responding(method: str, /, **kwargs: Any) -> HTTPResponse:
+    async def responding(method: str, /, **kwargs: object) -> HTTPResponse:
         return HTTPResponse(status_code=201, headers={}, body=b"ok")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -428,7 +433,7 @@ async def test_http_client_records_request_and_response_events() -> None:
 
 @mark.asyncio
 async def test_http_client_records_unknown_size_of_a_streamed_body() -> None:
-    async def responding(method: str, /, **kwargs: Any) -> HTTPResponse:
+    async def responding(method: str, /, **kwargs: object) -> HTTPResponse:
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -445,7 +450,7 @@ async def test_http_client_records_unknown_size_of_a_streamed_body() -> None:
 
 @mark.asyncio
 async def test_http_client_records_error_event() -> None:
-    async def failing(*args: Any, **kwargs: Any) -> HTTPResponse:
+    async def failing(*args: object, **kwargs: object) -> HTTPResponse:
         raise HTTPTimeoutError("timed out", method="GET", url="/resource")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -465,7 +470,7 @@ async def test_http_client_records_error_event() -> None:
 
 @mark.asyncio
 async def test_http_client_records_error_event_for_a_wrapped_failure() -> None:
-    async def failing(*args: Any, **kwargs: Any) -> HTTPResponse:
+    async def failing(*args: object, **kwargs: object) -> HTTPResponse:
         raise RuntimeError("boom")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -480,7 +485,7 @@ async def test_http_client_records_error_event_for_a_wrapped_failure() -> None:
 
 @mark.asyncio
 async def test_http_client_does_not_record_cancellation() -> None:
-    async def cancelling(*args: Any, **kwargs: Any) -> HTTPResponse:
+    async def cancelling(*args: object, **kwargs: object) -> HTTPResponse:
         raise asyncio.CancelledError()
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -495,7 +500,7 @@ async def test_http_client_does_not_record_cancellation() -> None:
 
 @mark.asyncio
 async def test_http_client_records_url_without_credentials_or_query() -> None:
-    async def responding(method: str, /, **kwargs: Any) -> HTTPResponse:
+    async def responding(method: str, /, **kwargs: object) -> HTTPResponse:
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -511,7 +516,7 @@ async def test_http_client_records_url_without_credentials_or_query() -> None:
 
 @mark.asyncio
 async def test_http_client_records_relative_url_as_given() -> None:
-    async def responding(method: str, /, **kwargs: Any) -> HTTPResponse:
+    async def responding(method: str, /, **kwargs: object) -> HTTPResponse:
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -526,8 +531,10 @@ async def test_http_client_records_relative_url_as_given() -> None:
 async def test_http_client_does_not_propagate_trace_context_by_default() -> None:
     captured: list[HTTPHeaders | None] = []
 
-    async def capturing(method: str, /, **kwargs: Any) -> HTTPResponse:
-        captured.append(kwargs["headers"])
+    async def capturing(
+        method: str, /, *, headers: HTTPHeaders | None, **kwargs: object
+    ) -> HTTPResponse:
+        captured.append(headers)
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -550,8 +557,10 @@ async def test_http_client_does_not_propagate_trace_context_by_default() -> None
 async def test_http_client_propagates_trace_context_when_enabled() -> None:
     captured: list[HTTPHeaders | None] = []
 
-    async def capturing(method: str, /, **kwargs: Any) -> HTTPResponse:
-        captured.append(kwargs["headers"])
+    async def capturing(
+        method: str, /, *, headers: HTTPHeaders | None, **kwargs: object
+    ) -> HTTPResponse:
+        captured.append(headers)
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     traceparent: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
@@ -597,8 +606,10 @@ async def test_http_client_propagates_trace_context_when_enabled() -> None:
 async def test_http_client_propagates_trace_context_when_the_request_asks_for_it() -> None:
     captured: list[HTTPHeaders | None] = []
 
-    async def capturing(method: str, /, **kwargs: Any) -> HTTPResponse:
-        captured.append(kwargs["headers"])
+    async def capturing(
+        method: str, /, *, headers: HTTPHeaders | None, **kwargs: object
+    ) -> HTTPResponse:
+        captured.append(headers)
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     traceparent: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
@@ -620,8 +631,10 @@ async def test_http_client_propagates_trace_context_when_the_request_asks_for_it
 async def test_http_client_propagates_trace_context_from_every_method() -> None:
     captured: list[HTTPHeaders | None] = []
 
-    async def capturing(method: str, /, **kwargs: Any) -> HTTPResponse:
-        captured.append(kwargs["headers"])
+    async def capturing(
+        method: str, /, *, headers: HTTPHeaders | None, **kwargs: object
+    ) -> HTTPResponse:
+        captured.append(headers)
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     traceparent: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
@@ -644,8 +657,10 @@ async def test_http_client_propagates_trace_context_from_every_method() -> None:
 async def test_http_client_propagation_tolerates_a_backend_without_trace_context() -> None:
     captured: list[HTTPHeaders | None] = []
 
-    async def capturing(method: str, /, **kwargs: Any) -> HTTPResponse:
-        captured.append(kwargs["headers"])
+    async def capturing(
+        method: str, /, *, headers: HTTPHeaders | None, **kwargs: object
+    ) -> HTTPResponse:
+        captured.append(headers)
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -666,7 +681,7 @@ async def test_http_client_propagation_tolerates_a_backend_without_trace_context
 
 @mark.asyncio
 async def test_http_client_measures_request_duration() -> None:
-    async def responding(method: str, /, **kwargs: Any) -> HTTPResponse:
+    async def responding(method: str, /, **kwargs: object) -> HTTPResponse:
         return HTTPResponse(status_code=204, headers={}, body=b"")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -695,7 +710,7 @@ async def test_http_client_measures_request_duration() -> None:
 
 @mark.asyncio
 async def test_http_client_measures_failed_requests_at_error_level() -> None:
-    async def failing(*args: Any, **kwargs: Any) -> HTTPResponse:
+    async def failing(*args: object, **kwargs: object) -> HTTPResponse:
         raise HTTPConnectionError("refused", method="GET", url="https://example.com/items")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -719,7 +734,7 @@ async def test_http_client_measures_failed_requests_at_error_level() -> None:
 
 @mark.asyncio
 async def test_http_client_measures_relative_url_without_a_host() -> None:
-    async def responding(method: str, /, **kwargs: Any) -> HTTPResponse:
+    async def responding(method: str, /, **kwargs: object) -> HTTPResponse:
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -734,7 +749,7 @@ async def test_http_client_measures_relative_url_without_a_host() -> None:
 
 @mark.asyncio
 async def test_http_client_measures_an_ipv6_host_without_brackets() -> None:
-    async def responding(method: str, /, **kwargs: Any) -> HTTPResponse:
+    async def responding(method: str, /, **kwargs: object) -> HTTPResponse:
         return HTTPResponse(status_code=200, headers={}, body=b"ok")
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -747,7 +762,7 @@ async def test_http_client_measures_an_ipv6_host_without_brackets() -> None:
 
 @mark.asyncio
 async def test_http_client_does_not_measure_cancellation() -> None:
-    async def cancelling(*args: Any, **kwargs: Any) -> HTTPResponse:
+    async def cancelling(*args: object, **kwargs: object) -> HTTPResponse:
         raise asyncio.CancelledError()
 
     events: list[tuple[ObservabilityLevel, str, Mapping[str, Any]]] = []
@@ -805,7 +820,7 @@ def test_http_client_error_without_a_url_renders_the_message_alone() -> None:
 
 @mark.asyncio
 async def test_http_client_wrapped_failure_does_not_leak_credentials() -> None:
-    async def failing(method: str, /, **kwargs: Any) -> HTTPResponse:
+    async def failing(method: str, /, **kwargs: object) -> HTTPResponse:
         raise RuntimeError("backend exploded")
 
     async with ctx.scope("test"):
@@ -893,7 +908,7 @@ def test_http_response_refuses_assignment_and_deletion() -> None:
     response = HTTPResponse(status_code=200, headers={}, body=b"payload")
 
     with raises(AttributeError):
-        response.status_code = 500
+        response.status_code = 500  # ty: ignore[invalid-assignment]
 
     with raises(AttributeError):
-        del response.headers
+        del response.headers  # ty: ignore[invalid-assignment]

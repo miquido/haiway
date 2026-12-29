@@ -7,13 +7,14 @@ from collections.abc import Callable, Mapping, Sequence, Set
 from datetime import date, datetime
 from enum import IntEnum, StrEnum
 from types import MappingProxyType, new_class
-from typing import Any, Literal
+from typing import Any, Literal, override
 from unittest import mock
 
 import pytest
 
 from haiway import Default, DefaultFactory, Map, State, ValidationError
 from haiway._native import nstruct
+from tests.specifications import entries_at, node_at
 
 # What validation accepts and refuses for the plain types, the keys of a mapping and the
 # values of the enums, sets and dates - and what the schema says about it.
@@ -42,7 +43,7 @@ class Early(date):
     pass
 
 
-def holder(annotation: Any, /) -> Any:
+def holder(annotation: object, /) -> Any:  # noqa: ANN401 - a class made at runtime
     def body(namespace: dict[str, Any]) -> None:
         namespace["__module__"] = __name__
         namespace["__annotations__"] = {"v": annotation}
@@ -53,19 +54,19 @@ def holder(annotation: Any, /) -> Any:
 AnyHolder: Any = holder(Any)
 
 
-def validated(annotation: Any, value: Any, /) -> Any:
+def validated(annotation: object, value: object, /) -> Any:  # noqa: ANN401 - dynamic
     return holder(annotation).validate({"v": value}).v
 
 
-def from_json_value(annotation: Any, text: str, /) -> Any:
+def from_json_value(annotation: object, text: str, /) -> object:
     return holder(annotation).from_json(f'{{"v": {text}}}').v
 
 
-def checked(annotation: Any, value: Any, /) -> bool:
+def checked(annotation: object, value: object, /) -> bool:
     return nstruct.check(holder(annotation).__FIELDS__[0].spec, value)
 
 
-def decoding_fails(annotation: Any, text: str, /) -> bool:
+def decoding_fails(annotation: object, text: str, /) -> bool:
     try:
         holder(annotation).from_json(text)
 
@@ -75,7 +76,7 @@ def decoding_fails(annotation: Any, text: str, /) -> bool:
     return False
 
 
-def refused(annotation: Any, value: Any, /) -> bool:
+def refused(annotation: object, value: object, /) -> bool:
     try:
         validated(annotation, value)
 
@@ -85,12 +86,18 @@ def refused(annotation: Any, value: Any, /) -> bool:
     return False
 
 
-def property_of(annotation: Any, /) -> Any:
-    return holder(annotation).__SPECIFICATION__["properties"]["v"]
+def property_of(annotation: object, /) -> Mapping[Any, Any]:
+    return entries_at(holder(annotation).__SPECIFICATION__, "properties", "v")
 
 
-def key_pattern(annotation: Any, /) -> str:
-    return property_of(Mapping[annotation, int])["propertyNames"]["pattern"]
+def key_pattern(annotation: object, /) -> str:
+    pattern: object = node_at(
+        property_of(Mapping[annotation, int]),  # ty: ignore[invalid-type-form]
+        "propertyNames",
+        "pattern",
+    )
+    assert isinstance(pattern, str)
+    return pattern
 
 
 # A. bool
@@ -110,7 +117,7 @@ def key_pattern(annotation: Any, /) -> str:
         ("FaLsE", False),
     ],
 )
-def test_bool_accepts_booleans_zero_and_one_and_the_words(value: Any, expected: bool) -> None:
+def test_bool_accepts_booleans_zero_and_one_and_the_words(value: object, expected: bool) -> None:
     assert validated(bool, value) is expected
     assert from_json_value(bool, json.dumps(value)) is expected
 
@@ -139,7 +146,7 @@ def test_bool_accepts_booleans_zero_and_one_and_the_words(value: Any, expected: 
         b"true",
     ],
 )
-def test_bool_refuses_everything_else(value: Any) -> None:
+def test_bool_refuses_everything_else(value: object) -> None:
     assert refused(bool, value)
     assert not checked(bool, value)
 
@@ -175,7 +182,7 @@ def test_bool_check_accepts_booleans_only() -> None:
     ],
 )
 def test_bool_unions_prefer_the_alternative_a_value_matches_then_the_declared_order(
-    annotation: Any, value: Any, expected: Any
+    annotation: object, value: object, expected: object
 ) -> None:
     result: Any = validated(annotation, value)
     assert result == expected
@@ -203,7 +210,7 @@ def test_bool_schema_names_the_boolean_alone() -> None:
         (0.0, 0),
     ],
 )
-def test_int_accepts_ints_and_integral_floats(value: Any, expected: int) -> None:
+def test_int_accepts_ints_and_integral_floats(value: object, expected: int) -> None:
     result: Any = validated(int, value)
     assert result == expected
     assert isinstance(result, int)
@@ -229,24 +236,24 @@ def test_int_accepts_ints_and_integral_floats(value: Any, expected: int) -> None
         None,
     ],
 )
-def test_int_refuses_everything_else(value: Any) -> None:
+def test_int_refuses_everything_else(value: object) -> None:
     assert refused(int, value)
 
 
 @pytest.mark.parametrize(("value", "expected"), [(1, 1.0), (2**70, float(2**70)), (1.5, 1.5)])
-def test_float_accepts_ints_and_floats(value: Any, expected: float) -> None:
+def test_float_accepts_ints_and_floats(value: object, expected: float) -> None:
     result: Any = validated(float, value)
     assert result == expected
     assert type(result) is float
 
 
 @pytest.mark.parametrize("value", [True, "nan", "inf", "1_0.0", "1.5", "", None])
-def test_float_refuses_everything_else(value: Any) -> None:
+def test_float_refuses_everything_else(value: object) -> None:
     assert refused(float, value)
 
 
 @pytest.mark.parametrize("annotation", [int, float])
-def test_json_numbers_in_strings_are_not_read(annotation: Any) -> None:
+def test_json_numbers_in_strings_are_not_read(annotation: object) -> None:
     assert decoding_fails(annotation, '{"v": "1"}')
 
 
@@ -344,7 +351,7 @@ def test_none_keys_round_trip() -> None:
 KEYS: Mapping[str, tuple[Any, Any]] = {
     "literal-int": (Mapping[Literal["a", 1], int], ("a", 1)),
     "literal-bool": (Mapping[Literal["a", True], int], ("a", True)),
-    "literal-none": (Mapping[Literal["a", None], int], ("a", None)),
+    "literal-none": (Mapping[Literal["a", None], int], ("a", None)),  # noqa: PYI061 - the spelling under test
     "int-enum": (Mapping[Level, int], (Level.LOW, Level.HIGH)),
     "bool": (Mapping[bool, int], (True, False)),
     "float": (Mapping[float, int], (1.5, -2.0, 1e16)),
@@ -354,7 +361,7 @@ KEYS: Mapping[str, tuple[Any, Any]] = {
 
 
 @pytest.mark.parametrize(("annotation", "keys"), KEYS.values(), ids=KEYS.keys())
-def test_keys_read_back_as_they_are_written(annotation: Any, keys: Sequence[Any]) -> None:
+def test_keys_read_back_as_they_are_written(annotation: object, keys: Sequence[Any]) -> None:
     cls: Any = holder(annotation)
     instance: Any = cls(v=dict.fromkeys(keys, 1))
     for text in (instance.to_json(), json.dumps(instance.to_basic_object())):
@@ -404,7 +411,7 @@ def test_key_patterns_are_the_spellings_read() -> None:
 
 
 def test_literal_and_enum_key_schemas_list_the_written_spellings() -> None:
-    assert property_of(Mapping[Literal["a", 1, True, None], int])["propertyNames"] == {
+    assert property_of(Mapping[Literal["a", 1, True, None], int])["propertyNames"] == {  # noqa: PYI061 - the spelling under test
         "type": "string",
         "enum": ["a", "1", "true", "null"],
     }
@@ -431,7 +438,7 @@ def test_literal_and_enum_key_schemas_list_the_written_spellings() -> None:
     ],
 )
 def test_enums_read_members_then_values_then_names(
-    annotation: Any, value: Any, expected: Any
+    annotation: object, value: object, expected: object
 ) -> None:
     assert validated(annotation, value) is expected
 
@@ -454,7 +461,7 @@ def test_enums_read_members_then_values_then_names(
         (Mode, "other"),
     ],
 )
-def test_enums_refuse_the_rest(annotation: Any, value: Any) -> None:
+def test_enums_refuse_the_rest(annotation: object, value: object) -> None:
     assert refused(annotation, value)
     assert not checked(annotation, value)
 
@@ -486,7 +493,7 @@ def test_union_keeps_the_exact_alternative_of_a_whole_float() -> None:
         pytest.param(bool | Level, id="bool | IntEnum"),
     ],
 )
-def test_union_reads_a_whole_float_as_it_reads_its_int(annotation: Any) -> None:
+def test_union_reads_a_whole_float_as_it_reads_its_int(annotation: object) -> None:
     # a whole float is read as the int it holds - what takes that int as it is wins
     for read in (validated(annotation, 1.0), from_json_value(annotation, "1.0")):
         expected: Any = validated(annotation, 1)
@@ -506,7 +513,7 @@ def test_union_reads_a_whole_float_as_it_reads_its_int(annotation: Any) -> None:
     ],
 )
 def test_int_literal_reads_the_whole_float_of_its_value(
-    annotation: Any, value: float, expected: Any
+    annotation: object, value: float, expected: object
 ) -> None:
     result: Any = validated(annotation, value)
     assert result == expected
@@ -529,7 +536,9 @@ def test_int_literal_reads_the_whole_float_of_its_value(
         (Literal[1], float("nan")),
     ],
 )
-def test_literal_refuses_the_floats_which_are_not_its_value(annotation: Any, value: float) -> None:
+def test_literal_refuses_the_floats_which_are_not_its_value(
+    annotation: object, value: float
+) -> None:
     assert refused(annotation, value)
     assert not checked(annotation, value)
 
@@ -547,7 +556,7 @@ def test_enum_schemas_hold_values_alone() -> None:
     [{1, 2}, frozenset({1, 2}), [1, 2, 2], (1, 2), range(1, 3)],
     ids=lambda value: type(value).__name__,
 )
-def test_set_accepts_sets_and_sequences(value: Any) -> None:
+def test_set_accepts_sets_and_sequences(value: object) -> None:
     assert validated(Set[int], value) == frozenset({1, 2})
 
 
@@ -568,7 +577,7 @@ def test_set_accepts_sets_and_sequences(value: Any) -> None:
     ],
     ids=lambda value: type(value).__name__,
 )
-def test_set_refuses_everything_else(value: Any) -> None:
+def test_set_refuses_everything_else(value: object) -> None:
     with pytest.raises(ValidationError, match="expected type of 'Set'"):
         holder(Set[Any])(v=value)
 
@@ -592,7 +601,7 @@ def test_date_refuses_a_datetime() -> None:
 
 
 @pytest.mark.parametrize("value", [date(2026, 1, 2), Early(2026, 1, 2), "2026-01-02"])
-def test_date_accepts_dates_and_their_text(value: Any) -> None:
+def test_date_accepts_dates_and_their_text(value: object) -> None:
     assert validated(date, value) == date(2026, 1, 2)
     assert checked(date, date(2026, 1, 2))
 
@@ -610,7 +619,9 @@ def test_date_accepts_dates_and_their_text(value: Any) -> None:
         (datetime | date, "2026-01-02", datetime(2026, 1, 2)),
     ],
 )
-def test_date_unions_keep_a_datetime_a_datetime(annotation: Any, value: Any, expected: Any) -> None:
+def test_date_unions_keep_a_datetime_a_datetime(
+    annotation: object, value: object, expected: object
+) -> None:
     result: Any = validated(annotation, value)
     assert result == expected
     assert type(result) is type(expected)
@@ -630,7 +641,7 @@ def test_date_unions_keep_a_datetime_a_datetime(annotation: Any, value: Any, exp
         (Mapping[Level, str], {"LOW": "a", 1: "b"}),
     ],
 )
-def test_keys_which_collide_after_conversion_are_refused(annotation: Any, value: Any) -> None:
+def test_keys_which_collide_after_conversion_are_refused(annotation: object, value: object) -> None:
     with pytest.raises(ValidationError, match="already"):
         holder(annotation).validate({"v": value})
 
@@ -659,7 +670,7 @@ COLLIDING: Sequence[Any] = (
 
 
 @pytest.mark.parametrize("value", COLLIDING, ids=repr)
-def test_to_json_refuses_keys_which_collide_once_spelled(value: Any) -> None:
+def test_to_json_refuses_keys_which_collide_once_spelled(value: object) -> None:
     instance: Any = AnyHolder(v=value)
     with pytest.raises(ValueError):
         instance.to_json()
@@ -722,7 +733,7 @@ HASHED: Sequence[tuple[Any, Any]] = (
 
 
 @pytest.mark.parametrize(("first", "second"), HASHED, ids=repr)
-def test_equal_instances_agree_on_their_hash(first: Any, second: Any) -> None:
+def test_equal_instances_agree_on_their_hash(first: object, second: object) -> None:
     left: Any = AnyHolder(v=first)
     right: Any = AnyHolder(v=second)
     assert left == right
@@ -742,8 +753,9 @@ def test_instances_which_differ_mostly_differ_in_their_hash() -> None:
 
 def test_values_which_can_not_be_hashed_are_left_out() -> None:
     class Unhashable:
-        __hash__ = None  # pyright: ignore[reportAssignmentType]
+        __hash__ = None
 
+        @override
         def __eq__(self, other: object) -> bool:
             return isinstance(other, Unhashable)
 
@@ -761,6 +773,7 @@ def test_hash_raises_for_a_value_which_is_not_initialized() -> None:
     broken: Any = Uninitialized.__new__(Uninitialized)
 
     class Raising:
+        @override
         def __hash__(self) -> int:
             return hash(broken)
 
@@ -786,7 +799,9 @@ def test_hash_raises_for_a_value_which_is_not_initialized() -> None:
     ],
     ids=repr,
 )
-def test_containers_holding_what_can_not_be_hashed_are_rebuilt(first: Any, second: Any) -> None:
+def test_containers_holding_what_can_not_be_hashed_are_rebuilt(
+    first: object, second: object
+) -> None:
     assert first == second
     assert hash(AnyHolder(v=first)) == hash(AnyHolder(v=second))
     assert hash(AnyHolder(v=first)) != hash(AnyHolder(v=([2],)))
@@ -797,6 +812,7 @@ def test_hash_failure_of_a_value_is_raised_after_hashing_it_once(error: type[Exc
     calls: list[None] = []
 
     class Failing:
+        @override
         def __hash__(self) -> int:
             calls.append(None)
             raise error("failing")
@@ -837,6 +853,7 @@ class NotANumber(float):
 
 
 class Unequal:
+    @override
     def __eq__(self, other: object) -> bool:
         return False
 
@@ -844,6 +861,7 @@ class Unequal:
 
 
 class UnequalText(str):
+    @override
     def __eq__(self, other: object) -> bool:
         return False
 
@@ -853,6 +871,7 @@ class UnequalText(str):
 class UnequalState(State):
     v: Any
 
+    @override
     def __eq__(self, other: object) -> bool:
         return False
 
@@ -864,7 +883,7 @@ class UnequalState(State):
     [float("nan"), NotANumber("nan"), Unequal(), UnequalText("a"), UnequalState(v=1)],
     ids=["float", "float subclass", "class", "str subclass", "State with __eq__"],
 )
-def test_a_shared_value_unequal_to_itself_keeps_instances_unequal(shared: Any) -> None:
+def test_a_shared_value_unequal_to_itself_keeps_instances_unequal(shared: object) -> None:
     assert (shared == shared) is False  # noqa: PLR0124
     assert AnyHolder(v=shared) != AnyHolder(v=shared)
 
@@ -884,7 +903,7 @@ def test_a_shared_value_unequal_to_itself_keeps_instances_unequal(shared: Any) -
     ],
     ids=repr,
 )
-def test_a_shared_value_equal_to_itself_keeps_instances_equal(shared: Any) -> None:
+def test_a_shared_value_equal_to_itself_keeps_instances_equal(shared: object) -> None:
     assert shared == shared  # noqa: PLR0124
     assert AnyHolder(v=shared) == AnyHolder(v=shared)
     assert not AnyHolder(v=shared) != AnyHolder(v=shared)
@@ -893,7 +912,7 @@ def test_a_shared_value_equal_to_itself_keeps_instances_equal(shared: Any) -> No
 # K. mutable defaults
 
 
-def _type_name(value: Any) -> str:
+def _type_name(value: object) -> str:
     return type(value).__name__
 
 
@@ -911,7 +930,7 @@ _MUTABLE_DEFAULTS: list[Any] = [
 
 
 @pytest.mark.parametrize("default", _MUTABLE_DEFAULTS, ids=_type_name)
-def test_mutable_plain_defaults_are_refused(default: Any) -> None:
+def test_mutable_plain_defaults_are_refused(default: object) -> None:
     def body(namespace: dict[str, Any]) -> None:
         namespace["__annotations__"] = {"x": Any}
         namespace["x"] = default
@@ -1129,7 +1148,7 @@ def test_float_refuses_an_int_too_large_for_it() -> None:
     ids=repr,
 )
 def test_hash_agrees_with_equality_for_every_container_which_compares_equal(
-    first: Any, second: Any
+    first: object, second: object
 ) -> None:
     assert first == second
     assert hash(AnyHolder(v=first)) == hash(AnyHolder(v=second))

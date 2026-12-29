@@ -1,8 +1,8 @@
 from asyncio import AbstractEventLoop, CancelledError, Future, get_running_loop
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator
 from types import TracebackType
-from typing import Any, NoReturn, cast, final
+from typing import Any, NoReturn, final, override
 
 from haiway.types import assign
 from haiway.utils.exceptions import finish_exception, thrown_exception
@@ -104,6 +104,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             None,
         )
 
+    @override
     def __setattr__(
         self,
         name: str,
@@ -114,6 +115,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             f" attribute - '{name}' cannot be modified"
         )
 
+    @override
     def __delattr__(
         self,
         name: str,
@@ -312,6 +314,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
         """
         return await self.__anext__()
 
+    @override
     async def __anext__(self) -> Element:
         assert get_running_loop() is self._loop  # nosec: B101
         if self._waiting is not None:
@@ -324,7 +327,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             raise finish_exception(self._finish_reason, self._finish_traceback)
 
         # create a new future to wait for next
-        waiting: Future[Element] = self._loop.create_future()
+        waiting: Future[Element] = self._loop.create_future()  # ty: ignore[unsound-assignment] - a future of anything by its stub
         try:
             assign(
                 self,
@@ -332,7 +335,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
                 waiting,
             )
             # wait for the result
-            return await cast(Awaitable[Element], waiting)
+            return await waiting
 
         except CancelledError:
             # an element delivered to the waiting consumer cancelled before it resumed
@@ -340,7 +343,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             # the buffer has been refilled up to its limit, in which case the oldest
             # element is the one a bounded buffer drops anyway
             if (
-                self._waiting is waiting  # pyright: ignore[reportUnnecessaryComparison]
+                self._waiting is waiting
                 and waiting.done()
                 and not waiting.cancelled()
                 and waiting.exception() is None
@@ -360,6 +363,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
             # holds what it raised through this frame - kept by a local, it would keep itself
             del waiting
 
+    @override
     async def asend(
         self,
         value: None = None,
@@ -392,6 +396,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
 
         return await self.__anext__()
 
+    @override
     async def athrow(
         self,
         typ: type[BaseException] | BaseException,
@@ -429,6 +434,7 @@ class AsyncQueue[Element](AsyncGenerator[Element]):
         )
         raise exception
 
+    @override
     async def aclose(self) -> None:
         """
         Close the queue, ending the iteration immediately.

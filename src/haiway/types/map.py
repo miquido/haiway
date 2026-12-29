@@ -1,7 +1,7 @@
 """Utilities for working with immutable mapping-like objects."""
 
 import json
-from typing import Any, Self, final
+from typing import Any, Self, final, override
 
 from haiway.types.guards import is_mapping
 from haiway.types.mapping_base import (
@@ -114,6 +114,7 @@ class Map[Key, Element](MapBase[Key, Element]):
     # a `frozendict` spells itself with the name of its class, which is not how the
     # mapping it replaces has ever been printed. its hash is the one of `frozendict`:
     # as hashable as the contents are, a value which is not raises `TypeError`
+    @override
     def __repr__(self) -> str:
         return plain_repr(self)
 
@@ -127,6 +128,7 @@ class Map[Key, Element](MapBase[Key, Element]):
     setdefault = refuse_setdefault
     update = refuse_update
 
+    @override
     def __or__(
         self,
         other: Any,
@@ -136,6 +138,7 @@ class Map[Key, Element](MapBase[Key, Element]):
 
         return self.__class__({**self, **other})
 
+    @override
     def __ror__(
         self,
         other: Any,
@@ -147,6 +150,7 @@ class Map[Key, Element](MapBase[Key, Element]):
 
     __ior__ = refuse_in_place_union
 
+    @override
     def copy(self) -> Self:
         return self  # Map is immutable, no need to provide an actual copy
 

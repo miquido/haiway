@@ -25,15 +25,15 @@ __all__ = (
 
 # O_NOFOLLOW is POSIX only - where it is missing the open follows a link like any
 # other path, so the entry has to be examined before it
-NO_FOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
+NO_FOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)  # ty: ignore[unsound-assignment] - not on every platform
 # without it Windows translates line endings and stops reading at Ctrl-Z
-BINARY: Final[int] = getattr(os, "O_BINARY", 0)
+BINARY: Final[int] = getattr(os, "O_BINARY", 0)  # ty: ignore[unsound-assignment] - not on every platform
 # platforms disagree on which error a refused symlink produces
 NO_FOLLOW_ERRORS: Final[frozenset[int]] = frozenset((ELOOP, EMLINK))
 # flags for stepping into a single path component - the component has to be a
 # directory and must not be a link, so a planted link is refused instead of
 # silently redirecting everything below it
-DIRECTORY_FLAGS: Final[int] = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | NO_FOLLOW | BINARY
+DIRECTORY_FLAGS: Final[int] = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | NO_FOLLOW | BINARY  # ty: ignore[unsound-assignment] - not on every platform
 # opening relative to a directory descriptor is POSIX only - without it each
 # path can only be resolved in full, leaving the ancestors up to the platform
 DIRECTORY_HANDLES: Final[bool] = (
@@ -65,7 +65,9 @@ def relative_parts(
     # Split on every separator of the platform, never normalized - one name names one
     # entry, whichever way it is opened.
     parts: tuple[str, ...] = tuple(
-        (name.replace(os.altsep, os.sep) if os.altsep else name).split(os.sep)
+        # a platform may have no alternative separator - replacing the main one with itself
+        # changes nothing
+        name.replace(os.altsep or os.sep, os.sep).split(os.sep)
     )
     # Containment - the name must stay within the directory it is resolved in. A drive
     # or a root (absolute, drive relative "C:x", rooted "\\x", UNC) ignores that

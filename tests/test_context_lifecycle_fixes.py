@@ -121,7 +121,8 @@ async def test_disposal_errors_are_logged_when_cancellation_lands_on_completion(
         await caller
 
     assert any(
-        record.exc_info is not None and record.exc_info[0] is OSError for record in caplog.records
+        record.exc_info is not None and record.exc_info[0] is OSError  # ty: ignore[not-subscriptable]
+        for record in caplog.records
     )
 
 
@@ -296,7 +297,7 @@ def _logged(
     return [
         record.getMessage()
         for record in caplog.records
-        if record.exc_info is not None and record.exc_info[1] is failure
+        if record.exc_info is not None and record.exc_info[1] is failure  # ty: ignore[not-subscriptable]
     ]
 
 

@@ -1,7 +1,7 @@
 import re
 import unicodedata
 from collections.abc import Collection, Iterable, Sequence, Set
-from typing import Any, Self, cast, final
+from typing import Any, Self, final, override
 
 from haiway.attributes.path import AttributePath
 from haiway.types import assign, refuse_assignment, refuse_deletion
@@ -24,7 +24,9 @@ _WORD_TOKEN_PATTERN = re.compile(r"\b\w+\b", re.UNICODE)
 
 def _tokenize_text(value: str) -> Sequence[str]:
     normalized = unicodedata.normalize("NFC", value).casefold()
-    return _WORD_TOKEN_PATTERN.findall(normalized)
+    return _WORD_TOKEN_PATTERN.findall(  # ty: ignore[unsound-return] - no groups, all are str
+        normalized
+    )
 
 
 @final
@@ -51,7 +53,7 @@ class RequirementEqual[Root]:
         self,
         *,
         path: AttributePath[Root, Any],
-        value: Any,
+        value: object,
     ) -> None:
         assign(self, "path", path)
         assign(self, "value", value)
@@ -81,7 +83,7 @@ class RequirementNotEqual[Root]:
         self,
         *,
         path: AttributePath[Root, Any],
-        value: Any,
+        value: object,
     ) -> None:
         assign(self, "path", path)
         assign(self, "value", value)
@@ -144,7 +146,7 @@ class RequirementContains[Root]:
         self,
         *,
         path: AttributePath[Root, Any],
-        value: Any,
+        value: object,
     ) -> None:
         assign(self, "path", path)
         assign(self, "value", value)
@@ -339,7 +341,7 @@ class AttributeRequirement[Root]:
 
         return cls(
             RequirementEqual(
-                path=cast(AttributePath[Root, Parameter], path),
+                path=path,
                 value=value,
             )
         )
@@ -405,7 +407,7 @@ class AttributeRequirement[Root]:
 
         return cls(
             RequirementNotEqual(
-                path=cast(AttributePath[Root, Parameter], path),
+                path=path,
                 value=value,
             )
         )
@@ -445,7 +447,7 @@ class AttributeRequirement[Root]:
 
         return cls(
             RequirementContains(
-                path=cast(AttributePath[Root, Any], path),
+                path=path,
                 value=value,
             )
         )
@@ -485,7 +487,7 @@ class AttributeRequirement[Root]:
 
         return cls(
             RequirementContainsAny(
-                path=cast(AttributePath[Root, Any], path),
+                path=path,
                 values=value,
             )
         )
@@ -518,7 +520,7 @@ class AttributeRequirement[Root]:
 
         return cls(
             RequirementContainedIn(
-                path=cast(AttributePath[Root, Parameter], path),
+                path=path,
                 values=value,
             )
         )
@@ -655,6 +657,7 @@ class AttributeRequirement[Root]:
         """
         return [value for value in values if self.check(value, raise_exception=False)]
 
+    @override
     def __str__(self) -> str:
         text: str
         match self.condition:

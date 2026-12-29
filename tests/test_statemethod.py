@@ -46,8 +46,8 @@ class DecoratedExample(State):
 
 
 def test_statemethod_metadata_and_wrapped() -> None:
-    assert DecoratedExample.do_stuff.__name__ == "do_stuff"
-    assert DecoratedExample(stuff_doing=lambda: "ok").do_stuff.__name__ == "do_stuff"
+    assert DecoratedExample.do_stuff.__name__ == "do_stuff"  # ty: ignore[missing-attribute]
+    assert DecoratedExample(stuff_doing=lambda: "ok").do_stuff.__name__ == "do_stuff"  # ty: ignore[missing-attribute]
 
 
 @pytest.mark.skipif(sys.flags.optimize > 1, reason="docstrings stripped under -OO")
@@ -178,19 +178,19 @@ async def test_statemethod_passes_positional_keyword_and_star_arguments() -> Non
 async def test_statemethod_reports_bad_arguments_as_type_error() -> None:
     async with ctx.scope("combine", Combining(base=1)):
         with pytest.raises(TypeError):
-            Combining.combine()  # pyright: ignore[reportCallIssue]
+            Combining.combine()  # ty: ignore[missing-argument]
 
         with pytest.raises(TypeError):
-            Combining.combine(1, first=2)  # pyright: ignore[reportCallIssue]
+            Combining.combine(1, first=2)  # ty: ignore[parameter-already-assigned]
 
         with pytest.raises(TypeError):
-            await Combining.combine_later(1, 2)  # pyright: ignore[reportCallIssue]
+            await Combining.combine_later(1, 2)  # ty: ignore[too-many-positional-arguments]
 
         with pytest.raises(TypeError):
-            await Combining.combine_later(1, other=2)  # pyright: ignore[reportCallIssue]
+            await Combining.combine_later(1, other=2)  # ty: ignore[unknown-argument]
 
         with pytest.raises(TypeError):
-            Combining(base=1).combine()  # pyright: ignore[reportCallIssue]
+            Combining(base=1).combine()  # ty: ignore[missing-argument]
 
 
 def test_statemethod_class_call_outside_of_a_scope_fails() -> None:
@@ -239,11 +239,11 @@ async def test_statemethod_coroutine_created_in_an_outer_scope_keeps_its_state()
 
 
 def test_statemethod_class_callable_describes_the_wrapped_function() -> None:
-    assert Combining.combine.__name__ == "_combine"
+    assert Combining.combine.__name__ == "_combine"  # ty: ignore[missing-attribute]
     assert Combining.combine.__doc__ == "Combine the arguments."
-    assert Combining.combine.__wrapped__ is _combine  # pyright: ignore[reportFunctionMemberAccess]
+    assert Combining.combine.__wrapped__ is _combine  # ty: ignore[missing-attribute]
     assert Combining.combine.__module__ == _combine.__module__
-    assert Combining.combine.__qualname__ == "_combine"
+    assert Combining.combine.__qualname__ == "_combine"  # ty: ignore[missing-attribute]
     # follows the wrapped function, so it still shows the instance as its first parameter
     assert list(signature(Combining.combine).parameters) == [
         "self",
@@ -253,15 +253,15 @@ def test_statemethod_class_callable_describes_the_wrapped_function() -> None:
         "flag",
         "extra",
     ]
-    assert Combining.combine_later.__name__ == "combine_later"
+    assert Combining.combine_later.__name__ == "combine_later"  # ty: ignore[missing-attribute]
     assert list(signature(Combining.combine_later).parameters) == ["self", "first", "scale"]
 
 
 def test_statemethod_instance_callable_is_bound_to_the_instance() -> None:
     instance = Combining(base=1)
     bound = instance.combine
-    assert bound.__self__ is instance  # pyright: ignore[reportFunctionMemberAccess]
-    assert bound.__name__ == "_combine"
+    assert bound.__self__ is instance  # ty: ignore[missing-attribute]
+    assert bound.__name__ == "_combine"  # ty: ignore[missing-attribute]
     assert list(signature(bound).parameters) == ["first", "second", "rest", "flag", "extra"]
     assert Combining.combine is Combining.combine
     assert Combining.combine_later is Combining.combine_later

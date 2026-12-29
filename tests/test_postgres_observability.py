@@ -1,7 +1,7 @@
 from asyncio import CancelledError
 from collections.abc import Mapping, Sequence
 from types import TracebackType
-from typing import Any, NamedTuple
+from typing import NamedTuple, Never
 from uuid import UUID, uuid4
 
 import pytest
@@ -21,8 +21,8 @@ from haiway.context import (
 )
 from haiway.postgres import Postgres, PostgresConnection, PostgresErrorCode, PostgresException
 from haiway.postgres.client import (
-    _ConnectionContext,  # pyright: ignore[reportPrivateUsage]
-    _TransactionContext,  # pyright: ignore[reportPrivateUsage]
+    _ConnectionContext,
+    _TransactionContext,
 )
 from haiway.postgres.observability import (
     CONNECTION_TIMEOUTS_METRIC,
@@ -32,7 +32,7 @@ from haiway.postgres.observability import (
     RETURNED_ROWS_METRIC,
     TRANSACTION_DURATION_METRIC,
 )
-from haiway.postgres.types import PostgresRow, PostgresValue
+from haiway.postgres.types import PostgresRow, PostgresTransactionContext, PostgresValue
 
 
 class _Metric(NamedTuple):
@@ -64,7 +64,7 @@ class _Recorder:
             /,
             level: ObservabilityLevel,
             message: str,
-            *args: Any,
+            *args: object,
             exception: BaseException | None,
         ) -> None:
             return None
@@ -156,13 +156,15 @@ def _connection(
 
         return "UPDATE 1"
 
-    def transaction(**kwargs: object) -> object:  # pragma: no cover - unused here
+    def transaction(
+        **kwargs: object,
+    ) -> PostgresTransactionContext:  # pragma: no cover - unused here
         raise NotImplementedError
 
     return PostgresConnection(
         statement_fetching=fetch,
         statement_executing=execute,
-        transaction_preparing=transaction,  # pyright: ignore[reportArgumentType]
+        transaction_preparing=transaction,
     )
 
 
@@ -208,7 +210,7 @@ async def test_failed_operation_records_its_sqlstate() -> None:
 async def test_fetch_records_the_rows_it_transferred() -> None:
     recorder = _Recorder()
     rows: tuple[PostgresRow, ...] = tuple(
-        PostgresRow({"id": index})  # pyright: ignore[reportArgumentType]
+        PostgresRow({"id": index})  # ty: ignore[invalid-argument-type] - a fake record
         for index in range(3)
     )
 
@@ -226,7 +228,7 @@ async def test_fetch_one_records_every_row_it_had_to_transfer() -> None:
     # the point of the metric - fetch_one keeps one row but pays for all of them
     recorder = _Recorder()
     rows: tuple[PostgresRow, ...] = tuple(
-        PostgresRow({"id": index})  # pyright: ignore[reportArgumentType]
+        PostgresRow({"id": index})  # ty: ignore[invalid-argument-type] - a fake record
         for index in range(50)
     )
 
@@ -346,7 +348,7 @@ class _DriverConnection:
 
     def transaction(
         self,
-        **options: Any,
+        **options: object,
     ) -> _Transaction:
         return _Transaction(failing=self.failing)
 
@@ -354,9 +356,9 @@ class _DriverConnection:
         return None
 
 
-def _transaction_context(*, failing: bool = False) -> Any:
+def _transaction_context(*, failing: bool = False) -> _TransactionContext:
     return _TransactionContext(
-        _DriverConnection(failing=failing),  # pyright: ignore[reportArgumentType]
+        _DriverConnection(failing=failing),  # ty: ignore[invalid-argument-type] - a fake
         isolation=None,
         readonly=False,
         deferrable=False,
@@ -443,18 +445,18 @@ async def test_exhausted_pool_records_a_timeout() -> None:
     recorder = _Recorder()
 
     class _TimingOutPool:
-        def acquire(self, *, timeout: float | None = None) -> Any:
+        def acquire(self, *, timeout: float | None = None) -> object:
             class _Context:
-                async def __aenter__(self) -> Any:
+                async def __aenter__(self) -> Never:
                     raise TimeoutError
 
-                async def __aexit__(self, *_: Any) -> None:
+                async def __aexit__(self, *_: object) -> None:
                     return None
 
             return _Context()
 
     context = _ConnectionContext(
-        _pool=_TimingOutPool(),  # pyright: ignore[reportArgumentType]
+        _pool=_TimingOutPool(),  # ty: ignore[invalid-argument-type] - a fake
         _acquire_timeout=0.01,
         _cancelled_fetch="release",
     )

@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator, Mapping
-from typing import final
+from typing import final, override
 
 from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
@@ -86,6 +86,7 @@ class StreamResponse(StreamingResponse):
         # allowed to be an async iterable with nothing to close
         self._stream: AsyncGenerator[bytes | str] = content
 
+    @override
     async def stream_response(
         self,
         send: Send,

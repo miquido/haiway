@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from reprlib import recursive_repr
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 __all__ = (
     "MapBase",
@@ -38,7 +38,7 @@ def plain_repr[Key, Element](
 def refuse_attribute_assignment(
     self: object,
     name: str,
-    value: Any,
+    value: object,
     /,
 ) -> NoReturn:
     raise AttributeError(
@@ -60,8 +60,8 @@ def refuse_attribute_deletion(
 
 def refuse_item_assignment(
     self: object,
-    key: Any,
-    value: Any,
+    key: object,
+    value: object,
     /,
 ) -> NoReturn:
     raise AttributeError(
@@ -71,7 +71,7 @@ def refuse_item_assignment(
 
 def refuse_item_deletion(
     self: object,
-    key: Any,
+    key: object,
     /,
 ) -> NoReturn:
     raise AttributeError(
@@ -87,8 +87,8 @@ def refuse_clear(self: object) -> NoReturn:
 
 def refuse_pop(
     self: object,
-    key: Any,
-    default: Any = None,
+    key: object,
+    default: object = None,
     /,
 ) -> NoReturn:
     raise AttributeError(
@@ -104,8 +104,8 @@ def refuse_popitem(self: object) -> NoReturn:
 
 def refuse_setdefault(
     self: object,
-    key: Any,
-    default: Any = None,
+    key: object,
+    default: object = None,
     /,
 ) -> NoReturn:
     raise AttributeError(
@@ -115,8 +115,8 @@ def refuse_setdefault(
 
 def refuse_update(
     self: object,
-    *updates: Any,
-    **kwargs: Any,
+    *updates: object,
+    **kwargs: object,
 ) -> NoReturn:
     raise AttributeError(
         f"Can't modify immutable {self.__class__.__qualname__}, update is not supported"
@@ -125,7 +125,7 @@ def refuse_update(
 
 def refuse_in_place_union(
     self: object,
-    other: Any,
+    other: object,
     /,
 ) -> NoReturn:
     raise AttributeError(

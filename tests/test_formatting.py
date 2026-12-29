@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from textwrap import dedent
-from typing import Annotated, Any
+from typing import Annotated, override
 from uuid import UUID
 
 import pytest
@@ -44,6 +44,7 @@ class _SlotsOnly:
     def __init__(self, x: int) -> None:
         self.x = x
 
+    @override
     def __repr__(self) -> str:  # pragma: no cover - trivial
         return f"_SlotsOnly(x={self.x})"
 
@@ -61,6 +62,7 @@ def test_slot_object_in_mapping_respects_indentation() -> None:
 class _MultilineSlots:
     __slots__ = ()
 
+    @override
     def __repr__(self) -> str:  # pragma: no cover - trivial
         return "line 1\nline 2"
 
@@ -152,6 +154,7 @@ class _PlainObject:
 class _OpaqueObject:
     __slots__ = ()
 
+    @override
     def __str__(self) -> str:
         return "first\nsecond"
 
@@ -189,7 +192,7 @@ class _DataclassObject:
         (frozenset[int](), "{}"),
     ],
 )
-def test_format_str_scalars_and_empty_containers(value: Any, expected: str) -> None:
+def test_format_str_scalars_and_empty_containers(value: object, expected: str) -> None:
     assert format_str(value) == expected
 
 

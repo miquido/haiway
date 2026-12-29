@@ -12,6 +12,7 @@ from typing import (
     Self,
     final,
     overload,
+    override,
     runtime_checkable,
 )
 from uuid import UUID
@@ -132,7 +133,7 @@ class PostgresException(Exception):
         *,
         sqlstate: str | None = None,
     ) -> None:
-        if sqlstate:
+        if sqlstate is not None and sqlstate != "":
             super().__init__(f"{message}|sqlstate={sqlstate}")
 
         else:
@@ -586,6 +587,7 @@ class PostgresRow(Mapping[str, PostgresValue]):
 
         return value
 
+    @override
     def __contains__(
         self,
         element: Any,
@@ -597,6 +599,7 @@ class PostgresRow(Mapping[str, PostgresValue]):
     __setattr__ = refuse_assignment
     __delattr__ = refuse_deletion
 
+    @override
     def __getitem__(
         self,
         key: str,
@@ -605,11 +608,13 @@ class PostgresRow(Mapping[str, PostgresValue]):
 
         return self._record[key]
 
+    @override
     def __iter__(self) -> Iterator[str]:
         """Iterate over column names."""
 
         return iter(self._record.keys())
 
+    @override
     def __len__(self) -> int:
         """Return number of columns in the row."""
 
@@ -680,7 +685,11 @@ PostgresTransactionIsolation = Literal[
 
 
 class PostgresTransactionContext(Protocol):
-    """Async context manager representing an active transaction."""
+    """
+    Async context manager representing an active transaction.
+
+    Its ``__aexit__`` must not suppress exceptions: what follows takes the statements as done.
+    """
 
     async def __aenter__(self) -> None: ...
 
@@ -689,7 +698,7 @@ class PostgresTransactionContext(Protocol):
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> None: ...
+    ) -> bool | None: ...
 
 
 @runtime_checkable
@@ -706,7 +715,11 @@ class PostgresTransactionPreparing(Protocol):
 
 
 class PostgresConnectionContext(Protocol):
-    """Async context manager yielding a `PostgresConnection`."""
+    """
+    Async context manager yielding a `PostgresConnection`.
+
+    Its ``__aexit__`` must not suppress exceptions: what follows takes the statements as done.
+    """
 
     async def __aenter__(self) -> PostgresConnection: ...
 
@@ -715,7 +728,7 @@ class PostgresConnectionContext(Protocol):
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> None: ...
+    ) -> bool | None: ...
 
 
 @runtime_checkable

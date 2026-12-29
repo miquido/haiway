@@ -1,11 +1,11 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from itertools import pairwise
 from logging import getLogger
-from typing import Any
+from typing import Any, override
 from uuid import UUID, uuid4
 
 from pytest import LogCaptureFixture, MonkeyPatch, approx, mark, raises
@@ -48,9 +48,9 @@ from haiway.types import Missing
 from tests.job_helpers import Claim, MemoryStore, Output, Request, Stored, settled
 
 
-async def run_job(
-    job: Any,
-    argument: State,
+async def run_job[Argument: State, Result: State](
+    job: JobFunction[Argument, Result],
+    argument: Argument,
 ) -> tuple[MemoryStore, Stored, JobResult | JobError]:
     store: MemoryStore = MemoryStore()
     async with Jobs.scope(store=JobsStore(opening=store.open)):
@@ -274,7 +274,7 @@ async def test_invalid_retry_delay_fails_the_job() -> None:
 
 
 async def run_interrupted(
-    job: Any,
+    job: JobFunction[Request, Output],
     *,
     interrupted: int,
 ) -> tuple[Stored, JobResult | JobError]:
@@ -384,6 +384,7 @@ class SlowRelease(MemoryStore):
         self.releasing: asyncio.Event = asyncio.Event()
         self.closed: bool = False
 
+    @override
     async def release(self, release: JobRelease) -> None:
         self.releasing.set()
         await asyncio.sleep(0.1)
@@ -391,6 +392,7 @@ class SlowRelease(MemoryStore):
         await super().release(release)
 
     @asynccontextmanager
+    @override
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
         async with super().open() as session:
             yield session
@@ -422,7 +424,7 @@ class Other(State):
 async def test_job_returning_another_result_type_fails_with_type_error() -> None:
     @Jobs.register(name="executor_wrong_result")
     async def wrong(request: Request) -> Output:
-        return Other()  # pyright: ignore[reportReturnType]
+        return Other()  # ty: ignore[invalid-explicit-return]
 
     _, stored, outcome = await run_job(wrong, Request())
 
@@ -718,6 +720,7 @@ class RejectingFinish(MemoryStore):
         super().__init__()
         self.rejected: list[JobRelease] = []
 
+    @override
     async def release(self, release: JobRelease) -> None:
         if isinstance(release.outcome, JobFinish):
             self.rejected.append(release)
@@ -769,6 +772,7 @@ class SlowClaim(MemoryStore):
         super().__init__()
         self.claimed: asyncio.Event = asyncio.Event()
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         request: JobRequest | None = await super().claim(claim)
         self.claimed.set()
@@ -795,14 +799,12 @@ async def test_worker_cancelled_twice_during_a_claim_still_gives_the_request_bac
         JobSpawn(name="executor_cancelled_during_claim", argument=Request().to_json())
     )
     async with store.open() as session:
-        executor: JobsExecutor = JobsRuntime(
+        executor: JobsExecutor = JobsRuntime(  # noqa: SLF001
             store=session,
             concurrency_limit=1,
             observability=None,
-        )._executor  # pyright: ignore[reportPrivateUsage]
-        worker: asyncio.Task[Any] = asyncio.create_task(
-            executor._claim(uuid4())  # pyright: ignore[reportPrivateUsage]
-        )
+        )._executor
+        worker: asyncio.Task[Any] = asyncio.create_task(executor._claim(uuid4()))  # noqa: SLF001
         await asyncio.wait_for(store.claimed.wait(), 5)
 
         worker.cancel()
@@ -813,11 +815,11 @@ async def test_worker_cancelled_twice_during_a_claim_still_gives_the_request_bac
 
         # the claim goes on without the worker, and gives back what it got
         await asyncio.wait_for(
-            asyncio.gather(*executor._claims),  # pyright: ignore[reportPrivateUsage]
+            asyncio.gather(*executor._claims),  # noqa: SLF001
             5,
         )
         await asyncio.wait_for(
-            asyncio.gather(*executor._releases),  # pyright: ignore[reportPrivateUsage]
+            asyncio.gather(*executor._releases),  # noqa: SLF001
             5,
         )
 
@@ -950,6 +952,7 @@ class FailingRelease(MemoryStore):
         self.failures: int = failures
         self.attempts: list[float] = []
 
+    @override
     async def release(self, release: JobRelease) -> None:
         self.attempts.append(asyncio.get_running_loop().time())
         if len(self.attempts) <= self.failures:
@@ -1022,6 +1025,7 @@ async def test_release_past_the_deadline_of_its_claim_is_retried_for_a_while(
 
 
 class SlowSucceedingRelease(MemoryStore):
+    @override
     async def release(self, release: JobRelease) -> None:
         await asyncio.sleep(0.01)  # a store answering over a network
         await super().release(release)
@@ -1055,6 +1059,7 @@ class StalledClaim(MemoryStore):
         self.calls: int = 0
         self.stalled: asyncio.Event = asyncio.Event()
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         self.calls += 1
         if self.calls == 1:
@@ -1087,6 +1092,7 @@ class StalledRelease(MemoryStore):
         super().__init__()
         self.releasing: asyncio.Event = asyncio.Event()
 
+    @override
     async def release(self, release: JobRelease) -> None:
         self.releasing.set()
         await asyncio.Event().wait()  # never answers
@@ -1134,9 +1140,11 @@ class InterruptingStore(MemoryStore):
         super().__init__()
         self.signal: type[BaseException] = signal
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         raise self.signal()
 
+    @override
     async def release(self, release: JobRelease) -> None:
         raise self.signal()
 
@@ -1147,13 +1155,13 @@ async def test_claiming_lets_an_interrupt_through(signal: type[BaseException]) -
     # only an Exception is a failure of the store, anything else is not caught
     store: InterruptingStore = InterruptingStore(signal)
     async with store.open() as session:
-        executor: JobsExecutor = JobsRuntime(
+        executor: JobsExecutor = JobsRuntime(  # noqa: SLF001
             store=session,
             concurrency_limit=1,
             observability=None,
-        )._executor  # pyright: ignore[reportPrivateUsage]
+        )._executor
         with raises(signal):
-            await executor._claiming(  # pyright: ignore[reportPrivateUsage]
+            await executor._claiming(  # noqa: SLF001
                 uuid4(),
                 {"executor_interrupted": 60.0},
                 claimed=asyncio.get_running_loop().time(),
@@ -1165,13 +1173,13 @@ async def test_claiming_lets_an_interrupt_through(signal: type[BaseException]) -
 async def test_releasing_lets_an_interrupt_through(signal: type[BaseException]) -> None:
     store: InterruptingStore = InterruptingStore(signal)
     async with store.open() as session:
-        executor: JobsExecutor = JobsRuntime(
+        executor: JobsExecutor = JobsRuntime(  # noqa: SLF001
             store=session,
             concurrency_limit=1,
             observability=None,
-        )._executor  # pyright: ignore[reportPrivateUsage]
+        )._executor
         with raises(signal):
-            await executor._releasing(  # pyright: ignore[reportPrivateUsage]
+            await executor._releasing(  # noqa: SLF001
                 JobRelease(runner=uuid4(), identifier=uuid4(), outcome=JobReturn()),
                 deadline=asyncio.get_running_loop().time() + 60.0,
             )
@@ -1200,12 +1208,10 @@ async def test_shutdown_cancelled_meanwhile_raises_the_cancellation() -> None:
             concurrency_limit=1,
             observability=None,
         )
-        await runtime._startup()  # pyright: ignore[reportPrivateUsage]
+        await runtime._startup()  # noqa: SLF001
         spawned: Job[Output] = await runtime.spawn(lingering, Request())
         await asyncio.wait_for(started.wait(), 5)
-        shutdown: asyncio.Task[None] = asyncio.create_task(
-            runtime._shutdown()  # pyright: ignore[reportPrivateUsage]
-        )
+        shutdown: asyncio.Task[None] = asyncio.create_task(runtime._shutdown())  # noqa: SLF001
         await asyncio.sleep(0.02)
         shutdown.cancel()
         with raises(asyncio.CancelledError):
@@ -1221,7 +1227,7 @@ def recording_sleep(
     delays: list[float],
     *,
     blocking_after: int,
-    on_delay: Any = None,
+    on_delay: Callable[[int], Awaitable[object]] | None = None,
 ) -> None:
     # the backoff of the claimer as it is asked for, without waiting - past `blocking_after`
     # delays it blocks until cancelled, so the list stays as recorded
@@ -1246,10 +1252,12 @@ class ReturningAtOnce(MemoryStore):
         self.claims: int = 0
         self.waits: int = 0
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         self.claims += 1
         return await super().claim(claim)
 
+    @override
     async def await_claimable(self, wait: JobClaimWait) -> None:
         self.waits += 1
 
@@ -1296,10 +1304,12 @@ class WakingEvery(MemoryStore):
         self.period: float = period
         self.claimed: list[float] = []  # the loop times of the claims
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         self.claimed.append(asyncio.get_running_loop().time())
         return await super().claim(claim)
 
+    @override
     async def await_claimable(self, wait: JobClaimWait) -> None:
         await asyncio.sleep(self.period)
 
@@ -1389,6 +1399,7 @@ class NeverReturning(MemoryStore):
         super().__init__()
         self.waiting: asyncio.Event = asyncio.Event()
 
+    @override
     async def await_claimable(self, wait: JobClaimWait) -> None:
         self.waiting.set()
         await asyncio.Event().wait()
@@ -1419,6 +1430,7 @@ class FailingWait(MemoryStore):
         self.failure: BaseException = failure
         self.calls: int = 0
 
+    @override
     async def await_claimable(self, wait: JobClaimWait) -> None:
         self.calls += 1
         if self.calls <= self.failures:
@@ -1498,6 +1510,7 @@ class FailingOnCancellation(MemoryStore):
         self.waiting: asyncio.Event = asyncio.Event()
         self.calls: int = 0
 
+    @override
     async def await_claimable(self, wait: JobClaimWait) -> None:
         self.calls += 1
         if self.calls > 1:
@@ -1537,6 +1550,7 @@ class CancellingClaim(MemoryStore):
         self.cancellations: int = cancellations
         self.calls: int = 0
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         self.calls += 1
         if self.calls <= self.cancellations:
@@ -1574,6 +1588,7 @@ class UnrequestedName(MemoryStore):
         self.unrequested: UUID = uuid4()
         self.handing: asyncio.Event = asyncio.Event()
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         if self.handing.is_set():
             return JobRequest(
@@ -1944,6 +1959,7 @@ class CancellingRelease(MemoryStore):
         self.cancellations: int = cancellations
         self.calls: int = 0
 
+    @override
     async def release(self, release: JobRelease) -> None:
         self.calls += 1
         if self.calls <= self.cancellations:
@@ -1977,6 +1993,7 @@ class FailingClaim(MemoryStore):
         self.failures: int = failures
         self.calls: int = 0
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         self.calls += 1
         if self.calls <= self.failures:
@@ -2024,6 +2041,7 @@ class UnyieldingRelease(MemoryStore):
         self.freed: asyncio.Event = asyncio.Event()
         self.calls: int = 0
 
+    @override
     async def release(self, release: JobRelease) -> None:
         self.calls += 1
         self.releasing.set()
@@ -2077,6 +2095,7 @@ class UnyieldingClaim(MemoryStore):
         self.freed: asyncio.Event = asyncio.Event()
         self.released: list[JobRelease] = []
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         request: JobRequest | None = await super().claim(claim)
         if request is None:
@@ -2092,6 +2111,7 @@ class UnyieldingClaim(MemoryStore):
 
         return request
 
+    @override
     async def release(self, release: JobRelease) -> None:
         self.released.append(release)
         await super().release(release)
@@ -2139,12 +2159,14 @@ class HeldClaim(MemoryStore):
         self.closed: bool = False
         self.released_after_close: int = 0
 
+    @override
     async def claim(self, claim: JobClaim) -> JobRequest | None:
         request: JobRequest | None = await super().claim(claim)
         self.claimed.set()
         await self.answer  # answers only when the test says so
         return request
 
+    @override
     async def release(self, release: JobRelease) -> None:
         if self.closed:
             self.released_after_close += 1
@@ -2153,6 +2175,7 @@ class HeldClaim(MemoryStore):
         await super().release(release)
 
     @asynccontextmanager
+    @override
     async def open(self) -> AsyncGenerator[JobsStoreSession]:
         async with super().open() as session:
             yield session
@@ -2172,7 +2195,10 @@ async def test_claim_answered_as_the_shutdown_abandons_is_not_given_back(
     store: HeldClaim = HeldClaim()
     original = executor_module.wait
 
-    async def answering_wait(*args: Any, **kwargs: Any) -> Any:
+    async def answering_wait(
+        *args: Any,  # noqa: ANN401 - forwarded to wait as they come
+        **kwargs: Any,  # noqa: ANN401 - forwarded to wait as they come
+    ) -> Any:  # noqa: ANN401 - whatever wait returns
         result = await original(*args, **kwargs)
         if not store.answer.done():
             # the claim completes once the executor stopped, its done callbacks are still

@@ -2,7 +2,7 @@ import logging
 from asyncio import CancelledError, Event, create_task, sleep, timeout
 from collections.abc import AsyncGenerator
 from types import TracebackType
-from typing import NoReturn
+from typing import NoReturn, override
 
 from pytest import LogCaptureFixture, mark, raises
 
@@ -39,7 +39,7 @@ async def async_letters(
 
 
 @mark.asyncio
-async def test_merges_two_streams():
+async def test_merges_two_streams() -> None:
     items: list[int | str] = []
 
     async for item in stream_concurrently(
@@ -55,7 +55,7 @@ async def test_merges_two_streams():
 
 
 @mark.asyncio
-async def test_interleaves_based_on_timing():
+async def test_interleaves_based_on_timing() -> None:
     items: list[int | str] = []
 
     # Numbers come faster than letters
@@ -76,7 +76,7 @@ async def test_interleaves_based_on_timing():
 
 
 @mark.asyncio
-async def test_handles_empty_iterators():
+async def test_handles_empty_iterators() -> None:
     items: list[int | str] = []
 
     async def empty_iter() -> AsyncGenerator[int]:
@@ -119,7 +119,7 @@ async def test_handles_empty_iterators():
 
 
 @mark.asyncio
-async def test_handles_different_lengths():
+async def test_handles_different_lengths() -> None:
     items: list[int | str] = []
 
     async for item in stream_concurrently(async_range(0, 10), async_letters("ab")):
@@ -149,7 +149,7 @@ async def test_handles_different_lengths():
 
 
 @mark.asyncio
-async def test_propagates_exceptions_from_source_a():
+async def test_propagates_exceptions_from_source_a() -> None:
     async def failing_iter_a() -> AsyncGenerator[int]:
         yield 1
         raise FakeException("Source A failed")
@@ -164,7 +164,7 @@ async def test_propagates_exceptions_from_source_a():
 
 
 @mark.asyncio
-async def test_propagates_exceptions_from_source_b():
+async def test_propagates_exceptions_from_source_b() -> None:
     async def failing_iter_b() -> AsyncGenerator[str]:
         yield "x"
         raise FakeException("Source B failed")
@@ -179,7 +179,7 @@ async def test_propagates_exceptions_from_source_b():
 
 
 @mark.asyncio
-async def test_cancellation_cancels_both_sources():
+async def test_cancellation_cancels_both_sources() -> None:
     started_a = False
     started_b = False
     cancelled_a = False
@@ -207,7 +207,7 @@ async def test_cancellation_cancels_both_sources():
             cancelled_b = True
             raise
 
-    async def consume_with_cancel():
+    async def consume_with_cancel() -> None:
         items = []
         async for item in stream_concurrently(tracked_iter_a(), tracked_iter_b()):
             items.append(item)
@@ -226,7 +226,7 @@ async def test_cancellation_cancels_both_sources():
 
 
 @mark.asyncio
-async def test_works_with_different_types():
+async def test_works_with_different_types() -> None:
     async def fibonacci() -> AsyncGenerator[int]:
         a, b = 0, 1
         for _ in range(5):
@@ -262,7 +262,7 @@ async def test_works_with_different_types():
 
 
 @mark.asyncio
-async def test_immediate_yield():
+async def test_immediate_yield() -> None:
     """Test that items are yielded as soon as they're available."""
 
     async def slow_numbers() -> AsyncGenerator[int]:
@@ -299,7 +299,7 @@ async def test_immediate_yield():
 
 
 @mark.asyncio
-async def test_concurrent_execution():
+async def test_concurrent_execution() -> None:
     execution_order: list[str] = []
 
     async def iter_a() -> AsyncGenerator[str]:
@@ -337,7 +337,7 @@ async def test_concurrent_execution():
 
 
 @mark.asyncio
-async def test_early_completion_does_not_raise_cancellation_error():
+async def test_early_completion_does_not_raise_cancellation_error() -> None:
     async def fast_iter() -> AsyncGenerator[int]:
         yield 1
         yield 2
@@ -361,10 +361,10 @@ async def test_early_completion_does_not_raise_cancellation_error():
 
 
 @mark.asyncio
-async def test_task_group_integration_with_early_completion():
+async def test_task_group_integration_with_early_completion() -> None:
     results = []
 
-    async def consumer():
+    async def consumer() -> None:
         async def numbers() -> AsyncGenerator[int]:
             for i in range(3):
                 await sleep(0.01)
@@ -393,7 +393,7 @@ async def test_task_group_integration_with_early_completion():
 
 
 @mark.asyncio
-async def test_cleanup_awaits_cancelled_tasks():
+async def test_cleanup_awaits_cancelled_tasks() -> None:
     cleanup_completed = False
 
     async def slow_stream() -> AsyncGenerator[int]:
@@ -425,7 +425,7 @@ async def test_cleanup_awaits_cancelled_tasks():
 
 
 @mark.asyncio
-async def test_multiple_stream_concurrently_in_task_group():
+async def test_multiple_stream_concurrently_in_task_group() -> None:
     items_1 = []
     items_2 = []
 
@@ -438,11 +438,11 @@ async def test_multiple_stream_concurrently_in_task_group():
             await sleep(0.1)
             yield "slow"
 
-    async def consumer_1():
+    async def consumer_1() -> None:
         async for item in stream_concurrently(nums(), slow(), exhaustive=False):
             items_1.append(item)
 
-    async def consumer_2():
+    async def consumer_2() -> None:
         async for item in stream_concurrently(nums(), slow(), exhaustive=False):
             items_2.append(item)
 
@@ -455,7 +455,7 @@ async def test_multiple_stream_concurrently_in_task_group():
 
 
 @mark.asyncio
-async def test_closes_both_sources_when_left_early():
+async def test_closes_both_sources_when_left_early() -> None:
     closed: list[str] = []
 
     def tracked(name: str, delay: float) -> AsyncGenerator[str]:
@@ -479,7 +479,7 @@ async def test_closes_both_sources_when_left_early():
 
 
 @mark.asyncio
-async def test_closes_both_sources_when_exhausted():
+async def test_closes_both_sources_when_exhausted() -> None:
     closed: list[str] = []
 
     def tracked(name: str, count: int) -> AsyncGenerator[str]:
@@ -500,19 +500,22 @@ async def test_closes_both_sources_when_exhausted():
 
 
 @mark.asyncio
-async def test_closes_the_other_source_when_one_fails_to_close():
+async def test_closes_the_other_source_when_one_fails_to_close() -> None:
     closed: list[str] = []
 
     class FailingToClose(AsyncGenerator[int]):
         """A source whose own release fails, unlike its iteration."""
 
+        @override
         async def __anext__(self) -> int:
             await sleep(0.01)
             return 1
 
+        @override
         async def asend(self, value: None = None, /) -> int:
             return await self.__anext__()
 
+        @override
         async def athrow(
             self,
             typ: type[BaseException] | BaseException,
@@ -522,6 +525,7 @@ async def test_closes_the_other_source_when_one_fails_to_close():
         ) -> NoReturn:
             raise FakeException("cleanup failed")
 
+        @override
         async def aclose(self) -> None:
             raise FakeException("cleanup failed")
 
@@ -545,7 +549,7 @@ async def test_closes_the_other_source_when_one_fails_to_close():
 
 
 @mark.asyncio
-async def test_closes_scoped_source_within_its_producer_when_the_other_fails():
+async def test_closes_scoped_source_within_its_producer_when_the_other_fails() -> None:
     released: list[str] = []
 
     async def scoped() -> AsyncGenerator[int]:
@@ -577,7 +581,7 @@ async def test_closes_scoped_source_within_its_producer_when_the_other_fails():
 
 
 @mark.asyncio
-async def test_closes_scoped_sources_within_their_producers_when_left_early():
+async def test_closes_scoped_sources_within_their_producers_when_left_early() -> None:
     released: list[str] = []
 
     def scoped(name: str) -> AsyncGenerator[str]:
@@ -604,7 +608,7 @@ async def test_closes_scoped_sources_within_their_producers_when_left_early():
 
 
 @mark.asyncio
-async def test_merges_no_sources_into_empty_stream():
+async def test_merges_no_sources_into_empty_stream() -> None:
     items: list[object] = []
     merged: AsyncGenerator[object] = stream_concurrently()
     async for item in merged:
@@ -614,7 +618,7 @@ async def test_merges_no_sources_into_empty_stream():
 
 
 @mark.asyncio
-async def test_closing_no_sources_merge_does_nothing():
+async def test_closing_no_sources_merge_does_nothing() -> None:
     merged: AsyncGenerator[object] = stream_concurrently()
     await merged.aclose()
 
@@ -623,7 +627,7 @@ async def test_closing_no_sources_merge_does_nothing():
 
 
 @mark.asyncio
-async def test_merges_single_source_by_passing_it_through():
+async def test_merges_single_source_by_passing_it_through() -> None:
     source: AsyncGenerator[int] = async_range(0, 3)
 
     # there is nothing to merge it with, so it is its own merged stream
@@ -632,7 +636,7 @@ async def test_merges_single_source_by_passing_it_through():
 
 
 @mark.asyncio
-async def test_merges_more_than_two_streams():
+async def test_merges_more_than_two_streams() -> None:
     items: list[int | str] = []
 
     async for item in stream_concurrently(
@@ -649,7 +653,7 @@ async def test_merges_more_than_two_streams():
 
 
 @mark.asyncio
-async def test_ends_promptly_when_any_of_many_sources_exhausts():
+async def test_ends_promptly_when_any_of_many_sources_exhausts() -> None:
     async def endless() -> AsyncGenerator[str]:
         while True:
             await sleep(0.1)
@@ -667,7 +671,7 @@ async def test_ends_promptly_when_any_of_many_sources_exhausts():
 
 
 @mark.asyncio
-async def test_propagates_source_exception_instead_of_its_cancellation():
+async def test_propagates_source_exception_instead_of_its_cancellation() -> None:
     async def failing() -> AsyncGenerator[int]:
         yield 1
         raise FakeException("source failed")
@@ -686,7 +690,7 @@ async def test_propagates_source_exception_instead_of_its_cancellation():
 
 
 @mark.asyncio
-async def test_typed_variants_merge_their_sources():
+async def test_typed_variants_merge_their_sources() -> None:
     async def numbers() -> AsyncGenerator[int]:
         yield 1
 
@@ -723,7 +727,7 @@ async def test_typed_variants_merge_their_sources():
 
 
 @mark.asyncio
-async def test_raises_first_delivered_error_when_many_sources_fail_at_once():
+async def test_raises_first_delivered_error_when_many_sources_fail_at_once() -> None:
     async def failing(tag: str) -> AsyncGenerator[int]:
         raise FakeException(tag)
         yield 0  # pragma: no cover - never reached
@@ -743,7 +747,7 @@ async def test_raises_first_delivered_error_when_many_sources_fail_at_once():
 
 
 @mark.asyncio
-async def test_reports_release_failure_of_a_merge_which_ended_without_an_error():
+async def test_reports_release_failure_of_a_merge_which_ended_without_an_error() -> None:
     async def exhausting() -> AsyncGenerator[int]:
         await sleep(0)  # lets the other source start before this one runs out
         yield 1
@@ -765,15 +769,19 @@ async def test_reports_release_failure_of_a_merge_which_ended_without_an_error()
 
 
 class _SlowToClose(AsyncGenerator[int]):
+    @override
     def __aiter__(self) -> _SlowToClose:
         return self
 
+    @override
     async def __anext__(self) -> NoReturn:
         raise StopAsyncIteration
 
+    @override
     async def asend(self, value: None = None, /) -> NoReturn:
         raise StopAsyncIteration
 
+    @override
     async def athrow(
         self,
         typ: type[BaseException] | BaseException,
@@ -783,6 +791,7 @@ class _SlowToClose(AsyncGenerator[int]):
     ) -> NoReturn:
         raise StopAsyncIteration
 
+    @override
     async def aclose(self) -> None:
         await sleep(0.05)
 
@@ -793,7 +802,7 @@ async def _nothing() -> AsyncGenerator[int]:
 
 
 @mark.asyncio
-async def test_ends_when_producer_is_cancelled_while_closing_its_source():
+async def test_ends_when_producer_is_cancelled_while_closing_its_source() -> None:
     merged = stream_concurrently(_nothing(), _SlowToClose())
     async with timeout(2):  # used to wait forever
         assert [element async for element in merged] == []
@@ -858,7 +867,7 @@ def _gated_cleaning(
 
 
 @mark.asyncio
-async def test_releases_many_sources_without_cutting_their_cleanup_when_left_early():
+async def test_releases_many_sources_without_cutting_their_cleanup_when_left_early() -> None:
     released: list[str] = []
     async with ctx.closing(
         stream_concurrently(
@@ -876,7 +885,7 @@ async def test_releases_many_sources_without_cutting_their_cleanup_when_left_ear
 
 
 @mark.asyncio
-async def test_releases_many_sources_without_cutting_their_cleanup_when_one_runs_out():
+async def test_releases_many_sources_without_cutting_their_cleanup_when_one_runs_out() -> None:
     released: list[str] = []
     items: list[str] = [
         item
@@ -892,7 +901,9 @@ async def test_releases_many_sources_without_cutting_their_cleanup_when_one_runs
 
 
 @mark.asyncio
-async def test_releases_many_sources_without_cutting_their_cleanup_when_one_fails_to_close():
+async def test_releases_many_sources_without_cutting_their_cleanup_when_one_fails_to_close() -> (
+    None
+):
     released: list[str] = []
 
     async def failing_to_close() -> AsyncGenerator[str]:
@@ -920,7 +931,7 @@ async def test_releases_many_sources_without_cutting_their_cleanup_when_one_fail
 
 @mark.asyncio
 @mark.parametrize("exhaustive", [False, True])
-async def test_pulls_nothing_from_a_source_after_another_one_failed(exhaustive: bool):
+async def test_pulls_nothing_from_a_source_after_another_one_failed(exhaustive: bool) -> None:
     failed = Event()
     pulled_twice = Event()
     pulled_after_failure: list[int] = []
@@ -954,7 +965,7 @@ async def test_pulls_nothing_from_a_source_after_another_one_failed(exhaustive: 
 
 @mark.asyncio
 @mark.parametrize("exhaustive", [False, True])
-async def test_releases_the_other_sources_before_raising_an_error_of_one(exhaustive: bool):
+async def test_releases_the_other_sources_before_raising_an_error_of_one(exhaustive: bool) -> None:
     released: list[str] = []
 
     async def failing() -> AsyncGenerator[str]:
@@ -978,7 +989,7 @@ async def test_releases_the_other_sources_before_raising_an_error_of_one(exhaust
 
 
 @mark.asyncio
-async def test_releases_sources_awaiting_within_them_when_left_early():
+async def test_releases_sources_awaiting_within_them_when_left_early() -> None:
     released: list[str] = []
 
     def awaiting(name: str, cleanup: float) -> AsyncGenerator[str]:
@@ -1015,7 +1026,7 @@ async def test_releases_sources_awaiting_within_them_when_left_early():
 
 
 @mark.asyncio
-async def test_keeps_releasing_sources_when_the_consumer_is_cancelled_meanwhile():
+async def test_keeps_releasing_sources_when_the_consumer_is_cancelled_meanwhile() -> None:
     released: list[str] = []
     cleaning_b = Event()
     cleaning_c = Event()
@@ -1048,7 +1059,7 @@ async def test_keeps_releasing_sources_when_the_consumer_is_cancelled_meanwhile(
 
 
 @mark.asyncio
-async def test_raises_cancellation_arriving_while_the_merged_stream_is_closed():
+async def test_raises_cancellation_arriving_while_the_merged_stream_is_closed() -> None:
     released: list[str] = []
     closed: list[str] = []
     cleaning_a = Event()
@@ -1086,20 +1097,24 @@ async def test_raises_cancellation_arriving_while_the_merged_stream_is_closed():
 
 
 @mark.asyncio
-async def test_releases_a_source_whose_producer_never_started():
+async def test_releases_a_source_whose_producer_never_started() -> None:
     released: list[str] = []
 
     class Tracked(AsyncGenerator[int]):
+        @override
         def __aiter__(self) -> Tracked:
             return self
 
+        @override
         async def __anext__(self) -> NoReturn:
             released.append("pulled")
             raise StopAsyncIteration
 
+        @override
         async def asend(self, value: None = None, /) -> NoReturn:
             raise StopAsyncIteration
 
+        @override
         async def athrow(
             self,
             typ: type[BaseException] | BaseException,
@@ -1109,6 +1124,7 @@ async def test_releases_a_source_whose_producer_never_started():
         ) -> NoReturn:
             raise StopAsyncIteration
 
+        @override
         async def aclose(self) -> None:
             released.append("released")
 
@@ -1119,7 +1135,7 @@ async def test_releases_a_source_whose_producer_never_started():
 
 
 @mark.asyncio
-async def test_does_not_cancel_the_consumer_when_a_source_fails_to_release():
+async def test_does_not_cancel_the_consumer_when_a_source_fails_to_release() -> None:
     busy: list[str] = []
 
     async def failing_to_release() -> AsyncGenerator[str]:
@@ -1146,7 +1162,7 @@ async def test_does_not_cancel_the_consumer_when_a_source_fails_to_release():
 
 
 @mark.asyncio
-async def test_logs_errors_of_sources_failing_after_the_first(caplog: LogCaptureFixture):
+async def test_logs_errors_of_sources_failing_after_the_first(caplog: LogCaptureFixture) -> None:
     async def failing() -> AsyncGenerator[int]:
         await sleep(0.01)  # the others are running by then
         raise FakeException("first detail")
@@ -1175,9 +1191,9 @@ async def test_logs_errors_of_sources_failing_after_the_first(caplog: LogCapture
     logged: list[logging.LogRecord] = [
         record
         for record in caplog.records
-        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)
+        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)  # ty: ignore[not-subscriptable]
     ]
-    assert sorted(str(record.exc_info[1]) for record in logged if record.exc_info) == [
+    assert sorted(str(record.exc_info[1]) for record in logged if record.exc_info) == [  # ty: ignore[truthiness-test-of-none-union]
         "second detail",
         "third detail",
     ]
@@ -1189,7 +1205,7 @@ async def test_logs_errors_of_sources_failing_after_the_first(caplog: LogCapture
 @mark.asyncio
 async def test_logs_error_of_a_source_stopped_while_cleaning_up_after_it(
     caplog: LogCaptureFixture,
-):
+) -> None:
     cleaning = Event()
 
     async def failing_with_cleanup() -> AsyncGenerator[int]:
@@ -1220,16 +1236,16 @@ async def test_logs_error_of_a_source_stopped_while_cleaning_up_after_it(
     logged: list[logging.LogRecord] = [
         record
         for record in caplog.records
-        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)
+        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)  # ty: ignore[not-subscriptable]
     ]
-    assert [str(record.exc_info[1]) for record in logged if record.exc_info] == ["own detail"]
+    assert [str(record.exc_info[1]) for record in logged if record.exc_info] == ["own detail"]  # ty: ignore[truthiness-test-of-none-union]
     assert not any("detail" in record.getMessage() for record in logged)
 
 
 @mark.asyncio
 async def test_chains_release_failure_as_cause_of_the_thrown_exception(
     caplog: LogCaptureFixture,
-):
+) -> None:
     class Thrown(Exception):
         pass
 
@@ -1252,14 +1268,14 @@ async def test_chains_release_failure_as_cause_of_the_thrown_exception(
 
     assert isinstance(thrown.value.__cause__, FakeException)
     assert any(
-        record.exc_info is not None and record.exc_info[1] is thrown.value.__cause__
+        record.exc_info is not None and record.exc_info[1] is thrown.value.__cause__  # ty: ignore[not-subscriptable]
         for record in caplog.records
     )
 
 
 @mark.asyncio
 @mark.parametrize("exhaustive", [False, True])
-async def test_source_cancelling_itself_ends_like_running_out(exhaustive: bool):
+async def test_source_cancelling_itself_ends_like_running_out(exhaustive: bool) -> None:
     async def cancelling() -> AsyncGenerator[str]:
         yield "a"
         raise CancelledError()  # raised by the source on its own, not by the merge

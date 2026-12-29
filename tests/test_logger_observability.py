@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Generator, Mapping, Sequence
 from logging import DEBUG, INFO, Handler, Logger, LogRecord, getLogger
-from typing import Any
+from typing import override
 from uuid import UUID, uuid4
 
 from pytest import LogCaptureFixture, fixture, mark, raises
@@ -27,6 +27,7 @@ class _CollectingHandler(Handler):
         super().__init__()
         self.records: list[LogRecord] = []
 
+    @override
     def emit(
         self,
         record: LogRecord,
@@ -191,18 +192,18 @@ def test_recording_within_an_untracked_scope_is_skipped() -> None:
         path=(scope_id,),
     )
 
-    observability.log_recording(untracked, DEBUG, "message", exception=None)  # pyright: ignore[reportArgumentType]
-    observability.event_recording(untracked, DEBUG, event="event", attributes={})  # pyright: ignore[reportArgumentType]
-    observability.metric_recording(  # pyright: ignore[reportArgumentType]
+    observability.log_recording(untracked, DEBUG, "message", exception=None)  # ty: ignore[invalid-argument-type]
+    observability.event_recording(untracked, DEBUG, event="event", attributes={})  # ty: ignore[invalid-argument-type]
+    observability.metric_recording(
         untracked,
-        DEBUG,  # pyright: ignore[reportArgumentType]
+        DEBUG,  # ty: ignore[invalid-argument-type]
         metric="metric",
         value=1,
         unit=None,
         kind="counter",
         attributes={},
     )
-    observability.attributes_recording(untracked, DEBUG, {"key": "value"})  # pyright: ignore[reportArgumentType]
+    observability.attributes_recording(untracked, DEBUG, {"key": "value"})  # ty: ignore[invalid-argument-type]
     observability.scope_exiting(untracked, exception=None)
 
 
@@ -305,6 +306,7 @@ async def test_scope_kind_is_accepted_by_the_logger_backend(
 
 class _Unformattable:
     # formatting it fails the test - a discarded log must never be formatted
+    @override
     def __str__(self) -> str:
         raise AssertionError("formatted a discarded record")
 
@@ -326,7 +328,7 @@ def _recording_observability(
         /,
         level: ObservabilityLevel,
         message: str,
-        *args: Any,
+        *args: object,
         exception: BaseException | None,
     ) -> None:
         calls.append("log")
@@ -539,7 +541,7 @@ def test_observability_refuses_assignment_and_deletion() -> None:
     observability = LoggerObservability(getLogger("immutability"))
 
     with raises(AttributeError):
-        observability.level_checking = None
+        observability.level_checking = None  # ty: ignore[invalid-assignment]
 
     with raises(AttributeError):
-        del observability.level_checking
+        del observability.level_checking  # ty: ignore[invalid-assignment]

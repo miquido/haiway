@@ -25,7 +25,7 @@ __all__ = ("Jobs",)
 
 
 def _runtime() -> JobsRuntime:
-    runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # pyright: ignore[reportPrivateUsage]
+    runtime: JobsRuntime | None = JobsRuntime._context.get(None)  # noqa: SLF001
     if runtime is None:
         raise JobsMissing("Jobs are not available outside of Jobs.scope")
 
@@ -150,16 +150,16 @@ class Jobs:
                 observability=observability,
             )
             # keeping separate token for root
-            token: Token[JobsRuntime] = JobsRuntime._context.set(runtime)  # pyright: ignore[reportPrivateUsage]
+            token: Token[JobsRuntime] = JobsRuntime._context.set(runtime)  # noqa: SLF001
             try:
-                await runtime._startup()  # pyright: ignore[reportPrivateUsage]
+                await runtime._startup()  # noqa: SLF001
                 yield
 
             finally:
-                JobsRuntime._context.reset(token)  # pyright: ignore[reportPrivateUsage]
+                JobsRuntime._context.reset(token)  # noqa: SLF001
                 # started at once, so the runtime is stopping before anything else runs
                 shutdown: Task[None] = get_running_loop().create_task(
-                    runtime._shutdown(),  # pyright: ignore[reportPrivateUsage]
+                    runtime._shutdown(),  # noqa: SLF001
                     eager_start=True,
                 )
                 # waits for the shutdown to complete first, without cancelling it
@@ -293,7 +293,7 @@ class Jobs:
             function: Callable[[Argument], Coroutine[None, None, Result]],
             /,
         ) -> JobFunction[Argument, Result]:
-            return JobsRegistry._registering(  # pyright: ignore[reportPrivateUsage]
+            return JobsRegistry._registering(  # noqa: SLF001
                 JobFunction(
                     function,
                     name=name,
@@ -454,9 +454,9 @@ class Jobs:
         RuntimeError
             When used outside of a running job, inside some ``Jobs.scope`` or binding.
         """
-        current: tuple[UUID, JobsRuntime] | None = JobsExecutor._current.get(None)  # pyright: ignore[reportPrivateUsage]
+        current: tuple[UUID, JobsRuntime] | None = JobsExecutor._current.get(None)  # noqa: SLF001
         if current is None:
-            if JobsRuntime._context.get(None) is None:  # pyright: ignore[reportPrivateUsage]
+            if JobsRuntime._context.get(None) is None:  # noqa: SLF001
                 raise JobsMissing("Jobs are not available outside of Jobs.scope")
 
             raise RuntimeError("Jobs.cancel_requested is available only inside of a running job")

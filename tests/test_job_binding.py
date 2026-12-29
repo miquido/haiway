@@ -103,7 +103,7 @@ async def test_exception_inside_the_binding_restores_the_previous_binding() -> N
             with raises(ZeroDivisionError):
                 with binding:
                     await Jobs.cancel(uuid4())
-                    1 / 0  # noqa: B018
+                    1 / 0  # ty: ignore[division-by-zero]  # noqa: B018
 
             with raises(JobsMissing):
                 await Jobs.cancel(uuid4())

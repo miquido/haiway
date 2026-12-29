@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -22,7 +23,9 @@ def _mapping_cycle() -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("make", [_cycle, _mapping_cycle])
-def test_conversion_of_a_cyclic_value_fails_instead_of_overflowing_the_stack(make: Any) -> None:
+def test_conversion_of_a_cyclic_value_fails_instead_of_overflowing_the_stack(
+    make: Callable[[], object],
+) -> None:
     holder = Holder(value=make())
 
     with pytest.raises(RecursionError):

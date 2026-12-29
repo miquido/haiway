@@ -1,4 +1,6 @@
 import copy
+from collections.abc import Iterator
+from typing import override
 from uuid import UUID
 
 import pytest
@@ -48,15 +50,15 @@ def test_paginated_is_sequence_and_immutable() -> None:
     assert page.has_next_page is True
 
     with pytest.raises(AttributeError):
-        page.items = (4, 5)
+        page.items = (4, 5)  # ty: ignore[invalid-assignment]
 
     assert isinstance(page.items, tuple)
 
     with pytest.raises(TypeError):
-        page.items[0] = 4
+        page.items[0] = 4  # ty: ignore[invalid-assignment]
 
     with pytest.raises(AttributeError):
-        page.items.append(4)
+        page.items.append(4)  # ty: ignore[missing-attribute]
 
 
 def test_pagination_of_builds_state_from_keyword_arguments() -> None:
@@ -181,13 +183,13 @@ def test_paginated_rejects_attribute_changes() -> None:
     page: Paginated[int] = Paginated([1], pagination=Pagination.of(limit=1))
 
     with pytest.raises(AttributeError, match="cannot be modified"):
-        page.items = ()  # pyright: ignore[reportAttributeAccessIssue]
+        page.items = ()  # ty: ignore[invalid-assignment]
 
     with pytest.raises(AttributeError, match="cannot be deleted"):
-        del page.pagination  # pyright: ignore[reportAttributeAccessIssue]
+        del page.pagination  # ty: ignore[invalid-assignment]
 
     with pytest.raises(AttributeError):
-        page.other = 1  # pyright: ignore[reportAttributeAccessIssue]
+        page.other = 1  # ty: ignore[invalid-assignment]
 
 
 def test_paginated_str_repr_and_copies() -> None:
@@ -203,7 +205,8 @@ def test_paginated_keeps_a_tuple_subclass() -> None:
     class Shifting(tuple[int, ...]):
         offset: int = 0
 
-        def __iter__(self):  # pyright: ignore[reportIncompatibleMethodOverride]
+        @override
+        def __iter__(self) -> Iterator[int]:
             return iter(tuple.__getitem__(self, slice(self.offset, None)))
 
     source = Shifting((1, 2, 3))

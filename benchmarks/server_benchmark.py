@@ -220,7 +220,7 @@ async def main() -> int:
     parser.add_argument("--budget", type=float, default=0.5)
     arguments = parser.parse_args()
 
-    baseline: Mapping[str, float] = (
+    baseline: Mapping[str, float] = (  # ty: ignore[unsound-assignment]
         json.loads(arguments.compare.read_text()) if arguments.compare else {}
     )
     results: dict[str, float] = {}

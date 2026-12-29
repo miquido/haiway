@@ -106,7 +106,7 @@ def kind(request: pytest.FixtureRequest) -> Kind:
                 )
 
             pytest.importorskip("asyncpg", reason="requires the postgres extra")
-            return postgres
+            return postgres  # ty: ignore[unsound-return]
 
         case _:
             return "memory"
@@ -215,7 +215,7 @@ async def summary(
 
 async def listed(
     session: JobsStoreSession,
-    **filters: Any,
+    **filters: Any,  # noqa: ANN401 - forwarded to JobQuery as they come
 ) -> list[UUID]:
     page = await session.query(JobQuery(pagination=Pagination.of(limit=1000), **filters))
     return [item.identifier for item in page.items]
@@ -316,7 +316,8 @@ def same_json(left: object, right: object) -> bool:
 
         case dict(), dict():
             return left.keys() == right.keys() and all(
-                same_json(left[key], right[key]) for key in left
+                same_json(left[key], right[key])  # ty: ignore[invalid-argument-type]
+                for key in left
             )
 
         case _:
@@ -557,7 +558,7 @@ async def test_late_success_after_a_reclaim_finishes_the_job(
     found = await summary(session, first.identifier)
     assert found.status == "finished"
     assert isinstance(found.attempts[1].end, JobAttemptFinished)
-    assert found.updated == found.attempts[0].end.ended
+    assert found.updated == found.attempts[0].end.ended  # ty: ignore[missing-union-attribute]
     assert await claim(session) is None
 
 
@@ -2726,10 +2727,10 @@ async def test_schedules_token_of_the_last_schedule_continues_with_an_empty_page
 @pytest.mark.parametrize("token", ["", 5])
 async def test_schedules_refuse_a_malformed_token(
     session: JobsStoreSession,
-    token: Any,
+    token: object,
 ) -> None:
     with pytest.raises(ValueError):
-        await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=10, token=token)))
+        await session.schedules(JobSchedulesQuery(pagination=Pagination.of(limit=10, token=token)))  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.asyncio

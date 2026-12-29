@@ -602,15 +602,15 @@ class JobsExecutor:
     ) -> JobReleaseOutcome:
         try:
             job: JobFunction[Any, Any] = JobsRegistry.job(request.name)
-            if request.attempt > job._retry_limit + 1:  # pyright: ignore[reportPrivateUsage]
+            if request.attempt > job._retry_limit + 1:  # noqa: SLF001
                 # the tries were used up by claims which passed their deadline without a release,
                 # of a runtime which stopped or crashed - the job is not run again
                 return JobFail(detail=TimeoutError.__qualname__)
 
             # refused by a validator or a verifier of its annotation is the same as not
             # decoded - once and not retried, unlike a result refused by one
-            argument: State = job._validated_argument(  # pyright: ignore[reportPrivateUsage]
-                job._argument.from_json(  # pyright: ignore[reportPrivateUsage]
+            argument: State = job._validated_argument(  # noqa: SLF001  # ty: ignore[unsound-assignment] - the job is of any types
+                job._argument.from_json(  # noqa: SLF001
                     request.content,
                     ignore_extra=True,
                 )
@@ -704,12 +704,12 @@ class JobsExecutor:
         *,
         result: State,
     ) -> JobReleaseOutcome:
-        if not isinstance(result, job._result):  # pyright: ignore[reportPrivateUsage]
+        if not isinstance(result, job._result):  # noqa: SLF001
             ctx.log_error(
                 "Job %s returned %s instead of %s",
                 request.identifier,
                 result.__class__.__qualname__,
-                job._result.__qualname__,  # pyright: ignore[reportPrivateUsage]
+                job._result.__qualname__,  # noqa: SLF001
             )
             return JobFail(detail=TypeError.__qualname__)
 
@@ -729,10 +729,10 @@ class JobsExecutor:
         if (
             isinstance(failure, Exception)  # anything else is never retried
             and _tries_remain(request, job)
-            and job._retry_catching(failure)  # pyright: ignore[reportPrivateUsage]
+            and job._retry_catching(failure)  # noqa: SLF001
         ):
             return JobRetry(
-                delay=job._retry_delay(request.attempt, failure),  # pyright: ignore[reportPrivateUsage]
+                delay=job._retry_delay(request.attempt, failure),  # noqa: SLF001
                 detail=failure.__class__.__qualname__,
             )
 
@@ -744,7 +744,7 @@ def _tries_remain(
     job: JobFunction[Any, Any],
     /,
 ) -> bool:
-    return request.attempt <= job._retry_limit  # pyright: ignore[reportPrivateUsage]
+    return request.attempt <= job._retry_limit  # noqa: SLF001
 
 
 def _requested(
@@ -811,7 +811,7 @@ async def _attempt(
                 links=() if request.origin is Missing else (request.origin,),
             ):
                 ctx.record_info(attributes={"job.id": str(request.identifier)})
-                return await job._run_validated(argument)  # pyright: ignore[reportPrivateUsage]
+                return await job._run_validated(argument)  # noqa: SLF001  # ty: ignore[unsound-return] - the job is of any types
 
     except (KeyboardInterrupt, SystemExit) as signal:
         # returned rather than raised, which asyncio would raise out of the event loop at once,

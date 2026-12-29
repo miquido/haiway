@@ -15,7 +15,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, override
 from uuid import UUID, uuid4
 
 import pytest
@@ -69,7 +69,7 @@ class Recorder:
             /,
             level: ObservabilityLevel,
             message: str,
-            *args: Any,
+            *args: object,
             exception: BaseException | None,
         ) -> None:
             return None
@@ -173,7 +173,7 @@ async def test_cancelled_preparation_waits_for_write_and_removes_directory(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._write_all  # noqa: SLF001
 
     def blocked(handle: int, content: bytes | memoryview, /) -> None:
         started.set()
@@ -337,7 +337,7 @@ async def test_removal_survives_repeated_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     removing = threading.Event()
-    original = temporary_module._remove_contents  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._remove_contents  # noqa: SLF001
 
     def slow_remove(handle: int, /) -> None:
         removing.set()
@@ -625,6 +625,7 @@ async def test_copy_refuses_unsupported_entries_and_removes_partial_copy(
         (source / "z" / "entry").symlink_to(tmp_path)
 
     else:
+        assert sys.platform != "win32"
         os.mkfifo(source / "z" / "entry")
 
     async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
@@ -668,9 +669,12 @@ async def test_abandoned_copy_is_awaited_before_removal(
     source.write_text("x")
     started = threading.Event()
     release = threading.Event()
-    original = temporary_module._copy_file  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._copy_file  # noqa: SLF001
 
-    def blocked_copy(*arguments: Any, **options: Any) -> None:
+    def blocked_copy(
+        *arguments: Any,  # noqa: ANN401 - handed over as received
+        **options: Any,  # noqa: ANN401 - handed over as received
+    ) -> None:
         started.set()
         release.wait(2)
         original(*arguments, **options)
@@ -713,7 +717,7 @@ async def test_abandoned_write_completes_whole_or_not_at_all(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started = threading.Event()
-    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._write_all  # noqa: SLF001
 
     def slow_write(handle: int, content: bytes | memoryview, /) -> None:
         started.set()
@@ -819,6 +823,7 @@ def build_deep_tree(root: Path, depth: int) -> None:
 @pytest.fixture
 def raised_descriptor_limit() -> Generator[None]:
     resource = pytest.importorskip("resource")
+    assert sys.platform != "win32"
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     wanted = 8192 if hard == resource.RLIM_INFINITY else min(hard, 8192)
     if wanted < 4096:
@@ -858,7 +863,7 @@ async def test_copying_deep_tree(raised_descriptor_limit: None, tmp_path: Path) 
     finally:
         handle = os.open(tmp_path, os.O_RDONLY)
         try:
-            temporary_module._remove_entry("deep", handle)  # pyright: ignore[reportPrivateUsage]
+            temporary_module._remove_entry("deep", handle)  # noqa: SLF001
 
         finally:
             os.close(handle)
@@ -873,6 +878,7 @@ def tight_descriptor_limit() -> Generator[None]:
     # two thirds of it fits only while each level holds at most one descriptor for
     # a removal and two for a copy
     resource = pytest.importorskip("resource")
+    assert sys.platform != "win32"
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     wanted = len(os.listdir("/dev/fd")) + DESCRIPTOR_HEADROOM
     if soft != resource.RLIM_INFINITY and wanted > soft:
@@ -918,7 +924,7 @@ async def test_failed_listing_closes_the_descriptors_it_was_given(
     original = os.scandir
     calls = 0
 
-    def failing_scandir(path: Any) -> Any:
+    def failing_scandir(path: int) -> Iterator[os.DirEntry[str]]:
         nonlocal calls
         calls += 1
         if calls == 2:  # the nested folder, after both of its handles are open
@@ -951,7 +957,11 @@ def refused_nofollow_chmod(monkeypatch: pytest.MonkeyPatch) -> None:
     # what a sandbox unaware of fchmodat2 answers - the O_PATH fallback has to cope
     original = os.chmod
 
-    def chmod(path: Any, mode: int, **options: Any) -> None:
+    def chmod(
+        path: str,
+        mode: int,
+        **options: Any,  # noqa: ANN401 - handed over as received
+    ) -> None:
         if options.get("follow_symlinks") is False:
             raise PermissionError(1, "Operation not permitted")
 
@@ -994,7 +1004,7 @@ def test_accessibility_fallback_never_follows_a_link(
     refused_nofollow_chmod(monkeypatch)
     handle = os.open(tmp_path, os.O_RDONLY)
     try:
-        assert not temporary_module._made_accessible("link", handle)  # pyright: ignore[reportPrivateUsage]
+        assert not temporary_module._made_accessible("link", handle)  # noqa: SLF001
 
     finally:
         os.close(handle)
@@ -1020,7 +1030,7 @@ def test_rollback_removes_any_entry_without_following_links(tmp_path: Path) -> N
     handle = os.open(holder, os.O_RDONLY)
     try:
         for name in names:
-            temporary_module._remove_entry(name, handle)  # pyright: ignore[reportPrivateUsage]
+            temporary_module._remove_entry(name, handle)  # noqa: SLF001
 
     finally:
         os.close(handle)
@@ -1093,8 +1103,8 @@ async def test_removal_failure_log_quotes_the_directory_path(
     assert "\n" not in record.getMessage()
     assert record.getMessage().startswith(f"Failed to remove temporary directory {str(tmp.path)!r}")
     assert record.exc_info is not None
-    assert "\n" not in str(record.exc_info[1])
-    assert "\\n" in str(record.exc_info[1])
+    assert "\n" not in str(record.exc_info[1])  # ty: ignore[not-subscriptable] - never `False` in a record
+    assert "\\n" in str(record.exc_info[1])  # ty: ignore[not-subscriptable] - never `False` in a record
     shutil.rmtree(tmp.path)
 
 
@@ -1117,9 +1127,11 @@ async def test_racing_copy_never_removes_the_winners_entry(
     other.write_text("loser")
     started = threading.Event()
     release = threading.Event()
-    original = temporary_module._copy_contents  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._copy_contents  # noqa: SLF001
 
-    def blocked(*arguments: Any) -> None:
+    def blocked(
+        *arguments: Any,  # noqa: ANN401 - handed over as received
+    ) -> None:
         started.set()
         release.wait(2)
         original(*arguments)
@@ -1185,7 +1197,7 @@ async def test_failed_operation_preserves_concurrent_write_in_shared_folder(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._write_all  # noqa: SLF001
 
     def failing(handle: int, content: bytes | memoryview, /) -> None:
         if bytes(content) == b"fail":
@@ -1245,7 +1257,7 @@ async def test_copy_into_source_is_refused_before_traversing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def unexpected_copy(*arguments: Any, **options: Any) -> int:
+    def unexpected_copy(*arguments: object, **options: object) -> int:
         pytest.fail("copy traversed a source containing its destination")
 
     monkeypatch.setattr(temporary_module, "_copy_tree", unexpected_copy)
@@ -1266,6 +1278,7 @@ async def test_copy_directory_to_long_relative_destination(tmp_path: Path) -> No
     name = "/".join(["d" * 220] * 20 + ["copied"])
     async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
         copied = await tmp.copy(source, name=name)
+        assert sys.platform != "win32"
         handle = os.open(tmp.path, os.O_RDONLY | os.O_DIRECTORY)
         try:
             for part in copied.relative_to(tmp.path).parts:
@@ -1290,12 +1303,15 @@ async def test_copy_checks_the_opened_source_after_a_rename(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original_lstat = os.lstat
-    original_copy = temporary_module._copy_tree  # pyright: ignore[reportPrivateUsage]
+    original_copy = temporary_module._copy_tree  # noqa: SLF001
     async with TemporaryDirectory.prepared(parent=tmp_path) as tmp:
         await tmp.write("input/original.txt", "original")
         await tmp.write("dest/replacement.txt", "replacement")
 
-        def swapping_lstat(path: Any, **options: Any) -> os.stat_result:
+        def swapping_lstat(
+            path: Path,
+            **options: Any,  # noqa: ANN401 - handed over as received
+        ) -> os.stat_result:
             described = original_lstat(path, **options)
             if path == tmp.path / "input":  # between describing the source and opening it
                 path.rename(tmp.path / "original")
@@ -1336,7 +1352,10 @@ async def test_copy_into_the_source_swapped_in_after_describing_it_is_refused(
         await tmp.write("input/original.txt", "original")
         await tmp.write("dest/replacement.txt", "replacement")
 
-        def swapping_lstat(path: Any, **options: Any) -> os.stat_result:
+        def swapping_lstat(
+            path: Path,
+            **options: Any,  # noqa: ANN401 - handed over as received
+        ) -> os.stat_result:
             described = original_lstat(path, **options)
             if path == tmp.path / "input":  # between describing the source and opening it
                 path.rename(tmp.path / "original")
@@ -1366,7 +1385,7 @@ async def test_cancelled_queued_write_never_starts(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._write_all  # noqa: SLF001
     written: list[bytes] = []
 
     def blocked(handle: int, content: bytes | memoryview, /) -> None:
@@ -1437,11 +1456,11 @@ def slowed_copy(
         time.sleep(delay)
 
     source = tmp_path / "source"
-    chunk = temporary_module._COPY_CHUNK  # pyright: ignore[reportPrivateUsage]
+    chunk = temporary_module._COPY_CHUNK  # noqa: SLF001
     match kind:
         case "read":
             source.write_bytes(b"x" * chunk * steps)
-            original_write = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+            original_write = temporary_module._write_all  # noqa: SLF001
 
             def slow_write(handle: int, content: bytes | memoryview, /) -> None:
                 step()
@@ -1469,9 +1488,12 @@ def slowed_copy(
                     "x" if kind == "tree" else ""
                 )
 
-            original_file = temporary_module._copy_file  # pyright: ignore[reportPrivateUsage]
+            original_file = temporary_module._copy_file  # noqa: SLF001
 
-            def slow_file(*arguments: Any, **options: Any) -> None:
+            def slow_file(
+                *arguments: Any,  # noqa: ANN401 - handed over as received
+                **options: Any,  # noqa: ANN401 - handed over as received
+            ) -> None:
                 step()
                 original_file(*arguments, **options)
 
@@ -1576,7 +1598,7 @@ async def test_retried_timed_out_writes_do_not_pile_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     release = threading.Event()
-    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._write_all  # noqa: SLF001
     written: list[bytes] = []
 
     def blocked(handle: int, content: bytes | memoryview, /) -> None:
@@ -1708,7 +1730,7 @@ async def test_copy_of_the_working_directory_under_an_explicit_name(
 
 def test_state_requires_its_operations(tmp_path: Path) -> None:
     with pytest.raises(TypeError):
-        TemporaryDirectory(tmp_path)  # pyright: ignore[reportCallIssue]
+        TemporaryDirectory(tmp_path)  # ty: ignore[missing-argument]
 
 
 @pytest.mark.asyncio
@@ -1731,9 +1753,11 @@ async def test_abandoned_operation_finishing_after_its_scope_ended_is_harmless(
     source.write_text("x")
     started = threading.Event()
     release = threading.Event()
-    original = temporary_module._copy_contents  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._copy_contents  # noqa: SLF001
 
-    def blocked(*arguments: Any) -> None:
+    def blocked(
+        *arguments: Any,  # noqa: ANN401 - handed over as received
+    ) -> None:
         started.set()
         release.wait(2)
         original(*arguments)
@@ -1762,7 +1786,7 @@ def blocked_failing_copy(
     started = threading.Event()
     release = threading.Event()
 
-    def failing(*arguments: Any) -> None:
+    def failing(*arguments: object) -> None:
         started.set()
         release.wait(2)
         raise OSError(5, "Input/output error")
@@ -1972,10 +1996,12 @@ def test_loop_teardown_waits_for_running_work_before_removal(
     source.write_text("x")
     started = threading.Event()
     steps: list[str] = []
-    original_copy = temporary_module._copy_contents  # pyright: ignore[reportPrivateUsage]
-    original_remove = temporary_module._remove_contents  # pyright: ignore[reportPrivateUsage]
+    original_copy = temporary_module._copy_contents  # noqa: SLF001
+    original_remove = temporary_module._remove_contents  # noqa: SLF001
 
-    def slow_copy(*arguments: Any) -> None:
+    def slow_copy(
+        *arguments: Any,  # noqa: ANN401 - handed over as received
+    ) -> None:
         started.set()
         time.sleep(0.3)
         try:
@@ -2188,13 +2214,13 @@ async def test_folder_created_before_descriptors_run_out_is_rolled_back(
     def in_worker() -> bool:
         return threading.current_thread() is not threading.main_thread()
 
-    def mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+    def mkdir(path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
         real_mkdir(path, mode, dir_fd=dir_fd)
         if in_worker():
             created.set()
 
-    def exhausted(real: Callable[..., int]) -> Callable[..., int]:
-        def call(*arguments: Any, **options: Any) -> int:
+    def exhausted[**Args](real: Callable[Args, int]) -> Callable[Args, int]:
+        def call(*arguments: Args.args, **options: Args.kwargs) -> int:
             if created.is_set() and in_worker():
                 raise OSError(errno.EMFILE, "Too many open files")
 
@@ -2289,7 +2315,7 @@ async def test_removal_never_returns_into_a_folder_moved_away(
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "keep.txt").write_text("outside")
-    original = temporary_module._listed  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._listed  # noqa: SLF001
     recorder = Recorder()
     async with ctx.scope("moved", observability=recorder.observability()):
         async with TemporaryDirectory.prepared(parent=tmp_path / "work") as tmp:
@@ -2297,7 +2323,7 @@ async def test_removal_never_returns_into_a_folder_moved_away(
             (tmp.path / "a" / "keep.txt").write_text("inside")
             deepest = os.stat(tmp.path / "a" / "b" / "c")
 
-            def moving(handle: int, /, *owned: int) -> Any:
+            def moving(handle: int, /, *owned: int) -> Iterator[os.DirEntry[str]]:
                 if os.path.samestat(os.fstat(handle), deepest):
                     (tmp.path / "a" / "b").rename(outside / "b")
 
@@ -2477,7 +2503,7 @@ async def test_timeout_during_removal_is_a_timeout_after_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original = temporary_module._remove_contents  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._remove_contents  # noqa: SLF001
 
     def slow_remove(handle: int, /) -> None:
         time.sleep(0.2)
@@ -2575,6 +2601,7 @@ class CountingExecutor(ThreadPoolExecutor):
         super().__init__(max_workers=1)
         self.submitted: int = 0
 
+    @override
     def submit[**Args, Result](
         self,
         fn: Callable[Args, Result],
@@ -2696,6 +2723,7 @@ class QueuingFailingExecutor(ThreadPoolExecutor):
         super().__init__(max_workers=1)
         self.queued: list[Callable[[], object]] = []
 
+    @override
     def submit[**Args, Result](
         self,
         fn: Callable[Args, Result],
@@ -2828,7 +2856,7 @@ async def test_file_whose_closing_fails_is_removed(
     real_close = os.close
     created: set[int] = set()
 
-    def opening(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    def opening(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
         handle = real_open(path, flags, mode, dir_fd=dir_fd)
         if flags & os.O_CREAT:
             created.add(handle)
@@ -2936,9 +2964,9 @@ def descriptor_is_open(file_handle: int) -> bool:
     return True
 
 
-def entered_state(scope: object) -> Any:
-    state = scope._state  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert isinstance(state, temporary_module._Entered)  # pyright: ignore[reportPrivateUsage]
+def entered_state(scope: object) -> temporary_module._Entered:
+    state = scope._state  # ty: ignore[missing-attribute]  # noqa: SLF001
+    assert isinstance(state, temporary_module._Entered)  # noqa: SLF001
     return state
 
 
@@ -2953,7 +2981,12 @@ def blocked_open(monkeypatch: pytest.MonkeyPatch) -> BlockedOpen:
     blocked = BlockedOpen(threading.Event(), threading.Event(), [])
     original = temporary_module.open_file
 
-    def opening(directory_handle: int, parts: tuple[str, ...], /, **keywords: Any) -> int:
+    def opening(
+        directory_handle: int,
+        parts: tuple[str, ...],
+        /,
+        **keywords: Any,  # noqa: ANN401 - handed over as received
+    ) -> int:
         file_handle: int = original(directory_handle, parts, **keywords)
         blocked.handles.append(file_handle)
         blocked.opened.set()
@@ -3204,7 +3237,12 @@ async def test_access_opens_through_a_duplicate_of_the_directory_handle(
     received: list[tuple[int, os.stat_result]] = []
     original = temporary_module.open_file
 
-    def recording(directory_handle: int, parts: tuple[str, ...], /, **keywords: Any) -> int:
+    def recording(
+        directory_handle: int,
+        parts: tuple[str, ...],
+        /,
+        **keywords: Any,  # noqa: ANN401 - handed over as received
+    ) -> int:
         received.append((directory_handle, os.fstat(directory_handle)))
         return original(directory_handle, parts, **keywords)
 
@@ -3302,7 +3340,7 @@ async def test_access_queued_behind_a_write_is_stopped_by_the_exit(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    original = temporary_module._write_all  # pyright: ignore[reportPrivateUsage]
+    original = temporary_module._write_all  # noqa: SLF001
 
     def blocked(handle: int, content: bytes | memoryview, /) -> None:
         started.set()

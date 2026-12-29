@@ -66,7 +66,7 @@ requires-python = ">=3.15"
 dependencies = ["haiway[httpx,postgres]~=0.62"]   # extras per integration, pinned to a compatible range
 
 [dependency-groups]
-dev = ["bandit", "pyright", "pytest", "pytest-asyncio", "pytest-cov", "ruff"]
+dev = ["bandit", "pytest", "pytest-asyncio", "pytest-cov", "ruff", "ty"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
@@ -75,13 +75,19 @@ asyncio_default_fixture_loop_scope = "function"   # fresh event loop per test, a
 [tool.ruff]
 target-version = "py315"
 line-length = 100
-lint.select = ["E", "F", "A", "I", "B", "PL", "W", "C", "RUF", "UP"]
+lint.select = ["E", "F", "A", "ANN", "I", "B", "PL", "W", "C", "RUF", "UP"]
 
-[tool.pyright]
-pythonVersion = "3.15"
-include = ["./src"]
-typeCheckingMode = "strict"
-reportUnnecessaryTypeIgnoreComment = "error"
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.analysis]
+return-type-inference = "never"
+strict-equality-semantics = true
+strict-generic-narrowing = true
+respect-type-ignore-comments = false
 ```
 
 Pin the interpreter with a `.python-version` file and manage the environment with `uv`
@@ -101,14 +107,14 @@ format:
 lint:
 	@uv run bandit -r src
 	@uv run ruff check src tests
-	@uv run pyright --project ./
+	@uv run ty check
 
 test:
 	@uv run python -B -m pytest -v --cov=src
 ```
 
 Definition of done for a change: `format`, `lint` and `test` all clean. Fix type errors rather than
-adding `# type: ignore`, `cast` or `Any`; do not widen ruff ignores to make a finding disappear.
+adding `# ty: ignore`, `cast` or `Any`; do not widen ruff ignores to make a finding disappear.
 
 ## Tests
 

@@ -68,9 +68,9 @@ IMPL = Impl()
 
 
 def make_state(
-    annotation: Any,
+    annotation: object,
     /,
-    **defaults: Any,
+    **defaults: object,
 ) -> type[State]:
     def populate(namespace: dict[str, Any]) -> None:
         namespace["__annotate_func__"] = lambda format, /: {  # noqa: A006
@@ -196,9 +196,9 @@ REJECTED: Sequence[Any] = (
 
 @mark.parametrize(("annotation", "raw", "expected"), ACCEPTED)
 def test_attribute_converts_accepted_values(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
     state = make_state(annotation)(value=raw)
 
@@ -210,25 +210,25 @@ def test_attribute_converts_accepted_values(
 
 @mark.parametrize(("annotation", "raw", "expected"), ACCEPTED)
 def test_updating_converts_accepted_values(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
-    state = make_state(annotation, value=Default(factory=lambda: expected))().updating(value=raw)  # pyright: ignore[reportCallIssue]
+    state = make_state(annotation, value=Default(factory=lambda: expected))().updating(value=raw)
 
     assert getattr(state, "value") == expected  # noqa: B009
 
 
 @mark.parametrize(("annotation", "raw"), REJECTED)
 def test_attribute_rejects_invalid_values_naming_the_attribute(
-    annotation: Any,
-    raw: Any,
+    annotation: object,
+    raw: object,
 ) -> None:
     with raises(ValidationError, match=r"Validation of \.value"):
         make_state(annotation)(value=raw)
 
 
-def valid_value_of(annotation: Any, /) -> Any:
+def valid_value_of(annotation: object, /) -> object:
     if annotation == Callable[[], int]:
         return IMPL.run
 
@@ -241,8 +241,8 @@ def valid_value_of(annotation: Any, /) -> Any:
 
 @mark.parametrize(("annotation", "raw"), REJECTED)
 def test_updating_rejects_invalid_values(
-    annotation: Any,
-    raw: Any,
+    annotation: object,
+    raw: object,
 ) -> None:
     valid: Any = valid_value_of(annotation)
     state: Any = make_state(annotation, value=Default(factory=lambda: valid))()
@@ -285,11 +285,11 @@ CHECKED: Sequence[Any] = (
 
 @mark.parametrize(("argument", "good", "bad"), CHECKED)
 def test_specialized_instance_check_uses_attribute_check(
-    argument: Any,
-    good: Any,
-    bad: Any,
+    argument: object,
+    good: object,
+    bad: object,
 ) -> None:
-    variant: Any = Box[argument]
+    variant: Any = Box[argument]  # ty: ignore[invalid-type-form]
 
     # the instances are created through the unspecialized origin, which holds
     # anything - the specialized check is the only thing which can refuse them
@@ -340,13 +340,13 @@ METADATA: Sequence[Any] = tuple(
 
 @mark.parametrize(("annotation", "raw", "expected"), METADATA)
 def test_annotations_alias_description_redaction_and_specification(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
     state_type: Any = make_state(
         Annotated[
-            annotation,
+            annotation,  # ty: ignore[invalid-type-form]
             Alias("external"),
             Description("described"),
             Specification({"type": "string", "description": "specified"}),
@@ -376,17 +376,17 @@ def test_annotations_alias_description_redaction_and_specification(
 
 @mark.parametrize(("annotation", "raw", "expected"), METADATA)
 def test_annotations_verifier_runs_after_validation(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
     seen: list[Any] = []
 
-    def verify(value: Any) -> Any:
+    def verify(value: object) -> object:
         seen.append(value)
         return value
 
-    state_type: Any = make_state(Annotated[annotation, Verifier(verify)])
+    state_type: Any = make_state(Annotated[annotation, Verifier(verify)])  # ty: ignore[invalid-type-form]
 
     assert state_type(value=raw).value == expected
     assert seen == [expected]
@@ -394,14 +394,14 @@ def test_annotations_verifier_runs_after_validation(
 
 @mark.parametrize(("annotation", "raw", "expected"), METADATA)
 def test_annotations_verifier_can_reject(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
-    def refuse(value: Any) -> Any:
+    def refuse(value: object) -> object:
         raise ValueError("refused")
 
-    state_type: Any = make_state(Annotated[annotation, Verifier(refuse)])
+    state_type: Any = make_state(Annotated[annotation, Verifier(refuse)])  # ty: ignore[invalid-type-form]
 
     with raises(ValidationError, match="refused"):
         state_type(value=raw)
@@ -409,14 +409,14 @@ def test_annotations_verifier_can_reject(
 
 @mark.parametrize(("annotation", "raw", "expected"), METADATA)
 def test_annotations_validator_runs_before_validation(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
-    def convert(value: Any) -> Any:
+    def convert(value: object) -> object:
         return raw if value == "pre-validation" else value
 
-    state_type: Any = make_state(Annotated[annotation, Validator(convert)])
+    state_type: Any = make_state(Annotated[annotation, Validator(convert)])  # ty: ignore[invalid-type-form]
 
     assert state_type(value="pre-validation").value == expected
     assert state_type(value=raw).value == expected
@@ -424,21 +424,21 @@ def test_annotations_validator_runs_before_validation(
 
 @mark.parametrize(("annotation", "raw", "expected"), METADATA)
 def test_annotations_stack_validator_and_verifier(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
     order: list[str] = []
 
-    def pre(value: Any) -> Any:
+    def pre(value: object) -> object:
         order.append("validator")
         return value
 
-    def post(value: Any) -> Any:
+    def post(value: object) -> object:
         order.append("verifier")
         return value
 
-    state_type: Any = make_state(Annotated[annotation, Validator(pre), Verifier(post)])
+    state_type: Any = make_state(Annotated[annotation, Validator(pre), Verifier(post)])  # ty: ignore[invalid-type-form]
 
     assert state_type(value=raw).value == expected
     assert order == ["validator", "verifier"]
@@ -446,12 +446,12 @@ def test_annotations_stack_validator_and_verifier(
 
 @mark.parametrize(("annotation", "raw", "expected"), METADATA)
 def test_annotated_attribute_with_default_is_not_required(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
     state_type: Any = make_state(
-        Annotated[annotation, Specification({"type": "string"})],
+        Annotated[annotation, Specification({"type": "string"})],  # ty: ignore[invalid-type-form]
         value=Default(factory=lambda: raw),
     )
 
@@ -461,24 +461,24 @@ def test_annotated_attribute_with_default_is_not_required(
 
 @mark.parametrize(("annotation", "raw", "expected"), METADATA)
 def test_string_metadata_is_a_description(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
-    state_type: Any = make_state(Annotated[annotation, "plain description"])
+    state_type: Any = make_state(Annotated[annotation, "plain description"])  # ty: ignore[invalid-type-form]
 
     assert state_type.__FIELDS__[0].description == "plain description"
 
 
 @mark.parametrize(("annotation", "raw", "expected"), METADATA)
 def test_annotations_can_be_nested_and_later_ones_win(
-    annotation: Any,
-    raw: Any,
-    expected: Any,
+    annotation: object,
+    raw: object,
+    expected: object,
 ) -> None:
     state_type: Any = make_state(
         Annotated[
-            Annotated[annotation, Alias("first"), "first"],
+            Annotated[annotation, Alias("first"), "first"],  # ty: ignore[invalid-type-form]
             Alias("second"),
             "second",
         ],
@@ -500,8 +500,8 @@ def test_annotations_can_be_nested_and_later_ones_win(
     ],
     ids=lambda value: getattr(value, "__name__", None) or repr(value),
 )
-def test_description_reaches_json_schema(annotation: Any) -> None:
-    state_type: Any = make_state(Annotated[annotation, Description("described")])
+def test_description_reaches_json_schema(annotation: object) -> None:
+    state_type: Any = make_state(Annotated[annotation, Description("described")])  # ty: ignore[invalid-type-form]
 
     assert json.loads(state_type.json_schema())["properties"]["value"]["description"] == (
         "described"
@@ -530,12 +530,12 @@ def test_not_required_typed_dict_key_is_optional() -> None:
 
 
 @mark.parametrize("marker", [Validator(lambda value: value), Verifier(lambda value: value)])
-def test_validator_and_verifier_markers_are_immutable(marker: Any) -> None:
+def test_validator_and_verifier_markers_are_immutable(marker: object) -> None:
     with raises(AttributeError, match="can't be modified"):
-        marker.anything = 1
+        marker.anything = 1  # ty: ignore[missing-attribute]
 
     with raises(AttributeError, match="can't be modified"):
-        del marker.anything
+        del marker.anything  # ty: ignore[missing-attribute]
 
 
 def test_field_specification_falls_back_to_the_type_specification() -> None:
@@ -553,7 +553,7 @@ def test_validator_sees_raw_input_ahead_of_the_validate_of_a_custom_class() -> N
             self.text = text
 
         @classmethod
-        def validate(cls, value: Any) -> Token:
+        def validate(cls, value: object) -> Token:
             if isinstance(value, Token):
                 return value
 
@@ -562,7 +562,7 @@ def test_validator_sees_raw_input_ahead_of_the_validate_of_a_custom_class() -> N
 
             raise TypeError("not a token")
 
-    def from_number(value: Any) -> Any:
+    def from_number(value: object) -> object:
         return str(value) if isinstance(value, int) else value
 
     state_type: Any = make_state(Annotated[Token, Validator(from_number)])
@@ -579,7 +579,7 @@ def test_validator_sees_raw_mapping_ahead_of_state_validation() -> None:
     class Inner(State):
         number: int
 
-    def from_number(value: Any) -> Any:
+    def from_number(value: object) -> object:
         return {"number": value} if isinstance(value, int) else value
 
     state_type: Any = make_state(Annotated[Inner, Validator(from_number)])

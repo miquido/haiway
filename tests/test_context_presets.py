@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
 
 from pytest import mark, raises
@@ -32,7 +32,7 @@ class ConnectionState(State):
 
 def create_connection_disposable(name: str) -> Disposable:
     @asynccontextmanager
-    async def disposable():
+    async def disposable() -> AsyncGenerator[ConnectionState]:
         try:
             yield ConnectionState(
                 name=name,
@@ -46,7 +46,7 @@ def create_connection_disposable(name: str) -> Disposable:
     return disposable()
 
 
-def test_preset_creation():
+def test_preset_creation() -> None:
     """Test creating a preset with state."""
     preset = ContextPresets.of(
         "test",
@@ -55,7 +55,7 @@ def test_preset_creation():
     assert preset.name == "test"
 
 
-def test_preset_with_state():
+def test_preset_with_state() -> None:
     preset = ContextPresets.of("test")
     updated = preset.with_state(
         ConfigState(api_url="https://api.test.com"),
@@ -66,7 +66,7 @@ def test_preset_with_state():
     assert preset is not updated  # Immutable
 
 
-def test_preset_with_disposable():
+def test_preset_with_disposable() -> None:
     preset = ContextPresets.of("test")
 
     def connection_factory() -> Disposable:
@@ -77,7 +77,7 @@ def test_preset_with_disposable():
     assert preset is not updated  # Immutable
 
 
-def test_preset_extended():
+def test_preset_extended() -> None:
     base = ContextPresets.of(
         "base",
         ConfigState(api_url="https://api.test.com"),
@@ -95,7 +95,7 @@ def test_preset_extended():
 
 
 @mark.asyncio
-async def test_preset_prepare_with_static_state():
+async def test_preset_prepare_with_static_state() -> None:
     preset = ContextPresets.of(
         "test",
         ConfigState(api_url="https://api.test.com"),
@@ -114,7 +114,7 @@ async def test_preset_prepare_with_static_state():
 
 
 @mark.asyncio
-async def test_preset_prepare_with_state_factory():
+async def test_preset_prepare_with_state_factory() -> None:
     call_count = 0
 
     async def state_factory() -> ConfigState:
@@ -132,6 +132,7 @@ async def test_preset_prepare_with_state_factory():
     async with disposables1 as states1_iter:
         states1 = list(states1_iter)
     assert len(states1) == 1
+    assert isinstance(states1[0], ConfigState)
     assert states1[0].api_url == "https://api1.test.com"
 
     assert call_count == 1
@@ -141,13 +142,14 @@ async def test_preset_prepare_with_state_factory():
     async with disposables2 as states2_iter:
         states2 = list(states2_iter)
     assert len(states2) == 1
+    assert isinstance(states2[0], ConfigState)
     assert states2[0].api_url == "https://api2.test.com"
 
     assert call_count == 2
 
 
 @mark.asyncio
-async def test_preset_prepare_with_multiple_states_factory():
+async def test_preset_prepare_with_multiple_states_factory() -> None:
     async def multistate_factory() -> Iterable[State]:
         return [
             ConfigState(api_url="https://api.test.com"),
@@ -170,7 +172,7 @@ async def test_preset_prepare_with_multiple_states_factory():
 
 
 @mark.asyncio
-async def test_preset_prepare_with_disposables():
+async def test_preset_prepare_with_disposables() -> None:
     def connection_factory() -> Disposable:
         return create_connection_disposable("test")
 
@@ -190,7 +192,7 @@ async def test_preset_prepare_with_disposables():
 
 
 @mark.asyncio
-async def test_preset_prepare_with_multiple_disposables():
+async def test_preset_prepare_with_multiple_disposables() -> None:
     def connection1_factory() -> Disposable:
         return create_connection_disposable("conn1")
 
@@ -221,12 +223,12 @@ async def test_preset_prepare_with_multiple_disposables():
     assert len(states) == 4
     assert all(isinstance(s, ConnectionState) for s in states)
 
-    names = {s.name for s in states}
+    names = {s.name for s in states}  # ty: ignore[missing-attribute]
     assert names == {"conn1", "conn2", "conn3", "conn4"}
 
 
 @mark.asyncio
-async def test_preset_prepare_mixed_state_and_disposables():
+async def test_preset_prepare_mixed_state_and_disposables() -> None:
     def connection_factory() -> Disposable:
         return create_connection_disposable("test")
 
@@ -249,7 +251,7 @@ async def test_preset_prepare_mixed_state_and_disposables():
             assert conn.name == "test"
 
 
-def test_registry_creation():
+def test_registry_creation() -> None:
     preset1 = ContextPresets.of("db", DatabaseState(connection_string="test"))
     preset2 = ContextPresets.of("cache", CacheState())
 
@@ -259,21 +261,21 @@ def test_registry_creation():
         assert ContextPresetsRegistry.select("unknown") is None
 
 
-def test_presets_immutable():
+def test_presets_immutable() -> None:
     # ContextPresetsRegistry is deliberately not covered here: it declares only
     # __slots__, so assigning an attribute it does own succeeds. ContextPresets
     # is the type that actually guards mutation.
     preset = ContextPresets.of("db")
 
     with raises(AttributeError):
-        preset.name = "other"  # type: ignore[misc]
+        preset.name = "other"  # ty: ignore[invalid-assignment]
 
     with raises(AttributeError):
-        del preset.name  # type: ignore[misc]
+        del preset.name  # ty: ignore[invalid-assignment]
 
 
 @mark.asyncio
-async def test_scope_with_preset():
+async def test_scope_with_preset() -> None:
     preset = ContextPresets.of(
         "test",
         ConfigState(api_url="https://api.test.com"),
@@ -286,7 +288,7 @@ async def test_scope_with_preset():
 
 
 @mark.asyncio
-async def test_scope_preset_with_override():
+async def test_scope_preset_with_override() -> None:
     preset = ContextPresets.of(
         "test",
         ConfigState(api_url="https://api.test.com", timeout=30),
@@ -300,14 +302,14 @@ async def test_scope_preset_with_override():
 
 
 @mark.asyncio
-async def test_scope_preset_not_found():
+async def test_scope_preset_not_found() -> None:
     async with ctx.scope("nonexistent", ConfigState(api_url="https://api.test.com")):
         config = ctx.state(ConfigState)
         assert config.api_url == "https://api.test.com"
 
 
 @mark.asyncio
-async def test_scope_preset_overrides_parent_state():
+async def test_scope_preset_overrides_parent_state() -> None:
     parent = ConfigState(api_url="https://parent.com", timeout=10)
     preset = ContextPresets.of(
         "child",
@@ -327,7 +329,7 @@ async def test_scope_preset_overrides_parent_state():
 
 
 @mark.asyncio
-async def test_preset_with_async_state_factory():
+async def test_preset_with_async_state_factory() -> None:
     fetch_count = 0
 
     async def fetch_config() -> ConfigState:
@@ -357,12 +359,12 @@ async def test_preset_with_async_state_factory():
 
 
 @mark.asyncio
-async def test_preset_with_disposable_lifecycle():
+async def test_preset_with_disposable_lifecycle() -> None:
     connections = []
 
     def tracked_connection_factory() -> Disposable:
         @asynccontextmanager
-        async def disposable():
+        async def disposable() -> AsyncGenerator[ConnectionState]:
             conn_name = f"conn{len(connections)}"
             connections.append(conn_name)
             try:
@@ -400,7 +402,7 @@ async def test_preset_with_disposable_lifecycle():
 
 
 @mark.asyncio
-async def test_nested_preset_registries_are_allowed():
+async def test_nested_preset_registries_are_allowed() -> None:
     preset1 = ContextPresets.of(
         "outer",
         ConfigState(api_url="https://outer.com"),
@@ -421,7 +423,7 @@ async def test_nested_preset_registries_are_allowed():
 
 
 @mark.asyncio
-async def test_preset_with_mixed_state_sources():
+async def test_preset_with_mixed_state_sources() -> None:
     async def dynamic_config() -> ConfigState:
         await asyncio.sleep(0.01)
         return ConfigState(api_url="https://dynamic.com")
@@ -463,7 +465,7 @@ async def test_preset_with_mixed_state_sources():
 
 
 @mark.asyncio
-async def test_direct_preset_parameter():
+async def test_direct_preset_parameter() -> None:
     preset = ContextPresets.of(
         "test",
         ConfigState(api_url="https://direct.com", timeout=45),
@@ -477,7 +479,7 @@ async def test_direct_preset_parameter():
 
 
 @mark.asyncio
-async def test_direct_preset_with_explicit_state_override():
+async def test_direct_preset_with_explicit_state_override() -> None:
     preset = ContextPresets.of(
         "test",
         ConfigState(api_url="https://preset.com", timeout=30),
@@ -499,7 +501,7 @@ async def test_direct_preset_with_explicit_state_override():
 
 
 @mark.asyncio
-async def test_direct_preset_with_disposables():
+async def test_direct_preset_with_disposables() -> None:
     call_count = 0
 
     def create_disposable() -> Disposable:
@@ -526,7 +528,7 @@ async def test_direct_preset_with_disposables():
 
 
 @mark.asyncio
-async def test_direct_preset_vs_registry():
+async def test_direct_preset_vs_registry() -> None:
     registry_preset = ContextPresets.of(
         "main",  # Same name as scope
         ConfigState(api_url="https://registry.com"),
@@ -546,7 +548,7 @@ async def test_direct_preset_vs_registry():
 
 
 @mark.asyncio
-async def test_direct_preset_none_falls_back_to_registry():
+async def test_direct_preset_none_falls_back_to_registry() -> None:
     registry_preset = ContextPresets.of(
         "fallback",
         ConfigState(api_url="https://registry.com"),
@@ -567,7 +569,7 @@ async def test_direct_preset_none_falls_back_to_registry():
 @mark.asyncio
 async def test_preset_state_takes_precedence_over_preset_disposables() -> None:
     @asynccontextmanager
-    async def config_disposable() -> AsyncIterator[State]:
+    async def config_disposable() -> AsyncGenerator[State]:
         yield ConfigState(api_url="from-disposable")
 
     # both construction paths have to resolve state with the same precedence

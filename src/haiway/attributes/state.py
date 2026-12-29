@@ -37,11 +37,11 @@ from typing import (
     Self,
     TypeVar,
     TypeVarTuple,
-    cast,
     dataclass_transform,
     get_args,
     get_origin,
     overload,
+    override,
 )
 from uuid import UUID, SafeUUID
 
@@ -71,7 +71,6 @@ from haiway.attributes.validation import ValidationError
 from haiway.types import (
     BasicObject,
     ConstantDefault,
-    DefaultValue,
     Map,
     Meta,
     Missing,
@@ -122,7 +121,9 @@ def _attribute_annotations(
     if annotations is None:
         return {}
 
-    module: str | None = namespace.get("__module__")
+    module: str | None = namespace.get(  # ty: ignore[unsound-assignment] - an untyped namespace
+        "__module__"
+    )
     return {
         key: annotation
         for key, annotation in annotations.items()
@@ -134,7 +135,7 @@ _QUALIFIED_NAME: Final[re.Pattern[str]] = re.compile(r"\s*(?:(\w+)\s*\.\s*)?(\w+
 
 
 def _is_class_variable(
-    annotation: Any,
+    annotation: object,
     /,
     module: str | None,
 ) -> bool:
@@ -197,8 +198,9 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
     __VARIANCES__: VariancesCell
     __slots__: tuple[str, ...]
     if TYPE_CHECKING:
-        # pyright infers every generic subclass invariant when the metaclass declares a
-        # variable of this name - an accessor pair declares the same
+        # a type checker works out the names a class matches by position from its
+        # constructor - none, as it takes keywords only. an accessor pair takes
+        # precedence over that, a plain declaration does not
         @property
         def __match_args__(cls) -> tuple[str, ...]: ...
 
@@ -210,7 +212,7 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
     __origin__: type[Any]
     __args__: tuple[Any, ...]
 
-    def __new__(
+    def __new__(  # noqa: PYI034 - a metaclass can't be annotated with `Self`
         mcs,
         /,
         name: str,
@@ -219,8 +221,10 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
         type_parameters: dict[str, Any] | None = None,
         serializable: bool = False,
         description: str | None = None,
-        **kwargs: Any,
-    ) -> Any:
+        **kwargs: object,
+    ) -> StateMeta:
+        # nothing bound is the same as no parameters at all
+        parameters: Mapping[str, Any] | None = type_parameters or None
         # a class which declares attributes is final. the only thing which
         # re-declares them is a specialization, and one is created here rather
         # than by deriving from a class - `type_parameters` tells them apart.
@@ -229,7 +233,7 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
         # those is resolved once, when the class is created - a base changing
         # afterwards is not seen. the nominal identity that equality, the
         # instance checks and the schema are built on stops holding along with it
-        if not type_parameters:
+        if parameters is None:
             _refuse_inheriting(name, bases)
 
         # the names are resolved first, so the declared defaults can leave the
@@ -270,7 +274,7 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
             __DESCRIPTION__=_resolve_description(
                 description,
                 bases=bases,
-                specialized=bool(type_parameters),
+                specialized=parameters is not None,
             ),
         )
 
@@ -292,7 +296,7 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
             defaults.update(getattr(base, "__DEFAULTS__", {}))
 
         defaults.update(declared_defaults)
-        cls.__DEFAULTS__ = defaults  # pyright: ignore[reportConstantRedefinition]
+        cls.__DEFAULTS__ = defaults
 
         # a specialized generic declares nothing of its own, so it resolves the
         # annotations of its origin - which were resolved there before the descriptors
@@ -302,17 +306,15 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
             annotations.update(getattr(base, "__ANNOTATED__", {}))
 
         annotations.update(declared)
-        cls.__ANNOTATED__ = annotations  # pyright: ignore[reportConstantRedefinition]
-
-        # a specialization is the only class binding type parameters, and the
-        # only one whose annotations are written in terms of them - one can't be
-        # inherited from, and an attribute-less base has no annotation to carry
-        parameters: Mapping[str, Any] | None = type_parameters or None
+        cls.__ANNOTATED__ = annotations
 
         # the annotations are always resolved here, so the namespace is not
         # handed over - it would only be used to resolve them in place of it
         self_attribute: ObjectAttribute = resolve_self_attribute(
             cls,
+            # a specialization is the only class binding type parameters, and the
+            # only one whose annotations are written in terms of them - one can't be
+            # inherited from, and an attribute-less base has no annotation to carry.
             # a generic which is not specialized stands for its defaults (PEP 696), and
             # for anything where a parameter declares none
             parameters=parameters or unspecialized_defaults(cls),
@@ -320,36 +322,37 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
             annotations=annotations,
         )
 
-        cls.__SELF_ATTRIBUTE__ = self_attribute  # pyright: ignore[reportConstantRedefinition]
-        cls.__TYPE_PARAMETERS__ = parameters  # pyright: ignore[reportConstantRedefinition]
+        cls.__SELF_ATTRIBUTE__ = self_attribute
+        cls.__TYPE_PARAMETERS__ = parameters
         # only a class created as a specialization checks its type arguments -
         # `__origin__` and `__args__` reach a subclass of one through inheritance,
         # which would otherwise make it interchangeable with each of its siblings
-        cls.__SPECIALIZED__ = bool(type_parameters)  # pyright: ignore[reportConstantRedefinition]
+        cls.__SPECIALIZED__ = parameters is not None
         self_path: AttributePath[Any, Any] = AttributePath(cls, attribute=self_attribute)
-        cls._ = self_path  # pyright: ignore[reportAttributeAccessIssue]
+        # each class declares it as an instance of itself, for its attributes to be known
+        cls._ = self_path  # ty: ignore[missing-attribute] - declared by State
         if Generic in bases:
             # the variants of a generic, by their arguments - held by the class which
             # is specialized rather than by a registry of the module, which would keep
             # every class created at runtime, together with all of its variants, alive
             # for as long as the process runs. here the variants reference their origin
             # and are referenced by it, a cycle which is collected along with it
-            cls.__SPECIALIZATIONS__ = {}  # pyright: ignore[reportConstantRedefinition]
+            cls.__SPECIALIZATIONS__ = {}
             # the variance of its parameters, worked out when first asked for - once
             # the classes its annotations refer to exist
-            cls.__VARIANCES__ = VariancesCell()  # pyright: ignore[reportConstantRedefinition]
+            cls.__VARIANCES__ = VariancesCell()
 
         if not any(isinstance(base, StateMeta) for base in bases):
             # the base class - no fields specified
-            assert not type_parameters  # nosec: B101
-            cls.__JSON_SPECIFICATION__ = {  # pyright: ignore[reportConstantRedefinition]
+            assert parameters is None  # nosec: B101
+            cls.__JSON_SPECIFICATION__ = {
                 "type": "object",
                 "properties": {},
                 "required": [],
                 "additionalProperties": False,
             }
-            cls.__FIELDS__ = ()  # pyright: ignore[reportConstantRedefinition]
-            cls.__ALLOWED_FIELDS__ = {}  # pyright: ignore[reportConstantRedefinition]
+            cls.__FIELDS__ = ()
+            cls.__ALLOWED_FIELDS__ = {}
             cls.__match_args__ = ()
             native.install(cls, (), ())  # last - the class can't be changed after
 
@@ -385,9 +388,9 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
             raise TypeError(f"{cls.__name__} requires serialization but cannot produce json schema")
 
         # without a specification the class is not serializable
-        cls.__JSON_SPECIFICATION__ = specification  # pyright: ignore[reportConstantRedefinition]
-        cls.__FIELDS__ = fields  # pyright: ignore[reportConstantRedefinition]
-        cls.__ALLOWED_FIELDS__ = allowed_fields  # pyright: ignore[reportConstantRedefinition]
+        cls.__JSON_SPECIFICATION__ = specification
+        cls.__FIELDS__ = fields
+        cls.__ALLOWED_FIELDS__ = allowed_fields
         # every field, unlike `__slots__` which holds the names declared here - a
         # specialized generic declares none of them and matches all of them
         cls.__match_args__ = tuple(field.name for field in fields)
@@ -430,6 +433,7 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
             return_annotation=None,
         )
 
+    @override
     def __instancecheck__(
         self,
         instance: Any,
@@ -442,16 +446,17 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
         # constructed as this very specialization, an instance has had each of its
         # attributes validated against the arguments, and they can't change after -
         # there is nothing left to check it against
-        if type(instance) is cast(Any, self):
+        if type(instance) is self:
             return True
 
-        if not self.__subclasscheck__(cast(type[Any], type(instance))):  # a type, always
+        if not self.__subclasscheck__(type(instance)):  # a type, always
             return False
 
         return all(
             nstruct.check(field.spec, getattr(instance, field.name)) for field in self.__FIELDS__
         )
 
+    @override
     def __subclasscheck__(
         self,
         subclass: type[Any],
@@ -518,7 +523,7 @@ class StateMeta(nstruct.StructMeta):  # the classes of the native storage - thei
 
 
 def _check_keys(
-    cls: Any,
+    cls: type[State],
     kwargs: Mapping[str, Any],
     /,
 ) -> None:
@@ -541,11 +546,11 @@ _SPECIALIZING: Final[threading.RLock] = threading.RLock()
 _IN_PROGRESS: Final[object] = object()
 
 
-def _specialize(
-    cls: Any,
+def _specialize[Specialized: State](
+    cls: type[Specialized],
     type_arguments: tuple[Any, ...],
     /,
-) -> Any:
+) -> type[Specialized]:
     with _SPECIALIZING:
         return _specialize_locked(cls, type_arguments)
 
@@ -560,7 +565,7 @@ def _resolve_description(
     if description is not None or not specialized:
         return description
 
-    return next(
+    return next(  # ty: ignore[unsound-return] - declared by the metaclass of the bases
         (
             inherited
             for base in bases
@@ -570,11 +575,11 @@ def _resolve_description(
     )
 
 
-def _specialize_locked(
-    cls: Any,
+def _specialize_locked[Specialized: State](
+    cls: type[Specialized],
     type_arguments: tuple[Any, ...],
     /,
-) -> Any:
+) -> type[Specialized]:
     # only a generic is specialized - `__class_getitem__` refuses any other class. one
     # which has none yet is still being created, its annotations refer to it
     specializations: MutableMapping[tuple[Any, ...], Any] | None = cls.__dict__.get(
@@ -603,7 +608,7 @@ def _specialize_locked(
             with suppress(TypeError):  # spelled with an unhashable argument
                 specializations[type_arguments] = cached
 
-        return cached
+        return cached  # ty: ignore[unsound-return] - kept as a variant of cls
 
     parameter_names: str = ",".join(_argument_name(argument) for argument in bound_arguments)
     if cacheable:
@@ -642,12 +647,12 @@ def _specialize_locked(
             with suppress(TypeError):  # spelled with an unhashable argument
                 specializations[type_arguments] = parametrized_type
 
-    return parametrized_type
+    return parametrized_type  # ty: ignore[unsound-return] - made with cls as its base
 
 
 def _refuse_in_progress(
-    cls: Any,
-    cached: Any,
+    cls: type[State],
+    cached: object,
     bound_arguments: tuple[Any, ...],
     /,
 ) -> None:
@@ -659,27 +664,25 @@ def _refuse_in_progress(
         )
 
 
-def _known_specialization(
-    cls: Any,
-    type_argument: Any,
+def _known_specialization[Specialized: State](
+    cls: type[Specialized],
+    type_argument: object,
     /,
-) -> Any:
+) -> type[Specialized] | None:
     known: MutableMapping[tuple[Any, ...], Any] | None = cls.__dict__.get("__SPECIALIZATIONS__")
-    if not known:
+    if known is None:
         return None
 
     try:
         key: tuple[Any, ...] = (
-            cast(tuple[Any, ...], type_argument)
-            if isinstance(type_argument, tuple)
-            else (type_argument,)
+            type_argument if isinstance(type_argument, tuple) else (type_argument,)
         )
         variant: Any = known.get(key)
 
     except TypeError:
         return None  # an unhashable argument is never cached
 
-    return None if variant is _IN_PROGRESS else variant
+    return None if variant is _IN_PROGRESS else variant  # ty: ignore[unsound-return] - kept as a variant of cls
 
 
 def _refuse_inheriting(
@@ -812,11 +815,11 @@ _MUTABLE_DEFAULTS: Final[tuple[type[Any], ...]] = (list, dict, set, bytearray)
 def _refuse_mutable_default(
     name: str,
     attribute: str,
-    value: DefaultValue | Any | Missing,
+    value: object,
     /,
 ) -> None:
     # a `Default(value)` is the same plain default, only a factory makes one for each instance
-    plain: Any = value.value if isinstance(value, ConstantDefault) else value
+    plain: object = value.value if isinstance(value, ConstantDefault) else value
     kind: str = type(plain).__name__
     if isinstance(plain, _MUTABLE_DEFAULTS):
         raise TypeError(
@@ -827,8 +830,8 @@ def _refuse_mutable_default(
 
 
 def _compatible(
-    self_arg: Any,
-    subclass_arg: Any,
+    self_arg: object,
+    subclass_arg: object,
     variance: Variance,
     /,
 ) -> bool:
@@ -838,8 +841,8 @@ def _compatible(
     # the signature of a `ParamSpec` - its types are compared position by position
     if isinstance(self_arg, tuple) and isinstance(subclass_arg, tuple):
         return _compatible_signatures(
-            cast(tuple[Any, ...], self_arg),
-            cast(tuple[Any, ...], subclass_arg),
+            self_arg,
+            subclass_arg,
             variance,
         )
 
@@ -862,8 +865,8 @@ def _compatible(
 
 
 def _annotated_subclass(
-    subclass: Any,
-    base: Any,
+    subclass: object,
+    base: object,
     /,
 ) -> bool:
     # each alternative of a union has to fit one of the other - compared one by one, as
@@ -874,7 +877,7 @@ def _annotated_subclass(
     )
 
 
-def _members(annotation: Any, /) -> Sequence[Any]:
+def _members(annotation: object, /) -> Sequence[Any]:
     if isinstance(annotation, types.UnionType):
         return get_args(annotation)
 
@@ -894,26 +897,26 @@ def _compatible_signatures(
 
 
 def _bound_argument(
-    parameter: Any,
-    argument: Any,
+    parameter: object,
+    argument: object,
     /,
-) -> Any:
+) -> object:
     # what a variadic parameter stands for within an annotation is the tuple of
     # its arguments, which is spelled out as one
     if isinstance(parameter, TypeVarTuple):
-        return tuple[*argument]
+        return tuple[*argument]  # ty: ignore[invalid-type-form] - a runtime form
 
     return argument
 
 
 def _argument_name(
-    argument: Any,
+    argument: object,
     /,
 ) -> str:
     # an argument as it is spelled - a class or a type parameter by its name, anything
     # parametrized by its origin and arguments, as the name alone would leave them out
     if isinstance(argument, list | tuple):
-        elements: Sequence[Any] = cast(Sequence[Any], argument)
+        elements: Sequence[Any] = argument
         if not elements:
             return "()"
 
@@ -933,7 +936,7 @@ def _argument_name(
 
 
 def _plain_name(
-    argument: Any,
+    argument: object,
     /,
 ) -> str | None:
     match argument:
@@ -954,8 +957,8 @@ def _plain_name(
 
 
 def _parametrized_name(
-    argument: Any,
-    origin: Any,
+    argument: object,
+    origin: object,
     arguments: tuple[Any, ...],
     /,
 ) -> str:
@@ -1082,7 +1085,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
     if TYPE_CHECKING:
         # what a type checker reads the constructor as - the native base binds the
         # attributes, and a subclass with a constructor of its own delegates to it
-        def __init__(self, **kwargs: Any) -> None: ...
+        def __init__(self, **kwargs: object) -> None: ...
 
     @classmethod
     def __class_getitem__(
@@ -1134,9 +1137,9 @@ class State(nstruct.Struct, metaclass=StateMeta):
 
         if any(is_open_type_argument(argument) for argument in type_arguments):
             # if we got unfinished type treat it as an alias instead of resolving
-            return cast(type[Self], GenericAlias(cls, type_arguments))
+            return GenericAlias(cls, type_arguments)  # ty: ignore[invalid-explicit-return] - stands for the class
 
-        return cast(type[Self], _specialize(cls, type_arguments))
+        return _specialize(cls, type_arguments)
 
     @overload
     @classmethod
@@ -1346,7 +1349,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
             if decoder is json.JSONDecoder:
                 # read natively when it is the usual document - anything else is read
                 # below, which is also what says what is wrong with it
-                decoded: Any = nstruct.from_json(cls, value, False, ignore_extra)
+                decoded: Self | None = nstruct.from_json(cls, value, False, ignore_extra)
                 if decoded is not None:
                     return decoded
 
@@ -1406,7 +1409,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
         payload: Any
         try:
             if decoder is json.JSONDecoder:
-                decoded: Any = nstruct.from_json(cls, value, True, ignore_extra)
+                decoded: Sequence[Self] | None = nstruct.from_json(cls, value, True, ignore_extra)
                 if decoded is not None:
                     return decoded
 
@@ -1574,6 +1577,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
         """
         return _basic_object(self, strict=True)
 
+    @override
     def __str__(self) -> str:
         """
         Get a string representation of this instance.
@@ -1590,6 +1594,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
         )
         return f"{self.__class__.__name__}({attributes})"
 
+    @override
     def __repr__(self) -> str:
         """
         Return the canonical representation of this instance.
@@ -1608,6 +1613,7 @@ class State(nstruct.Struct, metaclass=StateMeta):
         )
         return f"{self.__class__.__name__}({attributes})"
 
+    @override
     def __reduce_ex__(
         self,
         protocol: Any,
@@ -1656,11 +1662,11 @@ def _basic_object(
 # by `haiway.types.basic`, which can't reach `State` from within `types`, so the
 # structured branches are spelled out here.
 def _basic_mapping(  # noqa: PLR0911
-    value: Any,
+    value: object,
     /,
     strict: bool,
     path: tuple[str, ...],
-) -> Any:
+) -> object:
     # `str` and the bytes-like types are iterable, so the leaf conversion has to
     # win over the container branches - every other leaf is unambiguous and
     # reaches it through the fallthrough below
@@ -1706,7 +1712,7 @@ def _basic_mapping(  # noqa: PLR0911
 
 
 def _basic_fields(
-    value: Any,
+    value: Any,  # noqa: ANN401 - an instance of a dataclass, which has no type of its own
     /,
     strict: bool,
     path: tuple[str, ...],
@@ -1738,16 +1744,16 @@ def _basic_elements(
         )
 
 
-def _is_dataclass_instance(value: Any, /) -> bool:
+def _is_dataclass_instance(value: object, /) -> bool:
     return is_dataclass(value) and not isinstance(value, type)
 
 
 def _recursive_mapping(  # noqa: PLR0911
-    value: Any,
-) -> Any:
+    value: Any,  # noqa: ANN401 - whatever a State holds, told apart below
+) -> object:
     # bytes-like values are leaves, as they are when they are converted to basic ones
     if isinstance(value, str | bytes | bytearray | memoryview | float | int | bool | None):
-        return cast(Any, value)  # a leaf as it is
+        return value  # a leaf as it is
 
     elif isinstance(value, State):
         # converted by the extension, as it converts a State within any other container
@@ -1767,7 +1773,7 @@ def _recursive_mapping(  # noqa: PLR0911
         # mapping lets it be
         items: Iterable[tuple[Any, Any]]
         if type(value) is dict:
-            items = dict(cast(dict[Any, Any], value)).items()
+            items = dict(value).items()
 
         else:
             items = tuple(value.items())
@@ -1779,7 +1785,7 @@ def _recursive_mapping(  # noqa: PLR0911
         # `set` are made in one step, anything else is walked once into a tuple
         elements: Iterable[Any]
         if type(value) is set:
-            elements = frozenset(cast(set[Any], value))
+            elements = frozenset(value)
 
         else:
             elements = tuple(value)
@@ -1796,7 +1802,7 @@ def _recursive_mapping(  # noqa: PLR0911
         return _recursive_mapping(converted) if is_mapping(converted) else converted
 
 
-def _validated[Instance: State](cls: type[Instance], value: Any, ignore_extra: bool) -> Instance:
+def _validated[Instance: State](cls: type[Instance], value: object, ignore_extra: bool) -> Instance:
     # a class validating itself is handed the value as it is - only the usual validation
     # leaves out what is not an attribute
     if ignore_extra and native.is_plain_state(cls):
@@ -1805,15 +1811,15 @@ def _validated[Instance: State](cls: type[Instance], value: Any, ignore_extra: b
     return cls.validate(value)
 
 
-def _unexpected_key(cls: Any, key: Any) -> NoReturn:
+def _unexpected_key(cls: type[Any], key: object) -> NoReturn:
     raise _unexpected_attributes(cls, (key,))
 
 
-def _basic_fallback(value: Any, strict: bool, path: tuple[str, ...]) -> Any:
+def _basic_fallback(value: object, strict: bool, path: tuple[str, ...]) -> object:
     return _basic_mapping(value, strict=strict, path=path)
 
 
-def _basic_key_fallback(key: Any, strict: bool, path: tuple[str, ...]) -> Any:
+def _basic_key_fallback(key: object, strict: bool, path: tuple[str, ...]) -> object:
     return basic_key(key, strict=strict, path=path)
 
 

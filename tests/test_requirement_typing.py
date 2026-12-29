@@ -23,7 +23,7 @@ class Example(State):
 
 def described(condition: RequirementCondition[Any]) -> str:
     # what a translation into another form looks like - a match with no catch-all case,
-    # which pyright strict (reportMatchNotExhaustive) proves exhaustive
+    # which ty (non-exhaustive-match) proves exhaustive
     text: str
     match condition:
         case RequirementEqual(path=path, value=value):

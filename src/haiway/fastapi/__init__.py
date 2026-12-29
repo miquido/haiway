@@ -1,5 +1,5 @@
 try:
-    import fastapi  # pyright: ignore[reportUnusedImport]
+    import fastapi
 
 except ImportError as exc:  # pragma: no cover
     raise ImportError(

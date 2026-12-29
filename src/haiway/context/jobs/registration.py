@@ -1,4 +1,4 @@
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, MutableMapping
 from typing import Any, ClassVar, NoReturn, final, get_type_hints
 
 from haiway.attributes import Function, State
@@ -64,7 +64,8 @@ class JobFunction[Argument: State, Result: State](
             )
         )
         assert not self._variadic_keyword_arguments  # nosec: B101
-        self.name: str = name if name is not None else function.__name__
+        # a function or a method - anything else is refused by `Function`
+        self.name: str = name if name is not None else function.__name__  # ty: ignore[missing-attribute]
         if not self.name:
             raise ValueError("Job name has to be a non-empty string")
 
@@ -110,7 +111,7 @@ class JobFunction[Argument: State, Result: State](
             )
 
         (validated,), _ = self.validate_arguments(argument)
-        return validated
+        return validated  # ty: ignore[unsound-return] - the class was checked above
 
     async def _run_validated(
         self,
@@ -120,7 +121,7 @@ class JobFunction[Argument: State, Result: State](
         return await self._invoke(argument)
 
 
-def _state_type(annotation: AttributeAnnotation, /) -> Any:
+def _state_type(annotation: AttributeAnnotation, /) -> Any:  # noqa: ANN401 - what the annotation tells, typed by its use
     while True:  # validators, verifiers and type aliases wrap it
         if isinstance(annotation, ValidableAttribute):
             annotation = annotation.attribute
@@ -138,12 +139,12 @@ def _state_type(annotation: AttributeAnnotation, /) -> Any:
 
 @final
 class JobsRegistry:
-    _registry: ClassVar[Mapping[str, JobFunction[Any, Any]]] = {}
+    _registry: ClassVar[MutableMapping[str, JobFunction[Any, Any]]] = {}
 
     @classmethod
     def limits(cls) -> Mapping[str, float]:
         # the time limit of each registered job by its name, as claims take them
-        return {name: job._time_limit for name, job in cls._registry.items()}  # pyright: ignore[reportPrivateUsage]
+        return {name: job._time_limit for name, job in cls._registry.items()}  # noqa: SLF001
 
     @classmethod
     def registered(
@@ -172,8 +173,8 @@ class JobsRegistry:
         if job.name in cls._registry:
             raise ValueError(f"Job {job.name!r} is already registered")
 
-        # we are presenting it as immutable, it is the only place we mutate it
-        cls._registry[job.name] = job  # pyright: ignore[reportIndexIssue]
+        # the only place it is mutated, everything else only reads it
+        cls._registry[job.name] = job
         return job
 
     def __init__(self) -> NoReturn:

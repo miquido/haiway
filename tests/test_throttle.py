@@ -176,11 +176,11 @@ def test_rejects_sync_functions() -> None:
         return None
 
     with pytest.raises(AssertionError):
-        throttle(sync_function)  # pyright: ignore[reportArgumentType, reportCallIssue]
+        throttle(sync_function)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize("limit", [0, -1])
-def test_rejects_non_positive_limit(limit: int):
+def test_rejects_non_positive_limit(limit: int) -> None:
     async def call() -> None:
         pass
 

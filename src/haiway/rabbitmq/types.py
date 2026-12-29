@@ -63,10 +63,10 @@ class RabbitMQException(Exception):
         retryable: bool = False,
     ) -> None:
         context_parts: list[str] = []
-        if operation:
+        if operation is not None and operation != "":
             context_parts.append(f"operation={operation}")
 
-        if queue:
+        if queue is not None and queue != "":
             context_parts.append(f"queue={queue}")
 
         context: str = f" ({', '.join(context_parts)})" if context_parts else ""
@@ -88,7 +88,7 @@ class RabbitMQQueueAccessing(Protocol):
         content_encoder: Callable[[Content], bytes],
         content_decoder: Callable[[bytes], Content],
         prefetch: int | None = None,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> AbstractAsyncContextManager[MQQueue[Content]]: ...
 
 
@@ -102,7 +102,7 @@ class RabbitMQQueueDeclaring(Protocol):
         exclusive: bool = False,
         auto_delete: bool = False,
         arguments: Mapping[str, Any] | None = None,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> None: ...
 
 

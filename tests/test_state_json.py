@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence, Set
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict, override
 from uuid import UUID
 
 import pytest
@@ -17,7 +17,8 @@ from haiway.types import Map
 
 
 class _Encoder(json.JSONEncoder):
-    def default(self, o: Any) -> Any:
+    @override
+    def default(self, o: object) -> object:
         if isinstance(o, Decimal):
             return str(o)
 
@@ -64,7 +65,7 @@ class Document(State):
     missing: int | Missing = Missing
 
 
-def _document(**overrides: Any) -> Document:
+def _document(**overrides: object) -> Document:
     values: dict[str, Any] = {
         "identifier": UUID(int=7),
         "created": datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=UTC),
@@ -173,7 +174,7 @@ class _PlainEncoder(json.JSONEncoder):
 )
 def test_non_finite_floats_are_refused_when_written(
     number: float,
-    build: Any,
+    build: Callable[[float], _Floats],
 ) -> None:
     instance: _Floats = build(number)
     with pytest.raises(ValueError, match="Failed to encode _Floats to json"):
@@ -248,7 +249,8 @@ def test_value_without_a_spelling_is_refused_unless_an_encoder_takes_it() -> Non
         holder.to_json()
 
     class DecimalEncoder(json.JSONEncoder):
-        def default(self, o: Any) -> Any:
+        @override
+        def default(self, o: object) -> object:
             return str(o) if isinstance(o, Decimal) else super().default(o)
 
     assert holder.to_json(encoder_class=DecimalEncoder) == '{"value":"1.5"}'
@@ -677,7 +679,7 @@ class ByMapping(State):
 class Custom(State):
     a: int
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401 - a signature under test
         _calls.append(("init", kwargs))
         super().__init__(**kwargs)
 
@@ -708,19 +710,19 @@ _NESTED = [
 
 @pytest.mark.parametrize(("cls", "nested", "expected"), _NESTED)
 def test_code_of_nested_values_runs_once_for_a_document_which_is_read(
-    cls: type[Any],
+    cls: type[State],
     nested: str,
     expected: int,
 ) -> None:
     _calls.clear()
 
-    assert cls.from_json(f'{{"nested": {nested}, "y": 1}}').y == 1
+    assert cls.from_json(f'{{"nested": {nested}, "y": 1}}').y == 1  # ty: ignore[missing-attribute]
     assert len(_calls) == expected
 
 
 @pytest.mark.parametrize(("cls", "nested", "expected"), _NESTED)
 def test_code_of_nested_values_is_run_by_a_refused_document_as_by_validating_it(
-    cls: type[Any],
+    cls: type[State],
     nested: str,
     expected: int,
 ) -> None:
@@ -740,7 +742,7 @@ def test_code_of_nested_values_is_run_by_a_refused_document_as_by_validating_it(
 
 @pytest.mark.parametrize(("cls", "nested", "expected"), _NESTED)
 def test_code_of_nested_values_is_not_run_by_a_document_which_is_not_json(
-    cls: type[Any],
+    cls: type[State],
     nested: str,
     expected: int,
 ) -> None:
@@ -822,7 +824,7 @@ def test_array_refused_after_code_has_run_is_reported_as_it_always_was() -> None
 class Raising(State):
     a: int
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401 - a signature under test
         _calls.append(("init", kwargs))
         raise ValueError("refused by the class")
 
@@ -851,7 +853,7 @@ _LEAVES = [
 
 
 def _read_as_text(
-    cls: type[Any],
+    cls: type[State],
     text: str,
     decoder: type[json.JSONDecoder],
     ignore_extra: bool,
@@ -875,7 +877,7 @@ def _read_as_text(
 @pytest.mark.parametrize("leaf", _LEAVES)
 @pytest.mark.parametrize(("cls", "shape"), _SHAPES)
 def test_document_refused_within_a_nested_value_is_reported_as_it_always_was(
-    cls: type[Any],
+    cls: type[State],
     shape: str,
     leaf: str,
     ignore_extra: bool,
@@ -898,7 +900,7 @@ def test_document_refused_within_a_nested_value_is_reported_as_it_always_was(
     ],
 )
 def test_document_refused_by_a_class_constructing_itself_is_reported_as_it_always_was(
-    cls: type[Any],
+    cls: type[State],
     nested: str,
     ignore_extra: bool,
 ) -> None:
@@ -913,7 +915,7 @@ def test_document_refused_by_a_class_constructing_itself_is_reported_as_it_alway
 @pytest.mark.parametrize("leaf", _LEAVES)
 @pytest.mark.parametrize(("cls", "shape"), _SHAPES)
 def test_array_refused_within_a_nested_value_is_reported_as_it_always_was(
-    cls: type[Any],
+    cls: type[State],
     shape: str,
     leaf: str,
     ignore_extra: bool,
@@ -1006,7 +1008,9 @@ def test_validation_error_of_a_nested_attribute_names_its_position() -> None:
 
 
 @pytest.mark.parametrize("container", [Map, Meta])
-def test_json_dumps_handles_the_immutable_mappings(container: Any) -> None:
+def test_json_dumps_handles_the_immutable_mappings(
+    container: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> None:
     mapping: Any = container({"b": 2, "a": 1})
 
     assert json.loads(json.dumps(mapping)) == {"a": 1, "b": 2}

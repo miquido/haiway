@@ -1,4 +1,4 @@
-from typing import final
+from typing import final, override
 from uuid import UUID
 
 __all__ = (
@@ -71,5 +71,6 @@ class JobMissingException(Exception):
         self.name: str = name
         self.identifier: UUID = identifier
 
+    @override
     def __str__(self) -> str:
         return f"Job {self.name} {self.identifier} is not held by the store"

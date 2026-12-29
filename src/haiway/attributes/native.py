@@ -2,7 +2,7 @@ import annotationlib
 import inspect
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from enum import IntEnum
+from enum import Enum, IntEnum
 from functools import partial
 from types import (
     BuiltinFunctionType,
@@ -132,11 +132,11 @@ _LEAVES: Final[Mapping[type[Any], Kind]] = {
 }
 
 
-def _verifying(annotation: AttributeAnnotation) -> Any:
+def _verifying(annotation: AttributeAnnotation) -> object:
     return annotation.metadata.verifying
 
 
-def is_plain_state(cls: Any, /) -> bool:
+def is_plain_state(cls: object, /) -> bool:
     # a State which validates the usual way - one with a validation of its own is called,
     # not skipped over, so the native code must not decide for it
     if not isinstance(cls, nstruct.StructMeta):
@@ -176,18 +176,18 @@ def describe(
 
 def _description(
     kind: Kind,
-    annotation: Any,
+    annotation: object,
     *,
-    base: Any = None,
-    validating: Any = None,
-    verifying: Any = None,
-    data: Any = None,
+    base: object = None,
+    validating: object = None,
+    verifying: object = None,
+    data: object = None,
     children: tuple[Description, ...] = (),
 ) -> Description:
     return (kind, annotation, base, validating, verifying, data, children)
 
 
-def _deferred(annotation: Any) -> Description:
+def _deferred(annotation: object) -> Description:
     return _description(Kind.ALIAS, annotation)
 
 
@@ -216,7 +216,7 @@ def _describe_compound(  # noqa: C901, PLR0911, PLR0912
     /,
     active: set[int],
 ) -> Description:
-    def describe(inner: Any) -> Description:
+    def describe(inner: AttributeAnnotation) -> Description:
         return _describe(inner, active=active)
 
     match annotation:
@@ -355,7 +355,7 @@ def _describe_compound(  # noqa: C901, PLR0911, PLR0912
 def compile(  # noqa: A001
     annotation: AttributeAnnotation,
     /,
-) -> Any:
+) -> nstruct.Spec:
     """
     The compiled spec of an annotation.
 
@@ -366,23 +366,23 @@ def compile(  # noqa: A001
 
     Returns
     -------
-    Any
+    Spec
         What ``validate`` of the extension reads.
     """
     return nstruct.compile_spec(describe(annotation))
 
 
 def validate(
-    spec: Any,
-    value: Any,
+    spec: nstruct.Spec,
+    value: object,
     /,
-) -> Any:
+) -> object:
     """
     The value as the compiled spec accepts it.
 
     Parameters
     ----------
-    spec : Any
+    spec : Spec
         A spec made by ``compile``.
     value : Any
         What to validate.
@@ -438,7 +438,7 @@ def _signature_description(annotation: FunctionAttribute, /) -> SignatureDescrip
 
 
 def parameters(
-    value: Any,
+    value: object,
     /,
 ) -> SignatureParameters | None:
     # the extension hook reading callables which are not Python functions - classes,
@@ -479,7 +479,7 @@ type _ReadKey = (
 )
 
 
-def _owner(value: Any, /) -> tuple[Any, _ReadKey] | None:
+def _owner(value: object, /) -> tuple[Any, _ReadKey] | None:
     if isinstance(value, type):
         return (value, ("class", None))
 
@@ -524,7 +524,7 @@ def _bound_owner(value: BuiltinFunctionType | MethodWrapperType, /) -> tuple[Any
     return (owner, ("bound", name))
 
 
-def _held(cls: type[Any], name: str, /) -> Any:
+def _held(cls: type[Any], name: str, /) -> object:
     # the attribute along the MRO, without running a descriptor
     for base in cls.__mro__:
         attribute: Any = base.__dict__.get(name, _ABSENT)
@@ -534,7 +534,7 @@ def _held(cls: type[Any], name: str, /) -> Any:
     return None
 
 
-def _got(attribute: Any, instance: Any, owner: Any, /) -> Any:
+def _got(attribute: object, instance: object, owner: object, /) -> object:
     # the attribute as attribute access on the instance, or on the owner, returns it
     kind: Any = attribute.__class__
     getter: Any = getattr(kind, "__get__", None)
@@ -552,7 +552,10 @@ def _descriptor_owner(
     return (objclass, ("descriptor", value.__name__))
 
 
-def _object_owner(value: Any, /) -> tuple[Any, _ReadKey] | None:
+def _object_owner(
+    value: Any,  # noqa: ANN401 - a callable of any kind
+    /,
+) -> tuple[Any, _ReadKey] | None:
     if isinstance(value, partial | MethodType) or getattr(value, "__signature__", None) is not None:
         return None  # a signature of its own, which may differ between objects of its class
 
@@ -580,12 +583,12 @@ def _object_owner(value: Any, /) -> tuple[Any, _ReadKey] | None:
     return None
 
 
-def _unwrapped(value: Any, /) -> bool:
+def _unwrapped(value: object, /) -> bool:
     # where inspect stops unwrapping, reading the signature from there
     return hasattr(value, "__signature__") or isinstance(value, MethodType)
 
 
-def _read_of(value: Any, /) -> tuple[_Read, _ReadKey] | None:
+def _read_of(value: object, /) -> tuple[_Read, _ReadKey] | None:
     owned: tuple[Any, _ReadKey] | None = _owner(value)
     if owned is None:
         return None
@@ -598,7 +601,10 @@ def _read_of(value: Any, /) -> tuple[_Read, _ReadKey] | None:
         return None
 
 
-def _read(value: Any, /) -> SignatureParameters | None:
+def _read(
+    value: Any,  # noqa: ANN401 - a callable of any kind
+    /,
+) -> SignatureParameters | None:
     signature: inspect.Signature
     try:
         signature = inspect.signature(
@@ -613,7 +619,7 @@ def _read(value: Any, /) -> SignatureParameters | None:
 
 
 def enum_values(
-    base: Any,
+    base: type[Enum],
     names: bool,
     /,
 ) -> str:
@@ -637,7 +643,7 @@ def _entry(field: Attribute) -> tuple[Any, ...]:
         sys.intern(field.name),
         sys.intern(field.alias) if field.alias is not None else None,
         field.spec,
-        field._validated_default,  # pyright: ignore[reportPrivateUsage]
+        field._validated_default,  # noqa: SLF001 - called by the extension for each instance
         # what gives the default as declared, for the extension to tell whether it can be kept
         _declared_default(field),
     )
@@ -657,12 +663,12 @@ def _declared_default(field: Attribute) -> Callable[[], Any] | None:
             return None
 
 
-def _no_default() -> Any:
+def _no_default() -> object:
     return Missing
 
 
 def install(
-    cls: Any,
+    cls: type[Any],
     /,
     fields: Sequence[Attribute],
     owned: Sequence[str],
@@ -672,7 +678,7 @@ def install(
 
     Parameters
     ----------
-    cls : Any
+    cls : type[Any]
         Class which was just created.
     fields : Sequence[Attribute]
         Every attribute of the class, in order, each with its compiled spec.
@@ -726,7 +732,7 @@ class ValidationHooks:
     def __init__(
         self,
         *,
-        missing: Any,
+        missing: object,
         check: Callable[[type[Any], Mapping[str, Any]], None],
         report: Callable[[str, Exception], Any],
         unexpected: Callable[[type[Any], Any], Any],
@@ -832,7 +838,7 @@ class TypeHooks:
         pathlike: type[Any],
         meta: type[Any],
         partial: type[Any],
-        placeholder: Any,
+        placeholder: object,
     ) -> None:
         self.mapping = mapping
         self.sequence = sequence

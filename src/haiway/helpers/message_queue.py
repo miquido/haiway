@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from types import TracebackType
-from typing import Any, Final, Protocol, final, overload, runtime_checkable
+from typing import Any, Final, Protocol, final, runtime_checkable
 
 from haiway.attributes import State
 from haiway.context import ctx
@@ -33,7 +33,7 @@ _SETTLE_EVENT: Final[str] = "messaging.settle"
 class MQMessageAcknowledging(Protocol):
     async def __call__(
         self,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> None: ...
 
 
@@ -41,7 +41,7 @@ class MQMessageAcknowledging(Protocol):
 class MQMessageRejecting(Protocol):
     async def __call__(
         self,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> None: ...
 
 
@@ -192,13 +192,13 @@ class MQMessage[Content]:
 
     async def acknowledge(
         self,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         """Mark the message as handled successfully.
 
         Parameters
         ----------
-        **extra : Any
+        **extra : object
             Backend-specific settle options. Unsupported options raise.
         """
         await self._acknowledge(**extra)
@@ -206,13 +206,13 @@ class MQMessage[Content]:
 
     async def reject(
         self,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         """Mark the message as failed or undesirable.
 
         Parameters
         ----------
-        **extra : Any
+        **extra : object
             Backend-specific settle options, i.e. ``requeue=False`` to
             dead-letter instead of redelivering. Unsupported options raise.
         """
@@ -268,7 +268,7 @@ class MQQueuePublishing[Content](Protocol):
         self,
         message: Content,
         attributes: FlatObject | None,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> None: ...
 
 
@@ -276,10 +276,11 @@ class MQQueuePublishing[Content](Protocol):
 class MQQueueConsuming[Content](Protocol):
     async def __call__(
         self,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> AbstractAsyncContextManager[AsyncGenerator[MQMessage[Content]]]: ...
 
 
+@final
 class MQQueue[Content](State):
     """Generic message-queue interface binding broker adapters to Haiway state.
     `MQQueue` defines the minimal publishing/consuming surface used by Haiway
@@ -295,25 +296,6 @@ class MQQueue[Content](State):
     instantiated queue passed through the state graph.
     """
 
-    @overload
-    @classmethod
-    async def publish(
-        cls,
-        /,
-        message: Content,
-        *,
-        attributes: FlatObject | None = None,
-        **extra: Any,
-    ) -> None: ...
-    @overload
-    async def publish(
-        self,
-        /,
-        message: Content,
-        *,
-        attributes: FlatObject | None = None,
-        **extra: Any,
-    ) -> None: ...
     @statemethod
     async def publish(
         self,
@@ -321,7 +303,7 @@ class MQQueue[Content](State):
         message: Content,
         *,
         attributes: FlatObject | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         """Publish a message to the queue.
         Parameters
@@ -331,7 +313,7 @@ class MQQueue[Content](State):
         attributes : FlatObject | None, optional
             Transport-specific headers/attributes to accompany the message;
             kept flat to simplify serialization. Defaults to ``None``.
-        **extra : Any
+        **extra : object
             Backend-specific options (e.g. ``exchange`` for RabbitMQ); forwarded
             to the configured adapter, which raises for options it does not
             support instead of dropping them.
@@ -360,26 +342,15 @@ class MQQueue[Content](State):
             **extra,
         )
 
-    @overload
-    @classmethod
-    async def consume(
-        cls,
-        **extra: Any,
-    ) -> AbstractAsyncContextManager[AsyncGenerator[MQMessage[Content]]]: ...
-    @overload
-    async def consume(
-        self,
-        **extra: Any,
-    ) -> AbstractAsyncContextManager[AsyncGenerator[MQMessage[Content]]]: ...
     @statemethod
     async def consume(
         self,
-        **extra: Any,
+        **extra: object,
     ) -> AbstractAsyncContextManager[AsyncGenerator[MQMessage[Content]]]:
         """Open a scoped consumer over the queue.
         Parameters
         ----------
-        **extra : Any
+        **extra : object
             Adapter-specific options (e.g. ``requeue_rejected`` or ``exclusive``
             for RabbitMQ) forwarded verbatim to the consuming backend, which
             raises for options it does not support instead of dropping them.

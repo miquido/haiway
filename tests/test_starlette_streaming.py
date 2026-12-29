@@ -1,6 +1,5 @@
 from asyncio import sleep
 from collections.abc import AsyncGenerator, Iterable, MutableSequence
-from typing import Any
 from uuid import UUID
 
 import pytest
@@ -15,6 +14,7 @@ from starlette.routing import Route
 from starlette.types import Message
 
 from haiway import Observability, ObservabilityLevel, State, ctx
+from haiway.context import ContextIdentifier
 from haiway.starlette import (
     ServerContext,
     StreamResponse,
@@ -270,7 +270,7 @@ class _Records:
 
     def observability(self) -> Observability:
         def scope_exiting(
-            scope: Any,
+            scope: ContextIdentifier,
             /,
             *,
             exception: BaseException | None,
@@ -279,11 +279,11 @@ class _Records:
                 self.failures.append(type(exception).__name__)
 
         def log_recording(
-            scope: Any,
+            scope: ContextIdentifier,
             /,
             level: ObservabilityLevel,
             message: str,
-            *args: Any,
+            *args: object,
             exception: BaseException | None,
         ) -> None:
             self.logs.append(

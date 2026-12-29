@@ -33,7 +33,7 @@ def test_missing_is_a_sentinel_and_its_own_type() -> None:
     assert set(typing.get_args(int | Missing)) == {int, Missing}
 
     with pytest.raises(AttributeError):
-        Missing.attribute = 1  # pyright: ignore[reportAttributeAccessIssue]
+        Missing.attribute = 1  # ty: ignore[missing-attribute]
 
     with pytest.raises(AttributeError):
-        Missing.attribute  # pyright: ignore[reportAttributeAccessIssue]  # noqa: B018
+        Missing.attribute  # ty: ignore[missing-attribute]  # noqa: B018

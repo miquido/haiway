@@ -1,7 +1,6 @@
 from asyncio import CancelledError
 from collections.abc import Sequence
 from types import TracebackType
-from typing import cast
 
 __all__ = (
     "finish_exception",
@@ -105,7 +104,5 @@ def raise_collected(
             if all(isinstance(exc, CancelledError) for exc in exceptions):
                 raise CancelledError()  # cancelled
 
-            if all(isinstance(exc, Exception) for exc in exceptions):
-                raise ExceptionGroup(message, cast(Sequence[Exception], exceptions))
-
+            # makes an `ExceptionGroup` when each of them is an `Exception`
             raise BaseExceptionGroup(message, exceptions)

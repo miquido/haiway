@@ -34,7 +34,7 @@ class Root(State):
     optional: Sequence[Leaf] | None = None
 
 
-def middle_payload(**overrides: Any) -> Mapping[str, Any]:
+def middle_payload(**overrides: object) -> Mapping[str, Any]:
     return {
         "leaf": {"number": 1},
         "leaves": {"key": {"number": 2}},
@@ -43,7 +43,7 @@ def middle_payload(**overrides: Any) -> Mapping[str, Any]:
     }
 
 
-def root_payload(**overrides: Any) -> Mapping[str, Any]:
+def root_payload(**overrides: object) -> Mapping[str, Any]:
     return {
         "middle": middle_payload(),
         "sequence": [{"number": 4}],
@@ -136,7 +136,7 @@ def test_cause_is_the_original_error() -> None:
 
 
 def test_validator_failure_reports_the_field() -> None:
-    def reject(value: Any) -> int:
+    def reject(value: object) -> int:
         raise ValueError("refused")
 
     class Validated(State):
@@ -160,7 +160,7 @@ def test_verifier_failure_reports_the_element() -> None:
         values: Sequence[Element]
 
     with raises(ValidationError) as exception:
-        Verified(values=[{"value": 1}, {"value": 2}])
+        Verified(values=[{"value": 1}, {"value": 2}])  # ty: ignore[invalid-argument-type]
 
     assert exception.value.path == (".values", "[0]", ".value")
 
@@ -177,23 +177,23 @@ def test_function_argument_paths() -> None:
         pass
 
     with raises(ValidationError) as exception:
-        function("invalid", second=())  # pyright: ignore[reportArgumentType]
+        function("invalid", second=())  # ty: ignore[invalid-argument-type]
 
     assert exception.value.path == (".first",)
 
     with raises(ValidationError) as exception:
-        function(1, second=[1, "invalid"])  # pyright: ignore[reportArgumentType]
+        function(1, second=[1, "invalid"])  # ty: ignore[invalid-argument-type]
 
     assert exception.value.path == (".second", "[1]")
 
     with raises(ValidationError) as exception:
-        function(1, second=(), third="invalid")  # pyright: ignore[reportArgumentType]
+        function(1, second=(), third="invalid")  # ty: ignore[invalid-argument-type]
 
     assert exception.value.path == (".third",)
 
 
 def test_validation_passes_through_non_errors() -> None:
-    def interrupting(value: Any) -> Any:
+    def interrupting(value: object) -> object:
         raise KeyboardInterrupt
 
     class Interrupted(State):
@@ -234,7 +234,7 @@ def test_prefixed_extends_the_path_keeping_the_cause() -> None:
 
 
 def test_reported_validation_error_is_extended_rather_than_nested() -> None:
-    def reject(value: Any) -> int:
+    def reject(value: object) -> int:
         raise ValidationError(
             path=("[2]",),
             cause=ValueError("refused"),
@@ -256,6 +256,6 @@ def test_updating_a_typed_dict_key_reports_the_construction_path() -> None:
         Root(**root_payload(middle=middle_payload(typed={"number": "invalid"})))
 
     with raises(ValidationError) as updated:
-        Root._.middle.typed["number"](root, "invalid")
+        Root._.middle.typed["number"](root, "invalid")  # ty: ignore[not-callable]
 
     assert updated.value.path == constructed.value.path == (".middle", ".typed", '["number"]')

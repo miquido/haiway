@@ -10,6 +10,7 @@ from typing import (
     ReadOnly,
     Required,
     TypedDict,
+    override,
 )
 
 import pytest
@@ -27,7 +28,7 @@ from haiway.attributes.validation import ValidationError, Validator, Verifier
 from haiway.types import Alias, Description, Sensitive
 
 
-def _field(cls: Any, name: str, /) -> Attribute:
+def _field(cls: type[State], name: str, /) -> Attribute:
     return next(field for field in cls.__FIELDS__ if field.name == name)
 
 
@@ -45,7 +46,7 @@ class Marker:
     pass
 
 
-def _identity(value: Any) -> Any:
+def _identity(value: object) -> object:
     return value
 
 
@@ -190,15 +191,15 @@ def test_extras_do_not_change_behavior() -> None:
 
     assert With.__SPECIFICATION__ == Without.__SPECIFICATION__
 
-    with_instance = With(v=1, items=(1, 2))
-    without_instance = Without(v=1, items=(1, 2))
+    with_instance = With(v=1, items=(1, 2))  # ty: ignore[unknown-argument]
+    without_instance = Without(v=1, items=(1, 2))  # ty: ignore[unknown-argument]
     assert with_instance.to_mapping() == without_instance.to_mapping()
     assert with_instance.to_json() == without_instance.to_json()
-    assert With.from_mapping({"v": 3, "items": [1]}) == With(v=3, items=(1,))
-    assert With(v=1) == With(v=1)
-    assert With(v=1) != With(v=2)
+    assert With.from_mapping({"v": 3, "items": [1]}) == With(v=3, items=(1,))  # ty: ignore[unknown-argument]
+    assert With(v=1) == With(v=1)  # ty: ignore[unknown-argument]
+    assert With(v=1) != With(v=2)  # ty: ignore[unknown-argument]
     with pytest.raises(ValidationError):
-        With(v="text")  # pyright: ignore[reportArgumentType]
+        With(v="text")  # ty: ignore[unknown-argument]
 
 
 # --- Annotated is only the outermost form ---------------------------------------------
@@ -235,12 +236,12 @@ _OUTERMOST = r"Annotated is allowed only as the outermost annotation"
         pytest.param(lambda: list["_Alias"], id="container-of-reference"),
     ],
 )
-def test_nested_annotated_is_rejected(annotation: Any) -> None:
+def test_nested_annotated_is_rejected(annotation: Callable[[], object]) -> None:
     with pytest.raises(TypeError, match=_OUTERMOST):
         resolved = annotation()  # a specialized generic resolves its arguments right away
 
         class Example(State):
-            value: resolved  # pyright: ignore[reportInvalidTypeForm]
+            value: resolved  # ty: ignore[invalid-type-form]
 
 
 def test_nested_annotated_is_rejected_after_outermost_use_of_alias() -> None:
@@ -286,7 +287,7 @@ def test_outermost_annotated_is_allowed() -> None:
 
 
 def test_alias_attribute_extras_before_and_after_resolution() -> None:
-    alias = AliasAttribute(type_alias="T", module=__name__, annotations=(Tag("x"),))
+    alias = AliasAttribute(type_alias="T", module=__name__, annotations=(Tag("x"),))  # ty: ignore[invalid-argument-type]
     assert alias.extras == (Tag("x"),)
 
     alias.resolve(INTEGER_ATTRIBUTE)
@@ -349,12 +350,12 @@ def test_nested_annotated_message_names_the_function_parameter() -> None:
         pytest.param(lambda: Callable[[list[Annotated[int, Tag("x")]]], int], id="deep"),
     ],
 )
-def test_annotated_in_callable_is_rejected(annotation: Any) -> None:
+def test_annotated_in_callable_is_rejected(annotation: Callable[[], object]) -> None:
     with pytest.raises(TypeError, match=_OUTERMOST):
         resolved = annotation()
 
         class Example(State):
-            value: resolved  # pyright: ignore[reportInvalidTypeForm]
+            value: resolved  # ty: ignore[invalid-type-form]
 
 
 class _Callback[T](Protocol):
@@ -391,11 +392,13 @@ def test_outermost_annotated_callable_is_allowed() -> None:
     "qualifier",
     [Required, NotRequired, ReadOnly],
 )
-def test_qualifiers_wrapping_annotated_in_typeddict_keys_are_accepted(qualifier: Any) -> None:
+def test_qualifiers_wrapping_annotated_in_typeddict_keys_are_accepted(
+    qualifier: Any,  # noqa: ANN401 - a typing form
+) -> None:
     marker = Tag("key")
 
     class Mapped(TypedDict):
-        value: qualifier[Annotated[int, marker]]  # pyright: ignore[reportInvalidTypeForm]
+        value: qualifier[Annotated[int, marker]]
 
     class Example(State):
         mapped: Mapped
@@ -432,6 +435,7 @@ def test_alias_outermost_then_nested_is_accepted_then_refused() -> None:
 
 
 class _Hostile:
+    @override
     def __repr__(self) -> str:
         raise RuntimeError("not renderable")
 
@@ -472,7 +476,9 @@ def test_extras_of_an_alias_with_a_failing_repr_do_not_break_generic_specializat
         pytest.param(lambda: list[_Alias], id="alias"),
     ],
 )
-def test_nested_annotated_in_plain_function_return_is_rejected(annotation: Any) -> None:
+def test_nested_annotated_in_plain_function_return_is_rejected(
+    annotation: Callable[[], object],
+) -> None:
     def foo() -> None: ...
 
     foo.__annotations__ = {"return": annotation()}
@@ -489,7 +495,7 @@ def test_plain_function_return_without_annotated_stays_unchecked() -> None:
     def foo() -> list[int]:
         return []
 
-    assert Function(foo)._result_attribute is None  # pyright: ignore[reportPrivateUsage]
+    assert Function(foo)._result_attribute is None  # noqa: SLF001
 
 
 def test_nested_annotated_message_names_the_type_argument_of_a_generic() -> None:
@@ -504,11 +510,11 @@ def test_nested_annotated_message_names_the_type_argument_of_a_generic() -> None
 # --- Annotated within the declaration of a type parameter is ignored -------------------
 
 
-def _plus_hundred(value: Any) -> Any:
+def _plus_hundred(value: int) -> int:
     return value + 100
 
 
-def _recorded(calls: list[Any], value: Any) -> Any:
+def _recorded(calls: list[Any], value: object) -> object:
     calls.append(value)
     return value
 
@@ -525,49 +531,49 @@ type _DeclaredAlias = Annotated[int, *_DECLARED]
 type _DeclaredAliasTwice = Annotated[_DeclaredAlias, Description("outer"), Tag("outer")]
 
 
-def _bound() -> Any:
+def _bound() -> Any:  # noqa: ANN401 - a class made at runtime
     class Bounded[T: Annotated[int, *_DECLARED]](State):
         x: T
 
     return Bounded
 
 
-def _bound_through_alias() -> Any:
+def _bound_through_alias() -> Any:  # noqa: ANN401 - a class made at runtime
     class Bounded[T: _DeclaredAlias](State):
         x: T
 
     return Bounded
 
 
-def _bound_through_alias_twice() -> Any:
+def _bound_through_alias_twice() -> Any:  # noqa: ANN401 - a class made at runtime
     class Bounded[T: _DeclaredAliasTwice](State):
         x: T
 
     return Bounded
 
 
-def _constraints() -> Any:
+def _constraints() -> Any:  # noqa: ANN401 - a class made at runtime
     class Constrained[T: (Annotated[int, *_DECLARED], Annotated[str, Tag("string")])](State):
         x: T
 
     return Constrained
 
 
-def _constraints_through_alias() -> Any:
+def _constraints_through_alias() -> Any:  # noqa: ANN401 - a class made at runtime
     class Constrained[T: (_DeclaredAlias, str)](State):
         x: T
 
     return Constrained
 
 
-def _default() -> Any:
+def _default() -> Any:  # noqa: ANN401 - a class made at runtime
     class Defaulted[T = Annotated[int, *_DECLARED]](State):
         x: T
 
     return Defaulted
 
 
-def _default_through_alias() -> Any:
+def _default_through_alias() -> Any:  # noqa: ANN401 - a class made at runtime
     class Defaulted[T = _DeclaredAlias](State):
         x: T
 
@@ -588,25 +594,28 @@ _DECLARATIONS = pytest.mark.parametrize(
 )
 
 
-def _assert_ignored(cls: Any, value: Any = 1) -> None:
+def _assert_ignored(
+    cls: Any,  # noqa: ANN401 - a class made at runtime
+    value: object = 1,
+) -> None:
     attribute: Attribute = _field(cls, "x")
     assert attribute.alias is None
     assert attribute.description is None
     assert cls.attribute_annotations("x") == ()
     assert cls(x=value).x == value
-    schema: str = cls.json_schema()
+    schema = cls.json_schema()
     assert "declared" not in schema
     assert "aliased" not in schema
 
 
 @_DECLARATIONS
-def test_annotated_in_type_parameter_declaration_is_ignored(declare: Any) -> None:
+def test_annotated_in_type_parameter_declaration_is_ignored(declare: Callable[[], Any]) -> None:
     _assert_ignored(declare())
 
 
 @_DECLARATIONS
 def test_annotated_in_type_parameter_declaration_is_ignored_when_specialized(
-    declare: Any,
+    declare: Callable[[], Any],
 ) -> None:
     _assert_ignored(declare()[int])
 
@@ -617,7 +626,7 @@ def test_annotated_in_bound_is_checked_as_the_bare_type() -> None:
 
     assert Bounded[int](x=1).x == 1
     with pytest.raises(TypeError, match="bound"):
-        Bounded[str]
+        Bounded[str]  # ty: ignore[invalid-type-arguments]
 
 
 def test_annotated_in_constraints_is_checked_as_the_bare_types() -> None:
@@ -627,7 +636,7 @@ def test_annotated_in_constraints_is_checked_as_the_bare_types() -> None:
     assert Constrained[str](x="a").x == "a"
     assert Constrained(x="a").x == "a"
     with pytest.raises(TypeError, match="constrained"):
-        Constrained[float]
+        Constrained[float]  # ty: ignore[invalid-type-arguments]
 
 
 def test_annotated_in_default_fills_a_partial_specialization() -> None:
@@ -682,7 +691,7 @@ def test_generic_alias_of_annotated_is_applied_to_a_type_parameter() -> None:
     assert specialized.attribute_annotations("x") == (Tag("generic"),)
     assert specialized(x=1).x == 101
     with pytest.raises(ValidationError):
-        specialized(x="a")  # pyright: ignore[reportArgumentType]
+        specialized(x="a")  # ty: ignore[invalid-argument-type]
 
 
 def test_generic_alias_of_annotated_chained_through_another_alias() -> None:
@@ -700,7 +709,7 @@ def test_generic_alias_of_annotated_is_applied_to_a_concrete_type() -> None:
     assert Holder.attribute_annotations("x") == (Tag("generic"),)
     assert Holder(x=1).x == 101
     with pytest.raises(ValidationError):
-        Holder(x="a")  # pyright: ignore[reportArgumentType]
+        Holder(x="a")  # ty: ignore[invalid-argument-type]
 
 
 def test_generic_alias_of_annotated_agrees_with_is_annotated() -> None:
@@ -754,7 +763,7 @@ def test_generic_alias_of_annotated_binds_arguments_by_its_own_parameters() -> N
     assert Holder.attribute_annotations("x") == (Tag("reordered"),)
     assert Holder(x={"a": 1}).x == {"a": 1}
     with pytest.raises(ValidationError):
-        Holder(x={1: "a"})  # pyright: ignore[reportArgumentType]
+        Holder(x={1: "a"})  # ty: ignore[invalid-argument-type]
 
 
 def test_generic_alias_of_annotated_ignores_an_unused_parameter() -> None:
@@ -764,7 +773,7 @@ def test_generic_alias_of_annotated_ignores_an_unused_parameter() -> None:
     assert Holder.attribute_annotations("x") == (Tag("unused"),)
     assert Holder(x=1).x == 1
     with pytest.raises(ValidationError):
-        Holder(x="a")  # pyright: ignore[reportArgumentType]
+        Holder(x="a")  # ty: ignore[invalid-argument-type]
 
 
 def test_generic_alias_of_annotated_fills_a_defaulted_parameter() -> None:
@@ -774,7 +783,7 @@ def test_generic_alias_of_annotated_fills_a_defaulted_parameter() -> None:
     assert Holder.attribute_annotations("x") == (Tag("defaulted"),)
     assert Holder(x={1: "a"}).x == {1: "a"}
     with pytest.raises(ValidationError):
-        Holder(x={1: 1})  # pyright: ignore[reportArgumentType]
+        Holder(x={1: 1})  # ty: ignore[invalid-argument-type]
 
 
 def test_generic_alias_of_annotated_splices_a_variadic_parameter() -> None:
@@ -784,17 +793,17 @@ def test_generic_alias_of_annotated_splices_a_variadic_parameter() -> None:
 
     assert Holder(x=(1, "a"), y=("a", True, 1)).y == ("a", True, 1)
     with pytest.raises(ValidationError):
-        Holder(x=(1, "a"), y=(1, "a", True))  # pyright: ignore[reportArgumentType]
+        Holder(x=(1, "a"), y=(1, "a", True))  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        Holder(x=("a", 1), y=("a", True, 1))  # pyright: ignore[reportArgumentType]
+        Holder(x=("a", 1), y=("a", True, 1))  # ty: ignore[invalid-argument-type]
 
 
 def test_generic_alias_of_annotated_rejects_a_wrong_number_of_arguments() -> None:
     with pytest.raises(TypeError, match="takes 2 type arguments"):
 
         class Holder(State):
-            x: _Unused[int]  # pyright: ignore[reportInvalidTypeArguments]
+            x: _Unused[int]  # ty: ignore[invalid-type-arguments]
 
 
 def test_generic_alias_of_annotated_with_a_class_parameter_binds_by_its_own_parameters() -> None:
@@ -804,7 +813,7 @@ def test_generic_alias_of_annotated_with_a_class_parameter_binds_by_its_own_para
     specialized = Holder[int, str]
     assert specialized(x={"a": 1}).x == {"a": 1}
     with pytest.raises(ValidationError):
-        specialized(x={1: "a"})  # pyright: ignore[reportArgumentType]
+        specialized(x={1: "a"})  # ty: ignore[invalid-argument-type]
 
 
 def test_bare_generic_alias_of_annotated_stands_for_what_it_is_not_given() -> None:
@@ -813,7 +822,7 @@ def test_bare_generic_alias_of_annotated_stands_for_what_it_is_not_given() -> No
         bound: _BareBound
         constrained: _BareConstrained
         default: _BareDefault
-        pair: _BarePair  # pyright: ignore[reportMissingTypeArgument]
+        pair: _BarePair
 
     assert Holder.attribute_annotations("default") == (Tag("default"),)
     assert Holder.attribute_annotations("pair") == (Tag("pair"),)
@@ -822,9 +831,9 @@ def test_bare_generic_alias_of_annotated_stands_for_what_it_is_not_given() -> No
     with pytest.raises(ValidationError):
         Holder(free="a", bound="a", constrained="a", default=1, pair={})
     with pytest.raises(ValidationError):
-        Holder(free="a", bound=1, constrained="a", default="a", pair={})
+        Holder(free="a", bound=1, constrained="a", default="a", pair={})  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValidationError):
-        Holder(free="a", bound=1, constrained="a", default=1, pair={"k": 1})
+        Holder(free="a", bound=1, constrained="a", default=1, pair={"k": 1})  # ty: ignore[invalid-argument-type]
 
 
 def test_bare_generic_alias_of_annotated_is_not_taken_for_a_class_parameter_of_its_name() -> None:
@@ -835,13 +844,13 @@ def test_bare_generic_alias_of_annotated_is_not_taken_for_a_class_parameter_of_i
     specialized = Holder[str]
     assert specialized(x=1, y="a").x == 1
     with pytest.raises(ValidationError):
-        specialized(x="a", y="a")  # pyright: ignore[reportArgumentType]
+        specialized(x="a", y="a")  # ty: ignore[invalid-argument-type]
 
 
 def test_bare_generic_alias_of_annotated_with_variadic_and_signature_parameters() -> None:
     class Holder(State):
-        variadic: _BareVariadic  # pyright: ignore[reportMissingTypeArgument]
-        signature: _BareSignature  # pyright: ignore[reportMissingTypeArgument]
+        variadic: _BareVariadic
+        signature: _BareSignature
 
     # any tuple and any call, as an unspecialized generic class stands for
     holder: Any = Holder
@@ -851,21 +860,21 @@ def test_bare_generic_alias_of_annotated_with_variadic_and_signature_parameters(
         holder(variadic=1, signature=lambda: 1)
 
 
-def _bound_by_bare_variadic() -> Any:
-    class Holder[T: _BareVariadic](State):  # pyright: ignore[reportMissingTypeArgument]
+def _bound_by_bare_variadic() -> Any:  # noqa: ANN401 - a class made at runtime
+    class Holder[T: _BareVariadic](State):
         value: T
 
     return Holder
 
 
-def _bound_by_bare_variadic_with_default() -> Any:
+def _bound_by_bare_variadic_with_default() -> Any:  # noqa: ANN401 - a class made at runtime
     class Holder[T: _BareVariadicDefault](State):
         value: T
 
     return Holder
 
 
-def _field_of_bare_variadic_with_default() -> Any:
+def _field_of_bare_variadic_with_default() -> Any:  # noqa: ANN401 - a class made at runtime
     class Holder(State):
         value: _BareVariadicDefault
 
@@ -910,7 +919,7 @@ def test_bare_variadic_generic_alias_of_annotated_stands_for_the_same_tuple_ever
 
 
 def test_generic_alias_of_annotated_as_the_return_of_a_function() -> None:
-    def bare() -> _Bare: ...  # pyright: ignore[reportMissingTypeArgument]
+    def bare() -> _Bare: ...
 
     def specialized() -> _GenericAnnotated[int]:
         return 1
@@ -920,14 +929,14 @@ def test_generic_alias_of_annotated_as_the_return_of_a_function() -> None:
 
 
 def test_generic_alias_of_annotated_as_a_function_parameter() -> None:
-    def foo(value: _Reordered[int, str], other: _Bare) -> Any:  # pyright: ignore[reportMissingTypeArgument]
+    def foo(value: _Reordered[int, str], other: _Bare) -> Any:  # noqa: ANN401 - the signature under test
         return value
 
     assert Function(foo).attribute_annotations("value") == (Tag("reordered"),)
     assert Function(foo).attribute_annotations("other") == (Tag("bare"),)
     assert Function(foo)({"a": 1}, 1) == {"a": 1}
     with pytest.raises(ValidationError):
-        Function(foo)({1: "a"}, 1)  # pyright: ignore[reportArgumentType]
+        Function(foo)({1: "a"}, 1)  # ty: ignore[invalid-argument-type]
 
 
 def test_generic_alias_of_annotated_in_a_declaration_is_ignored_as_a_direct_one_is() -> None:
@@ -949,7 +958,7 @@ def test_generic_alias_of_annotated_in_a_declaration_is_ignored_as_a_direct_one_
 
     assert Defaulted(x=1).x == 1
     with pytest.raises(ValidationError):
-        Defaulted(x="a")  # pyright: ignore[reportArgumentType]
+        Defaulted(x="a")
 
 
 def test_generic_alias_of_annotated_in_a_declaration_binds_by_its_own_parameters() -> None:
@@ -962,7 +971,7 @@ def test_generic_alias_of_annotated_in_a_declaration_binds_by_its_own_parameters
     for cls in (Bounded, Defaulted):
         assert cls(x={"a": 1}).x == {"a": 1}
         with pytest.raises(ValidationError):
-            cls(x={1: "a"})  # pyright: ignore[reportArgumentType]
+            cls(x={1: "a"})  # ty: ignore[invalid-argument-type]
 
 
 def test_qualifiers_wrapping_a_forward_reference_are_peeled_as_any_other() -> None:
@@ -986,15 +995,15 @@ def test_generic_alias_of_annotated_given_a_variadic_class_parameter() -> None:
     specialized = Holder[int, str]
     assert specialized(x=(1, "a")).x == (1, "a")
     with pytest.raises(ValidationError):
-        specialized(x=("a", 1))  # pyright: ignore[reportArgumentType]
+        specialized(x=("a", 1))  # ty: ignore[invalid-argument-type]
 
 
-type _FinalAlias = Final[int]
+type _FinalAlias = Final[int]  # ty: ignore[invalid-type-form]
 type _FinalAliasChained = _FinalAlias
-type _FinalBare[T] = Final[T]
-type _RequiredAlias = Required[int]
-type _NotRequiredAlias = NotRequired[int]
-type _FinalAnnotatedAlias = Final[Annotated[int, Tag("final")]]
+type _FinalBare[T] = Final[T]  # ty: ignore[invalid-type-form]
+type _RequiredAlias = Required[int]  # ty: ignore[invalid-type-form]
+type _NotRequiredAlias = NotRequired[int]  # ty: ignore[invalid-type-form]
+type _FinalAnnotatedAlias = Final[Annotated[int, Tag("final")]]  # ty: ignore[invalid-type-form]
 
 
 def test_type_alias_of_a_qualifier_is_peeled_as_the_whole_annotation() -> None:
@@ -1011,10 +1020,10 @@ def test_type_alias_of_a_qualifier_is_peeled_as_the_whole_annotation() -> None:
         keys: Keys
 
     assert Holder.attribute_annotations("annotated") == (Tag("final"),)
-    holder = Holder(fixed=1, chained=2, bare="a", required=3, annotated=4, keys={"required": 1})
+    holder = Holder(fixed=1, chained=2, bare="a", required=3, annotated=4, keys={"required": 1})  # ty: ignore[invalid-argument-type]
     assert holder.chained == 2
     with pytest.raises(ValidationError):
-        Holder(fixed="a", chained=2, bare="a", required=3, annotated=4, keys={"required": 1})  # pyright: ignore[reportArgumentType]
+        Holder(fixed="a", chained=2, bare="a", required=3, annotated=4, keys={"required": 1})  # ty: ignore[invalid-argument-type]
 
 
 def test_type_alias_of_not_required_is_refused_for_a_state_attribute() -> None:
@@ -1030,7 +1039,7 @@ def test_generic_alias_of_annotated_with_a_wrong_number_of_arguments_is_refused_
     with pytest.raises(TypeError, match="takes 2 type arguments"):
 
         class Holder(State):
-            x: NoParameters[int]  # pyright: ignore[reportInvalidTypeArguments]
+            x: NoParameters[int]  # ty: ignore[invalid-type-arguments]
 
 
 type _DefaultedSignature[**P = [int]] = Annotated[Callable[P, int], Tag("defaulted-signature")]
@@ -1049,10 +1058,10 @@ def test_bare_generic_alias_of_annotated_uses_the_default_of_a_signature_paramet
 
     assert Holder(bare=one, empty=none).bare is one
     with pytest.raises(ValidationError):
-        Holder(bare=none, empty=none)  # pyright: ignore[reportArgumentType]
+        Holder(bare=none, empty=none)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        Holder(bare=one, empty=one)  # pyright: ignore[reportArgumentType]
+        Holder(bare=one, empty=one)  # ty: ignore[invalid-argument-type]
 
 
 def test_deferred_qualifier_alias_is_resolved_as_a_whole_annotation() -> None:
@@ -1063,7 +1072,7 @@ def test_deferred_qualifier_alias_is_resolved_as_a_whole_annotation() -> None:
     assert Holder(fixed=1, annotated=2).fixed == 1
     assert Holder.attribute_annotations("annotated") == (Tag("final"),)
     with pytest.raises(ValidationError):
-        Holder(fixed="a", annotated=2)  # pyright: ignore[reportArgumentType]
+        Holder(fixed="a", annotated=2)  # ty: ignore[invalid-argument-type]
 
 
 class _PartialKeys(TypedDict, total=False):
@@ -1079,7 +1088,7 @@ def test_alias_of_required_keeps_a_key_required_in_a_partial_typeddict() -> None
     with pytest.raises(ValidationError):
         Holder(keys={})
     with pytest.raises(ValidationError):
-        Holder(keys={"optional": 1})  # pyright: ignore[reportArgumentType]
+        Holder(keys={"optional": 1})
 
 
 def test_annotated_in_the_explicit_arguments_of_a_generic_alias_is_refused() -> None:

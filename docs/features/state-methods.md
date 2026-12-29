@@ -49,6 +49,20 @@ inst.do_stuff()
 
 Use `@statemethod` when you want class and instance calls to share a single, instance-based helper.
 
+## Typing
+
+A type checker reads the parameters and the result of the method through the decorator, for both
+ways of calling it. A method with type parameters of its own, or with overloads, is the exception -
+ty loses its types: a call of a generic one gives `Unknown`, and an overloaded one is refused where
+it is defined. Annotate the result where a generic method is called:
+
+```python
+settings: Settings | None = await Repository.load(Settings)
+```
+
+With every ty rule enabled that assignment takes a `# ty: ignore[unsound-assignment]`. Prefer
+separate methods to overloads.
+
 ## Best Practices
 
 - Prefer plain instance methods when you never need class-level calls

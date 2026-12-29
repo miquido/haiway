@@ -2,12 +2,15 @@ from collections.abc import Callable, MutableMapping
 from functools import update_wrapper
 from inspect import iscoroutinefunction, markcoroutinefunction
 from types import MethodType
-from typing import Any, Concatenate
+from typing import TYPE_CHECKING, Any, Concatenate, override
 
 from haiway.attributes import State
 from haiway.context.state import ContextState
 
-__all__ = ("statemethod",)
+__all__ = (
+    "signedstatemethod",
+    "statemethod",
+)
 
 
 class statemethod[Subject: State, **Arguments, Result]:
@@ -69,7 +72,8 @@ class statemethod[Subject: State, **Arguments, Result]:
         assert issubclass(owner, State)  # nosec: B101
 
         method: Callable[Concatenate[Subject, Arguments], Result] = self._method
-        resolve: Callable[[type[Subject]], Subject] = ContextState.state
+        # a generic method given to a precise callable is what ty can't prove a subtype
+        resolve: Callable[[type[Subject]], Subject] = ContextState.state  # ty: ignore[unsound-assignment]
 
         def class_method(
             *args: Arguments.args,
@@ -117,3 +121,36 @@ class statemethod[Subject: State, **Arguments, Result]:
         class_method = self._bind_class_method(owner)
         self._class_cache[owner] = class_method
         return class_method
+
+
+class signedstatemethod[Signature](statemethod[Any, ..., Any]):
+    """
+    A ``statemethod`` whose calls are typed by an explicit protocol.
+
+    ``statemethod`` keeps the parameters and the result of the method it wraps, except
+    for a method with type parameters of its own or with overloads - a type checker can't
+    carry those through a decorator. ``Signature`` declares them instead: a protocol with
+    ``__call__`` written as the method is called, without the state. At runtime it is a
+    ``statemethod``.
+
+    The method is not checked against the protocol - keep both in step, and cover the
+    calls with a typing test.
+
+    >>> class Loading(Protocol):
+    ...     async def __call__[Loaded: State](self, state: type[Loaded], /) -> Loaded | None: ...
+    >>>
+    >>> class Repository(State):
+    ...     @signedstatemethod[Loading]
+    ...     async def load[Loaded: State](self, state: type[Loaded], /) -> Loaded | None: ...
+    """
+
+    __slots__ = ()
+
+    if TYPE_CHECKING:
+        # the protocol stands for the callable `statemethod` gives
+        @override
+        def __get__(  # ty: ignore[incompatible-method-override]
+            self,
+            obj: State | None,
+            owner: type[State] | None = None,
+        ) -> Signature: ...

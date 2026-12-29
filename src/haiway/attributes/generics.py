@@ -12,7 +12,6 @@ from typing import (
     TypeAliasType,
     TypeVar,
     TypeVarTuple,
-    cast,
     final,
     get_args,
     get_origin,
@@ -127,7 +126,7 @@ def refused_self_specialization(
 
 
 def _parameter_name(
-    parameter: Any,
+    parameter: TypeVar | ParamSpec | TypeVarTuple,
     /,
 ) -> str:
     if isinstance(parameter, TypeVarTuple):
@@ -162,9 +161,9 @@ def unspecialized_defaults(
 
             if Ellipsis in elements:
                 # of any length - bound as it is when it is given, `*tuple[int, ...]`
-                default = tuple[_normalized(default)]
+                default = tuple[_normalized(default)]  # ty: ignore[invalid-type-form] - a runtime form
             else:
-                default = tuple[*elements]
+                default = tuple[*elements]  # ty: ignore[invalid-type-form] - a runtime form
 
         value: Any = _substituted(_normalized(default), bound)
         bound[parameter.__name__] = value
@@ -174,9 +173,9 @@ def unspecialized_defaults(
 
 
 def unannotated(
-    annotation: Any,
+    annotation: object,
     /,
-) -> Any:
+) -> object:
     """
     Read what a declaration of a type parameter stands for, ``Annotated`` ignored.
 
@@ -204,7 +203,7 @@ def unannotated(
 
 
 def is_annotated(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> bool:
     """
@@ -245,7 +244,7 @@ def is_annotated(
 
 
 def peel_alias(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> tuple[TypeAliasType, Any] | None:
     """
@@ -293,7 +292,7 @@ def _given_value(
     # its arguments, nothing when it is not specialized
     given: tuple[Any, ...] | None,
     /,
-) -> Any:
+) -> object:
     value: Any = alias_value(alias)
     if not alias.__type_params__:
         return value
@@ -317,7 +316,7 @@ def _given_value(
             arguments.extend(argument)  # the arguments it stands for, spliced in place
 
         elif isinstance(parameter, ParamSpec) and isinstance(argument, tuple):
-            arguments.append(list(cast(tuple[Any, ...], argument)))
+            arguments.append(list(argument))
 
         else:
             arguments.append(argument)
@@ -361,7 +360,7 @@ def stands_for_wrapper(
 def alias_value(
     alias: TypeAliasType,
     /,
-) -> Any:
+) -> object:
     """
     Read the value of a type alias.
 
@@ -404,7 +403,7 @@ def alias_value(
 def unspecialized_type(
     parameter: TypeVar | ParamSpec,
     /,
-) -> Any:
+) -> object:
     """
     What a type parameter stands for when it is not given an argument.
 
@@ -475,7 +474,7 @@ def unspecialized_bindings(
 
 
 def is_open_type_argument(
-    argument: Any,
+    argument: object,
     /,
 ) -> bool:
     """
@@ -565,12 +564,12 @@ def bind_type_arguments(
 
 
 def _normalized(
-    argument: Any,
+    argument: object,
     /,
-) -> Any:
+) -> object:
     # the argument of a `ParamSpec` is written as a list, which can't be hashed
     if isinstance(argument, list):
-        return tuple(cast(list[Any], argument))
+        return tuple(argument)
 
     # `Unpack[tuple[X, ...]]` is `*tuple[X, ...]` - one variant however it is spelled
     if get_origin(argument) is typing.Unpack:
@@ -615,15 +614,15 @@ def _defaults(
 
 
 def _substituted(
-    annotation: Any,
+    annotation: Any,  # noqa: ANN401 - any annotation, subscripted when it is generic
     bound: Mapping[str, Any],
     /,
-) -> Any:
+) -> object:
     if isinstance(annotation, TypeVar):
         return bound.get(annotation.__name__, annotation)
 
     parameters: Sequence[Any] = getattr(annotation, "__parameters__", ())
-    names: Sequence[Any] = [getattr(parameter, "__name__", None) for parameter in parameters]
+    names: Sequence[Any] = [getattr(parameter, "__name__", "") for parameter in parameters]
     if parameters and all(name in bound for name in names):
         try:
             return annotation[tuple(bound[name] for name in names)]
@@ -691,7 +690,7 @@ def parameter_variances(
     Mapping[str, Variance]
         ``"co"``, ``"contra"`` or ``"inv"`` for each parameter, by its name.
     """
-    kept: VariancesCell | None = cls.__dict__.get("__VARIANCES__")
+    kept: VariancesCell | None = cls.__dict__.get("__VARIANCES__")  # ty: ignore[unsound-assignment] - declared by the metaclass
     if kept is not None and (cached := kept.variances) is not None:
         return cached
 
@@ -728,7 +727,7 @@ def _worked_out_variances(
     # a class which is not declared yet has no annotations to read the use of a
     # parameter from - what is worked out then is not kept. a generic State is made
     # with the mapping they are kept in, as the class itself can't be changed
-    kept: VariancesCell | None = cls.__dict__.get("__VARIANCES__")
+    kept: VariancesCell | None = cls.__dict__.get("__VARIANCES__")  # ty: ignore[unsound-assignment] - declared by the metaclass
     if keep and kept is not None:
         kept.publish(variances)
 
@@ -736,7 +735,7 @@ def _worked_out_variances(
 
 
 def _inferred_variance(
-    parameter: Any,
+    parameter: TypeVar | ParamSpec | TypeVarTuple,
     annotations: Mapping[str, Any],
     /,
 ) -> Variance:
@@ -768,7 +767,7 @@ def _computing_variances() -> set[type[Any]]:
 
 
 def _collect_positions(
-    annotation: Any,
+    annotation: object,
     name: str,
     positive: bool,
     seen: set[bool],
@@ -789,7 +788,7 @@ def _collect_positions(
         return
 
     arguments: Sequence[Any] = get_args(annotation)
-    if origin in (collections.abc.Callable, typing.Callable):  # pyright: ignore[reportUnknownMemberType]
+    if origin in (collections.abc.Callable, typing.Callable):
         _collect_callable_positions(arguments, name, positive, seen, depth)
 
     elif isinstance(origin, TypeAliasType):
@@ -836,7 +835,7 @@ def _collect_callable_positions(
     # the arguments of a callable are given to it - the other way around
     given: Sequence[Any] = ()
     if arguments and isinstance(arguments[0], list | tuple):
-        given = cast(Sequence[Any], arguments[0])
+        given = arguments[0]
 
     elif arguments and isinstance(arguments[0], ParamSpec):
         given = (arguments[0],)  # `Callable[P, R]` - all of its arguments are given to it
@@ -852,7 +851,7 @@ def _collect_callable_positions(
 
 
 def _collect_state_positions(
-    origin: Any,
+    origin: type[Any],
     arguments: Sequence[Any],
     name: str,
     positive: bool,
@@ -919,8 +918,8 @@ def check_type_arguments(
 
 def _check_parameter_specification(
     cls: type[Any] | TypeAliasType,
-    parameter: Any,
-    argument: Any,
+    parameter: ParamSpec,
+    argument: object,
     /,
 ) -> None:
     # the signature a callable is parametrized by - the types of its arguments,
@@ -941,8 +940,8 @@ def _check_parameter_specification(
 
 def _check_type_argument(
     cls: type[Any] | TypeAliasType,
-    parameter: Any,
-    argument: Any,
+    parameter: TypeVar | TypeVarTuple,
+    argument: object,
     /,
 ) -> None:
     # a variant is distinguished by its arguments, so one which can never hold a
@@ -967,7 +966,7 @@ def _check_type_argument(
 
 
 def _type_name(
-    annotation: Any,
+    annotation: object,
     /,
 ) -> str:
     # a union as it is written, by the names of its members
@@ -981,12 +980,12 @@ def _type_name(
             for member in get_args(annotation)
         )
 
-    return getattr(annotation, "__name__", None) or str(annotation)
+    return getattr(annotation, "__name__", None) or str(annotation)  # ty: ignore[unsound-return] - a name is a str
 
 
 def _satisfies(  # noqa: PLR0911
-    argument: Any,
-    bound: Any,
+    argument: object,
+    bound: object,
     /,
     # aliases already standing for what they are given - met again within themselves,
     # they add nothing to what the rest of their value decides
@@ -1035,8 +1034,8 @@ def _satisfies(  # noqa: PLR0911
 
 
 def annotated_member_subclass(
-    subclass: Any,
-    base: Any,
+    subclass: Any,  # noqa: ANN401 - `issubclass` tells what is not a class
+    base: Any,  # noqa: ANN401 - `issubclass` tells what is not a class
     /,
 ) -> bool:
     # a bool is an int and a datetime a date to the language, and neither is to an
