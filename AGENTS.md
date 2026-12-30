@@ -134,5 +134,5 @@ Apply to every design decision, new or changed code, and review:
 - Build: `make format` succeeds
 - Quality: `make lint` is clean (Ruff, Bandit, ty)
 - Tests: `make test` passes, add/update tests if behavior changes
-- Types: strict, no ignores, no loosening of typing
+- Types: strict, no loosening of typing, no ignores beyond what Suppressions allows
 - API surface: update `src/haiway/__init__.py` for core exports or the relevant integration subpackage exports for optional packages, and update docs if needed

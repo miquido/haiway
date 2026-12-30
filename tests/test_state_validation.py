@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from haiway import BasicObject, Missing, State, ValidationError
+from haiway import BasicObject, Missing, State, Validating, ValidationError, Verifying
 from haiway._native import nstruct
 
 
@@ -1065,3 +1065,16 @@ def test_basic_value_preserves_numeric_types() -> None:
     assert isinstance(instance.data["number"], float)
     assert instance.data["text"] == "x"
     assert instance.data["flag"] is True
+
+
+@pytest.mark.parametrize("annotation", [Validating[int], Verifying[int]])
+def test_callable_attribute_accepts_any_parameter_name(annotation: object) -> None:
+    class Checking(State):
+        check: annotation  # ty: ignore[invalid-type-form] - parametrized
+
+    def other_name(number: int) -> int:
+        return number
+
+    assert Checking(check=other_name).check is other_name
+    with pytest.raises(ValidationError):
+        Checking(check=lambda: 1)

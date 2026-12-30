@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
-from typing import Protocol, assert_type, final, overload
+from typing import Protocol, Self, assert_type, final, overload
 from uuid import UUID
 
 from pytest import mark
@@ -79,6 +79,26 @@ class Service(State):
 
     # negative control: the overloads need a protocol to be called
     doubled = statemethod(_doubled)
+
+
+@final
+class Chained(State):
+    step: int = 1
+
+    @statemethod
+    def named(self) -> Chained:
+        return self.updating(step=self.step + 1)
+
+    @statemethod
+    def itself(self) -> Self:
+        return self
+
+
+def test_method_giving_its_state_names_the_class() -> None:
+    chained: Chained = Chained()
+    assert assert_type(chained.named(), Chained).step == 2
+    # the documented limit: ty can't carry `Self` through the decorator, the runtime can
+    assert chained.itself() is chained  # ty: ignore[not-callable]
 
 
 @mark.asyncio

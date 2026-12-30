@@ -53,6 +53,8 @@ class statemethod[Signature = object]:
     ...     @statemethod[Loading]
     ...     async def load[Loaded: State](self, state: type[Loaded], /) -> Loaded | None: ...
 
+    ``Self`` as the result is lost the same way - name the class instead.
+
     Parameters
     ----------
     method : Callable[Concatenate[Subject, Arguments], Result]
@@ -137,6 +139,7 @@ class statemethod[Signature = object]:
     ) -> Signature:
         if obj is not None:
             # Instance access
+            # typed by the declaration, as the class access is
             return MethodType(self._method, obj)  # ty: ignore[invalid-explicit-return]
 
         if owner is self._owner and self._owner_method is not None:

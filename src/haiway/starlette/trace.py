@@ -58,7 +58,8 @@ def request_trace_context(
         name: bytes = raw_name.lower()
         if name == b"traceparent":
             if traceparent is not None:
-                return {}  # ty: ignore[unsound-return] - ty infers an empty literal with Unknown, no single position to continue
+                # no single position to continue
+                return {}  # ty: ignore[unsound-return] - ty infers an empty literal with Unknown
 
             traceparent = raw_value.decode("latin-1").strip()
 

@@ -149,6 +149,8 @@ async with ctx.scope("request", blobs()):
 
 - `@statemethod` is written with `self` first; called on the class it uses `ctx.state(cls)`, called
   on an instance it uses that instance.
+- Annotate a `@statemethod` returning its own state with the class name - `ty` refuses calls of one
+  returning `Self`.
 - `ty` loses the types of a `@statemethod` with type parameters of its own or with overloads.
   Declare its calls with a protocol, written without the state, and decorate with
   `@statemethod[Protocol]`. The method is not checked against it, so keep both in step:

@@ -9,6 +9,7 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 - `statemethod` takes one explicit type argument, the signature of its calls, instead of three
   (`Subject`, `Arguments`, `Result`). Migration: `@statemethod` without type arguments is unchanged;
   replace `statemethod[Subject, Arguments, Result]` with `statemethod[Callable[Arguments, Result]]`.
+  For ty, a method returning `Self` has to name its class instead.
 
 ### Added
 
@@ -29,8 +30,10 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   parameters.
 - The protocols `Disposable`, `PostgresConnectionContext`, `PostgresTransactionContext` and
   `FileAccess` accept a context manager whose `__aexit__` returns `bool | None`, such as any made
-  with `asynccontextmanager`. `Validator` and `Verifier` accept a callable whatever its parameter is
-  named. Both were refused by type checkers only.
+  with `asynccontextmanager`. They were refused by type checkers only.
+- `Validating` and `Verifying` take their parameter by position only, so a callable is accepted
+  whatever its parameter is named - by type checkers, and by an attribute annotated with one of them,
+  which refused it before.
 - `TypeSpecification` declares the constraints of JSON Schema - `minimum`, `maximum`,
   `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `pattern`,
   `minItems`, `maxItems`, `uniqueItems`, `minProperties` and `maxProperties` - so type checkers
@@ -49,8 +52,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   it. It was taken for a synchronous function, so an error raised while awaiting was never retried.
   Such a wrapped object is now a coroutine function: `limit`, `delay` and `catching` apply to it, and
   it is called when awaited rather than right away.
-- `retry` of a `functools.partial` retries it. The log message of
-  the first failed attempt raised `AttributeError` instead.
+- `retry` of a `functools.partial`, or of any other callable without a `__name__`, retries it. The
+  log message of the first failed attempt raised `AttributeError` instead.
 
 ## 0.75.1
 

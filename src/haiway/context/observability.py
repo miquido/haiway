@@ -1027,7 +1027,8 @@ class ContextObservability:
         """
         current: Self | None = cls._context.get(None)
         if current is None:
-            return {}  # ty: ignore[unsound-return] - an empty literal, of unknown values  # no observability out of context - nothing to propagate
+            # no observability out of context - nothing to propagate
+            return {}  # ty: ignore[unsound-return] - an empty literal, of unknown values
 
         try:  # catch exceptions - we don't want to blow up on observability
             return current.observability.trace_context_encoding(current._scope)  # noqa: SLF001

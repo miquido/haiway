@@ -52,9 +52,14 @@ Use `@statemethod` when you want class and instance calls to share a single, ins
 ## Typing
 
 A type checker reads the parameters and the result of the method through the decorator, for both
-ways of calling it. A method with type parameters of its own, or with overloads, is the exception -
-ty loses its types: a call of a generic one gives `Unknown`, and an overloaded one is refused where
-it is defined. Declare the calls of such a method with a protocol, and give it to the decorator:
+ways of calling it. There are two exceptions.
+
+A method returning `Self` can't be called for ty. Name the class instead, which is as precise: a
+state with attributes is never inherited from.
+
+A method with type parameters of its own, or with overloads, loses its types: a call of a generic
+one gives `Unknown`, and an overloaded one is refused where it is defined. Declare the calls of such
+a method with a protocol, and give it to the decorator:
 
 ```python
 from typing import Protocol
