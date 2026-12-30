@@ -18,7 +18,6 @@ from haiway.helpers import (
     HTTPResponse,
     MQQueue,
 )
-from haiway.helpers.statemethods import signedstatemethod
 from haiway.rabbitmq import RabbitMQ
 
 
@@ -34,6 +33,18 @@ class _Picking(Protocol):
     def __call__[Picked: State](self, kind: type[Picked], /, *, default: Picked) -> Picked: ...
 
 
+class _Making(Protocol):
+    async def __call__[Made: State](self, kind: type[Made], /, *, copies: int = 1) -> Made: ...
+
+
+@overload
+def _doubled(self: Service, value: int, /) -> int: ...
+@overload
+def _doubled(self: Service, value: str, /) -> str: ...
+def _doubled(self: Service, value: int | str, /) -> int | str:
+    return value * 2
+
+
 @final
 class Service(State):
     step: int = 1
@@ -46,7 +57,7 @@ class Service(State):
     async def described(self, value: int) -> str:
         return str(value + self.step)
 
-    @signedstatemethod[_Picking]
+    @statemethod[_Picking]
     def pick[Picked: State](
         self,
         kind: type[Picked],
@@ -55,6 +66,19 @@ class Service(State):
         default: Picked | None = None,
     ) -> Picked | None:
         return default
+
+    @statemethod[_Making]
+    async def make[Made: State](
+        self,
+        kind: type[Made],
+        /,
+        *,
+        copies: int = 1,
+    ) -> Made:
+        return kind()
+
+    # negative control: the overloads need a protocol to be called
+    doubled = statemethod(_doubled)
 
 
 @mark.asyncio
@@ -69,6 +93,8 @@ async def test_calls_keep_their_types() -> None:
         assert assert_type(Service.pick(Settings, default=settings), Settings) is settings
         assert assert_type(Service().pick(Settings), Settings | None) is None
         assert assert_type(Service().pick(Settings, default=settings), Settings) is settings
+        assert assert_type(await Service.make(Settings), Settings) == settings
+        assert assert_type(await Service().make(Settings, copies=2), Settings) == settings
 
 
 def refuses_wrong_arguments() -> None:
@@ -76,7 +102,14 @@ def refuses_wrong_arguments() -> None:
     Service.advance("1")  # ty: ignore[invalid-argument-type]
     Service().advance("1")  # ty: ignore[invalid-argument-type]
     Service.advance(1, other="")  # ty: ignore[unknown-argument]
+    Service.advance(1, label=2)  # ty: ignore[invalid-argument-type]
+    Service.described("1")  # ty: ignore[invalid-argument-type, unused-coroutine]
     Service.pick(int)  # ty: ignore[invalid-argument-type]
+    Service().pick(int)  # ty: ignore[invalid-argument-type]
+    Service.make(int)  # ty: ignore[invalid-argument-type, unused-coroutine]
+    Service().make(Settings, copies="2")  # ty: ignore[invalid-argument-type, unused-coroutine]
+    Service.doubled(1)  # ty: ignore[not-callable]
+    Service().doubled(1)  # ty: ignore[not-callable]
 
 
 async def configurations_keep_the_requested_class(

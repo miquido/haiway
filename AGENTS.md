@@ -98,7 +98,7 @@ Apply to every design decision, new or changed code, and review:
 - Test async flows with `pytest.mark.asyncio`; use `ctx.scope` in tests to isolate state and avoid leaking globals.
 - `reveal_type` is for local use, delete it before committing. The types users rely on are asserted with `assert_type` in `tests/test_*_typing.py` - extend them with the public surface.
 - Tests and benchmarks are checked as strictly as `src`. A value of a wrong type given on purpose takes a `# ty: ignore[rule]` where it is given; `# noqa: ANN401` is for a value which is genuinely dynamic.
-- Type a method called on a State through `@statemethod`. One with type parameters of its own or with overloads needs `signedstatemethod[Protocol]` (`helpers/statemethods.py`, internal to haiway and not exported) - a type checker loses those through a decorator - along with a typing test, as the method is not checked against the protocol.
+- Type a method called on a State through `@statemethod`. One with type parameters of its own or with overloads needs `@statemethod[Protocol]`, the protocol declaring its calls - a type checker loses those through a decorator - along with a typing test, as the method is not checked against the protocol.
 - A State which declares attributes is `@final` - the runtime refuses to inherit from it, the decorator tells the type checker.
 
 ### Self-verification

@@ -4,7 +4,6 @@ from typing import Any, Protocol, final
 
 from haiway.attributes import State
 from haiway.helpers import MQQueue, statemethod
-from haiway.helpers.statemethods import signedstatemethod
 from haiway.rabbitmq.types import (
     RabbitMQQueueAccessing,
     RabbitMQQueueDeclaring,
@@ -29,7 +28,7 @@ class _QueueCall(Protocol):
 
 @final
 class RabbitMQ(State):
-    @signedstatemethod[_QueueCall]
+    @statemethod[_QueueCall]
     async def queue[Content](
         self,
         queue: str,

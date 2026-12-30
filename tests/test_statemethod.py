@@ -1,6 +1,7 @@
 import sys
 from collections.abc import Callable
 from inspect import iscoroutinefunction, signature
+from typing import Protocol
 
 import pytest
 
@@ -307,3 +308,25 @@ async def test_statemethod_of_a_base_does_not_resolve_a_state_of_another_type() 
     async with ctx.scope("kinds", Base()):
         assert FirstKind.kind() == "FirstKind"  # made from defaults, not taken from the base
         assert SecondKind.kind() == "SecondKind"
+
+
+class _Tagging(Protocol):
+    async def __call__[Value](self, value: Value, /) -> tuple[str, Value]: ...
+
+
+class Tagging(State):
+    tag: str = "default"
+
+    @statemethod[_Tagging]
+    async def tagged[Value](self, value: Value, /) -> tuple[str, Value]:
+        return (self.tag, value)
+
+
+@pytest.mark.asyncio
+async def test_statemethod_with_a_protocol_behaves_as_without_it() -> None:
+    assert iscoroutinefunction(Tagging.tagged)
+    assert iscoroutinefunction(Tagging().tagged)
+    assert Tagging.tagged is Tagging.tagged
+    async with ctx.scope("tagging", Tagging(tag="ctx")):
+        assert await Tagging.tagged(1) == ("ctx", 1)
+        assert await Tagging(tag="instance").tagged(1) == ("instance", 1)

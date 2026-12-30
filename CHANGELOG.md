@@ -2,7 +2,19 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
-## Unreleased
+## 0.76.0
+
+### Breaking changes
+
+- `statemethod` takes one explicit type argument, the signature of its calls, instead of three
+  (`Subject`, `Arguments`, `Result`). Migration: `@statemethod` without type arguments is unchanged;
+  replace `statemethod[Subject, Arguments, Result]` with `statemethod[Callable[Arguments, Result]]`.
+
+### Added
+
+- `@statemethod[Protocol]` declares the calls of a method with type parameters of its own or with
+  overloads, whose types ty loses through a decorator. The method is not checked against the
+  protocol. At runtime it is the same as `@statemethod`.
 
 ### Changed
 
@@ -11,7 +23,7 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
   (`SLF`). `# pyright: ignore` comments are gone.
 - Methods called on a `State` through `@statemethod` no longer declare a pair of overloads, ty reads
   the decorator itself. `ConfigurationRepository.load` and `define`, and `RabbitMQ.queue`, declare
-  their calls with a protocol, which keeps the requested class and the content type.
+  their calls with `@statemethod[Protocol]`, which keeps the requested class and the content type.
 - `ConfigurationRepository.load` and `Configuration.load` are typed as giving the configuration,
   never `None`, with a `default` or `required=True`. The first overload used to take both as extra
   parameters.

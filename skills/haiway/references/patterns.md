@@ -149,9 +149,21 @@ async with ctx.scope("request", blobs()):
 
 - `@statemethod` is written with `self` first; called on the class it uses `ctx.state(cls)`, called
   on an instance it uses that instance.
-- `ty` loses the types of a `@statemethod` with type parameters of its own or with overloads: annotate
-  the result where a generic one is called (strict rules add `# ty: ignore[unsound-assignment]`), and
-  write separate methods instead of overloads.
+- `ty` loses the types of a `@statemethod` with type parameters of its own or with overloads.
+  Declare its calls with a protocol, written without the state, and decorate with
+  `@statemethod[Protocol]`. The method is not checked against it, so keep both in step:
+
+  ```python
+  class Loading(Protocol):
+      async def __call__[T: State](self, state: type[T], /) -> T | None: ...
+
+  class Repository(State):
+      loading: Loading
+
+      @statemethod[Loading]
+      async def load[T: State](self, state: type[T], /) -> T | None:
+          return await self.loading(state)
+  ```
 - Several implementations of one contract (S3, files, in-memory) are several factories returning the
   same `State`; the caller never knows which one it got.
 - Keep each Protocol small; a service with many operations holds many fields, not one fat Protocol.

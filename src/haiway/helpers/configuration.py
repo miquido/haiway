@@ -3,7 +3,7 @@ from typing import Any, Literal, Protocol, Self, final, overload, runtime_checka
 
 from haiway.attributes import State
 from haiway.context import ctx
-from haiway.helpers.statemethods import signedstatemethod, statemethod
+from haiway.helpers.statemethods import statemethod
 from haiway.types import Meta
 
 __all__ = (
@@ -472,7 +472,7 @@ class ConfigurationRepository(State):
         """
         return await self.listing(config=config, **extra)
 
-    @signedstatemethod[_ConfigurationLoad]
+    @statemethod[_ConfigurationLoad]
     async def load[Config: Configuration](
         self,
         config: type[Config],
@@ -614,7 +614,7 @@ class ConfigurationRepository(State):
             )
             return None
 
-    @signedstatemethod[_ConfigurationDefine]
+    @statemethod[_ConfigurationDefine]
     async def define(
         self,
         config: Configuration | str,
