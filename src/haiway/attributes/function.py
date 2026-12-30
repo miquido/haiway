@@ -9,6 +9,7 @@ from inspect import (
     isfunction,
     isgeneratorfunction,
     ismethod,
+    markcoroutinefunction,
     signature,
     unwrap,
 )
@@ -70,7 +71,9 @@ class Function[**Args, Result]:
     The return value is validated only when the return annotation is
     ``typing.Annotated``: it is resolved like a parameter, so its validators and
     verifiers apply to the result. For a coroutine function the awaited result
-    is validated. A plain return annotation is not checked. Generator and async
+    is validated. A plain return annotation is not checked. The wrapper of a
+    coroutine function is recognized as one by ``inspect.iscoroutinefunction``,
+    its arguments are validated when it is called. Generator and async
     generator functions with an ``Annotated`` return are not supported and
     raise ``TypeError`` at construction.
     """
@@ -174,7 +177,7 @@ class Function[**Args, Result]:
 
         self._result_attribute = _resolve_result(function, type_hints.get("return"))
 
-        update_wrapper(self, function)
+        _present_as(self, function)
 
     @overload
     def attribute_annotations(
@@ -423,6 +426,17 @@ def _consume(
         and keyword_arguments.get(attribute.alias, attribute) is attribute
     ):
         consumed_args.add(attribute.alias)
+
+
+def _present_as(
+    wrapper: Callable[..., object],
+    function: Callable[..., object],
+    /,
+) -> None:
+    update_wrapper(wrapper, function)
+    if iscoroutinefunction(function):
+        # calling the wrapper returns the coroutine, keep it recognizable as one
+        markcoroutinefunction(wrapper)
 
 
 def _refuse_unreachable_aliases(

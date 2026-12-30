@@ -48,6 +48,8 @@ Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
 ### Fixed
 
+- A `Function` wrapping a coroutine function is recognized as one by `inspect.iscoroutinefunction`, so
+  `retry` retries it, `cache` and `throttle` accept it, and `asynchronous` refuses it.
 - `retry` of an object whose `__call__` is asynchronous, or of a `functools.partial` of one, retries
   it. It was taken for a synchronous function, so an error raised while awaiting was never retried.
   Such a wrapped object is now a coroutine function: `limit`, `delay` and `catching` apply to it, and
