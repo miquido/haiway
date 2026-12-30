@@ -2,6 +2,15 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## Unreleased
+
+### Fixed
+
+- `cache` over `cache_externally`, or over another `cache`, keeps the one below it. It took over its
+  state, so the function was called directly and the external cache was never read nor written.
+- `cache`, `cache_externally` and `throttle` accept an object whose `__call__` is asynchronous, which
+  they refused, and `asynchronous` refuses it, instead of giving back a coroutine never awaited.
+
 ## 0.76.0
 
 ### Breaking changes

@@ -214,6 +214,18 @@ def test_rejects_coroutine_functions() -> None:
         asynchronous(coroutine)
 
 
+def test_rejects_objects_with_asynchronous_call() -> None:
+    class Awaited:
+        async def __call__(self) -> None:
+            return None
+
+    with pytest.raises(AssertionError):
+        asynchronous(Awaited())
+
+    with pytest.raises(AssertionError):
+        asynchronous(partial(Awaited()))
+
+
 @asynchronous
 def _declared_before(value: "_DeclaredLater") -> "_DeclaredLater":  # noqa: UP037
     return value

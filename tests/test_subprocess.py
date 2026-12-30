@@ -529,7 +529,8 @@ async def test_stdin_buffer_is_discarded_when_escaped_child_holds_pipe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     undiscoverable(monkeypatch)
-    code = GRANDCHILD.format(after="pass")
+    # exits only once written to - gone before, it would leave nothing to buffer
+    code = GRANDCHILD.format(after="import os; os.read(0, 1)")
     child: int | None = None
     try:
         async with python(code, grace=0.05) as process:
@@ -2119,11 +2120,23 @@ async def test_defect_in_discovery_is_logged_and_cleanup_goes_on(
 
 @inspectable
 @pytest.mark.asyncio
-async def test_concurrent_stops_lose_no_discovery(caplog: pytest.LogCaptureFixture) -> None:
+async def test_concurrent_stops_lose_no_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     # each program exits once its stdin is closed and is reaped: the member it leaves behind is
-    # stopped only if the read before closing found it within the grace
+    # stopped only if the read before closing found it within the grace. A busy machine takes long
+    # to stop them all, so the grace is ample, and sharing the reads is told by their number
     release = asyncio.Event()
     pids: list[int] = []
+    reads: list[frozenset[str]] = []
+    original = processes_module._table  # noqa: SLF001
+
+    def read(markers: frozenset[str]) -> processes_module._Table:
+        reads.append(markers)
+        return original(markers)
+
+    monkeypatch.setattr(processes_module, "_table", read)
     # four descriptors per scope: above the default limit of macOS
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 1024), hard), hard))
@@ -2135,7 +2148,7 @@ async def test_concurrent_stops_lose_no_discovery(caplog: pytest.LogCaptureFixtu
             "/bin/sleep 60 & echo $!; exec /bin/cat",
             environment={},
             directory=os.getcwd(),
-            grace=GRACE,
+            grace=10.0,
         ) as process:
             pids.append(int(await process.stdout.readline()))
             await release.wait()
@@ -2156,6 +2169,7 @@ async def test_concurrent_stops_lose_no_discovery(caplog: pytest.LogCaptureFixtu
 
         assert [pid for pid in pids if alive(pid)] == []
         assert "discovery" not in caplog.text
+        assert len(reads) < len(tasks) / 2  # each stop reading on its own takes one at least
 
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

@@ -4,10 +4,11 @@ from collections.abc import Callable, Coroutine, Sequence
 from contextlib import suppress
 from datetime import timedelta
 from functools import wraps
-from inspect import iscoroutinefunction
 from itertools import chain
 from time import monotonic
 from typing import overload
+
+from haiway.helpers._callables import is_asynchronous
 
 __all__ = ("throttle",)
 
@@ -94,7 +95,7 @@ def throttle[**Args, Result](
     def _wrap(
         function: Callable[Args, Coroutine[None, None, Result]],
     ) -> Callable[Args, Coroutine[None, None, Result]]:
-        assert iscoroutinefunction(function)  # nosec: B101
+        assert is_asynchronous(function), "Throttle requires an async function"  # nosec: B101
         assert limit > 0, "Throttle limit has to be greater than 0"  # nosec: B101
         # reserved starts, kept sorted - the ones which can't limit a call anymore are
         # dropped as calls come, so a waiting call can give its reservation back
