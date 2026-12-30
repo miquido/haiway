@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum, StrEnum
 from importlib import import_module
+from importlib.util import find_spec
 from inspect import getsource
 from pathlib import Path
 from pkgutil import walk_packages
@@ -293,6 +294,10 @@ def missing_is_told_apart(
 
 def _declaring_states() -> Iterator[type[State]]:
     for module in walk_packages(haiway.__path__, prefix="haiway."):
+        # the exporter needs grpcio, which has no free-threaded build to install
+        if module.name == "haiway.opentelemetry" and find_spec("grpc") is None:
+            continue
+
         for value in vars(import_module(module.name)).values():
             if (
                 isinstance(value, type)
