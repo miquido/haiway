@@ -485,3 +485,37 @@ def test_cache_refuses_what_is_not_asynchronous() -> None:
     for caching in _CACHING:
         with raises(AssertionError):
             caching(abs)
+
+
+@mark.asyncio
+async def test_clearing_is_not_replaced_by_attribute_of_the_object() -> None:
+    cleared: list[object] = []
+
+    class Clearing(_Doubling):
+        def __init__(self) -> None:
+            super().__init__()
+            self.clear_cache: Callable[[], None] = lambda: cleared.append(self)
+
+    async def read(key: int) -> int | None:
+        return None
+
+    async def write(key: int, value: int) -> None: ...
+
+    async def clear(key: int | None) -> None:
+        cleared.append(key)
+
+    doubling: Clearing = Clearing()
+    local = cache(limit=1)(doubling)
+    await local(1)
+    await local.clear_cache()
+    await local(1)
+    assert doubling.calls == [1, 1]
+
+    external = cache_externally(
+        make_key=lambda value: value,
+        read=read,
+        write=write,
+        clear=clear,
+    )(Clearing())
+    await external.clear_cache(1)
+    assert cleared == [1]

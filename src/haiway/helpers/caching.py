@@ -248,6 +248,8 @@ class _LocalCache[**Args, Result]:
         # before anything is set here - it copies the attributes of the function, which may be
         # another cache, whose state would replace the one of this
         update_wrapper(self, function)
+        # the only method an attribute of the function could hide - others are read from the class
+        self.__dict__.pop("clear_cache", None)
         self._function: Callable[Args, Coroutine[None, None, Result]] = function
         self._cached: OrderedDict[Hashable, _CacheEntry[Result]] = OrderedDict()
         self._limit: int = limit
@@ -397,6 +399,8 @@ class _ExternalCache[**Args, Result, Key: Hashable]:
         # before anything is set here - it copies the attributes of the function, which may be
         # another cache, whose state would replace the one of this
         update_wrapper(self, function)
+        # the only method an attribute of the function could hide - others are read from the class
+        self.__dict__.pop("clear_cache", None)
         self._function: Callable[Args, Coroutine[None, None, Result]] = function
         self._make_key: CacheMakeKey[Args, Key] = make_key
         self._read: CacheRead[Key, Result] = read
