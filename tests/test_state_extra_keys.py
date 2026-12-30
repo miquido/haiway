@@ -5,7 +5,7 @@ import typing
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Annotated, Any, NotRequired, TypedDict, Unpack
+from typing import Annotated, Any, NotRequired, Self, TypedDict, Unpack, override
 
 import pytest
 
@@ -97,7 +97,8 @@ class Validating(State):
     value: int
 
     @classmethod
-    def validate(cls, value: Any) -> Validating:
+    @override
+    def validate(cls, value: object) -> Validating:
         received.append(value)
         return super().validate(value)
 
@@ -116,36 +117,68 @@ def _texts(error: BaseException) -> str:
     return " ".join(parts)
 
 
-def _from_mapping(cls: Any, payload: Any, ignore_extra: bool) -> Any:
+def _from_mapping[Read: State](
+    cls: type[Read],
+    payload: Mapping[str, Any],
+    ignore_extra: bool,
+) -> Read:
     return cls.from_mapping(payload, ignore_extra=ignore_extra)
 
 
-def _from_map(cls: Any, payload: Any, ignore_extra: bool) -> Any:
+def _from_map[Read: State](
+    cls: type[Read],
+    payload: Mapping[str, Any],
+    ignore_extra: bool,
+) -> Read:
     return cls.from_mapping(Map(payload), ignore_extra=ignore_extra)
 
 
-def _from_proxy(cls: Any, payload: Any, ignore_extra: bool) -> Any:
+def _from_proxy[Read: State](
+    cls: type[Read],
+    payload: Mapping[str, Any],
+    ignore_extra: bool,
+) -> Read:
     return cls.from_mapping(MappingProxyType(payload), ignore_extra=ignore_extra)
 
 
-def _from_json(cls: Any, payload: Any, ignore_extra: bool) -> Any:
+def _from_json[Read: State](
+    cls: type[Read],
+    payload: Mapping[str, Any],
+    ignore_extra: bool,
+) -> Read:
     return cls.from_json(json.dumps(payload), ignore_extra=ignore_extra)
 
 
-def _from_json_bytes(cls: Any, payload: Any, ignore_extra: bool) -> Any:
+def _from_json_bytes[Read: State](
+    cls: type[Read],
+    payload: Mapping[str, Any],
+    ignore_extra: bool,
+) -> Read:
     return cls.from_json(json.dumps(payload).encode(), ignore_extra=ignore_extra)
 
 
-def _from_json_decoder(cls: Any, payload: Any, ignore_extra: bool) -> Any:
+def _from_json_decoder[Read: State](
+    cls: type[Read],
+    payload: Mapping[str, Any],
+    ignore_extra: bool,
+) -> Read:
     return cls.from_json(json.dumps(payload), Reading, ignore_extra=ignore_extra)
 
 
-def _from_json_array(cls: Any, payload: Any, ignore_extra: bool) -> Any:
+def _from_json_array[Read: State](
+    cls: type[Read],
+    payload: Mapping[str, Any],
+    ignore_extra: bool,
+) -> Read:
     (result,) = cls.from_json_array(json.dumps([payload]), ignore_extra=ignore_extra)
     return result
 
 
-def _from_json_array_decoder(cls: Any, payload: Any, ignore_extra: bool) -> Any:
+def _from_json_array_decoder[Read: State](
+    cls: type[Read],
+    payload: Mapping[str, Any],
+    ignore_extra: bool,
+) -> Read:
     (result,) = cls.from_json_array(json.dumps([payload]), Reading, ignore_extra=ignore_extra)
     return result
 
@@ -308,9 +341,9 @@ scenarios = pytest.mark.parametrize(
 @entry_points
 def test_extra_keys_are_refused_by_default(
     decode: Callable[[Any, Any, bool], Any],
-    cls: Any,
-    clean: Any,
-    dirty: Any,
+    cls: object,
+    clean: object,
+    dirty: object,
 ) -> None:
     assert decode(cls, clean, False) is not None
 
@@ -324,9 +357,9 @@ def test_extra_keys_are_refused_by_default(
 @entry_points
 def test_extra_keys_are_ignored_on_request(
     decode: Callable[[Any, Any, bool], Any],
-    cls: Any,
-    clean: Any,
-    dirty: Any,
+    cls: object,
+    clean: object,
+    dirty: object,
 ) -> None:
     assert decode(cls, dirty, True) == decode(cls, clean, False)
     assert decode(cls, clean, True) == decode(cls, clean, False)
@@ -374,7 +407,7 @@ def test_missing_required_field_fails_either_way(
 )
 def test_invalid_value_of_known_key_fails_with_flag(
     decode: Callable[[Any, Any, bool], Any],
-    payload: Any,
+    payload: object,
 ) -> None:
     with pytest.raises(FAILURES) as exc:
         decode(Leaf, payload, True)
@@ -802,15 +835,15 @@ def test_extra_values_which_are_utf8_are_skipped(document: bytes) -> None:
     assert nstruct.from_json(Leaf, document, False, True) == Leaf(value=1)
 
 
-def _from_json_text(text: str) -> Any:
+def _from_json_text(text: str) -> object:
     return Leaf.from_json(text, ignore_extra=True)
 
 
-def _from_json_text_decoder(text: str) -> Any:
+def _from_json_text_decoder(text: str) -> object:
     return Leaf.from_json(text, Reading, ignore_extra=True)
 
 
-def _from_json_array_text(text: str) -> Any:
+def _from_json_array_text(text: str) -> object:
     return Leaf.from_json_array("[" + text, ignore_extra=True)
 
 
@@ -920,7 +953,7 @@ class Either(State):
     [_from_mapping, _from_json, _from_json_decoder, _from_json_array],
 )
 def test_first_matching_alternative_wins_when_extras_are_ignored(
-    decode: Callable[[Any, Any, bool], Any],
+    decode: Callable[[type[Either], Mapping[str, Any], bool], Either],
 ) -> None:
     # `other` is no attribute of First - ignored, it fits, so it wins over Second
     picked: Either = decode(Either, {"pick": {"kind": "second", "other": 3}}, True)
@@ -962,7 +995,7 @@ def test_repeated_key_in_a_union_is_read_as_the_standard_library_reads_it(
     document: str,
     ignore_extra: bool,
 ) -> None:
-    def outcome(decoder: Any) -> Any:
+    def outcome(decoder: tuple[type[json.JSONDecoder], ...]) -> object:
         try:
             return Choice.from_json(document, *decoder, ignore_extra=ignore_extra)
 
@@ -1114,12 +1147,15 @@ def test_typed_dict_reads_a_mapping_which_is_not_a_dict() -> None:
         def __init__(self, entries: dict[str, Any]) -> None:
             self.entries = entries
 
-        def __getitem__(self, key: str) -> Any:
+        @override
+        def __getitem__(self, key: str) -> object:
             return self.entries[key]
 
+        @override
         def __iter__(self) -> Iterator[str]:
             return iter(self.entries)
 
+        @override
         def __len__(self) -> int:
             return len(self.entries)
 
@@ -1156,7 +1192,9 @@ class OpenWrapper(State):
 
 
 @pytest.mark.parametrize("cls", [ClosedWrapper, OpenWrapper])
-def test_pep_728_typed_dicts_refuse_undeclared_keys_too(cls: Any) -> None:
+def test_pep_728_typed_dicts_refuse_undeclared_keys_too(
+    cls: type[ClosedWrapper | OpenWrapper],
+) -> None:
     # `extra_items` is not validated - what is undeclared is refused, or dropped on request
     assert cls.from_mapping({"details": {"code": 1}}).details == {"code": 1}
     with pytest.raises(ValidationError, match="Unexpected key 'extra' for"):
@@ -1220,8 +1258,8 @@ def test_class_validating_itself_is_handed_the_value_unchanged() -> None:
 # the flag is what one decode was asked for, nothing else
 
 
-def _decode_inner(value: Any) -> Leaf:
-    return Leaf.from_mapping(value)
+def _decode_inner(value: object) -> Leaf:
+    return Leaf.from_mapping(value)  # ty: ignore[invalid-argument-type]
 
 
 class Guarded(State):
@@ -1431,19 +1469,24 @@ def test_skipping_reads_what_the_standard_library_reads(seed: int) -> None:
 
 def test_typed_dict_keys_which_fail_to_be_read_raise_their_own_error() -> None:
     class Unreadable(Mapping[str, Any]):
-        def __getitem__(self, key: str) -> Any:
+        @override
+        def __getitem__(self, key: str) -> object:
             raise KeyError(key)
 
+        @override
         def __iter__(self) -> Iterator[str]:
             raise RuntimeError("no keys")
 
+        @override
         def __len__(self) -> int:
             return 1
 
     class Incomparable:
+        @override
         def __eq__(self, other: object) -> bool:
             raise RuntimeError("no comparison")
 
+        @override
         def __hash__(self) -> int:
             return 1
 
@@ -1488,7 +1531,8 @@ def test_extras_are_ignored_in_sets_and_recursive_aliases() -> None:
 
 
 class Multiplying(dict[str, Any]):
-    def __getitem__(self, key: str) -> Any:
+    @override
+    def __getitem__(self, key: str) -> object:
         return super().__getitem__(key) * 2
 
 
@@ -1506,7 +1550,7 @@ def test_typed_dict_reads_the_same_values_with_and_without_the_flag(ignore_extra
 def test_typed_dict_is_read_whole_before_the_values_are_validated() -> None:
     changed: list[str] = []
 
-    def change(value: Any) -> Any:
+    def change(value: object) -> object:
         details["note"] = "late"
         changed.append("done")
         return value
@@ -1612,7 +1656,8 @@ class Owning(State):
     value: int
 
     @classmethod
-    def validate(cls, value: Any) -> Owning:
+    @override
+    def validate(cls, value: object) -> Owning:
         received.append(value)
         return super().validate(value)
 
@@ -1705,7 +1750,8 @@ class ValidateOwner(State):
     inner: Inner
 
     @classmethod
-    def validate(cls, value: Any) -> ValidateOwner:
+    @override
+    def validate(cls, value: object) -> ValidateOwner:
         return super().validate(value)
 
 
@@ -1728,8 +1774,8 @@ BOUNDARIES: dict[str, tuple[Any, Any]] = {
 @entry_points
 def test_extras_below_a_class_deciding_for_itself_are_refused(
     decode: Callable[[Any, Any, bool], Any],
-    cls: Any,
-    payload: Any,
+    cls: object,
+    payload: object,
 ) -> None:
     for ignore_extra in (False, True):
         with pytest.raises(FAILURES) as exc:
@@ -1752,7 +1798,8 @@ def test_extras_beside_a_class_deciding_for_itself_are_still_ignored(
 
 class ValidatingMixin(State):
     @classmethod
-    def validate(cls, value: Any) -> Any:
+    @override
+    def validate(cls, value: object) -> Self:
         received.append(value)
         return super().validate(value)
 
@@ -1769,7 +1816,8 @@ class GenericValidating[Value](State):
     value: Value
 
     @classmethod
-    def validate(cls, value: Any) -> Any:
+    @override
+    def validate(cls, value: object) -> Self:
         received.append(value)
         return super().validate(value)
 
@@ -1785,9 +1833,9 @@ class GenericValidating[Value](State):
 )
 @pytest.mark.parametrize("ignore_extra", [False, True])
 def test_a_validate_which_is_inherited_or_has_no_attributes_is_called_for_json(
-    cls: Any,
+    cls: type[State],
     document: str,
-    expected: Any,
+    expected: object,
     ignore_extra: bool,
 ) -> None:
     received.clear()
@@ -1806,13 +1854,16 @@ class Counting(Mapping[str, Any]):
         self.entries = entries
         self.reads: list[str] = []
 
-    def __getitem__(self, key: str) -> Any:
+    @override
+    def __getitem__(self, key: str) -> object:
         self.reads.append(key)
         return self.entries[key]
 
+    @override
     def __iter__(self) -> Iterator[str]:
         return iter(self.entries)
 
+    @override
     def __len__(self) -> int:
         return len(self.entries)
 
@@ -1831,7 +1882,7 @@ def test_typed_dict_check_does_not_change_or_reread_what_it_is_given() -> None:
     assert dict(given) == {"code": 1}
 
     with pytest.raises(ValidationError):
-        Maybe.from_mapping({"pick": defaultdict(list, {"note": "n"})})
+        Maybe.from_mapping({"pick": defaultdict(list, {"note": "n"})})  # ty: ignore[no-matching-overload]
 
     missing: defaultdict[str, Any] = defaultdict(int)
     with pytest.raises(ValidationError, match="Value for 'code' is required"):
@@ -1881,9 +1932,9 @@ OPEN_TUPLES: tuple[str, ...] = (
     ids=OPEN_TUPLES,
 )
 def test_open_tuple_is_read_natively_with_the_flag(
-    cls: Any,
-    clean: Any,
-    dirty: Any,
+    cls: type[State],
+    clean: Mapping[str, Any],
+    dirty: object,
 ) -> None:
     read: Any = nstruct.from_json(cls, json.dumps(dirty), False, True)
     assert read is not None
@@ -1897,9 +1948,11 @@ def test_open_tuple_is_read_natively_with_the_flag(
 
 def test_typed_dict_check_raises_what_comparing_a_key_raises() -> None:
     class Incomparable:
+        @override
         def __eq__(self, other: object) -> bool:
             raise RuntimeError("no comparison")
 
+        @override
         def __hash__(self) -> int:
             return 1
 
@@ -1913,16 +1966,16 @@ def test_typed_dict_check_raises_what_comparing_a_key_raises() -> None:
 _BARE_TUPLE: Any = tuple
 _BARE_TYPING_TUPLE: Any = typing.Tuple  # noqa: UP006
 
-# declared by their annotations as values - a bare tuple is not a type argument for pyright
+# declared by their annotations as values - a bare tuple is not a type argument for a type checker
 BareMiddle: Any = type(
     "BareMiddle",
     (State,),
-    {"__annotations__": {"items": tuple[int, Unpack[_BARE_TUPLE], str]}},  # noqa: UP044
+    {"__annotations__": {"items": tuple[int, Unpack[_BARE_TUPLE], str]}},  # ty: ignore[invalid-type-form]  # noqa: UP044
 )
 BareTyping: Any = type(
     "BareTyping",
     (State,),
-    {"__annotations__": {"items": tuple[int, Unpack[_BARE_TYPING_TUPLE], str]}},  # noqa: UP044
+    {"__annotations__": {"items": tuple[int, Unpack[_BARE_TYPING_TUPLE], str]}},  # ty: ignore[invalid-type-form]  # noqa: UP044
 )
 
 
@@ -1936,7 +1989,7 @@ class EmptyMiddle(State):
     [(1, "x"), (1, 2, "x"), (1, None, 2.5, "y", "x")],
 )
 def test_bare_unpacked_tuple_stands_for_any_number_of_anything(
-    cls: Any,
+    cls: Any,  # noqa: ANN401 - a class made at runtime
     items: tuple[Any, ...],
 ) -> None:
     assert cls(items=items).items == items
@@ -1947,7 +2000,7 @@ def test_bare_unpacked_tuple_stands_for_any_number_of_anything(
 @pytest.mark.parametrize("cls", [BareMiddle, BareTyping], ids=["tuple", "typing.Tuple"])
 @pytest.mark.parametrize("items", [(1,), ("x", 2, "x"), (1, 2, 3)])
 def test_bare_unpacked_tuple_keeps_the_elements_around_it(
-    cls: Any,
+    cls: Callable[..., State],
     items: tuple[Any, ...],
 ) -> None:
     with pytest.raises(FAILURES):
@@ -1987,13 +2040,18 @@ class PlainTreeHolder(State):
 
 @pytest.mark.parametrize("cls", [UnpackedTreeHolder, PlainTreeHolder], ids=["unpacked", "plain"])
 @pytest.mark.parametrize("tree", [1, (), (1, (2,)), (1, ((2, (3,)),))])
-def test_tuple_of_a_recursive_alias_is_resolved(cls: Any, tree: Any) -> None:
+def test_tuple_of_a_recursive_alias_is_resolved(
+    cls: type[UnpackedTreeHolder | PlainTreeHolder],
+    tree: PlainTree,
+) -> None:
     assert cls(tree=tree).tree == tree
     assert cls.from_json(json.dumps({"tree": tree})).tree == tree
 
 
 @pytest.mark.parametrize("cls", [UnpackedTreeHolder, PlainTreeHolder], ids=["unpacked", "plain"])
 @pytest.mark.parametrize("tree", ["x", (1, "x"), (1, (2, ("x",)))])
-def test_tuple_of_a_recursive_alias_validates_its_elements(cls: Any, tree: Any) -> None:
+def test_tuple_of_a_recursive_alias_validates_its_elements(
+    cls: Callable[..., State], tree: object
+) -> None:
     with pytest.raises(FAILURES):
         cls(tree=tree)

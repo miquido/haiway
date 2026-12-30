@@ -82,7 +82,7 @@ class PostgresConfigurationRepository:
         )
         async def listing(
             config: type[Configuration] | None,
-            **extra: Any,
+            **extra: object,
         ) -> Sequence[str]:
             ctx.log_info("Listing configurations...")
             results: Sequence[PostgresRow] = (
@@ -104,7 +104,7 @@ class PostgresConfigurationRepository:
         async def loading[Config: Configuration](
             config: type[Config],
             identifier: str,
-            **extra: Any,
+            **extra: object,
         ) -> Config | None:
             ctx.log_info(f"Loading configuration for {identifier}...")
             loaded: PostgresRow | None = await Postgres.fetch_one(
@@ -138,7 +138,7 @@ class PostgresConfigurationRepository:
         async def defining(
             identifier: str,
             value: Configuration,
-            **extra: Any,
+            **extra: object,
         ) -> None:
             ctx.log_info(f"Defining configuration {identifier}...")
             await Postgres.execute(
@@ -154,7 +154,7 @@ class PostgresConfigurationRepository:
 
         async def removing(
             identifier: str,
-            **extra: Any,
+            **extra: object,
         ) -> None:
             ctx.log_info(f"Removing configuration {identifier}...")
             await Postgres.execute(

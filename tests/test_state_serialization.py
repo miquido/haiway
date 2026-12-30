@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, override
 from uuid import UUID
 
 from pytest import mark, param, raises
@@ -93,7 +93,8 @@ def test_from_json_accepts_bytes() -> None:
 
 def test_from_json_accepts_custom_decoder() -> None:
     class Decoder(json.JSONDecoder):
-        def decode(self, s: str, *args: Any, **kwargs: Any) -> Any:
+        @override
+        def decode(self, s: str, *args: object, **kwargs: object) -> object:
             return {"x": 7, "y": 8}
 
     assert Point.from_json("{}", decoder=Decoder) == Point(x=7, y=8)
@@ -114,7 +115,8 @@ def test_to_json_accepts_custom_encoder_for_unsupported_types() -> None:
         value: Any
 
     class Encoder(json.JSONEncoder):
-        def default(self, o: Any) -> Any:
+        @override
+        def default(self, o: object) -> object:
             if isinstance(o, Decimal):
                 return str(o)
 
@@ -164,7 +166,8 @@ def test_from_json_array_failures_are_value_errors(payload: str, message: str) -
 
 def test_from_json_array_accepts_custom_decoder() -> None:
     class Decoder(json.JSONDecoder):
-        def decode(self, s: str, *args: Any, **kwargs: Any) -> Any:
+        @override
+        def decode(self, s: str, *args: object, **kwargs: object) -> object:
             return [{"x": 1, "y": 2}]
 
     assert Point.from_json_array("[]", decoder=Decoder) == (Point(x=1, y=2),)
@@ -193,7 +196,7 @@ def test_to_mapping_non_recursive_keeps_nested_instances() -> None:
         param(memoryview(b"ab"), id="memoryview"),
     ],
 )
-def test_to_mapping_keeps_bytes_like_values_as_leaves(value: Any, recursive: bool) -> None:
+def test_to_mapping_keeps_bytes_like_values_as_leaves(value: object, recursive: bool) -> None:
     class Holder(State):
         payload: Any
         nested: tuple[Any, ...] = ()
@@ -338,7 +341,7 @@ def test_basic_object_json_matches_to_json() -> None:
     [Plain.ONE, Decimal("1.5"), object()],
     ids=["enum", "decimal", "object"],
 )
-def test_basic_object_refuses_unrepresentable_values_without_leaking(value: Any) -> None:
+def test_basic_object_refuses_unrepresentable_values_without_leaking(value: object) -> None:
     class Holder(State):
         item: Annotated[Any, Sensitive]
 
@@ -384,14 +387,14 @@ def test_basic_object_skips_missing_attributes() -> None:
         value: int | Missing
         other: int = 1
 
-    assert Holder().to_basic_object() == {"other": 1}
+    assert Holder().to_basic_object() == {"other": 1}  # ty: ignore[missing-argument]
 
 
 def test_basic_object_is_immutable() -> None:
     basic = Point(x=1, y=2).to_basic_object()
 
     with raises(Exception):  # noqa: B017
-        basic["x"] = 2  # pyright: ignore[reportIndexIssue]
+        basic["x"] = 2  # ty: ignore[invalid-assignment]
 
 
 # --- redaction --------------------------------------------------------------
@@ -508,16 +511,16 @@ def test_json_schema_of_bytes_is_a_base64_string() -> None:
 
 
 @mark.parametrize("annotation", [Set[int], frozenset[int], set[int]])
-def test_json_schema_of_sets_is_an_array(annotation: Any) -> None:
+def test_json_schema_of_sets_is_an_array(annotation: object) -> None:
     class Holder(State, serializable=True):
-        items: annotation  # pyright: ignore[reportInvalidTypeForm]
+        items: annotation  # ty: ignore[invalid-type-form]
 
     assert json.loads(Holder.json_schema())["properties"]["items"] == {
         "type": "array",
         "items": {"type": "integer"},
     }
 
-    holder = Holder(items={1, 2})  # pyright: ignore[reportCallIssue]
+    holder = Holder(items={1, 2})
     assert Holder.from_json(holder.to_json()) == holder
     assert sorted(json.loads(holder.to_json())["items"]) == [1, 2]
 
@@ -565,7 +568,7 @@ def test_timedelta_is_spelled_as_iso_duration_and_read_back(
 
     assert holder.to_basic_object() == {"span": spelled}
     assert json.loads(holder.to_json()) == {"span": spelled}
-    assert Holder(span=spelled).span == value  # pyright: ignore[reportArgumentType]
+    assert Holder(span=spelled).span == value  # ty: ignore[invalid-argument-type]
     assert Holder.from_json(holder.to_json()) == holder
     assert Holder.from_mapping(holder.to_basic_object()) == holder
 
@@ -587,7 +590,7 @@ def test_timedelta_reads_other_valid_iso_spellings(spelled: str, expected: timed
     class Holder(State):
         span: timedelta
 
-    assert Holder(span=spelled).span == expected  # pyright: ignore[reportArgumentType]
+    assert Holder(span=spelled).span == expected  # ty: ignore[invalid-argument-type]
 
 
 @mark.parametrize(
@@ -602,16 +605,16 @@ def test_timedelta_refuses_invalid_or_ambiguous_durations(spelled: str) -> None:
         span: timedelta
 
     with raises(ValidationError, match="ISO 8601 duration"):
-        Holder(span=spelled)  # pyright: ignore[reportArgumentType]
+        Holder(span=spelled)  # ty: ignore[invalid-argument-type]
 
 
 @mark.parametrize("value", [5, 1.5, None, b"PT5S"])
-def test_timedelta_refuses_other_types(value: Any) -> None:
+def test_timedelta_refuses_other_types(value: object) -> None:
     class Holder(State):
         span: timedelta
 
     with raises(ValidationError):
-        Holder(span=value)  # pyright: ignore[reportArgumentType]
+        Holder(span=value)  # ty: ignore[invalid-argument-type]
 
 
 def test_json_schema_of_timedelta_is_a_string() -> None:

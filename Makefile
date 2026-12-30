@@ -87,7 +87,7 @@ format:
 lint:
 	@uv run --frozen bandit -r $(SOURCES_PATH)
 	@uv run --frozen ruff check $(SOURCES_PATH) $(TESTS_PATH) $(BENCHMARKS_PATH)
-	@uv run --frozen pyright --project ./
+	@for platform in darwin linux win32; do uv run --frozen ty check --python-platform $$platform || exit 1; done
 
 # Format Markdown docs and README
 docs-format:

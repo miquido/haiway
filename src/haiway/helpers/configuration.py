@@ -1,5 +1,5 @@
 from collections.abc import MutableMapping, Sequence
-from typing import Any, Literal, Protocol, Self, overload, runtime_checkable
+from typing import Any, Literal, Protocol, Self, final, overload, runtime_checkable
 
 from haiway.attributes import State
 from haiway.context import ctx
@@ -117,17 +117,10 @@ class Configuration(State):
     async def load(
         cls,
         identifier: str | None = None,
-        **extra: Any,
-    ) -> Self | None: ...
-
-    @overload
-    @classmethod
-    async def load(
-        cls,
-        identifier: str | None = None,
         *,
         default: Self,
-        **extra: Any,
+        required: bool = False,
+        **extra: object,
     ) -> Self: ...
 
     @overload
@@ -136,9 +129,21 @@ class Configuration(State):
         cls,
         identifier: str | None = None,
         *,
+        default: Self | None = None,
         required: Literal[True],
-        **extra: Any,
+        **extra: object,
     ) -> Self: ...
+
+    @overload
+    @classmethod
+    async def load(
+        cls,
+        identifier: str | None = None,
+        *,
+        default: Self | None = None,
+        required: bool = False,
+        **extra: object,
+    ) -> Self | None: ...
 
     @classmethod
     async def load(
@@ -147,7 +152,7 @@ class Configuration(State):
         *,
         default: Self | None = None,
         required: bool = False,
-        **extra: Any,
+        **extra: object,
     ) -> Self | None:
         """
         Load the configuration from the repository of the current context.
@@ -164,7 +169,7 @@ class Configuration(State):
             Whether a missing configuration is an error - it is resolved from the context
             with ``ctx.state`` first, so a contextual instance, or one the class constructs
             without arguments, is used before ``ConfigurationMissing`` is raised.
-        **extra : Any
+        **extra : object
             Additional parameters passed to the loading backend.
 
         Returns
@@ -193,7 +198,7 @@ class ConfigurationListing(Protocol):
     async def __call__(
         self,
         config: type[Configuration] | None,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> Sequence[str]: ...
 
 
@@ -203,7 +208,7 @@ class ConfigurationLoading(Protocol):
         self,
         config: type[Config],
         identifier: str,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> Config | None: ...
 
 
@@ -213,7 +218,7 @@ class ConfigurationDefining(Protocol):
         self,
         identifier: str,
         value: Configuration,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> None: ...
 
 
@@ -222,11 +227,11 @@ class ConfigurationRemoving(Protocol):
     async def __call__(
         self,
         identifier: str,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - an implementation may name and type the options it takes
     ) -> None: ...
 
 
-def _configuration(value: Any, /) -> Configuration:
+def _configuration(value: object, /) -> Configuration:
     if isinstance(value, Configuration):
         return value
 
@@ -235,7 +240,7 @@ def _configuration(value: Any, /) -> Configuration:
 
 async def _empty_listing(
     config: type[Configuration] | None,
-    **extra: Any,
+    **extra: object,
 ) -> Sequence[str]:
     return ()
 
@@ -243,7 +248,7 @@ async def _empty_listing(
 async def _none_loading[Config: Configuration](
     config: type[Config],
     identifier: str,
-    **extra: Any,
+    **extra: object,
 ) -> Config | None:
     return None
 
@@ -251,18 +256,73 @@ async def _none_loading[Config: Configuration](
 async def _noop_defining(
     identifier: str,
     value: Configuration,
-    **extra: Any,
+    **extra: object,
 ) -> None:
     pass
 
 
 async def _noop_removing(
     identifier: str,
-    **extra: Any,
+    **extra: object,
 ) -> None:
     pass
 
 
+class _ConfigurationLoad(Protocol):
+    @overload
+    async def __call__[Config: Configuration](
+        self,
+        config: type[Config],
+        /,
+        *,
+        identifier: str | None = None,
+        default: Config,
+        required: bool = False,
+        **extra: object,
+    ) -> Config: ...
+    @overload
+    async def __call__[Config: Configuration](
+        self,
+        config: type[Config],
+        /,
+        *,
+        identifier: str | None = None,
+        default: Config | None = None,
+        required: Literal[True],
+        **extra: object,
+    ) -> Config: ...
+    @overload
+    async def __call__[Config: Configuration](
+        self,
+        config: type[Config],
+        /,
+        *,
+        identifier: str | None = None,
+        default: Config | None = None,
+        required: bool = False,
+        **extra: object,
+    ) -> Config | None: ...
+
+
+class _ConfigurationDefine(Protocol):
+    @overload
+    async def __call__(
+        self,
+        config: Configuration,
+        /,
+        **extra: object,
+    ) -> None: ...
+    @overload
+    async def __call__(
+        self,
+        config: str,
+        /,
+        value: Configuration,
+        **extra: object,
+    ) -> None: ...
+
+
+@final
 class ConfigurationRepository(State):
     """
     Repository of configurations, backed by replaceable functions.
@@ -289,7 +349,7 @@ class ConfigurationRepository(State):
     >>> async def load_file[Config: Configuration](
     ...     config: type[Config],
     ...     identifier: str,
-    ...     **extra: Any,
+    ...     **extra: object,
     ... ) -> Config | None:
     ...     path = Path("./configs") / f"{identifier}.json"
     ...     return config.from_json(path.read_text()) if path.exists() else None
@@ -345,7 +405,7 @@ class ConfigurationRepository(State):
 
         async def listing(
             config: type[Configuration] | None,
-            **extra: Any,
+            **extra: object,
         ) -> Sequence[str]:
             if config is None:
                 return tuple(storage.keys())
@@ -355,7 +415,7 @@ class ConfigurationRepository(State):
         async def loading[Config: Configuration](
             config: type[Config],
             identifier: str,
-            **extra: Any,
+            **extra: object,
         ) -> Config | None:
             stored: Configuration | None = storage.get(identifier, None)
             if stored is None:
@@ -371,13 +431,13 @@ class ConfigurationRepository(State):
         async def defining(
             identifier: str,
             value: Configuration,
-            **extra: Any,
+            **extra: object,
         ) -> None:
             storage[identifier] = value
 
         async def removing(
             identifier: str,
-            **extra: Any,
+            **extra: object,
         ) -> None:
             del storage[identifier]
 
@@ -389,24 +449,11 @@ class ConfigurationRepository(State):
             meta=Meta.of({"source": "volatile"}),
         )
 
-    @overload
-    @classmethod
-    async def configurations(
-        cls,
-        config: type[Configuration] | None = None,
-        **extra: Any,
-    ) -> Sequence[str]: ...
-    @overload
-    async def configurations(
-        self,
-        config: type[Configuration] | None = None,
-        **extra: Any,
-    ) -> Sequence[str]: ...
     @statemethod
     async def configurations(
         self,
         config: type[Configuration] | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> Sequence[str]:
         """
         List the identifiers of stored configurations.
@@ -415,7 +462,7 @@ class ConfigurationRepository(State):
         ----------
         config : type[Configuration] | None, default=None
             Lists only the configurations of this class when given.
-        **extra : Any
+        **extra : object
             Additional parameters passed to the listing backend.
 
         Returns
@@ -425,83 +472,7 @@ class ConfigurationRepository(State):
         """
         return await self.listing(config=config, **extra)
 
-    @overload
-    @classmethod
-    async def load[Config: Configuration](
-        cls,
-        config: type[Config],
-        /,
-        *,
-        identifier: str | None = None,
-        **extra: Any,
-    ) -> Config | None: ...
-    @overload
-    async def load[Config: Configuration](
-        self,
-        config: type[Config],
-        /,
-        *,
-        identifier: str | None = None,
-        **extra: Any,
-    ) -> Config | None: ...
-
-    @overload
-    @classmethod
-    async def load[Config: Configuration](
-        cls,
-        config: type[Config],
-        /,
-        *,
-        identifier: str | None = None,
-        default: Config,
-        **extra: Any,
-    ) -> Config: ...
-    @overload
-    async def load[Config: Configuration](
-        self,
-        config: type[Config],
-        /,
-        *,
-        identifier: str | None = None,
-        default: Config,
-        **extra: Any,
-    ) -> Config: ...
-
-    @overload
-    @classmethod
-    async def load[Config: Configuration](
-        cls,
-        config: type[Config],
-        /,
-        *,
-        identifier: str | None = None,
-        required: Literal[True],
-        **extra: Any,
-    ) -> Config: ...
-    @overload
-    async def load[Config: Configuration](
-        self,
-        config: type[Config],
-        /,
-        *,
-        identifier: str | None = None,
-        required: Literal[True],
-        **extra: Any,
-    ) -> Config: ...
-
-    @overload
-    @classmethod
-    async def load[Config: Configuration](
-        cls,
-        config: type[Config],
-        /,
-        *,
-        identifier: str | None,
-        default: Config | None,
-        required: bool,
-        **extra: Any,
-    ) -> Config | None: ...
-    @statemethod
+    @statemethod[_ConfigurationLoad]
     async def load[Config: Configuration](
         self,
         config: type[Config],
@@ -510,7 +481,7 @@ class ConfigurationRepository(State):
         identifier: str | None = None,
         default: Config | None = None,
         required: bool = False,
-        **extra: Any,
+        **extra: object,
     ) -> Config | None:
         """
         Load a configuration as the given class.
@@ -527,7 +498,7 @@ class ConfigurationRepository(State):
             Whether a missing configuration is an error - it is resolved from the context
             with ``ctx.state`` first, so a contextual instance, or one the class constructs
             without arguments, is used before ``ConfigurationMissing`` is raised.
-        **extra : Any
+        **extra : object
             Additional parameters passed to the loading backend.
 
         Returns
@@ -643,47 +614,13 @@ class ConfigurationRepository(State):
             )
             return None
 
-    @overload
-    @classmethod
-    async def define(
-        cls,
-        config: Configuration,
-        /,
-        **extra: Any,
-    ) -> None: ...
-    @overload
-    async def define(
-        self,
-        config: Configuration,
-        /,
-        **extra: Any,
-    ) -> None: ...
-
-    @overload
-    @classmethod
-    async def define(
-        cls,
-        config: str,
-        /,
-        value: Configuration,
-        **extra: Any,
-    ) -> None: ...
-    @overload
-    async def define(
-        self,
-        config: str,
-        /,
-        value: Configuration,
-        **extra: Any,
-    ) -> None: ...
-
-    @statemethod
+    @statemethod[_ConfigurationDefine]
     async def define(
         self,
         config: Configuration | str,
         /,
         value: Configuration | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         """
         Store a configuration in the repository.
@@ -697,7 +634,7 @@ class ConfigurationRepository(State):
             The configuration to store, or the identifier to store ``value`` under.
         value : Configuration | None, default=None
             The configuration to store - required with an identifier, refused otherwise.
-        **extra : Any
+        **extra : object
             Additional parameters passed to the defining backend.
 
         Raises
@@ -762,36 +699,21 @@ class ConfigurationRepository(State):
                 },
             )
 
-    @overload
-    @classmethod
-    async def remove[Config: Configuration](
-        cls,
-        identifier: type[Config] | str,
-        /,
-        **extra: Any,
-    ) -> None: ...
-    @overload
-    async def remove[Config: Configuration](
-        self,
-        identifier: type[Config] | str,
-        /,
-        **extra: Any,
-    ) -> None: ...
     @statemethod
-    async def remove[Config: Configuration](
+    async def remove(
         self,
-        identifier: type[Config] | str,
+        identifier: type[Configuration] | str,
         /,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         """
         Remove a configuration from the repository.
 
         Parameters
         ----------
-        identifier : type[Config] | str
+        identifier : type[Configuration] | str
             Class of the configuration, removed by its ``__qualname__``, or its identifier.
-        **extra : Any
+        **extra : object
             Additional parameters passed to the removing backend.
 
         Examples

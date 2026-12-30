@@ -1,6 +1,6 @@
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Any, override
 
 import pytest
 
@@ -69,12 +69,15 @@ def test_as_map() -> None:
 
 def test_as_map_accepts_custom_mappings() -> None:
     class Custom(Mapping[str, int]):
+        @override
         def __getitem__(self, key: str) -> int:
             return {"x": 1}[key]
 
+        @override
         def __iter__(self) -> Iterator[str]:
             return iter(("x",))
 
+        @override
         def __len__(self) -> int:
             return 1
 
@@ -108,12 +111,12 @@ def test_without_missing_typed_returns_same_content() -> None:
 
 
 @pytest.mark.parametrize("converter", [as_list, as_tuple, as_set, as_dict, as_map])
-def test_none_passthrough(converter: object) -> None:
-    assert converter(None) is None  # pyright: ignore[reportCallIssue]
+def test_none_passthrough(converter: Callable[[None], object]) -> None:
+    assert converter(None) is None
 
 
 @pytest.mark.parametrize("typed", [Mapping[str, Any], dict[str, Any]])
-def test_without_missing_typed_narrows_the_static_type_only(typed: Any) -> None:
+def test_without_missing_typed_narrows_the_static_type_only(typed: type[Mapping[str, Any]]) -> None:
     result = without_missing({"a": 1, "b": Missing}, typed=typed)
 
     assert type(result) is dict

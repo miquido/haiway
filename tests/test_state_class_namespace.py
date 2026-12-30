@@ -2,7 +2,7 @@ from annotationlib import ForwardRef
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
-from haiway.attributes.state import _attribute_annotations, _namespace_annotations  # pyright: ignore[reportPrivateUsage]
+from haiway.attributes.state import _attribute_annotations, _namespace_annotations
 
 _namespaces: dict[str, Mapping[str, Any]] = {}
 # resolved while the class is being created - as a metaclass sees them
@@ -25,7 +25,7 @@ class _Sample(metaclass=_Recording):
     first: int
     second: str = "x"
     shared: ClassVar[int] = 1
-    bare: ClassVar = 2  # pyright: ignore[reportMissingTypeArgument]
+    bare: ClassVar = 2
     __special__: int
     forward: _Later | None
 

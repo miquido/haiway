@@ -50,6 +50,7 @@ from haiway.attributes.annotations import (
 )
 from haiway.attributes.specification import type_specification
 from haiway.attributes.validation import Validator
+from tests.specifications import entries_at, node_at
 
 ANY_TYPES = [
     "string",
@@ -62,14 +63,14 @@ ANY_TYPES = [
 ]
 
 
-def specification_of(cls: type[State]) -> Any:
+def specification_of(cls: type[State]) -> Mapping[Any, Any]:
     # the specification of a class, without narrowing which of its shapes it is -
     # a test asserting the whole of it has no use for the narrowing anyway
-    return cls.__SPECIFICATION__
+    return entries_at(cls.__SPECIFICATION__)
 
 
-def properties_of(cls: type[State]) -> Any:
-    return specification_of(cls)["properties"]
+def properties_of(cls: type[State]) -> Mapping[Any, Any]:
+    return entries_at(cls.__SPECIFICATION__, "properties")
 
 
 def anchor_of(type_name: str) -> str:
@@ -330,7 +331,7 @@ def test_recursive_typed_dict_references_use_identifier() -> None:
     class Wrapper(State):
         node: NodeDict
 
-    node_spec = Wrapper.__SPECIFICATION__["properties"]["node"]
+    node_spec = entries_at(Wrapper.__SPECIFICATION__, "properties", "node")
     anchor = node_spec["$anchor"]
 
     assert anchor == anchor_of(NodeDict.__qualname__)
@@ -347,7 +348,7 @@ def test_non_recursive_typed_dict_has_no_identifier() -> None:
     class Wrapper(State):
         payload: SimpleDict
 
-    payload_spec = Wrapper.__SPECIFICATION__["properties"]["payload"]
+    payload_spec = entries_at(Wrapper.__SPECIFICATION__, "properties", "payload")
     assert "$anchor" not in payload_spec
 
 
@@ -379,16 +380,16 @@ def test_recursive_state_specification_accepts_its_own_payload() -> None:
         value: int = 0
         children: Sequence[Node] = ()
 
-    specification = Node.__SPECIFICATION__
+    specification = specification_of(Node)
     # the attribute referring back to the class resolves to a reference to it,
     # rather than to what the class was before it declared its own attributes -
     # an empty object closed to additional properties, refusing this very payload
     anchor = anchor_of(Node.__qualname__)
-    assert specification["properties"]["children"] == {  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert specification["properties"]["children"] == {
         "type": "array",
         "items": {"$ref": f"#{anchor}"},
     }
-    assert specification["$anchor"] == anchor  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert specification["$anchor"] == anchor
 
 
 def test_recursive_state_references_use_identifier_from_every_container() -> None:
@@ -397,9 +398,9 @@ def test_recursive_state_references_use_identifier_from_every_container() -> Non
         listed: Sequence[Node] = ()
         mapped: Mapping[str, Node] = Map()
 
-    specification = Node.__SPECIFICATION__
-    properties = specification["properties"]  # pyright: ignore[reportTypedDictNotRequiredAccess]
-    anchor = specification["$anchor"]  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    specification = specification_of(Node)
+    properties = specification["properties"]
+    anchor = specification["$anchor"]
 
     assert anchor == anchor_of(Node.__qualname__)
     assert {"$ref": f"#{anchor}"} in properties["alone"]["anyOf"]
@@ -415,7 +416,7 @@ def test_non_recursive_state_has_no_identifier() -> None:
         inner: Inner = Inner()
 
     assert "$anchor" not in Outer.__SPECIFICATION__
-    assert "$anchor" not in Outer.__SPECIFICATION__["properties"]["inner"]  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert "$anchor" not in entries_at(Outer.__SPECIFICATION__, "properties", "inner")
 
 
 def test_recursive_state_with_unrepresentable_attribute_is_not_serializable() -> None:
@@ -430,7 +431,7 @@ def test_any_specification_accepts_every_json_value() -> None:
     class Example(State):
         value: Any
 
-    assert properties_of(Example)["value"] == {"type": ANY_TYPES}  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert properties_of(Example)["value"] == {"type": ANY_TYPES}
 
 
 def test_literal_of_one_type_names_it() -> None:
@@ -443,16 +444,16 @@ def test_literal_of_one_type_names_it() -> None:
     class Boolean(State):
         value: Literal[True]
 
-    assert properties_of(Textual)["value"] == {  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert properties_of(Textual)["value"] == {
         "type": "string",
         "enum": ["one", "other"],
     }
-    assert properties_of(Numeric)["value"] == {  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert properties_of(Numeric)["value"] == {
         "type": "integer",
         "enum": [1, 2],
     }
     # a JSON boolean is not a JSON integer, no matter that `bool` is an `int`
-    assert properties_of(Boolean)["value"] == {  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert properties_of(Boolean)["value"] == {
         "type": "boolean",
         "enum": [True],
     }
@@ -460,12 +461,12 @@ def test_literal_of_one_type_names_it() -> None:
 
 def test_literal_of_mixed_types_names_only_the_values() -> None:
     class Example(State):
-        value: Literal["one", 2, None]
+        value: Literal["one", 2, None]  # noqa: PYI061 - the spelling under test
 
     # naming a single type would refuse the values of the other ones - the enum
     # is what makes the type unnecessary here
     assert Example.__SERIALIZABLE__ is True
-    assert properties_of(Example)["value"] == {"enum": ["one", 2, None]}  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert properties_of(Example)["value"] == {"enum": ["one", 2, None]}
 
 
 def test_union_of_the_same_type_names_it_once() -> None:
@@ -475,7 +476,7 @@ def test_union_of_the_same_type_names_it_once() -> None:
         value: Null | None = None
 
     # a type can be named only once within a list of types
-    assert properties_of(Example)["value"] == {"type": "null"}  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert properties_of(Example)["value"] == {"type": "null"}
 
 
 def test_union_of_overlapping_alternatives_accepts_any_of_them() -> None:
@@ -484,7 +485,7 @@ def test_union_of_overlapping_alternatives_accepts_any_of_them() -> None:
 
     # both alternatives accept an empty array, which the annotation validates -
     # requiring exactly one of them to match would refuse it
-    assert properties_of(Example)["value"] == {  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert properties_of(Example)["value"] == {
         "anyOf": [
             {"type": "array", "items": {"type": "integer"}},
             {"type": "array", "items": {"type": "string"}},
@@ -584,7 +585,7 @@ def test_nested_state_describes_itself_and_attribute_description_wins() -> None:
     properties = specification_of(_DescribedHolder)["properties"]
     assert properties["plain"]["description"] == "Settings of the assistant"
     assert properties["own"]["description"] == "Own description"
-    assert _Described.__SPECIFICATION__["description"] == "Settings of the assistant"
+    assert node_at(_Described.__SPECIFICATION__, "description") == "Settings of the assistant"
 
 
 def test_specialization_keeps_description() -> None:
@@ -608,7 +609,7 @@ def test_container_description_leaves_the_one_of_its_elements() -> None:
     assert properties["values"]["additionalProperties"]["description"] == (
         "Settings of the assistant"
     )
-    assert _Described.__SPECIFICATION__["description"] == "Settings of the assistant"
+    assert node_at(_Described.__SPECIFICATION__, "description") == "Settings of the assistant"
 
 
 class _Mode(StrEnum):
@@ -653,7 +654,7 @@ def _every_attribute() -> Mapping[type[Any], Any]:
         TypedDictAttribute(base=dict, attributes={}),
         UUIDAttribute(),
         UnionAttribute(base=int | str, alternatives=(string, IntegerAttribute())),
-        ValidableAttribute(attribute=string, validating=Validator(lambda value: value)),
+        ValidableAttribute(attribute=string, validating=Validator(lambda value: value)),  # ty: ignore[invalid-argument-type]
     )
     return {type(instance): instance for instance in instances}
 
@@ -681,4 +682,4 @@ def test_unknown_attribute_annotation_is_refused() -> None:
         metadata: AttributeMetadata = AttributeMetadata()
 
     with pytest.raises(TypeError, match="Unknown"):
-        type_specification(Unknown())  # pyright: ignore[reportArgumentType]
+        type_specification(Unknown())  # ty: ignore[invalid-argument-type]

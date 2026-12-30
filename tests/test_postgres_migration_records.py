@@ -1,5 +1,5 @@
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -15,8 +15,8 @@ from haiway.postgres.state import (
     MIGRATION_COMPLETION_STATEMENT,
     Postgres,
     PostgresConnection,
-    _Migration,  # pyright: ignore[reportPrivateUsage]
-    _verify_migration_records,  # pyright: ignore[reportPrivateUsage]
+    _Migration,
+    _verify_migration_records,
 )
 from haiway.postgres.types import PostgresRow, PostgresValue
 
@@ -64,14 +64,14 @@ def _postgres(
         return "FAKE"
 
     @asynccontextmanager
-    async def acquire() -> AsyncIterator[PostgresConnection]:
+    async def acquire() -> AsyncGenerator[PostgresConnection]:
         yield PostgresConnection(
             statement_fetching=fetch,
             statement_executing=execute,
             transaction_preparing=_FakeTransaction,
         )
 
-    return Postgres(connection_acquiring=acquire)
+    return Postgres(connection_acquiring=acquire)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.asyncio
@@ -165,7 +165,7 @@ def _applied(
     checksum: str | None,
 ) -> PostgresRow:
     return PostgresRow(
-        _Record({"identifier": identifier, "checksum": checksum}),  # pyright: ignore[reportArgumentType]
+        _Record({"identifier": identifier, "checksum": checksum}),  # ty: ignore[invalid-argument-type] - a fake
     )
 
 
@@ -259,14 +259,14 @@ async def test_applied_migrations_are_fetched_with_their_bookkeeping() -> None:
         return "FAKE"
 
     @asynccontextmanager
-    async def acquire() -> AsyncIterator[PostgresConnection]:
+    async def acquire() -> AsyncGenerator[PostgresConnection]:
         yield PostgresConnection(
             statement_fetching=fetch,
             statement_executing=execute,
             transaction_preparing=_FakeTransaction,
         )
 
-    postgres = Postgres(connection_acquiring=acquire)
+    postgres = Postgres(connection_acquiring=acquire)  # ty: ignore[invalid-argument-type]
     async with ctx.scope("postgres-migrations-applied", postgres):
         await postgres.execute_migrations([])
 

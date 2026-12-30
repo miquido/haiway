@@ -248,8 +248,8 @@ OUT_OF_RANGE_PERIODS = (
 OUT_OF_RANGE_PAGE_LIMITS = (MINIMUM_PAGE_LIMIT - 1, -1, MAXIMUM_PAGE_LIMIT + 1)
 
 
-def schedule_put(**changes: Any) -> JobSchedulePut:
-    return JobSchedulePut(**{"key": "k", "name": "a", "argument": "{}", "period": 60.0, **changes})
+def schedule_put(**changes: object) -> JobSchedulePut:
+    return JobSchedulePut(**{"key": "k", "name": "a", "argument": "{}", "period": 60.0, **changes})  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize(

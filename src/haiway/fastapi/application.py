@@ -18,7 +18,7 @@ def application(
     routers: Iterable[APIRouter] = (),
     middleware: Iterable[Middleware] = (),
     exception_handler: ExceptionHandler | None = None,
-    **extra: Any,
+    **extra: Any,  # noqa: ANN401 - passed as they are to the constructor of the library
 ) -> FastAPI:
     """Prepare a FastAPI application handling requests within Haiway contexts.
 

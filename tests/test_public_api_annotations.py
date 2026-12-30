@@ -151,7 +151,7 @@ def test_field_named_attribute_annotations_is_refused() -> None:
     with pytest.raises(TypeError, match="attribute_annotations"):
 
         class Example(State):
-            attribute_annotations: Annotated[int, Unit("n")]
+            attribute_annotations: Annotated[int, Unit("n")]  # ty: ignore[incompatible-attribute-override]
 
 
 class Customer(State):

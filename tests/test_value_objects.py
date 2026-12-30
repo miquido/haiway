@@ -27,12 +27,12 @@ def _objects() -> list[Any]:
 
 
 @pytest.mark.parametrize("instance", _objects(), ids=lambda value: type(value).__name__)
-def test_value_objects_reject_modification(instance: Any) -> None:
+def test_value_objects_reject_modification(instance: object) -> None:
     with pytest.raises(AttributeError):
-        instance.attribute = 1
+        instance.attribute = 1  # ty: ignore[missing-attribute]
 
     with pytest.raises(AttributeError):
-        del instance.attribute
+        del instance.attribute  # ty: ignore[missing-attribute]
 
 
 @pytest.mark.parametrize(
@@ -43,7 +43,7 @@ def test_value_objects_reject_modification(instance: Any) -> None:
     ],
     ids=["constant", "computed"],
 )
-def test_defaults_refuse_modification_of_their_fields(default: Any, field: str) -> None:
+def test_defaults_refuse_modification_of_their_fields(default: object, field: str) -> None:
     declared: Any = getattr(default, field)
 
     with pytest.raises(AttributeError):
@@ -92,7 +92,7 @@ def test_default_helper_with_factory_builds_computed_default() -> None:
     "making",
     [
         lambda: Alias(""),
-        lambda: Specification({}),  # pyright: ignore[reportArgumentType]
+        lambda: Specification({}),  # ty: ignore[invalid-argument-type]
     ],
     ids=[
         "empty alias",

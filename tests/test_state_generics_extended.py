@@ -27,6 +27,7 @@ from haiway.attributes.generics import (
     parameter_variances,
 )
 from haiway.attributes.validation import ValidationError
+from tests.specifications import node_at
 
 
 class Animal: ...
@@ -51,17 +52,17 @@ def test_defaulted_parameter_may_be_left_out() -> None:
 
 def test_default_is_validated_like_the_argument_it_stands_for() -> None:
     with pytest.raises(ValidationError):
-        Pair[int](first=1, second=2.5)  # pyright: ignore[reportArgumentType]
+        Pair[int](first=1, second=2.5)  # ty: ignore[invalid-argument-type]
 
 
 def test_default_does_not_make_a_required_parameter_optional() -> None:
     with pytest.raises(TypeError, match="takes 2 type arguments"):
-        Pair[()]  # pyright: ignore[reportInvalidTypeArguments]
+        Pair[()]  # ty: ignore[invalid-type-arguments]
 
 
 def test_too_many_arguments_are_refused_with_defaults_declared() -> None:
     with pytest.raises(TypeError, match="takes 2 type arguments, 3 given"):
-        Pair[int, str, bytes]  # pyright: ignore[reportInvalidTypeArguments]
+        Pair[int, str, bytes]  # ty: ignore[invalid-type-arguments]
 
 
 def test_default_respects_the_bound() -> None:
@@ -71,7 +72,7 @@ def test_default_respects_the_bound() -> None:
     assert Bounded[Dog].__args__ == (Dog,)
 
     with pytest.raises(TypeError, match="bound to"):
-        Bounded[int]  # pyright: ignore[reportInvalidTypeArguments]
+        Bounded[int]  # ty: ignore[invalid-type-arguments]
 
 
 # bounds and constraints relate types as validation does - a bool is no int and a datetime
@@ -140,10 +141,10 @@ def test_variadic_parameter_binds_the_arguments_in_order() -> None:
 
 def test_variadic_parameter_validates_each_position() -> None:
     with pytest.raises(ValidationError):
-        Row[int, str](cells=("a", 1))  # pyright: ignore[reportArgumentType]
+        Row[int, str](cells=("a", 1))  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        Row[int, str](cells=(1,))  # pyright: ignore[reportArgumentType]
+        Row[int, str](cells=(1,))  # ty: ignore[invalid-argument-type]
 
 
 def test_variadic_parameter_accepts_no_arguments() -> None:
@@ -166,13 +167,13 @@ def test_variadic_parameter_next_to_others() -> None:
     assert Mixed[int](head=1, tail=()).tail == ()
 
     with pytest.raises(TypeError, match="at least 1"):
-        Mixed[()]  # pyright: ignore[reportInvalidTypeArguments]
+        Mixed[()]  # ty: ignore[invalid-type-arguments]
 
 
 def test_variadic_variants_follow_the_subclass_relation_per_position() -> None:
-    assert issubclass(Row[Dog, int], Row[Animal, int])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Row[Animal, int], Row[Dog, int])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Row[Dog], Row[Animal, int])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Row[Dog, int], Row[Animal, int])
+    assert not issubclass(Row[Animal, int], Row[Dog, int])
+    assert not issubclass(Row[Dog], Row[Animal, int])
 
 
 def test_variadic_variant_serializes_and_reads_back() -> None:
@@ -206,7 +207,7 @@ def test_parameter_specification_variant_holds_a_callable() -> None:
 
 def test_parameter_specification_refuses_what_is_not_a_signature() -> None:
     with pytest.raises(TypeError, match="ParamSpec"):
-        Handler[int, bool]  # pyright: ignore[reportInvalidTypeArguments]
+        Handler[int, bool]  # ty: ignore[invalid-type-arguments]
 
 
 # declared and inferred variance
@@ -225,13 +226,13 @@ class Source(State, Generic[Co_co]):  # noqa: UP046
 
 
 def test_declared_contravariance_reverses_the_relation() -> None:
-    assert issubclass(Sink[Animal], Sink[Dog])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Sink[Dog], Sink[Animal])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Sink[Animal], Sink[Dog])
+    assert not issubclass(Sink[Dog], Sink[Animal])
 
 
 def test_declared_covariance_follows_the_arguments() -> None:
-    assert issubclass(Source[Dog], Source[Animal])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Source[Animal], Source[Dog])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Source[Dog], Source[Animal])
+    assert not issubclass(Source[Animal], Source[Dog])
 
 
 def test_inferred_variance_follows_where_the_parameter_is_used() -> None:
@@ -245,15 +246,15 @@ def test_inferred_variance_follows_where_the_parameter_is_used() -> None:
         make: Callable[[], T]
         take: Callable[[T], None]
 
-    assert issubclass(Producer[Dog], Producer[Animal])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Producer[Animal], Producer[Dog])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Producer[Dog], Producer[Animal])
+    assert not issubclass(Producer[Animal], Producer[Dog])
 
-    assert issubclass(Consumer[Animal], Consumer[Dog])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Consumer[Dog], Consumer[Animal])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Consumer[Animal], Consumer[Dog])
+    assert not issubclass(Consumer[Dog], Consumer[Animal])
 
-    assert not issubclass(Both[Dog], Both[Animal])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Both[Animal], Both[Dog])  # pyright: ignore[reportArgumentType]
-    assert issubclass(Both[Dog], Both[Dog])  # pyright: ignore[reportArgumentType]
+    assert not issubclass(Both[Dog], Both[Animal])
+    assert not issubclass(Both[Animal], Both[Dog])
+    assert issubclass(Both[Dog], Both[Dog])
 
 
 def test_inferred_variance_of_a_plain_attribute_is_covariant() -> None:
@@ -261,21 +262,21 @@ def test_inferred_variance_of_a_plain_attribute_is_covariant() -> None:
         value: T
         many: tuple[T, ...]
 
-    assert issubclass(Plain[Dog], Plain[Animal])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Plain[Animal], Plain[Dog])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Plain[Dog], Plain[Animal])
+    assert not issubclass(Plain[Animal], Plain[Dog])
 
 
 def test_variance_decides_where_a_variant_is_accepted_as_an_attribute() -> None:
     class Holder(State):
-        sink: Sink[Dog]  # pyright: ignore[reportInvalidTypeArguments]
+        sink: Sink[Dog]
 
-    wide: Any = Sink[Animal](put=lambda _: None)  # pyright: ignore[reportInvalidTypeArguments]
-    narrow: Any = Sink[Dog](put=lambda _: None)  # pyright: ignore[reportInvalidTypeArguments]
+    wide: Any = Sink[Animal](put=lambda _: None)
+    narrow: Any = Sink[Dog](put=lambda _: None)
 
     assert Holder(sink=wide).sink is wide
 
     class Strict(State):
-        sink: Sink[Animal]  # pyright: ignore[reportInvalidTypeArguments]
+        sink: Sink[Animal]
 
     assert Strict(sink=wide).sink is wide
 
@@ -288,9 +289,9 @@ def test_variance_decides_where_a_variant_is_accepted_as_an_attribute() -> None:
 
 def test_open_parameters_make_an_alias_rather_than_a_variant() -> None:
     class Outer[T](State):
-        inner: Row[T, int]  # pyright: ignore[reportInvalidTypeArguments]
+        inner: Row[T, int]
 
-    value = Outer[str](inner=Row[str, int](cells=("a", 1)))  # pyright: ignore[reportArgumentType]
+    value = Outer[str](inner=Row[str, int](cells=("a", 1)))
 
     assert value.inner.cells == ("a", 1)
 
@@ -307,24 +308,24 @@ def test_default_may_refer_to_an_earlier_parameter() -> None:
     assert Twin[int](first=1, second=2).second == 2
 
     with pytest.raises(ValidationError):
-        Twin[int](first=1, second="x")  # pyright: ignore[reportArgumentType]
+        Twin[int](first=1, second="x")  # ty: ignore[invalid-argument-type]
 
 
 def test_open_variadic_parameter_is_given_to_the_nested_generic() -> None:
     class Outer[*Ts](State):
-        inner: Row[*Ts]  # pyright: ignore[reportInvalidTypeArguments]
+        inner: Row[*Ts]
 
-    value = Outer[int, str](inner=Row[int, str](cells=(1, "a")))  # pyright: ignore[reportArgumentType]
+    value = Outer[int, str](inner=Row[int, str](cells=(1, "a")))
 
     assert value.inner.cells == (1, "a")
 
     with pytest.raises(ValidationError):
-        Outer[int, str](inner=Row[str, str](cells=("a", "b")))  # pyright: ignore[reportArgumentType]
+        Outer[int, str](inner=Row[str, str](cells=("a", "b")))  # ty: ignore[invalid-argument-type]
 
 
 def test_open_parameter_specification_is_given_to_the_nested_generic() -> None:
     class Outer[**P](State):
-        handler: Handler[P, int]  # pyright: ignore[reportInvalidTypeArguments]
+        handler: Handler[P, int]
 
     accepted = Handler[[int], int](call=lambda value: value)
     refused = Handler[[str], int](call=lambda _: 1)
@@ -332,7 +333,7 @@ def test_open_parameter_specification_is_given_to_the_nested_generic() -> None:
     assert Outer[[int]](handler=accepted).handler is accepted
 
     with pytest.raises(ValidationError):
-        Outer[[int]](handler=refused)
+        Outer[[int]](handler=refused)  # ty: ignore[invalid-argument-type]
 
 
 def test_lone_parameter_specification_may_be_written_without_a_list() -> None:
@@ -345,10 +346,10 @@ def test_lone_parameter_specification_may_be_written_without_a_list() -> None:
 
 def test_variance_is_taken_through_a_nested_generic_state() -> None:
     class Wrapper[T](State):
-        sink: Sink[T]  # pyright: ignore[reportInvalidTypeArguments]
+        sink: Sink[T]
 
-    assert issubclass(Wrapper[Animal], Wrapper[Dog])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Wrapper[Dog], Wrapper[Animal])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Wrapper[Animal], Wrapper[Dog])
+    assert not issubclass(Wrapper[Dog], Wrapper[Animal])
 
 
 # an unspecialized generic stands for the defaults of its parameters (PEP 696)
@@ -361,7 +362,7 @@ def test_unspecialized_generic_validates_against_the_defaults() -> None:
     assert Box(value=1).value == 1
 
     with pytest.raises(ValidationError):
-        Box(value="x")  # pyright: ignore[reportArgumentType]
+        Box(value="x")
 
     assert Box[str](value="x").value == "x"
 
@@ -382,7 +383,7 @@ def test_unspecialized_generic_mixes_defaulted_and_open_parameters() -> None:
     assert Mixed(first=object(), second="x").second == "x"
 
     with pytest.raises(ValidationError):
-        Mixed(first=1, second=2)  # pyright: ignore[reportArgumentType]
+        Mixed(first=1, second=2)
 
 
 def test_unspecialized_default_refers_to_an_earlier_parameter() -> None:
@@ -393,7 +394,7 @@ def test_unspecialized_default_refers_to_an_earlier_parameter() -> None:
     assert Chain(first=1, second=2).second == 2
 
     with pytest.raises(ValidationError):
-        Chain(first=1, second="x")  # pyright: ignore[reportArgumentType]
+        Chain(first=1, second="x")
 
 
 def test_unspecialized_default_applies_to_variadic_and_signature_parameters() -> None:
@@ -403,7 +404,7 @@ def test_unspecialized_default_applies_to_variadic_and_signature_parameters() ->
     assert Tail(cells=(1, "a")).cells == (1, "a")
 
     with pytest.raises(ValidationError):
-        Tail(cells=("a", 1))  # pyright: ignore[reportArgumentType]
+        Tail(cells=("a", 1))
 
 
 def test_unspecialized_defaulted_class_is_not_its_default_variant() -> None:
@@ -422,13 +423,13 @@ def test_unspecialized_variadic_parameter_keeps_the_elements_around_it() -> None
     assert Framed(cells=(1, None, 2.5, "z")).cells == (1, None, 2.5, "z")
 
     with pytest.raises(ValidationError):
-        Framed(cells=("s", "z"))  # pyright: ignore[reportArgumentType]
+        Framed(cells=("s", "z"))  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        Framed(cells=(1, 2))  # pyright: ignore[reportArgumentType]
+        Framed(cells=(1, 2))  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        Framed(cells=(1,))  # pyright: ignore[reportArgumentType]
+        Framed(cells=(1,))  # ty: ignore[invalid-argument-type]
 
     assert Framed[bytes](cells=(1, b"x", "z")).cells == (1, b"x", "z")
 
@@ -610,14 +611,14 @@ def test_signature_parameter_of_a_callable_is_contravariant() -> None:
         call: Callable[P, None]
 
     # a receiver of any animal is a receiver of a dog
-    assert issubclass(Receiver[[Animal]], Receiver[[Dog]])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Receiver[[Dog]], Receiver[[Animal]])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Receiver[[Animal]], Receiver[[Dog]])
+    assert not issubclass(Receiver[[Dog]], Receiver[[Animal]])
 
 
 def test_specialized_instance_check_trusts_the_construction() -> None:
     checks: list[Any] = []
 
-    def verify(value: Any) -> Any:
+    def verify(value: object) -> object:
         checks.append(value)
         return value
 
@@ -627,9 +628,9 @@ def test_specialized_instance_check_trusts_the_construction() -> None:
     box = Box[int](value=1)
     checks.clear()
 
-    assert isinstance(box, Box[int])  # pyright: ignore[reportArgumentType]
+    assert isinstance(box, Box[int])
     assert checks == []  # nothing is verified again - the instance can't have changed
-    assert not isinstance(Box[str](value="x"), Box[int])  # pyright: ignore[reportArgumentType]
+    assert not isinstance(Box[str](value="x"), Box[int])
 
 
 # what a type alias and a Concatenate say about a parameter
@@ -641,16 +642,16 @@ def test_variance_is_read_through_a_type_alias() -> None:
     class Wrapped[T](State):
         call: Callback[T]
 
-    assert issubclass(Wrapped[Animal], Wrapped[Dog])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Wrapped[Dog], Wrapped[Animal])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Wrapped[Animal], Wrapped[Dog])
+    assert not issubclass(Wrapped[Dog], Wrapped[Animal])
 
 
 def test_variance_is_read_through_a_concatenate() -> None:
     class Prefixed[**P](State):
         call: Callable[Concatenate[int, P], None]
 
-    assert issubclass(Prefixed[[Animal]], Prefixed[[Dog]])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Prefixed[[Dog]], Prefixed[[Animal]])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Prefixed[[Animal]], Prefixed[[Dog]])
+    assert not issubclass(Prefixed[[Dog]], Prefixed[[Animal]])
 
 
 def test_variance_is_taken_through_a_nested_generic_with_a_variadic_parameter() -> None:
@@ -661,8 +662,8 @@ def test_variance_is_taken_through_a_nested_generic_with_a_variadic_parameter() 
         inner: Consuming[int, str, T]
 
     assert parameter_variances(Wrapper) == {"T": "contra"}
-    assert issubclass(Wrapper[Animal], Wrapper[Dog])  # pyright: ignore[reportArgumentType]
-    assert not issubclass(Wrapper[Dog], Wrapper[Animal])  # pyright: ignore[reportArgumentType]
+    assert issubclass(Wrapper[Animal], Wrapper[Dog])
+    assert not issubclass(Wrapper[Dog], Wrapper[Animal])
 
 
 def test_argument_variances_follow_the_arguments_around_a_variadic_parameter() -> None:
@@ -692,7 +693,7 @@ def test_recursion_keys_of_specializations_are_stable() -> None:
     class Node[T](State):
         value: T
 
-    def key() -> Any:
+    def key() -> Any:  # noqa: ANN401 - of a private class
         return type_key(
             Node,
             (
@@ -773,7 +774,7 @@ def test_annotated_parameter_keeps_its_alias(aliased: type[_Aliased[int]]) -> No
 
 
 def test_annotated_parameter_keeps_its_description() -> None:
-    assert _Described[int].__SPECIFICATION__["properties"]["value"] == {
+    assert node_at(_Described[int].__SPECIFICATION__, "properties", "value") == {
         "type": "integer",
         "description": "the value",
     }
@@ -792,13 +793,13 @@ def test_special_forms_wrapping_a_parameter_resolve_it() -> None:
     held = _HoldsPartial[int](payload={"required": 1})
     assert held.payload == {"required": 1}
     with pytest.raises(ValidationError):
-        _HoldsPartial[int](payload={"required": "one"})  # pyright: ignore[reportArgumentType]
+        _HoldsPartial[int](payload={"required": "one"})  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        _HoldsPartial[int](payload={"required": 1, "optional": "one"})  # pyright: ignore[reportArgumentType]
+        _HoldsPartial[int](payload={"required": 1, "optional": "one"})  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        _HoldsPartial[int](payload={"optional": 1})  # pyright: ignore[reportArgumentType]
+        _HoldsPartial[int](payload={"optional": 1})  # ty: ignore[invalid-argument-type]
 
 
 class _Collections[T](State):
@@ -841,7 +842,7 @@ def test_collections_of_a_parameter_accept_matching_elements() -> None:
 def test_typed_dict_collection_of_a_parameter_validates_its_elements() -> None:
     assert _HoldsItems(payload={"items": [1]}).payload == {"items": (1,)}
     with pytest.raises(ValidationError):
-        _HoldsItems(payload={"items": ["one"]})  # pyright: ignore[reportArgumentType]
+        _HoldsItems(payload={"items": ["one"]})  # ty: ignore[invalid-argument-type]
 
 
 # the variances of a generic are kept as a whole, never filled in a part at a time

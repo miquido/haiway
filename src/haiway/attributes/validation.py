@@ -1,12 +1,5 @@
 from collections.abc import Sequence
-from typing import (
-    Any,
-    NoReturn,
-    Protocol,
-    Self,
-    final,
-    runtime_checkable,
-)
+from typing import Any, NoReturn, Protocol, Self, final, override, runtime_checkable
 
 from haiway.types import assign
 
@@ -31,7 +24,8 @@ class Validating[Type](Protocol):
 
     def __call__(
         self,
-        value: Any,
+        value: Any,  # noqa: ANN401 - each one declares the input it accepts
+        /,
     ) -> Type: ...
 
 
@@ -48,6 +42,7 @@ class Verifying[Type](Protocol):
     def __call__(
         self,
         value: Type,
+        /,
     ) -> Type: ...
 
 
@@ -187,16 +182,20 @@ class Validator[Type]:
             validator,
         )
 
+    @override
     def __setattr__(
         self,
-        __name: str,
-        __value: Any,
+        name: str,
+        value: object,
+        /,
     ) -> NoReturn:
         raise AttributeError("Validator can't be modified")
 
+    @override
     def __delattr__(
         self,
-        __name: str,
+        name: str,
+        /,
     ) -> NoReturn:
         raise AttributeError("Validator can't be modified")
 
@@ -224,15 +223,19 @@ class Verifier[Type]:
             verifier,
         )
 
+    @override
     def __setattr__(
         self,
-        __name: str,
-        __value: Any,
+        name: str,
+        value: object,
+        /,
     ) -> NoReturn:
         raise AttributeError("Verifier can't be modified")
 
+    @override
     def __delattr__(
         self,
-        __name: str,
+        name: str,
+        /,
     ) -> NoReturn:
         raise AttributeError("Verifier can't be modified")

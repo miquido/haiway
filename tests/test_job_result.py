@@ -149,14 +149,14 @@ async def test_result_which_does_not_decode_raises_decode_failure() -> None:
         await settled_result(job, timeout=5)
         # as if the result type changed since the job finished
         job_function = JobsRegistry.job("result_double")
-        original = job_function._result  # pyright: ignore[reportPrivateUsage]
-        job_function._result = Reshaped  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+        original = job_function._result  # noqa: SLF001
+        job_function._result = Reshaped  # noqa: SLF001
         try:
             with raises(JobDecodeFailure, match=str(job.identifier)) as raised:
                 await settled_result(job, timeout=5)
 
         finally:
-            job_function._result = original  # pyright: ignore[reportPrivateUsage]
+            job_function._result = original  # noqa: SLF001
 
     assert raised.value.__cause__ is not None
 
@@ -330,13 +330,13 @@ async def test_wait_reads_again_after_a_while_and_raises_for_a_job_removed_meanw
     monkeypatch: MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(runtime_module, "STORE_WAIT_MAX", 0.05)
-    jobs = memory_module._InMemoryJobs()
+    jobs = memory_module._InMemoryJobs()  # noqa: SLF001
     async with Jobs.scope(store=JobsStore(opening=jobs.open), concurrency_limit=0):
         job: Job[Output] = await Jobs.spawn(double, Request(n=1))
         waiting: asyncio.Task[Output] = asyncio.create_task(job.wait())
         await asyncio.sleep(0.01)
         # removed while pending, which the in-memory store never does and never wakes a wait on
-        del jobs._jobs[job.identifier]
+        del jobs._jobs[job.identifier]  # noqa: SLF001
 
         with raises(JobMissingException):
             await asyncio.wait_for(waiting, 1)

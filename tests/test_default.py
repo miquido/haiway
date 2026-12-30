@@ -220,7 +220,7 @@ def test_default_factory_with_arguments() -> None:
 
 def test_default_factory_is_called_for_each_instance() -> None:
     class Sample(State):
-        values: list[int] = DefaultFactory(list, [1])
+        values: list[int] = DefaultFactory(list, [1])  # ty: ignore[invalid-assignment]
 
     assert Sample().values is not Sample().values
 
@@ -251,7 +251,7 @@ def test_default_environment_required_with_mapping_reports_unset(
 def test_default_value_without_a_source_is_constant_and_declares_no_default() -> None:
     default_value = Default(Missing)
 
-    assert default_value() is Missing
+    assert default_value() is Missing  # ty: ignore[not-callable]
     assert isinstance(default_value, ConstantDefault)
     assert declared_default(default_value) is None
 

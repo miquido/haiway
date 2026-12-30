@@ -44,8 +44,10 @@ jobs:
 
       - name: Lint
         run:
-          uv run bandit -q -r ./src && uv run ruff check --output-format=github ./src ./tests
-          && uv run pyright --project ./
+          uv run bandit -q -r ./src && uv run ruff check --output-format=github ./src ./tests ./benchmarks
+          && uv run ty check --output-format=github --python-platform darwin
+          && uv run ty check --output-format=github --python-platform linux
+          && uv run ty check --output-format=github --python-platform win32
 
       - name: Docs Lint (non-Windows)
         if: runner.os != 'Windows'

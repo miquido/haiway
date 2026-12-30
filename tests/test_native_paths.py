@@ -1,9 +1,9 @@
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from functools import reduce
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, override
 
 import pytest
 
@@ -61,11 +61,11 @@ class Holder[Value](State):
 
 
 # a union over more alternatives than fit the bits of a word - built at runtime
-def _either(left: Any, right: Any) -> Any:
+def _either(left: Any, right: Any) -> Any:  # noqa: ANN401 - annotations made at runtime
     return left | right
 
 
-WIDE: Any = reduce(_either, (Literal[f"value-{i}"] for i in range(70)))
+WIDE: Any = reduce(_either, (Literal[f"value-{i}"] for i in range(70)))  # ty: ignore[invalid-type-form]
 Wide: type[Holder[Any]] = Holder[WIDE]
 
 
@@ -83,14 +83,14 @@ class OpenAlternative(State):
         ("ab", "ab"),  # text, which is no tuple
     ),
 )
-def test_open_tuple_among_the_alternatives_of_a_union(given: Any, expected: Any) -> None:
-    assert OpenAlternative(value=given).value == expected
+def test_open_tuple_among_the_alternatives_of_a_union(given: object, expected: object) -> None:
+    assert OpenAlternative(value=given).value == expected  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize("given", ((), (Point(x=1, y=2), "x"), [{"x": 1}]))
-def test_open_tuple_among_the_alternatives_of_a_union_refused(given: Any) -> None:
+def test_open_tuple_among_the_alternatives_of_a_union_refused(given: object) -> None:
     with pytest.raises(ValidationError):
-        OpenAlternative(value=given)
+        OpenAlternative(value=given)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize("index", (0, 63, 64, 69))
@@ -110,15 +110,16 @@ def test_meta_among_the_alternatives_of_a_union_is_kept_as_it_is() -> None:
 
 @pytest.mark.parametrize(("given", "expected"), (([1, 2], (1, 2)), ("ab", "ab")))
 def test_validated_alternative_of_a_union_is_checked_through_what_it_validates(
-    given: Any,
-    expected: Any,
+    given: object,
+    expected: object,
 ) -> None:
     # an iterable is made a snapshot first - the alternative it is is checked as a sequence
-    assert Holder[Iterable[int] | str](value=given).value == expected
+    assert Holder[Iterable[int] | str](value=given).value == expected  # ty: ignore[invalid-argument-type]
 
 
 class _RefusingInts(type):
-    def __instancecheck__(cls, instance: Any) -> bool:
+    @override
+    def __instancecheck__(cls, instance: object) -> bool:
         if type(instance) is int:
             raise ValueError("refused")
 
@@ -136,13 +137,13 @@ def test_union_tries_the_next_alternative_after_one_failing_to_be_checked() -> N
 
 class Exhausting:
     @classmethod
-    def validate(cls, value: Any) -> Self:
+    def validate(cls, value: object) -> Self:
         raise MemoryError()
 
 
 class Recursing:
     @classmethod
-    def validate(cls, value: Any) -> Self:
+    def validate(cls, value: object) -> Self:
         raise RecursionError("maximum recursion depth exceeded")
 
 
@@ -151,12 +152,12 @@ class Recursing:
     ((Recursing, RecursionError), (Exhausting, MemoryError)),
 )
 def test_union_passes_on_running_out_of_depth_or_memory(
-    alternative: type[Any],
+    alternative: type[Recursing | Exhausting],
     error: type[Exception],
 ) -> None:
     # an alternative which ran out refused nothing - the next one is not tried
     with pytest.raises(ValidationError) as raised:
-        Holder[alternative | str](value=1)
+        Holder[alternative | str](value=1)  # ty: ignore[invalid-type-form]
 
     assert type(raised.value.cause) is error
 
@@ -186,7 +187,7 @@ class Located(State):
 
 def test_path_failing_to_convert() -> None:
     with pytest.raises(ValidationError, match="path format"):
-        Located(location=FailingPathLike())  # pyright: ignore[reportArgumentType]
+        Located(location=FailingPathLike())  # ty: ignore[invalid-argument-type]
 
 
 class Counted(State):
@@ -202,7 +203,7 @@ def test_frozendict_with_nothing_to_convert_becomes_a_map() -> None:
 
 def test_deep_copy_refuses_a_memo_which_is_not_a_dict() -> None:
     with pytest.raises(TypeError, match="memo"):
-        Point(x=1, y=2).__deepcopy__([])  # pyright: ignore[reportArgumentType]
+        Point(x=1, y=2).__deepcopy__([])  # ty: ignore[invalid-argument-type]
 
     assert deepcopy(Point(x=1, y=2)) == Point(x=1, y=2)
 
@@ -218,19 +219,19 @@ _UNTYPED: Any = nstruct  # the entry points called with what their stubs refuse
 @pytest.mark.parametrize(
     "call",
     (
-        lambda: nstruct.to_json(object()),  # pyright: ignore[reportArgumentType]
-        lambda: nstruct.basic_object(object(), True, ()),  # pyright: ignore[reportArgumentType]
-        lambda: nstruct.to_mapping(object(), False),  # pyright: ignore[reportArgumentType]
-        lambda: nstruct.from_json(int, "{}", False, False),  # pyright: ignore[reportArgumentType]
+        lambda: nstruct.to_json(object()),  # ty: ignore[invalid-argument-type]
+        lambda: nstruct.basic_object(object(), True, ()),  # ty: ignore[invalid-argument-type]
+        lambda: nstruct.to_mapping(object(), False),  # ty: ignore[invalid-argument-type]
+        lambda: nstruct.from_json(int, "{}", False, False),  # ty: ignore[no-matching-overload]
         lambda: nstruct.compile_plan(int, (), ()),
-        lambda: nstruct.validate(object(), 1),  # pyright: ignore[reportArgumentType]
-        lambda: nstruct.check(object(), 1),  # pyright: ignore[reportArgumentType]
+        lambda: nstruct.validate(object(), 1),  # ty: ignore[invalid-argument-type]
+        lambda: nstruct.check(object(), 1),  # ty: ignore[invalid-argument-type]
         lambda: nstruct.compile_spec(()),
         lambda: _UNTYPED.accepts_missing(object()),
         lambda: _UNTYPED.spelled_once(set()),
     ),
 )
-def test_internal_entry_points_refuse_what_they_are_not_given(call: Any) -> None:
+def test_internal_entry_points_refuse_what_they_are_not_given(call: Callable[[], object]) -> None:
     with pytest.raises(TypeError):
         call()
 
@@ -254,7 +255,8 @@ def test_validate_instance_leaves_out_keys_which_are_not_attributes_when_told_to
 
 class ValidatingItself(State):
     @classmethod
-    def validate(cls, value: Any, /) -> ValidatingItself:
+    @override
+    def validate(cls, value: object, /) -> ValidatingItself:
         return cls()
 
 
@@ -330,7 +332,7 @@ def test_spelled_once_takes_a_spelling_in_once() -> None:
 
 
 @pytest.mark.parametrize("container", (frozenset({"a"}), ["a"], {"a": 1}, None))
-def test_spelled_once_refuses_what_is_not_a_set(container: Any) -> None:
+def test_spelled_once_refuses_what_is_not_a_set(container: object) -> None:
     with pytest.raises(TypeError, match="spelled_once expects a set"):
         _UNTYPED.spelled_once(container, "b")
 
@@ -341,7 +343,7 @@ def test_spelled_once_refuses_what_is_not_a_set(container: Any) -> None:
     ids=repr,
 )
 def test_key_spelling_covers_the_keys_without_a_text_of_their_own(
-    key: Any,
+    key: object,
     expected: str | None,
 ) -> None:
     assert nstruct.key_spelling(key) == expected
@@ -365,8 +367,10 @@ class Entries(State):
         ({"a": Point(x=1, y=2), "b": [3]}, Map({"a": Point(x=1, y=2), "b": (3,)})),
     ),
 )
-def test_mapping_accepted_as_it_is_in_a_union(given: Any, expected: Any) -> None:
-    validated = Entries(value=given).value
+def test_mapping_accepted_as_it_is_in_a_union(
+    given: object, expected: Mapping[str, object]
+) -> None:
+    validated = Entries(value=given).value  # ty: ignore[invalid-argument-type]
     assert type(validated) is Map
     assert validated == expected
     assert type(validated["a"]) is type(expected["a"])
@@ -405,11 +409,11 @@ def test_mapping_accepted_as_it_is_with_a_key_which_changes() -> None:
     ),
 )
 def test_union_checks_the_rest_after_an_element_checked_only(
-    annotation: Any,
-    given: Any,
-    expected: Any,
+    annotation: object,
+    given: object,
+    expected: object,
 ) -> None:
-    assert Holder[annotation](value=given).value == expected
+    assert Holder[annotation](value=given).value == expected  # ty: ignore[invalid-type-form]
 
 
 @pytest.mark.parametrize(
@@ -422,11 +426,11 @@ def test_union_checks_the_rest_after_an_element_checked_only(
     ),
 )
 def test_union_checks_the_rest_after_an_element_checked_only_refused(
-    annotation: Any,
-    given: Any,
+    annotation: object,
+    given: object,
 ) -> None:
     with pytest.raises(ValidationError):
-        Holder[annotation](value=given)
+        Holder[annotation](value=given)  # ty: ignore[invalid-type-form]
 
 
 @pytest.mark.parametrize(
@@ -442,10 +446,10 @@ def test_union_checks_the_rest_after_an_element_checked_only_refused(
     ),
 )
 def test_variant_checks_the_values_of_an_instance_of_the_generic_class(
-    annotation: Any,
-    given: Any,
+    annotation: object,
+    given: object,
     accepted: bool,
 ) -> None:
     # an instance of the generic class itself is an instance of a variant whose arguments
     # its values are accepted by as they are - which checks them only, from the first one
-    assert isinstance(Holder(value=given), Holder[annotation]) is accepted
+    assert isinstance(Holder(value=given), Holder[annotation]) is accepted  # ty: ignore[invalid-type-form]

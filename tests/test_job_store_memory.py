@@ -443,8 +443,8 @@ PERIODS = (
 
 @pytest.mark.parametrize("period", PERIODS)
 async def test_due_is_the_following_point_while_it_is_ahead(period: timedelta) -> None:
-    assert memory_module._due(GRID, period, GRID - MICROSECOND) == GRID
-    assert memory_module._due(GRID, period, GRID - period * 3) == GRID
+    assert memory_module._due(GRID, period, GRID - MICROSECOND) == GRID  # noqa: SLF001
+    assert memory_module._due(GRID, period, GRID - period * 3) == GRID  # noqa: SLF001
 
 
 @pytest.mark.parametrize(
@@ -463,16 +463,16 @@ async def test_due_is_exact_one_microsecond_around_each_grid_point(
 ) -> None:
     point: datetime = GRID + period * passed
     # a microsecond before a point it is due, on it and after it the next one is
-    assert memory_module._due(GRID, period, point - MICROSECOND) == (point if passed else GRID)
-    assert memory_module._due(GRID, period, point) == point + period
-    assert memory_module._due(GRID, period, point + MICROSECOND) == point + period
+    assert memory_module._due(GRID, period, point - MICROSECOND) == (point if passed else GRID)  # noqa: SLF001
+    assert memory_module._due(GRID, period, point) == point + period  # noqa: SLF001
+    assert memory_module._due(GRID, period, point + MICROSECOND) == point + period  # noqa: SLF001
 
 
 @pytest.mark.parametrize("period", PERIODS)
 async def test_due_is_the_first_grid_point_strictly_after_any_time(period: timedelta) -> None:
     for offset in range(0, 10_000_000_000, 7_654_321):
         now: datetime = GRID + timedelta(microseconds=offset)
-        due: datetime = memory_module._due(GRID, period, now)
+        due: datetime = memory_module._due(GRID, period, now)  # noqa: SLF001
         assert now < due <= now + period
         assert (due - GRID) % period == timedelta(0)
 
@@ -533,11 +533,11 @@ async def test_unschedule_does_not_check_the_key(session: JobsStoreSession) -> N
 
 @pytest_asyncio.fixture
 async def jobs() -> memory_module._InMemoryJobs:
-    return memory_module._InMemoryJobs()
+    return memory_module._InMemoryJobs()  # noqa: SLF001
 
 
 def no_waiters(jobs: memory_module._InMemoryJobs) -> bool:
-    return not jobs._claim_waiters and not jobs._outcome_waiters
+    return not jobs._claim_waiters and not jobs._outcome_waiters  # noqa: SLF001
 
 
 async def started[T](awaitable: Coroutine[None, None, T]) -> asyncio.Task[T]:
@@ -552,7 +552,7 @@ async def test_await_claimable_returns_as_soon_as_a_job_is_recorded(
 ) -> None:
     async with jobs.open() as session:
         waiting = await started(session.await_claimable(JobClaimWait(names={"a", "b"})))
-        assert set(jobs._claim_waiters) == {"a", "b"}
+        assert set(jobs._claim_waiters) == {"a", "b"}  # noqa: SLF001
         await session.record(JobSpawn(name="c", argument="{}"))
         await asyncio.sleep(0.01)
         assert not waiting.done()
@@ -603,7 +603,9 @@ async def test_await_claimable_cancelled_leaves_no_waiter_and_no_timer(
         await claimed(session)  # claimable again at its deadline, a timer waits for it
         waiting = await started(session.await_claimable(JobClaimWait(names={"a", "b"})))
         timers: list[asyncio.TimerHandle] = [
-            timer for timer in asyncio.get_running_loop()._scheduled if not timer.cancelled()
+            timer
+            for timer in asyncio.get_running_loop()._scheduled  # ty: ignore[missing-attribute]  # noqa: SLF001
+            if not timer.cancelled()
         ]
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -622,7 +624,7 @@ async def test_await_outcome_returns_as_soon_as_the_job_settles(
         waiting = await started(
             session.await_outcome(JobOutcomeWait(identifier=request.identifier))
         )
-        assert set(jobs._outcome_waiters) == {request.identifier}
+        assert set(jobs._outcome_waiters) == {request.identifier}  # noqa: SLF001
         await session.release(
             JobRelease(runner=RUNNER, identifier=request.identifier, outcome=JobFail(detail="E"))
         )
@@ -645,7 +647,7 @@ async def test_await_outcome_cancelled_leaves_no_waiter(
         with pytest.raises(asyncio.CancelledError):
             await first
 
-        assert jobs._outcome_waiters[identifier]  # the other one still waits
+        assert jobs._outcome_waiters[identifier]  # the other one still waits  # noqa: SLF001
         await session.cancel(JobCancel(identifier=identifier))
         assert await asyncio.wait_for(second, 0.01) == JobCancelled(name="a", identifier=identifier)
         assert no_waiters(jobs)

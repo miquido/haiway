@@ -9,7 +9,7 @@ from asyncio import (
 from collections.abc import AsyncGenerator, Collection, MutableMapping, Sequence
 from contextvars import ContextVar, Token
 from types import TracebackType
-from typing import Any, ClassVar, NoReturn, Self, final
+from typing import Any, ClassVar, NoReturn, Self, final, override
 from uuid import UUID
 
 from haiway.attributes import State
@@ -77,6 +77,7 @@ class EventsSubscription[Payload: State](AsyncGenerator[Payload]):
 
         self._finished.set_result(None)
 
+    @override
     async def __anext__(self) -> Payload:
         while future_event := self._future_event:  # cleared when the subscription ended
             # exactly one of three things releases the wait - the event arriving, the
@@ -112,6 +113,7 @@ class EventsSubscription[Payload: State](AsyncGenerator[Payload]):
         self._finish()
         raise StopAsyncIteration
 
+    @override
     async def asend(
         self,
         value: None = None,
@@ -120,6 +122,7 @@ class EventsSubscription[Payload: State](AsyncGenerator[Payload]):
         assert value is None  # nosec: B101
         return await self.__anext__()
 
+    @override
     async def athrow(
         self,
         typ: type[BaseException] | BaseException,
@@ -139,6 +142,7 @@ class EventsSubscription[Payload: State](AsyncGenerator[Payload]):
             # itself
             del exception, typ, val
 
+    @override
     async def aclose(self) -> None:
         # there is no cleanup to run within - closing only ends the iteration,
         # releasing an `__anext__` which is suspended waiting for the next event
@@ -158,7 +162,7 @@ class ContextEvents:
         if current is None:
             raise ContextMissing("ContextEvents requested but not defined!") from None
 
-        return current._send(
+        return current._send(  # noqa: SLF001
             event,
             # without a path the event reaches every subscriber of its type
             path=() if broadcast else ContextIdentifier.current().path,
@@ -174,7 +178,7 @@ class ContextEvents:
         if current is None:
             raise ContextMissing("ContextEvents requested but not defined!") from None
 
-        return current._subscribe(
+        return current._subscribe(  # noqa: SLF001
             event,
             scope_id=ContextIdentifier.current().scope_id,
             # bound to the scope subscribing, not to the one iterating - the two
@@ -206,7 +210,7 @@ class ContextEvents:
         path: Sequence[UUID],
     ) -> None:
         payload_type: type[State] = type(payload)
-        current: Future[Event[State]] | None = self._threads.get(payload_type)
+        current: Future[Event[Any]] | None = self._threads.get(payload_type)
         if current is None:
             return  # if no one watches, no need to send anywhere
 
@@ -232,7 +236,7 @@ class ContextEvents:
         assert get_running_loop() is self._loop  # nosec: B101
 
         if self._token is None:  # no more events can arrive after closing
-            closed_future: Future[Event[Payload]] = self._loop.create_future()
+            closed_future: Future[Event[Payload]] = self._loop.create_future()  # ty: ignore[unsound-assignment] - a future of anything by its stub
             closed_future.set_exception(StopAsyncIteration)
             closed_future.exception()  # silence runtime warning
             return EventsSubscription(
@@ -241,9 +245,10 @@ class ContextEvents:
                 future_event=closed_future,
             )
 
-        current: Future[Event[Payload]] | None = self._threads.get(payload)
+        # stored under the type of its payload, which no type of a mapping tells
+        current: Future[Event[Payload]] | None = self._threads.get(payload)  # ty: ignore[unsound-assignment]
         if current is None:  # prepare for upcoming events
-            current = self._loop.create_future()
+            current = self._loop.create_future()  # ty: ignore[unsound-assignment] - a future of anything by its stub
             self._threads[payload] = current
 
         return EventsSubscription(

@@ -143,7 +143,7 @@ async def test_values_of_a_state_in_context_are_the_ones_it_holds() -> None:
         assert found.payload is payload
 
         with pytest.raises(AttributeError):
-            found.items = ()  # pyright: ignore[reportAttributeAccessIssue]
+            found.items = ()  # ty: ignore[invalid-assignment]
 
 
 @pytest.mark.asyncio

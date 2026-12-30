@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 from starlette.types import Scope
 
@@ -52,21 +52,24 @@ def request_trace_context(
 
     # read from the raw headers rather than through `Headers`, which reads the
     # scope of a request without any and rewrites the one it is given
-    for raw_name, raw_value in scope.get("headers", ()):
+    # ASGI specifies the headers, the scope type does not declare them
+    headers: Iterable[tuple[bytes, bytes]] = scope.get("headers", ())  # ty: ignore[unsound-assignment]
+    for raw_name, raw_value in headers:
         name: bytes = raw_name.lower()
         if name == b"traceparent":
             if traceparent is not None:
-                return {}  # no single position to continue
+                # no single position to continue
+                return {}  # ty: ignore[unsound-return] - ty infers an empty literal with Unknown
 
             traceparent = raw_value.decode("latin-1").strip()
 
         elif name == b"tracestate" and tracestate is None:
             tracestate = raw_value.decode("latin-1").strip()
 
-    if not traceparent:
-        return {}
+    if traceparent is None or traceparent == "":
+        return {}  # ty: ignore[unsound-return] - ty infers an empty literal with Unknown
 
-    if not tracestate:
+    if tracestate is None or tracestate == "":
         return {"traceparent": traceparent}
 
     return {

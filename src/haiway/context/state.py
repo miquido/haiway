@@ -1,4 +1,4 @@
-from collections.abc import Collection, Iterable, Mapping, MutableMapping
+from collections.abc import Collection, Iterable, Mapping
 from contextvars import Context, ContextVar, Token
 from types import TracebackType
 from typing import ClassVar, Self, final
@@ -17,7 +17,7 @@ class ContextState:
         if current is None:
             return ()  # return empty as default
 
-        return tuple(current._state.values())
+        return tuple(current._state.values())  # noqa: SLF001
 
     @classmethod
     def installing(
@@ -40,7 +40,7 @@ class ContextState:
         if current is None:
             return False  # no context no state
 
-        return state in current._state
+        return state in current._state  # noqa: SLF001
 
     @classmethod
     def state[StateType: State](
@@ -57,8 +57,9 @@ class ContextState:
             else:
                 raise ContextMissing("ContextState requested but not defined!") from None
 
-        if state in current._state:
-            return current._state[state]  # pyright: ignore[reportReturnType]
+        if state in current._state:  # noqa: SLF001
+            # an instance is stored under its own type, which no type of a mapping tells
+            return current._state[state]  # noqa: SLF001  # ty: ignore[invalid-explicit-return]
 
         if default is not None:
             return default  # do not store default
@@ -74,7 +75,7 @@ class ContextState:
             ) from exc
 
         # concurrent first accesses may both create one, the first stored wins
-        return current._state.setdefault(state, initialized)  # pyright: ignore[reportReturnType]
+        return current._state.setdefault(state, initialized)  # noqa: SLF001  # ty: ignore[invalid-explicit-return] - as above
 
     @classmethod
     def updating(
@@ -114,8 +115,8 @@ class ContextState:
             type(element): element for element in state if element is not None
         }
         updated: Self = object.__new__(cls)  # always provide a copy
-        updated._state = current._state.copy()  # pyright: ignore[reportUnknownMemberType,  reportAttributeAccessIssue]
-        updated._state.update(resolved)  # pyright: ignore[reportUnknownMemberType]
+        updated._state = current._state.copy()  # noqa: SLF001
+        updated._state.update(resolved)
         updated._token = None
         return updated
 
@@ -158,7 +159,7 @@ class ContextState:
         self,
         state: Iterable[State | None],
     ) -> None:
-        self._state: MutableMapping[type, State] = {
+        self._state: dict[type[State], State] = {
             type(element): element for element in state if element is not None
         }
         self._token: Token[ContextState] | None = None

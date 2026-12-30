@@ -1,7 +1,7 @@
 import logging
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from logging import DEBUG, ERROR, INFO, WARNING, Handler, Logger, LogRecord, getLogger
-from typing import Any
+from typing import Any, Never, override
 from uuid import UUID, uuid4
 
 from pytest import LogCaptureFixture, fixture, mark, raises
@@ -32,6 +32,7 @@ class _CollectingHandler(Handler):
         super().__init__()
         self.records: list[LogRecord] = []
 
+    @override
     def emit(
         self,
         record: LogRecord,
@@ -163,7 +164,7 @@ class _Backend:
         /,
         level: ObservabilityLevel,
         message: str,
-        *args: Any,
+        *args: object,
         exception: BaseException | None,
     ) -> None:
         if "log" in self.failing:
@@ -534,7 +535,7 @@ async def test_recordings_with_the_default_backend_follow_the_level_of_the_logge
 @mark.parametrize("kept", (True, None))
 async def test_a_backend_failing_to_record_is_reported_as_an_error_log(
     failing: str,
-    recorded: Any,
+    recorded: Callable[[], None],
     message: str,
     kept: bool | None,
 ) -> None:
@@ -548,7 +549,7 @@ async def test_a_backend_failing_to_record_is_reported_as_an_error_log(
     assert isinstance(exception, RuntimeError)
     assert str(exception) == f"{failing} failed"
     # the report is checked as any other log
-    assert backend.checks == ([ObservabilityLevel.INFO, ObservabilityLevel.ERROR] if kept else [])
+    assert backend.checks == ([ObservabilityLevel.INFO, ObservabilityLevel.ERROR] if kept else [])  # ty: ignore[truthiness-test-of-none-union]
 
 
 @mark.asyncio
@@ -596,7 +597,7 @@ async def test_a_failing_level_binding_still_ends_the_scope_the_backend_saw_ente
         def __call__(self, scope: ContextIdentifier, /, level: ObservabilityLevel) -> bool:
             return True
 
-        def binding(self, scope: ContextIdentifier, /) -> Any:
+        def binding(self, scope: ContextIdentifier, /) -> Never:
             raise RuntimeError("binding failed")
 
     def scope_entering(
@@ -636,7 +637,7 @@ async def test_a_failing_level_binding_still_ends_the_scope_the_backend_saw_ente
     assert len(exited) == 1
     assert exited[0][0] == entered[0]
     assert isinstance(exited[0][1], RuntimeError)
-    assert ContextObservability._context.get(None) is None  # pyright: ignore[reportPrivateUsage]
+    assert ContextObservability._context.get(None) is None  # noqa: SLF001
 
 
 @mark.asyncio
@@ -649,12 +650,8 @@ async def test_the_public_record_takes_only_valid_combinations() -> None:
         )
         ContextObservability.record(ObservabilityLevel.INFO, attributes={"key": "value"})
         # an event with a metric, a metric without its value and nothing at all do not type check
-        ContextObservability.record(  # pyright: ignore[reportCallIssue]
-            ObservabilityLevel.INFO, event="event", metric="metric"
-        )
-        ContextObservability.record(  # pyright: ignore[reportCallIssue]
-            ObservabilityLevel.INFO, metric="metric", kind="counter"
-        )
-        ContextObservability.record(ObservabilityLevel.INFO)  # pyright: ignore[reportCallIssue]
+        ContextObservability.record(ObservabilityLevel.INFO, event="event", metric="metric")  # ty: ignore[no-matching-overload]
+        ContextObservability.record(ObservabilityLevel.INFO, metric="metric", kind="counter")  # ty: ignore[no-matching-overload]
+        ContextObservability.record(ObservabilityLevel.INFO)  # ty: ignore[no-matching-overload]
 
     assert [call[0] for call in backend.calls][:3] == ["event", "metric", "attributes"]

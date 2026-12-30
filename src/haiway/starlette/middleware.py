@@ -137,7 +137,7 @@ class ContextMiddleware:
     ) -> None:
         match scope["type"]:
             case "http":
-                method: str = scope["method"]
+                method: str = scope["method"]  # ty: ignore[unsound-assignment] - the ASGI scope and messages are untyped
                 await self._handle(
                     scope=scope,
                     receive=receive,
@@ -206,7 +206,7 @@ class ContextMiddleware:
                         # it is paired with - a send failing on a gone consumer
                         # still started the response
                         response_started_at = monotonic()
-                        status = message["status"]
+                        status = message["status"]  # ty: ignore[unsound-assignment] - the ASGI scope and messages are untyped
                         message.setdefault("headers", [])  # headers are optional in the message
                         headers: MutableHeaders = MutableHeaders(scope=message)
                         headers["trace-id"] = trace_id
@@ -339,7 +339,7 @@ def _request_attributes(
     if scheme := scope.get("scheme"):
         attributes["url.scheme"] = scheme
 
-    if route_path := mounts.route_path(scope):
+    if (route_path := mounts.route_path(scope)) is not None and route_path != "":
         attributes["http.route"] = route_path
 
     if protocol_version := scope.get("http_version"):
@@ -375,7 +375,7 @@ class _MountTemplates:
         if not isinstance(route_path, str):
             return None
 
-        root_path: str = scope.get("root_path", "")
+        root_path: str = scope.get("root_path", "")  # ty: ignore[unsound-assignment] - the ASGI scope and messages are untyped
         if root_path == scope.get("app_root_path", root_path):
             return route_path  # served by no mount
 
@@ -397,7 +397,7 @@ class _MountTemplates:
 
 
 def _found_prefix(
-    router: Any | None,
+    router: object,
     /,
     *,
     route: object,

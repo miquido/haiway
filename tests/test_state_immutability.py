@@ -1,7 +1,7 @@
 import copy
 import weakref
-from collections.abc import Mapping, Sequence, Set
-from typing import Annotated, Any, Self, final
+from collections.abc import Callable, Mapping, Sequence, Set
+from typing import Annotated, Any, Self, final, override
 
 import pytest
 from pytest import mark, raises
@@ -33,7 +33,7 @@ def test_assignment_is_refused() -> None:
     point = Point(x=1, y=2)
 
     with raises(AttributeError, match="cannot be modified"):
-        point.x = 5  # pyright: ignore[reportAttributeAccessIssue]
+        point.x = 5  # ty: ignore[invalid-assignment]
 
     assert point.x == 1
 
@@ -42,7 +42,7 @@ def test_deletion_is_refused() -> None:
     point = Point(x=1, y=2)
 
     with raises(AttributeError, match="cannot be deleted"):
-        del point.x  # pyright: ignore[reportAttributeAccessIssue]
+        del point.x  # ty: ignore[invalid-assignment]
 
     assert point.x == 1
 
@@ -51,7 +51,7 @@ def test_new_attributes_can_not_be_added() -> None:
     point = Point(x=1, y=2)
 
     with raises(AttributeError):
-        point.z = 3  # pyright: ignore[reportAttributeAccessIssue]
+        point.z = 3  # ty: ignore[invalid-assignment]
 
 
 def test_instances_have_neither_dict_nor_weak_references() -> None:
@@ -106,7 +106,7 @@ def test_deepcopy_never_exposes_a_partially_copied_instance() -> None:
     seen: list[Any] = []
 
     class Failing:
-        def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        def __deepcopy__(self, memo: dict[int, Any]) -> object:
             seen.extend(memo.values())
             raise RuntimeError("copy failed")
 
@@ -139,6 +139,7 @@ class _Recording(State):
 class _CopiedAsItself(State):
     value: int
 
+    @override
     def __deepcopy__(self, memo: dict[int, Any] | None) -> Self:
         return self
 
@@ -230,10 +231,10 @@ def test_held_mappings_can_not_be_mutated() -> None:
     held = Held(mapping={"a": 1}, concrete={"a": 1}, nested={"k": [1]})
 
     with raises(AttributeError):
-        held.mapping["b"] = 2  # pyright: ignore[reportIndexIssue]
+        held.mapping["b"] = 2  # ty: ignore[invalid-assignment]
 
     with raises(AttributeError):
-        held.concrete["b"] = 2  # pyright: ignore[reportIndexIssue]
+        held.concrete["b"] = 2
 
     assert held.nested["k"] == (1,)
     assert held.mapping == {"a": 1}
@@ -245,19 +246,19 @@ def test_held_mappings_can_not_be_mutated() -> None:
 
 def test_construction_refuses_positional_arguments() -> None:
     with raises(TypeError):
-        Point(1, 2)  # pyright: ignore[reportCallIssue]
+        Point(1, 2)  # ty: ignore[missing-argument, too-many-positional-arguments]
 
 
 def test_construction_refuses_missing_required_attribute() -> None:
     with raises(ValidationError) as caught:
-        Point(x=1)  # pyright: ignore[reportCallIssue]
+        Point(x=1)  # ty: ignore[missing-argument]
 
     assert ".y" in str(caught.value)
 
 
 def test_validation_error_names_the_failing_attribute() -> None:
     with raises(ValidationError) as caught:
-        Point(x="nope", y=1)  # pyright: ignore[reportArgumentType]
+        Point(x="nope", y=1)  # ty: ignore[invalid-argument-type]
 
     assert ".x" in str(caught.value)
 
@@ -266,7 +267,7 @@ def test_missing_marks_optional_attribute() -> None:
     class Optional(State):
         value: int | Missing
 
-    assert Optional().value is Missing  # pyright: ignore[reportCallIssue]
+    assert Optional().value is Missing  # ty: ignore[missing-argument]
     assert Optional(value=Missing).value is Missing
     assert Optional(value=1).updating(value=Missing).value is Missing
 
@@ -276,7 +277,7 @@ def test_missing_marks_optional_attribute() -> None:
 
 def test_positional_pattern_matching_uses_declaration_order() -> None:
     match Point(x=1, y=2):
-        case Point(first, second):  # pyright: ignore[reportGeneralTypeIssues]
+        case Point(first, second):
             assert (first, second) == (1, 2)
 
         case _:
@@ -298,7 +299,7 @@ def test_pattern_matching_works_for_specialized_generic() -> None:
         label: str = "l"
 
     match Box[int](value=3):
-        case Box(value, label):  # pyright: ignore[reportGeneralTypeIssues]
+        case Box(value, label):
             assert (value, label) == (3, "l")
 
         case _:
@@ -309,11 +310,11 @@ def test_pattern_matching_works_for_specialized_generic() -> None:
 
 
 def test_alias_and_name_are_both_accepted_everywhere() -> None:
-    assert Aliased(id="a").identifier == "a"  # pyright: ignore[reportCallIssue]
+    assert Aliased(id="a").identifier == "a"  # ty: ignore[missing-argument, unknown-argument]
     assert Aliased(identifier="a").identifier == "a"
     assert Aliased.validate({"id": "a"}).identifier == "a"
     assert Aliased.validate({"identifier": "a"}).identifier == "a"
-    assert Aliased(id="a").updating(id="b").identifier == "b"  # pyright: ignore[reportCallIssue]
+    assert Aliased(id="a").updating(id="b").identifier == "b"  # ty: ignore[missing-argument, unknown-argument]
 
 
 def test_validate_refuses_alias_and_name_together() -> None:
@@ -336,8 +337,8 @@ def test_validate_returns_instances_unchanged() -> None:
 
 
 def test_class_path_resolves_attribute_paths() -> None:
-    assert Point._.x.__class__.__name__ == "AttributePath"  # pyright: ignore[reportAttributeAccessIssue]
-    assert Point._.x(Point(x=4, y=5)) == 4  # pyright: ignore[reportAttributeAccessIssue, reportCallIssue]
+    assert Point._.x.__class__.__name__ == "AttributePath"
+    assert Point._.x(Point(x=4, y=5)) == 4  # ty: ignore[not-callable]
 
 
 @mark.parametrize("recursive", [True, False])
@@ -346,7 +347,7 @@ def test_to_mapping_omits_missing_values(recursive: bool) -> None:
         value: int | Missing
         other: str = "x"
 
-    assert Optional().to_mapping(recursive=recursive) == {"other": "x"}
+    assert Optional().to_mapping(recursive=recursive) == {"other": "x"}  # ty: ignore[missing-argument]
 
 
 def test_str_and_repr_and_to_str_agree() -> None:
@@ -364,13 +365,13 @@ def test_object_setattr_cannot_bypass_immutability() -> None:
     point = Origin(x=1)
 
     with pytest.raises(AttributeError):
-        object.__setattr__(point, "x", 2)  # pyright: ignore[reportAttributeAccessIssue]
+        object.__setattr__(point, "x", 2)
 
     with pytest.raises(AttributeError):
         object.__setattr__(point, "extra", 2)
 
     with pytest.raises(AttributeError):
-        _ = point.__dict__  # pyright: ignore[reportAttributeAccessIssue]
+        _ = point.__dict__
 
     with pytest.raises(TypeError):
         weakref.ref(point)
@@ -382,7 +383,7 @@ def test_initialized_instance_refuses_a_second_initialization() -> None:
     point = Origin(x=1)
 
     with pytest.raises(TypeError, match="initialized already"):
-        point.__init__(x=2)  # pyright: ignore[reportCallIssue]
+        point.__init__(x=2)
 
     assert point.x == 1
 
@@ -394,7 +395,7 @@ def test_custom_init_delegating_to_super_binds_the_attributes() -> None:
         def __init__(self, value: int) -> None:
             super().__init__(_value=value)
 
-    assert Renamed(3)._value == 3  # pyright: ignore[reportPrivateUsage]
+    assert Renamed(3)._value == 3  # noqa: SLF001
 
 
 def test_instance_which_skipped_init_is_safe_to_inspect() -> None:
@@ -459,10 +460,10 @@ def test_class_can_not_be_changed_once_it_is_created() -> None:
         def doubled(self) -> int:
             return self.value * 2
 
-    def initialize(self: Counter, **values: Any) -> None: ...
+    def initialize(self: Counter, **values: Any) -> None: ...  # noqa: ANN401 - a signature under test
 
     with pytest.raises(TypeError, match="immutable type"):
-        Counter.__init__ = initialize  # pyright: ignore[reportAttributeAccessIssue]
+        Counter.__init__ = initialize
 
     with pytest.raises(TypeError, match="immutable type"):
         Counter.value = 1  # a descriptor replaced would hide the value of every instance
@@ -471,13 +472,13 @@ def test_class_can_not_be_changed_once_it_is_created() -> None:
         del Counter.value
 
     with pytest.raises(TypeError, match="immutable type"):
-        Counter.doubled = lambda self: 0  # pyright: ignore[reportAttributeAccessIssue]
+        Counter.doubled = lambda self: 0
 
     with pytest.raises(TypeError, match="immutable type"):
         type.__setattr__(Counter, "extra", 1)
 
     with pytest.raises(TypeError, match="immutable type"):
-        State.extra = 1  # pyright: ignore[reportAttributeAccessIssue]
+        State.extra = 1  # ty: ignore[missing-attribute]
 
     counter = Counter(value=2)
     assert counter.value == 2
@@ -489,10 +490,10 @@ def test_generic_class_can_not_be_changed_and_is_still_specialized() -> None:
         value: T
 
     with pytest.raises(TypeError, match="immutable type"):
-        Box.value = 1  # pyright: ignore[reportAttributeAccessIssue]
+        Box.value = 1  # ty: ignore[invalid-attribute-access]
 
     with pytest.raises(TypeError, match="immutable type"):
-        Box[int].value = 1  # pyright: ignore[reportAttributeAccessIssue]
+        Box[int].value = 1  # ty: ignore[invalid-attribute-access]
 
     assert Box[int] is Box[int]
     assert isinstance(Box[int](value=1), Box[int])
@@ -514,7 +515,10 @@ _FROZEN_RECORDS: Sequence[object] = (
 
 @mark.parametrize("copying", [copy.copy, copy.deepcopy])
 @mark.parametrize("record", _FROZEN_RECORDS, ids=lambda record: type(record).__name__)
-def test_frozen_records_copy_to_themselves(copying: Any, record: object) -> None:
+def test_frozen_records_copy_to_themselves(
+    copying: Callable[[object], object],
+    record: object,
+) -> None:
     assert copying(record) is record
 
 

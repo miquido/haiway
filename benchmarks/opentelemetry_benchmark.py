@@ -23,7 +23,7 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from time import perf_counter_ns
-from typing import Any
+from typing import override
 
 from opentelemetry import metrics, trace
 from opentelemetry.logs import set_logger_provider
@@ -49,34 +49,41 @@ from haiway.opentelemetry import OpenTelemetry
 
 
 class DropSpans(SpanExporter):
+    @override
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         return SpanExportResult.SUCCESS
 
 
 class DropLogs(LogRecordExporter):
+    @override
     def export(self, batch: Sequence[ReadableLogRecord]) -> LogRecordExportResult:
         return LogRecordExportResult.SUCCESS
 
+    @override
     def force_flush(self, timeout_millis: int = 10_000) -> bool:
         return True
 
-    def shutdown(self) -> None:
+    @override
+    def shutdown(self) -> None:  # ty: ignore[incompatible-method-override]
         pass
 
 
 class DropMetrics(MetricExporter):
+    @override
     def export(
         self,
         metrics_data: MetricsData,
         timeout_millis: float = 10_000,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> MetricExportResult:
         return MetricExportResult.SUCCESS
 
+    @override
     def force_flush(self, timeout_millis: float = 10_000) -> bool:
         return True
 
-    def shutdown(self, timeout_millis: float = 30_000, **kwargs: Any) -> None:
+    @override
+    def shutdown(self, timeout_millis: float = 30_000, **kwargs: object) -> None:
         pass
 
 
@@ -210,7 +217,7 @@ def main() -> None:
         Path(arguments.json).write_text(json.dumps(results, indent=2))
 
     if arguments.compare:
-        previous: dict[str, float] = json.loads(Path(arguments.compare).read_text())
+        previous: dict[str, float] = json.loads(Path(arguments.compare).read_text())  # ty: ignore[unsound-assignment]
         for key, value in results.items():
             if key in previous:
                 print(f"{key:<36}{value / previous[key]:>8.2f}x")

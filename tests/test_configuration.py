@@ -1,4 +1,4 @@
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -29,7 +29,7 @@ async def test_invalid_data_raises_configuration_invalid() -> None:
     async def load_invalid[Config: Configuration](
         config: type[Config],
         identifier: str,
-        **extra: Any,
+        **extra: object,
     ) -> Config | None:
         raise ConfigurationInvalid(identifier=identifier, reason="required")
 
@@ -48,7 +48,7 @@ async def test_required_load_prefers_contextual_state() -> None:
     async def missing[Config: Configuration](
         config: type[Config],
         identifier: str,
-        **extra: Any,
+        **extra: object,
     ) -> Config | None:
         return None
 
@@ -67,7 +67,7 @@ async def test_required_load_instantiates_defaults_when_context_missing() -> Non
     async def missing[Config: Configuration](
         config: type[Config],
         identifier: str,
-        **extra: Any,
+        **extra: object,
     ) -> Config | None:
         return None
 
@@ -179,11 +179,11 @@ async def test_extra_arguments_are_forwarded_to_loader() -> None:
     async def loading[Config: Configuration](
         config: type[Config],
         identifier: str,
-        **extra: Any,
+        **extra: object,
     ) -> Config | None:
         received["identifier"] = identifier
         received["extra"] = extra
-        return cast(Config, DatabaseConfiguration(host="from-loader"))
+        return DatabaseConfiguration(host="from-loader")  # ty: ignore[invalid-explicit-return]
 
     repo = ConfigurationRepository(loading=loading)
 
@@ -200,7 +200,7 @@ async def test_loader_failure_is_wrapped_with_cause() -> None:
     async def loading[Config: Configuration](
         config: type[Config],
         identifier: str,
-        **extra: Any,
+        **extra: object,
     ) -> Config | None:
         raise OSError("disk gone")
 
@@ -295,10 +295,10 @@ async def test_configurations_can_be_filtered_by_type() -> None:
 
 @pytest.mark.asyncio
 async def test_define_and_remove_failures_propagate_unchanged() -> None:
-    async def defining(identifier: str, value: Configuration, **extra: Any) -> None:
+    async def defining(identifier: str, value: Configuration, **extra: object) -> None:
         raise PermissionError("read-only")
 
-    async def removing(identifier: str, **extra: Any) -> None:
+    async def removing(identifier: str, **extra: object) -> None:
         raise PermissionError("read-only")
 
     repo = ConfigurationRepository(defining=defining, removing=removing)
@@ -314,14 +314,14 @@ async def test_define_and_remove_failures_propagate_unchanged() -> None:
 async def test_define_remove_and_list_forward_extra_arguments() -> None:
     calls: list[tuple[str, Any]] = []
 
-    async def listing(config: type[Configuration] | None, **extra: Any) -> tuple[str, ...]:
+    async def listing(config: type[Configuration] | None, **extra: object) -> tuple[str, ...]:
         calls.append(("list", (config, extra)))
         return ("a",)
 
-    async def defining(identifier: str, value: Configuration, **extra: Any) -> None:
+    async def defining(identifier: str, value: Configuration, **extra: object) -> None:
         calls.append(("define", (identifier, extra)))
 
-    async def removing(identifier: str, **extra: Any) -> None:
+    async def removing(identifier: str, **extra: object) -> None:
         calls.append(("remove", (identifier, extra)))
 
     repo = ConfigurationRepository(listing=listing, defining=defining, removing=removing)
@@ -349,7 +349,7 @@ def test_volatile_has_source_meta_and_rejects_non_configurations() -> None:
     assert repo.meta.get("source") == "volatile"
 
     with pytest.raises(TypeError):
-        ConfigurationRepository.volatile(object())  # pyright: ignore[reportArgumentType]
+        ConfigurationRepository.volatile(object())  # ty: ignore[invalid-argument-type]
 
 
 def _homonym() -> type[Configuration]:
@@ -375,20 +375,20 @@ async def test_volatile_listing_matches_what_loading_accepts() -> None:
 
 def test_volatile_rejects_values_which_are_not_configurations() -> None:
     with pytest.raises(TypeError):
-        ConfigurationRepository.volatile(cast(Any, {"host": "localhost"}))
+        ConfigurationRepository.volatile({"host": "localhost"})  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(TypeError):
-        ConfigurationRepository.volatile(named=cast(Any, {"host": "localhost"}))
+        ConfigurationRepository.volatile(named={"host": "localhost"})  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.asyncio
 async def test_define_rejects_inconsistent_arguments() -> None:
     async with ctx.scope("test", ConfigurationRepository.volatile()):
         with pytest.raises(TypeError):
-            await ConfigurationRepository.define("named")  # pyright: ignore[reportCallIssue]
+            await ConfigurationRepository.define("named")  # ty: ignore[invalid-argument-type]
 
         with pytest.raises(TypeError):
-            await ConfigurationRepository.define(  # pyright: ignore[reportCallIssue]
-                CacheConfiguration(ttl=1),
+            await ConfigurationRepository.define(
+                CacheConfiguration(ttl=1),  # ty: ignore[invalid-argument-type]
                 CacheConfiguration(ttl=2),
             )

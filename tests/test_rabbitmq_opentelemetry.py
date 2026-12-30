@@ -37,7 +37,9 @@ def channels(monkeypatch: MonkeyPatch) -> Iterator[MutableSequence[FakeChannel]]
 
     created: FakeBroker = FakeBroker()
 
-    def build(**kwargs: Any) -> FakeConnection:
+    def build(
+        **kwargs: Any,  # noqa: ANN401 - whatever pika's connection takes
+    ) -> FakeConnection:
         connection = FakeConnection(channels=created.channels, **kwargs)
         created.connections.append(connection)
         return connection
@@ -81,20 +83,20 @@ def telemetry(
     monkeypatch.setattr(metrics, "get_meter", lambda *a, **k: meter_provider.get_meter("test"))
 
     snapshot = (
-        OpenTelemetry._tracer_provider,
-        OpenTelemetry._meter_provider,
-        OpenTelemetry._logger_provider,
-        OpenTelemetry._logger,
+        OpenTelemetry._tracer_provider,  # noqa: SLF001
+        OpenTelemetry._meter_provider,  # noqa: SLF001
+        OpenTelemetry._logger_provider,  # noqa: SLF001
+        OpenTelemetry._logger,  # noqa: SLF001
     )
     OpenTelemetry.autoconfigure()
 
     yield spans, reader
 
     (
-        OpenTelemetry._tracer_provider,
-        OpenTelemetry._meter_provider,
-        OpenTelemetry._logger_provider,
-        OpenTelemetry._logger,
+        OpenTelemetry._tracer_provider,  # noqa: SLF001
+        OpenTelemetry._meter_provider,  # noqa: SLF001
+        OpenTelemetry._logger_provider,  # noqa: SLF001
+        OpenTelemetry._logger,  # noqa: SLF001
     ) = snapshot
 
 
@@ -102,7 +104,7 @@ def _metric_points(reader: InMemoryMetricReader, name: str) -> list[dict[str, ob
     data = reader.get_metrics_data()
     assert data is not None
     return [
-        dict(point.attributes)
+        dict(point.attributes)  # ty: ignore[no-matching-overload]
         for resource in data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
@@ -208,7 +210,7 @@ async def test_failed_publish_fails_its_span_and_reports_the_error_type(
         _client() as mq,
         await mq.queue("jobs", bytes, bytes) as queue,
     ):
-        channels[-1].basic_publish = failing  # pyright: ignore[reportAttributeAccessIssue]
+        channels[-1].basic_publish = failing  # ty: ignore[invalid-assignment]
         with raises(RabbitMQException):
             await queue.publish(b"payload")
 

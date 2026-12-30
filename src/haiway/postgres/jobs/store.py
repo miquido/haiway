@@ -134,7 +134,7 @@ def _decoded[Decoded](
         raise ValueError(invalid) from exc
 
 
-def _keyset(payload: Any) -> tuple[datetime, UUID]:
+def _keyset(payload: object) -> tuple[datetime, UUID]:
     match payload:
         case {"created": str() as created, "identifier": str() as identifier, **rest} if not rest:
             position: datetime = datetime.fromisoformat(created)
@@ -151,7 +151,7 @@ def _encode_key_token(key: str) -> str:
     return urlsafe_b64encode(dumps({"key": key}).encode()).decode()
 
 
-def _schedule_key(payload: Any) -> str:
+def _schedule_key(payload: object) -> str:
     match payload:
         # a key with NUL is none this store handed out: PostgreSQL TEXT cannot hold it
         case {"key": str() as key, **rest} if key and "\x00" not in key and not rest:

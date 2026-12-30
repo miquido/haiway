@@ -1,9 +1,9 @@
 import logging
 from asyncio import CancelledError, Event, Task, all_tasks, current_task, ensure_future, sleep
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncGenerator, Coroutine, Iterable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace, TracebackType
-from typing import Any
+from typing import Any, Never
 
 from pytest import LogCaptureFixture, MonkeyPatch, mark, raises
 
@@ -25,18 +25,18 @@ class MockDisposable:
 
     def __init__(
         self,
-        enter_return: Any = (),
+        enter_return: Iterable[State] | State = (),
         enter_exception: Exception | None = None,
         exit_exception: Exception | None = None,
-    ):
+    ) -> None:
         self.enter_return = enter_return
         self.enter_exception = enter_exception
         self.exit_exception = exit_exception
         self.enter_called = False
         self.exit_called = False
-        self.exit_args: tuple[Any, ...] = ()
+        self.exit_args: tuple[object, ...] = ()
 
-    async def __aenter__(self) -> Any:
+    async def __aenter__(self) -> Iterable[State] | State:
         self.enter_called = True
         if self.enter_exception:
             raise self.enter_exception
@@ -55,12 +55,12 @@ class MockDisposable:
 
 
 @asynccontextmanager
-async def disposable_returning_single_state() -> AsyncIterator[ExampleState]:
+async def disposable_returning_single_state() -> AsyncGenerator[ExampleState]:
     yield ExampleState(value="single")
 
 
 @asynccontextmanager
-async def disposable_returning_multiple_states() -> AsyncIterator[list[State]]:
+async def disposable_returning_multiple_states() -> AsyncGenerator[list[State]]:
     yield [ExampleState(value="first"), AnotherExampleState(data=100)]
 
 
@@ -174,7 +174,7 @@ async def test_context_disposables_failed_enter_exits_what_was_entered(
 ) -> None:
     failure = RuntimeError("enter failed")
 
-    def fail(*args: Any) -> Any:
+    def fail(*args: object) -> Never:
         raise failure
 
     monkeypatch.setattr(
@@ -200,6 +200,7 @@ async def test_disposables_collects_state() -> None:
         collected = tuple(states)
 
     assert len(collected) == 1
+    assert isinstance(collected[0], ExampleState)
     assert collected[0].value == "single"
 
 
@@ -245,7 +246,7 @@ async def test_preparation_failure_within_scope_is_not_disposed() -> None:
 @mark.asyncio
 async def test_preparation_failure_reports_original_error() -> None:
     @asynccontextmanager
-    async def failing_disposable() -> AsyncIterator[ExampleState]:
+    async def failing_disposable() -> AsyncGenerator[ExampleState]:
         raise RuntimeError("original failure")
         yield ExampleState()  # pragma: no cover
 
@@ -262,7 +263,7 @@ async def test_cancelled_preparation_disposes_prepared() -> None:
         def __init__(self) -> None:
             self.exit_called: bool = False
 
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> ExampleState:
             entered.set()
             return ExampleState(value="prepared")
 
@@ -278,7 +279,7 @@ async def test_cancelled_preparation_disposes_prepared() -> None:
         def __init__(self) -> None:
             self.exit_called: bool = False
 
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> ExampleState:
             await sleep(0.1)
             return ExampleState(value="slow")
 
@@ -315,7 +316,7 @@ async def test_cancelled_before_preparation_skips_preparation() -> None:
         def __init__(self) -> None:
             self.enter_called: bool = False
 
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> ExampleState:
             self.enter_called = True  # pragma: no cover
             return ExampleState(value="never")  # pragma: no cover
 
@@ -344,7 +345,7 @@ async def test_cancelled_before_preparation_skips_preparation() -> None:
 @mark.asyncio
 async def test_self_cancelled_preparation_disposes_prepared() -> None:
     class CancellingDisposable:
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> Never:
             raise CancelledError
 
         async def __aexit__(
@@ -407,7 +408,7 @@ async def test_cancelled_again_during_cleanup_waits_for_disposal() -> None:
     disposed: Event = Event()
 
     class FastDisposable:
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> ExampleState:
             entered.set()
             return ExampleState(value="prepared")
 
@@ -422,7 +423,7 @@ async def test_cancelled_again_during_cleanup_waits_for_disposal() -> None:
             disposed.set()
 
     class SlowDisposable:
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> ExampleState:
             await sleep(0.01)
             return ExampleState(value="slow")
 
@@ -461,7 +462,7 @@ async def test_cancelled_again_during_failed_preparation_cleanup_waits() -> None
     disposed: Event = Event()
 
     class PreparedDisposable:
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> ExampleState:
             return ExampleState(value="prepared")
 
         async def __aexit__(
@@ -475,7 +476,7 @@ async def test_cancelled_again_during_failed_preparation_cleanup_waits() -> None
             disposed.set()
 
     class FailingDisposable:
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> Never:
             raise RuntimeError("preparation failed")
 
         async def __aexit__(
@@ -509,7 +510,7 @@ async def test_cleanup_cancelled_itself_ends_failed_preparation_as_cancelled() -
     known: set[Task[Any]] = all_tasks()
 
     class PreparedDisposable:
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> ExampleState:
             return ExampleState(value="prepared")
 
         async def __aexit__(
@@ -553,7 +554,7 @@ async def test_cleanup_failing_while_cancelled_ends_failed_preparation_as_cancel
     cleanup_failure = RuntimeError("cleanup failed")
 
     class PreparedDisposable:
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> ExampleState:
             return ExampleState(value="prepared")
 
         def __aexit__(
@@ -568,7 +569,7 @@ async def test_cleanup_failing_while_cancelled_ends_failed_preparation_as_cancel
 
     failure = RuntimeError("preparation failed")
     disposables = Disposables(
-        (
+        (  # ty: ignore[invalid-argument-type]
             PreparedDisposable(),
             MockDisposable(enter_exception=failure),
         )
@@ -581,4 +582,4 @@ async def test_cleanup_failing_while_cancelled_ends_failed_preparation_as_cancel
     (record,) = caplog.records
     assert record.getMessage() == "Disposables cleanup failed during cancellation"
     assert record.exc_info is not None
-    assert record.exc_info[1] is cleanup_failure
+    assert record.exc_info[1] is cleanup_failure  # ty: ignore[not-subscriptable]

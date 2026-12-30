@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Generator
 from pathlib import Path, PureWindowsPath
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -18,6 +18,9 @@ from haiway import Directory, File, Files, ctx
 from haiway.helpers import _directories as directories_module
 from haiway.helpers import files as files_module
 from haiway.helpers.files import FileAccess, FileException
+
+# which members it has depends on the system, and each test runs only where it finds its own
+os: ModuleType
 
 
 class OSModuleStub:
@@ -31,14 +34,14 @@ class OSModuleStub:
 
     def __init__(
         self,
-        **overrides: Any,
+        **overrides: object,
     ) -> None:
         self.__dict__.update(overrides)
 
     def __getattr__(
         self,
         name: str,
-    ) -> Any:
+    ) -> object:
         return getattr(os, name)
 
 
@@ -49,7 +52,7 @@ def file_access(
     exclusive: bool,
 ) -> files_module.FileAccessContext:
     # the default file access of `Files` and `Directory`, with its default mode
-    return files_module._file_access(  # pyright: ignore[reportPrivateUsage]
+    return files_module._file_access(  # noqa: SLF001
         path,
         create=create,
         exclusive=exclusive,
@@ -66,7 +69,7 @@ def pinned_umask() -> Generator[None]:
     exact permission bits depend on the umask of whoever runs the tests.
     """
 
-    previous: int = os.umask(0o022)
+    previous = os.umask(0o022)
     try:
         yield
 
@@ -158,10 +161,10 @@ async def test_read_file_contents_translates_os_error(
         OSModuleStub(read=raising_read, pread=raising_pread),
     )
     # a real descriptor - the implementation inspects it before reading
-    file_handle: int = os.open(tmp_path / "readable.bin", os.O_RDWR | os.O_CREAT, 0o600)
+    file_handle = os.open(tmp_path / "readable.bin", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         with pytest.raises(FileException, match="Failed to read file content") as exc_info:
-            await files_module._read_file_contents(file_handle, start=0, length=None)
+            await files_module._read_file_contents(file_handle, start=0, length=None)  # noqa: SLF001
 
     finally:
         os.close(file_handle)
@@ -181,10 +184,10 @@ async def test_write_file_contents_translates_os_error(
 
     monkeypatch.setattr(files_module, "os", OSModuleStub(write=raising_write))
     # a real descriptor - the implementation seeks before writing
-    file_handle: int = os.open(tmp_path / "writable.bin", os.O_RDWR | os.O_CREAT, 0o600)
+    file_handle = os.open(tmp_path / "writable.bin", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         with pytest.raises(FileException, match="Failed to write file content") as exc_info:
-            await files_module._write_file_contents(file_handle, content=b"abc")
+            await files_module._write_file_contents(file_handle, content=b"abc")  # noqa: SLF001
 
     finally:
         os.close(file_handle)
@@ -203,10 +206,10 @@ async def test_close_file_handle_translates_os_error(
         raise OSError("close failed")
 
     monkeypatch.setattr(files_module, "os", OSModuleStub(close=raising_close))
-    file_handle: int = os.open(tmp_path / "closable.bin", os.O_RDWR | os.O_CREAT, 0o600)
+    file_handle = os.open(tmp_path / "closable.bin", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         with pytest.raises(FileException, match="Failed to close file handle") as exc_info:
-            files_module._close_file_handle(file_handle, exclusive=False)
+            files_module._close_file_handle(file_handle, exclusive=False)  # noqa: SLF001
 
     finally:
         os.close(file_handle)
@@ -236,7 +239,7 @@ async def test_file_handle_is_cleared_even_if_close_fails(
         with pytest.raises(FileException, match="closing failed"):
             await context.__aexit__(None, None, None)
 
-        assert context._entry is None  # pyright: ignore[reportPrivateUsage]
+        assert context._entry is None  # noqa: SLF001
 
     finally:
         # the patched close never ran, the descriptor is still ours to release
@@ -328,7 +331,7 @@ async def test_files_access_traverse_reports_vanished_subdirectory(
     vanished.mkdir()
     listing = os.scandir
 
-    def vanishing(path: Path) -> Any:
+    def vanishing(path: Path) -> object:
         if path == vanished:  # removed after its parent was listed
             raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
 
@@ -474,10 +477,14 @@ async def test_file_access_abandoned_open_releases_descriptor(
     closed: list[int] = []
     # the opener the platform uses, relative to directory handles or through the full path
     open_file = (
-        files_module._open_file if files_module.DIRECTORY_HANDLES else files_module._open_file_path
+        files_module._open_file if files_module.DIRECTORY_HANDLES else files_module._open_file_path  # noqa: SLF001
     )
 
-    def slow_open_file(path: Path, /, **arguments: Any) -> int:
+    def slow_open_file(
+        path: Path,
+        /,
+        **arguments: Any,  # noqa: ANN401 - handed over as received
+    ) -> int:
         file_handle: int = open_file(path, **arguments)
         opened.append(file_handle)
         opening.set()
@@ -737,7 +744,7 @@ async def test_file_access_exit_waits_for_abandoned_operation(
     started = threading.Event()
     closed: list[float] = []
     finished: list[float] = []
-    write = files_module._write_file_contents.__wrapped__  # pyright: ignore[reportFunctionMemberAccess]
+    write = files_module._write_file_contents.__wrapped__  # ty: ignore[missing-attribute]  # noqa: SLF001
 
     def slow_write(file_handle: int, *, content: bytes) -> None:
         started.set()
@@ -790,7 +797,7 @@ async def test_file_access_syncs_directory_only_for_created_file(
 
 @pytest.mark.asyncio
 async def test_file_access_roundtrips_large_and_shrinking_content(tmp_path: Path) -> None:
-    large: bytes = os.urandom(300_000)
+    large = os.urandom(300_000)
     async with file_access(tmp_path / "large.bin", create=True, exclusive=False) as file:
         await file.write(large)
         assert await file.read() == large
@@ -798,10 +805,10 @@ async def test_file_access_roundtrips_large_and_shrinking_content(tmp_path: Path
         assert await file.read() == b"short"
 
 
-def _open_entry(access: files_module.FileAccessContext) -> Any:
-    entry = access._entry  # pyright: ignore[reportPrivateUsage]
+def _open_entry(access: files_module.FileAccessContext) -> files_module._FileEntry:
+    entry = access._entry  # noqa: SLF001
     assert entry is not None
-    return entry
+    return entry  # ty: ignore[invalid-explicit-return] - open, no longer opening
 
 
 def _open_handle(access: files_module.FileAccessContext) -> int:
@@ -832,7 +839,7 @@ async def test_file_access_concurrent_writes_and_reads_do_not_interleave(tmp_pat
 
 @pytest.mark.asyncio
 async def test_file_access_concurrent_reads_return_complete_content(tmp_path: Path) -> None:
-    content: bytes = os.urandom(200_000)
+    content = os.urandom(200_000)
     async with file_access(tmp_path / "concurrent.bin", create=True, exclusive=False) as file:
         await file.write(content)
         results = await asyncio.gather(*(file.read() for _ in range(16)))
@@ -858,7 +865,7 @@ async def test_file_access_closes_descriptor_when_body_raises(tmp_path: Path) ->
             file_handle: int = _open_handle(access)
             raise RuntimeError("body failed")
 
-    assert not _descriptor_is_open(file_handle)
+    assert not _descriptor_is_open(file_handle)  # ty: ignore[possibly-unresolved-reference] - bound, the body raised
 
 
 @pytest.mark.asyncio
@@ -924,7 +931,7 @@ async def test_cancelled_exit_postpones_close_until_operation_completes(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    write = files_module._write_file_contents.__wrapped__  # pyright: ignore[reportFunctionMemberAccess, reportPrivateUsage]
+    write = files_module._write_file_contents.__wrapped__  # ty: ignore[missing-attribute]  # noqa: SLF001
 
     def blocked_write(file_handle: int, *, content: bytes) -> None:
         started.set()
@@ -968,7 +975,7 @@ async def test_retry_after_abandoned_write_runs_after_it(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    write = files_module._write_file_contents.__wrapped__  # pyright: ignore[reportFunctionMemberAccess, reportPrivateUsage]
+    write = files_module._write_file_contents.__wrapped__  # ty: ignore[missing-attribute]  # noqa: SLF001
 
     def first_blocked_write(file_handle: int, *, content: bytes) -> None:
         if not started.is_set():
@@ -1005,7 +1012,7 @@ async def test_reentry_does_not_wait_for_abandoned_operations_of_earlier_entry(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    write = files_module._write_file_contents.__wrapped__  # pyright: ignore[reportFunctionMemberAccess, reportPrivateUsage]
+    write = files_module._write_file_contents.__wrapped__  # ty: ignore[missing-attribute]  # noqa: SLF001
 
     def blocked_write(file_handle: int, *, content: bytes) -> None:
         started.set()
@@ -1052,7 +1059,7 @@ async def test_postponed_close_releases_exclusive_lock(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    write = files_module._write_file_contents.__wrapped__  # pyright: ignore[reportFunctionMemberAccess, reportPrivateUsage]
+    write = files_module._write_file_contents.__wrapped__  # ty: ignore[missing-attribute]  # noqa: SLF001
 
     def blocked_write(file_handle: int, *, content: bytes) -> None:
         started.set()
@@ -1093,7 +1100,7 @@ async def test_abandoned_close_swallows_failures(
 ) -> None:
     started = threading.Event()
     release = threading.Event()
-    write = files_module._write_file_contents.__wrapped__  # pyright: ignore[reportFunctionMemberAccess, reportPrivateUsage]
+    write = files_module._write_file_contents.__wrapped__  # ty: ignore[missing-attribute]  # noqa: SLF001
 
     def blocked_write(file_handle: int, *, content: bytes) -> None:
         started.set()
@@ -1105,7 +1112,7 @@ async def test_abandoned_close_swallows_failures(
         "_write_file_contents",
         files_module.asynchronous(blocked_write),
     )
-    close = files_module._close_file_handle  # pyright: ignore[reportPrivateUsage]
+    close = files_module._close_file_handle  # noqa: SLF001
     closed = asyncio.Event()
 
     def failing_close(file_handle: int, *, exclusive: bool) -> None:
@@ -1152,7 +1159,7 @@ async def test_write_continues_after_partial_writes(
     content: bytes = bytes(range(256)) * 8
     real_write = os.write
 
-    def stingy_write(fd: int, data: Any, /) -> int:
+    def stingy_write(fd: int, data: memoryview, /) -> object:
         return real_write(fd, bytes(data[:7]))
 
     monkeypatch.setattr(files_module, "os", OSModuleStub(write=stingy_write))
@@ -1181,13 +1188,13 @@ async def test_read_assembles_content_from_short_reads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    content: bytes = os.urandom(5000)
+    content = os.urandom(5000)
     real_read = os.read
 
-    def short_read(fd: int, count: int, /) -> bytes:
+    def short_read(fd: int, count: int, /) -> object:
         return real_read(fd, min(count, 999))
 
-    def short_pread(fd: int, count: int, offset: int, /) -> bytes:
+    def short_pread(fd: int, count: int, offset: int, /) -> object:
         # the module sees a stub, this is the real one
         return os.pread(fd, min(count, 999), offset)
 
@@ -1217,9 +1224,9 @@ async def test_read_returns_content_of_file_which_changed_size(
         return result
 
     monkeypatch.setattr(files_module, "os", OSModuleStub(fstat=stale_fstat))
-    handle: int = os.open(path, os.O_RDWR)
+    handle = os.open(path, os.O_RDWR)
     try:
-        content: bytes = await files_module._read_file_contents(handle, start=0, length=None)  # pyright: ignore[reportPrivateUsage]
+        content: bytes = await files_module._read_file_contents(handle, start=0, length=None)  # noqa: SLF001
 
     finally:
         os.close(handle)
@@ -1230,7 +1237,7 @@ async def test_read_returns_content_of_file_which_changed_size(
 
 @pytest.mark.asyncio
 async def test_file_access_roundtrips_from_the_beginning_each_time(tmp_path: Path) -> None:
-    content: bytes = os.urandom(150_000)
+    content = os.urandom(150_000)
     async with file_access(tmp_path / "seeking.bin", create=True, exclusive=False) as file:
         await file.write(content)
         assert await file.read() == content
@@ -1275,7 +1282,7 @@ async def test_file_access_create_opens_file_created_concurrently(
     path = tmp_path / "raced.bin"
     real_open = os.open
 
-    def racing_open(name: Any, flags: int, *arguments: int, **keywords: Any) -> int:
+    def racing_open(name: str, flags: int, *arguments: int, **keywords: int) -> object:
         if flags & os.O_EXCL:
             # somebody else wins between the existence check and the creation
             path.write_bytes(b"winner")
@@ -1349,7 +1356,7 @@ async def test_traversal_leaves_out_links_and_special_entries(
     (tmp_path / "dir-link").symlink_to(tmp_path / "dir")
     (tmp_path / "broken-link").symlink_to(tmp_path / "absent")
     os.mkfifo(tmp_path / "pipe")
-    paths = await files_module._traverse_path_contents(tmp_path, recursive)  # pyright: ignore[reportPrivateUsage]
+    paths = await files_module._traverse_path_contents(tmp_path, recursive)  # noqa: SLF001
     assert {path.name for path in paths.files} == (
         {"file.txt", "nested.txt"} if recursive else {"file.txt"}
     )
@@ -1362,7 +1369,7 @@ async def test_traversal_recursive_reaches_every_depth(tmp_path: Path) -> None:
     deep.mkdir(parents=True)
     (tmp_path / "a" / "one.txt").write_bytes(b"1")
     (deep / "three.txt").write_bytes(b"3")
-    paths = await files_module._traverse_path_contents(tmp_path, True)  # pyright: ignore[reportPrivateUsage]
+    paths = await files_module._traverse_path_contents(tmp_path, True)  # noqa: SLF001
     assert set(paths.directories) == {
         tmp_path / "a",
         tmp_path / "a" / "b",
@@ -1384,7 +1391,7 @@ async def test_traversal_reports_unreadable_subtree(tmp_path: Path) -> None:
     locked.chmod(0)
     try:
         with pytest.raises(FileException, match="Failed to traverse directory"):
-            await files_module._traverse_path_contents(tmp_path, True)  # pyright: ignore[reportPrivateUsage]
+            await files_module._traverse_path_contents(tmp_path, True)  # noqa: SLF001
 
     finally:
         locked.chmod(0o700)
@@ -1423,7 +1430,7 @@ async def test_file_read_returns_requested_range(
 
 @pytest.mark.asyncio
 async def test_file_read_start_only_and_length_only(tmp_path: Path) -> None:
-    content: bytes = os.urandom(200_000)
+    content = os.urandom(200_000)
     path = tmp_path / "large-range.bin"
     path.write_bytes(content)
     async with file_access(path, create=False, exclusive=False) as file:
@@ -1506,7 +1513,7 @@ async def test_file_read_range_without_pread(
     def unavailable_pread(fd: int, count: int, offset: int, /) -> bytes:
         raise AssertionError("pread used where it is unavailable")
 
-    content: bytes = os.urandom(150_000)
+    content = os.urandom(150_000)
     path = tmp_path / "seeking-range.bin"
     path.write_bytes(content)
     async with file_access(path, create=False, exclusive=False) as file:
@@ -1549,7 +1556,7 @@ def test_paths_is_state_of_path_tuples(tmp_path: Path) -> None:
 async def test_traversal_returns_paths_state(tmp_path: Path) -> None:
     (tmp_path / "file.txt").write_bytes(b"x")
     (tmp_path / "dir").mkdir()
-    paths = await files_module._traverse_path_contents(tmp_path, False)  # pyright: ignore[reportPrivateUsage]
+    paths = await files_module._traverse_path_contents(tmp_path, False)  # noqa: SLF001
 
     assert isinstance(paths, files_module.Paths)
     assert paths.files == (tmp_path / "file.txt",)
@@ -1567,7 +1574,7 @@ async def test_read_of_large_file_requests_at_most_int_max_bytes_at_once(
     def large_fstat(fd: int, /) -> SimpleNamespace:
         return SimpleNamespace(st_size=2**32)
 
-    def limited_pread(fd: int, count: int, offset: int, /) -> bytes:
+    def limited_pread(fd: int, count: int, offset: int, /) -> object:
         # as on macOS, which rejects a count above INT_MAX instead of clamping it
         if count > 2**31 - 1:
             raise OSError(22, "Invalid argument")
@@ -1579,9 +1586,9 @@ async def test_read_of_large_file_requests_at_most_int_max_bytes_at_once(
     path = tmp_path / "large.bin"
     path.write_bytes(b"content")
     monkeypatch.setattr(files_module, "os", OSModuleStub(fstat=large_fstat, pread=limited_pread))
-    handle: int = os.open(path, os.O_RDWR)
+    handle = os.open(path, os.O_RDWR)
     try:
-        content: bytes = await files_module._read_file_contents(handle, start=0, length=None)  # pyright: ignore[reportPrivateUsage]
+        content: bytes = await files_module._read_file_contents(handle, start=0, length=None)  # noqa: SLF001
 
     finally:
         os.close(handle)
@@ -1830,12 +1837,16 @@ async def test_file_access_failed_entering_releases_its_claim(
         release = threading.Event()
         # the opener the platform uses, relative to directory handles or through the full path
         open_file = (
-            files_module._open_file  # pyright: ignore[reportPrivateUsage]
+            files_module._open_file  # noqa: SLF001
             if files_module.DIRECTORY_HANDLES
-            else files_module._open_file_path  # pyright: ignore[reportPrivateUsage]
+            else files_module._open_file_path  # noqa: SLF001
         )
 
-        def blocked_open_file(path: Path, /, **arguments: Any) -> int:
+        def blocked_open_file(
+            path: Path,
+            /,
+            **arguments: Any,  # noqa: ANN401 - handed over as received
+        ) -> int:
             started.set()
             release.wait(5)
             return open_file(path, **arguments)

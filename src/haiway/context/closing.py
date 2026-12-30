@@ -29,12 +29,14 @@ class ContextClosing:
             raise ContextMissing("Context scope closing requested out of context scope!") from None
 
         # made when it is first waited for - most scopes end with nothing waiting
-        future: Future[UUID] | None = current._future
+        future: Future[UUID] | None = current._future  # noqa: SLF001
         if future is None:
-            future = current._loop.create_future()
-            current._future = future
-            if current._token is None:  # already closed - nothing is left to wait for
-                future.set_result(current._identifier)
+            created: Future[UUID] = current._loop.create_future()  # noqa: SLF001  # ty: ignore[unsound-assignment] - a future of anything by its stub
+            current._future = created  # noqa: SLF001
+            if current._token is None:  # noqa: SLF001 - already closed, nothing is left to wait for
+                created.set_result(current._identifier)  # noqa: SLF001
+
+            return created
 
         return future
 

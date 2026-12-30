@@ -32,15 +32,15 @@ from pathlib import Path
 from threading import Lock
 from types import TracebackType
 from typing import (
+    Any,
     BinaryIO,
     Final,
     Literal,
     NamedTuple,
     NoReturn,
     SupportsIndex,
-    cast,
     final,
-    overload,
+    override,
 )
 from uuid import uuid4
 from weakref import WeakSet
@@ -112,6 +112,7 @@ class SubprocessMarker:
     ) -> SubprocessMarker:
         return self
 
+    @override
     def __reduce_ex__(
         self,
         protocol: SupportsIndex,
@@ -145,7 +146,7 @@ class SubprocessMarker:
         if sys.platform == "linux" or sys.platform == "darwin":
             return {_MARKER: self._value}
 
-        return {}
+        return {}  # ty: ignore[unsound-return] - an empty literal, of unknown values
 
 
 # POSIX only - `Subprocess.running` refuses Windows. Every platform rule is a literal
@@ -270,6 +271,7 @@ if sys.platform != "win32":
         class _ProcBsdShortInfo(ctypes.Structure):
             # struct proc_bsdshortinfo of <sys/proc_info.h>, PROC_PIDT_SHORTBSDINFO - unlike
             # PROC_PIDTBSDINFO readable for processes of every user, but without the start time
+            pbsi_ppid: int
             _fields_ = (
                 ("pbsi_pid", ctypes.c_uint32),
                 ("pbsi_ppid", ctypes.c_uint32),
@@ -323,7 +325,7 @@ if sys.platform != "win32":
             /,
         ) -> _Lookup:
             info = _ProcBsdInfo()
-            size: int = _libproc().proc_pidinfo(
+            size: Any = _libproc().proc_pidinfo(
                 pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)
             )
             if size <= 0:
@@ -357,7 +359,7 @@ if sys.platform != "win32":
         ) -> int | None:
             # None once gone, or when even this information is refused
             info = _ProcBsdShortInfo()
-            size: int = _libproc().proc_pidinfo(
+            size: Any = _libproc().proc_pidinfo(
                 pid, _PROC_PIDT_SHORTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)
             )
             if size <= 0:
@@ -373,13 +375,15 @@ if sys.platform != "win32":
 
             return info.pbsi_ppid
 
-        def _pids() -> Sequence[int]:
+        # `ctypes` types neither what a library returns nor the elements of an array, and an
+        # ignore needed on a single platform is refused as unused on the others
+        def _pids() -> Sequence[Any]:
             library: ctypes.CDLL = _libproc()
-            count: int = library.proc_listallpids(None, 0)
+            count: Any = library.proc_listallpids(None, 0)
             if count <= 0:
                 raise _libproc_error()
 
-            capacity: int = count + 64  # processes can appear between both calls
+            capacity: Any = count + 64  # processes can appear between both calls
             while True:
                 buffer = (ctypes.c_int * capacity)()
                 count = library.proc_listallpids(buffer, ctypes.sizeof(buffer))
@@ -580,7 +584,7 @@ if sys.platform != "win32":
                     current = b""
 
                 if current is not None and len(current) + len(rest) <= longest:
-                    current += rest
+                    current += rest  # ty: ignore[unsound-assignment] - `read` is typed as possibly giving anything
 
                 else:
                     current = None
@@ -1617,7 +1621,7 @@ class Subprocess(State):
     def stdin(self) -> StreamWriter:
         """Standard input writer, closed by the scope on exit."""
         # always started with stdin=PIPE
-        return cast(StreamWriter, self._process.stdin)
+        return self._process.stdin  # ty: ignore[invalid-explicit-return]
 
     @property
     def pid(self) -> int:
@@ -1629,11 +1633,6 @@ class Subprocess(State):
         """Exit code, or None while running; negative for a terminating signal."""
         return self._process.returncode
 
-    @overload
-    @classmethod
-    async def wait(cls) -> int: ...
-    @overload
-    async def wait(self) -> int: ...
     @statemethod
     async def wait(self) -> int:
         """Wait for the process to exit.
@@ -1649,11 +1648,6 @@ class Subprocess(State):
         """
         return await self._process.wait()
 
-    @overload
-    @classmethod
-    async def snapshot(cls) -> None: ...
-    @overload
-    async def snapshot(self) -> None: ...
     @statemethod
     async def snapshot(self) -> None:
         """Record the current descendants for the scope exit to kill.

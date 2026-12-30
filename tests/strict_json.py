@@ -8,5 +8,5 @@ def _refused_constant(name: str) -> NoReturn:
     raise ValueError(name)
 
 
-def strict_loads(document: str | bytes) -> Any:
+def strict_loads(document: str | bytes) -> Any:  # noqa: ANN401 - whatever the document holds
     return json.loads(document, parse_constant=_refused_constant)

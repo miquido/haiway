@@ -4,7 +4,7 @@ import pathlib
 import sys
 import typing
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Annotated, Any, Final, NotRequired, ReadOnly, Required, TypedDict
 
@@ -33,11 +33,12 @@ from haiway.attributes.annotations import (
 )
 from haiway.attributes.validation import ValidationError, Validator
 from haiway.types import Alias, Description, Meta, Specification
+from tests.specifications import entries_at, node_at
 
 _SENTINEL = object()
 
 
-def _validate(annotation: Any, value: Any) -> Any:
+def _validate(annotation: AttributeAnnotation, value: object) -> object:
     return native.validate(native.compile(annotation), value)
 
 
@@ -49,7 +50,7 @@ def ensure_positive(value: int) -> int:
 
 
 @contextmanager
-def register_type(name: str, obj: Any) -> Iterator[None]:
+def register_type(name: str, obj: object) -> Generator[None]:
     previous = globals().get(name, _SENTINEL)
     globals()[name] = obj
     try:
@@ -126,7 +127,7 @@ def test_attribute_annotations_attach_validator_metadata() -> None:
 
 class PositiveInt(int):
     @classmethod
-    def validate(cls, value: Any) -> PositiveInt:
+    def validate(cls, value: int) -> PositiveInt:
         candidate = cls(value)
         if candidate <= 0:
             raise ValueError("expected positive value")
@@ -180,7 +181,7 @@ def test_state_specification_uses_alias_and_description_metadata() -> None:
     specification = Example.__SPECIFICATION__
     assert specification is not None
 
-    properties = specification["properties"]
+    properties = entries_at(specification, "properties")
     assert "external_name" in properties
     assert properties["external_name"]["description"] == "External name description"
 
@@ -193,7 +194,7 @@ def test_state_specification_marks_required_fields() -> None:
 
     specification = Example.__SPECIFICATION__
     assert specification is not None
-    assert specification["required"] == ["required_value", "external"]
+    assert node_at(specification, "required") == ["required_value", "external"]
 
 
 def test_state_specification_missing_when_child_has_no_specification() -> None:
@@ -211,7 +212,7 @@ def test_state_specification_manual_override_for_unspecified_type() -> None:
 
     specification = Example.__SPECIFICATION__
     assert specification is not None
-    assert specification["properties"]["callback"] == {"type": "string"}
+    assert node_at(specification, "properties", "callback") == {"type": "string"}
 
 
 def test_meta_attribute_resolution_and_specification() -> None:
@@ -227,7 +228,7 @@ def test_meta_attribute_resolution_and_specification() -> None:
 
     specification = Example.__SPECIFICATION__
     assert specification is not None
-    assert specification["properties"]["meta"] == {
+    assert node_at(specification, "properties", "meta") == {
         "type": "object",
         "additionalProperties": True,
     }
@@ -275,6 +276,7 @@ def test_typed_dict_required_preserves_inner_annotations() -> None:
             mapping: ExampleMapping
 
     annotation = attribute_of(Example, "mapping")
+    assert isinstance(annotation, TypedDictAttribute)
     required_value = annotation.attributes["required_value"]
     assert isinstance(required_value, IntegerAttribute)
     assert required_value.alias is None
@@ -296,6 +298,7 @@ def test_typed_dict_not_required_metadata_from_typing_extensions() -> None:
             mapping: MappingExt
 
     annotation = attribute_of(Example, "mapping")
+    assert isinstance(annotation, TypedDictAttribute)
     flag_annotation = annotation.attributes["flag"]
     assert flag_annotation.required is False
 

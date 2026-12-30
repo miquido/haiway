@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from pytest import fail, fixture
+from pytest import MonkeyPatch, fail, fixture
 
 pytest.importorskip("asyncpg", reason="requires the postgres extra")
 
@@ -37,7 +37,7 @@ class FakeAsyncpgRecord:
     def __len__(self) -> int:
         return len(self._items)
 
-    def get(self, key: str, default: Any = None) -> PostgresValue:
+    def get(self, key: str, default: PostgresValue = None) -> PostgresValue:
         return self._mapping.get(key, default)
 
     def items(self) -> Iterable[tuple[str, PostgresValue]]:
@@ -51,7 +51,7 @@ class FakeAsyncpgRecord:
 
 
 @fixture(autouse=True)
-def patch_record(monkeypatch) -> None:
+def patch_record(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(postgres_types, "Record", FakeAsyncpgRecord)
 
 
@@ -62,7 +62,7 @@ def test_postgres_row_iterates_over_column_names() -> None:
             ("email", "test@example.com"),
         )
     )
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     assert list(row) == ["id", "email"]
     assert list(row.keys()) == ["id", "email"]
@@ -77,7 +77,7 @@ def test_postgres_row_items_preserve_mapping_pairs() -> None:
             ("active", True),
         )
     )
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     assert list(row.items()) == [
         ("id", 1),
@@ -98,7 +98,7 @@ def test_postgres_row_dict_matches_original_mapping() -> None:
         ("third", False),
     )
     record: FakeAsyncpgRecord = FakeAsyncpgRecord(items)
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     assert dict(row) == dict(record.items())
     for key in record.keys():
@@ -113,7 +113,7 @@ def test_postgres_row_supports_mapping_pattern_matching() -> None:
             ("active", True),
         )
     )
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     match row:
         case {"id": 42, "email": email, "active": True} if isinstance(email, str):
@@ -126,7 +126,7 @@ def test_postgres_row_get_float_rejects_decimal() -> None:
     # a NUMERIC column is chosen for exactness a binary float cannot hold, so it
     # has to be read through get_decimal rather than silently narrowed here
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", Decimal("0.1")),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     with pytest.raises(TypeError, match="get_decimal"):
         row.get_float("amount")
@@ -134,28 +134,28 @@ def test_postgres_row_get_float_rejects_decimal() -> None:
 
 def test_postgres_row_get_decimal_accepts_decimal() -> None:
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", Decimal("12.50")),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     assert row.get_decimal("amount") == Decimal("12.50")
 
 
 def test_postgres_row_get_decimal_widens_int_exactly() -> None:
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", 2**60 + 1),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     assert row.get_decimal("amount") == Decimal(2**60 + 1)
 
 
 def test_postgres_row_get_decimal_parses_str() -> None:
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", "0.1"),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     assert row.get_decimal("amount") == Decimal("0.1")
 
 
 def test_postgres_row_get_decimal_rejects_malformed_str() -> None:
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", "not a number"),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     with pytest.raises(ValueError, match="Malformed decimal"):
         row.get_decimal("amount")
@@ -164,7 +164,7 @@ def test_postgres_row_get_decimal_rejects_malformed_str() -> None:
 def test_postgres_row_get_decimal_rejects_float() -> None:
     # the float has already lost the exactness the accessor exists to preserve
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", 0.1),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     with pytest.raises(TypeError, match="expected 'Decimal'"):
         row.get_decimal("amount")
@@ -172,7 +172,7 @@ def test_postgres_row_get_decimal_rejects_float() -> None:
 
 def test_postgres_row_get_decimal_rejects_bool() -> None:
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", True),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     with pytest.raises(TypeError, match="'bool'"):
         row.get_decimal("amount")
@@ -180,7 +180,7 @@ def test_postgres_row_get_decimal_rejects_bool() -> None:
 
 def test_postgres_row_get_decimal_missing_resolves_default() -> None:
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", None),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     assert row.get_decimal("amount") is None
     assert row.get_decimal("amount", default=Decimal("1")) == Decimal("1")
@@ -190,7 +190,7 @@ def test_postgres_row_get_decimal_missing_resolves_default() -> None:
 
 def test_postgres_row_get_float_accepts_int_as_numeric() -> None:
     record: FakeAsyncpgRecord = FakeAsyncpgRecord((("amount", 7),))
-    row: PostgresRow = PostgresRow(record)
+    row: PostgresRow = PostgresRow(record)  # ty: ignore[invalid-argument-type] - a fake record
 
     assert row.get_float("amount") == 7.0
 
@@ -209,9 +209,9 @@ def test_postgres_row_get_float_accepts_int_as_numeric() -> None:
 )
 def test_postgres_row_accessors_share_the_contract_of_absent_values(
     accessor: str,
-    default: Any,
+    default: object,
 ) -> None:
-    row: PostgresRow = PostgresRow(FakeAsyncpgRecord((("null", None),)))
+    row: PostgresRow = PostgresRow(FakeAsyncpgRecord((("null", None),)))  # ty: ignore[invalid-argument-type] - a fake record
     for key in ("null", "missing"):
         read: Callable[..., Any] = getattr(row, accessor)
         assert read(key) is None

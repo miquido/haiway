@@ -15,7 +15,17 @@ from enum import IntEnum, StrEnum
 from functools import Placeholder
 from pathlib import Path
 from types import MethodType
-from typing import Annotated, Any, Literal, NotRequired, Protocol, Self, TypedDict
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    NotRequired,
+    Protocol,
+    Self,
+    SupportsInt,
+    TypedDict,
+    override,
+)
 from uuid import UUID, SafeUUID
 
 import pytest
@@ -48,7 +58,7 @@ class Settings(TypedDict):
     b: NotRequired[str]
 
 
-def _passing(value: Any) -> Any:
+def _passing(value: object) -> object:
     return value
 
 
@@ -169,7 +179,7 @@ def _swallow(call: Callable[[], Any]) -> None:
 def test_failed_union_alternative_runs_none_of_its_validators() -> None:
     calls: list[Any] = []
 
-    def recording(value: Any) -> Any:
+    def recording(value: object) -> object:
         calls.append(value)
         return value
 
@@ -194,7 +204,7 @@ def test_failed_union_alternative_runs_none_of_its_validators() -> None:
 def test_failed_union_alternative_drops_what_its_nested_states_kept_pending() -> None:
     calls: list[Any] = []
 
-    def recording(value: Any) -> Any:
+    def recording(value: object) -> object:
         calls.append(value)
         return value
 
@@ -226,14 +236,14 @@ def test_construction_and_update_do_not_leak() -> None:
 
     def operation() -> None:
         Leaf(number=1, text="x")
-        Leaf(**values)
+        Leaf(**values)  # ty: ignore[invalid-argument-type]
         rich.updating(tags=("a", "b"), scores={"a": 1})
         rich.updating(display="y")
-        _swallow(lambda: Leaf(number="x"))  # pyright: ignore[reportArgumentType]
-        _swallow(lambda: Leaf(number=1, unknown=2))  # pyright: ignore[reportCallIssue]
-        _swallow(lambda: Leaf())  # noqa: PLW0108  # pyright: ignore[reportCallIssue]
+        _swallow(lambda: Leaf(number="x"))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Leaf(number=1, unknown=2))  # ty: ignore[unknown-argument]
+        _swallow(lambda: Leaf())  # ty: ignore[missing-argument]  # noqa: PLW0108
         _swallow(lambda: Rich.validate({"named": "a", "display": "b"}))
-        _swallow(lambda: rich.updating(tags=1))  # pyright: ignore[reportArgumentType]
+        _swallow(lambda: rich.updating(tags=1))
 
     _assert_no_leak(operation)
 
@@ -295,7 +305,7 @@ def test_refused_changes_do_not_leak() -> None:
         state = _Loose(value=[1])
         _swallow(lambda: object.__setattr__(state, "value", 2))
         _swallow(lambda: object.__delattr__(state, "value"))
-        _swallow(lambda: _Loose(other=1))  # pyright: ignore[reportCallIssue]
+        _swallow(lambda: _Loose(other=1))  # ty: ignore[missing-argument, unknown-argument]
         blank: _Inner = _Inner.__new__(_Inner)
         _swallow(lambda: blank.updating(a=[1]))
         _swallow(lambda: blank.updating(**{"a": [1], "unknown": 2}))
@@ -374,6 +384,7 @@ def test_values_are_bound_once_for_good() -> None:
 
 def test_conversions_of_nested_states_running_code_of_the_user_do_not_leak() -> None:
     class Spelled(datetime):
+        @override
         def isoformat(self, sep: str = "T", timespec: str = "auto") -> str:
             return "2020-01-01T00:00:00"
 
@@ -459,11 +470,11 @@ class _Loose(State):
 @pytest.mark.parametrize(
     "make",
     [
-        pytest.param(lambda tracked: [1], id="list"),  # pyright: ignore[reportUnknownLambdaType]
-        pytest.param(lambda tracked: ([1],), id="tuple of list"),  # pyright: ignore[reportUnknownLambdaType]
-        pytest.param(lambda tracked: (tracked,), id="tuple of state"),  # pyright: ignore[reportUnknownLambdaType]
-        pytest.param(lambda tracked: {"a": [1]}, id="dict"),  # pyright: ignore[reportUnknownLambdaType]
-        pytest.param(lambda tracked: Map({"a": (tracked,)}), id="map of state"),  # pyright: ignore[reportUnknownLambdaType]
+        pytest.param(lambda tracked: [1], id="list"),
+        pytest.param(lambda tracked: ([1],), id="tuple of list"),
+        pytest.param(lambda tracked: (tracked,), id="tuple of state"),
+        pytest.param(lambda tracked: {"a": [1]}, id="dict"),
+        pytest.param(lambda tracked: Map({"a": (tracked,)}), id="map of state"),
     ],
 )
 def test_instances_which_can_be_part_of_a_cycle_stay_tracked(
@@ -573,7 +584,7 @@ class _Linked:
         raise TypeError("expected a name")
 
 
-def _names(*names: str) -> Any:
+def _names(*names: str) -> list[str]:
     return list(names)
 
 
@@ -586,13 +597,13 @@ class _Linking(State):
 @pytest.mark.parametrize(
     ("make", "linked"),
     [
-        pytest.param(lambda: _Linking(sequence=_names("a")), "sequence", id="sequence"),
+        pytest.param(lambda: _Linking(sequence=_names("a")), "sequence", id="sequence"),  # ty: ignore[invalid-argument-type]
         pytest.param(
             lambda: _Linking(sequence=[_Linked("a")]), "sequence", id="sequence kept as it is"
         ),
-        pytest.param(lambda: _Linking(open=[_Linked("a")]), "open", id="open tuple kept as it is"),
-        pytest.param(lambda: _Linking(open=_names("a")), "open", id="open tuple"),
-        pytest.param(lambda: _Linking(pair=_names("a", "b")), "pair", id="fixed tuple"),
+        pytest.param(lambda: _Linking(open=[_Linked("a")]), "open", id="open tuple kept as it is"),  # ty: ignore[invalid-argument-type]
+        pytest.param(lambda: _Linking(open=_names("a")), "open", id="open tuple"),  # ty: ignore[invalid-argument-type]
+        pytest.param(lambda: _Linking(pair=_names("a", "b")), "pair", id="fixed tuple"),  # ty: ignore[invalid-argument-type]
         pytest.param(lambda: _Linking.validate({"sequence": ["a"]}), "sequence", id="validate"),
         pytest.param(lambda: _Linking().updating(sequence=_names("a")), "sequence", id="updating"),
         pytest.param(lambda: _Linking.from_json('{"sequence": ["a"]}'), "sequence", id="from_json"),
@@ -606,7 +617,7 @@ def test_cycle_through_elements_converted_from_a_list_is_collected(
     # elements converted from the names are stored into that tuple - which has to be tracked
     # from then on, as they can lead back
     instance: _Linking = make()
-    elements: tuple[_Linked, ...] | None = getattr(instance, linked)
+    elements: tuple[_Linked, ...] | None = getattr(instance, linked)  # ty: ignore[unsound-assignment]
     assert elements is not None
     assert gc.is_tracked(elements)
     assert gc.is_tracked(instance)
@@ -704,7 +715,7 @@ def test_interruptions_pass_through_without_leaking() -> None:
     _assert_no_leak(operation)
 
 
-def _interrupting_default() -> Any:
+def _interrupting_default() -> object:
     raise KeyboardInterrupt
 
 
@@ -761,14 +772,14 @@ _CONTAINERS: Mapping[str, Callable[[random.Random, int], Any]] = {
 }
 
 
-def _random_value(generator: random.Random, depth: int) -> Any:
+def _random_value(generator: random.Random, depth: int) -> object:
     kinds: Mapping[str, Callable[[random.Random, int], Any]] = (
         {**_LEAVES, **_CONTAINERS} if depth < 3 else _LEAVES
     )
     return kinds[generator.choice(tuple(kinds))](generator, depth)
 
 
-def _can_lead_back(value: Any) -> bool:
+def _can_lead_back(value: object) -> bool:
     # whether anything reachable from a value could ever refer back to what holds it
     pending: list[Any] = [value]
     seen: set[int] = set()
@@ -985,7 +996,7 @@ def test_native_json_skips_what_the_standard_library_reads(seed: int) -> None:
     documents: list[str | bytes] = []
     for _ in range(max(FUZZ_ROUNDS // 4, 100)):
         original: str = _rich(rng).to_json()
-        document: str = "{" + f'"extra": {rng.choice(extras)}, ' + original[1:]
+        document: str | bytes = "{" + f'"extra": {rng.choice(extras)}, ' + original[1:]
         if len(original) > 2:
             document = document[:-1] + f', "tail": {rng.choice(extras)}' + "}"
 
@@ -1117,15 +1128,15 @@ def test_checking_function_arguments_does_not_leak() -> None:
         Holding(function=defaulted)
         Holding(function=Callee().taking)
         Holding(function=Called())
-        Holding(function=Constructed)
-        Holding(function=functools.partial(defaulted, 1))
+        Holding(function=Constructed)  # ty: ignore[invalid-argument-type]
+        Holding(function=functools.partial(defaulted, 1))  # ty: ignore[invalid-argument-type]
         Holding(function=functools.partial(defaulted, fourth=1))
         Holding(function=functools.partial(many["many"], *range(68), last=1))
-        _swallow(lambda: Holding(function=refused))
-        _swallow(lambda: Holding(function=functools.partial(refused, 1)))
-        _swallow(lambda: Holding(function=functools.partial(taking, second="")))
+        _swallow(lambda: Holding(function=refused))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Holding(function=functools.partial(refused, 1)))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Holding(function=functools.partial(taking, second="")))  # ty: ignore[invalid-argument-type]
         _swallow(lambda: Holding(function=functools.partial(many["many"], a69=1)))
-        _swallow(lambda: Holding(function=1))  # pyright: ignore[reportArgumentType]
+        _swallow(lambda: Holding(function=1))  # ty: ignore[invalid-argument-type]
 
     _assert_no_leak(operation)
 
@@ -1198,14 +1209,14 @@ def test_checking_protocol_functions_does_not_leak() -> None:
         Holding(handler=Service())
         Holding(handler=functools.partial(based, object()))
         Holding(handler=functools.partial(named, client=object()))
-        Holding(handler=Constructed)  # pyright: ignore[reportArgumentType]
-        _swallow(lambda: Holding(handler=renamed))  # pyright: ignore[reportArgumentType]
-        _swallow(lambda: Holding(handler=functools.partial(exact, "request")))  # pyright: ignore[reportArgumentType]
-        _swallow(lambda: Holding(handler=functools.partial(exact, unknown=1)))  # pyright: ignore[reportArgumentType]
-        _swallow(lambda: Holding(handler=1))  # pyright: ignore[reportArgumentType]
+        Holding(handler=Constructed)  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Holding(handler=renamed))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Holding(handler=functools.partial(exact, "request")))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Holding(handler=functools.partial(exact, unknown=1)))  # ty: ignore[unknown-argument]
+        _swallow(lambda: Holding(handler=1))  # ty: ignore[invalid-argument-type]
         nstruct.signature_fits(told, told, False)
-        _swallow(lambda: nstruct.signature_fits(((1, 1, False),), told, False))
-        _swallow(lambda: nstruct.signature_fits(told, "not a tuple", False))  # pyright: ignore[reportArgumentType]
+        _swallow(lambda: nstruct.signature_fits(((1, 1, False),), told, False))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: nstruct.signature_fits(told, "not a tuple", False))  # ty: ignore[invalid-argument-type]
 
     _assert_no_leak(operation)
 
@@ -1215,7 +1226,7 @@ def test_checking_partials_with_placeholders_does_not_leak() -> None:
         function: Callable[[int, str], None]
 
     def three(first: int, second: str, third: bytes, /) -> None: ...
-    def variadic(first: int, *rest: Any) -> None: ...
+    def variadic(first: int, *rest: Any) -> None: ...  # noqa: ANN401 - a signature under test
     def named(first: int, second: str, *, third: bytes) -> None: ...
 
     class Constructed:
@@ -1223,10 +1234,10 @@ def test_checking_partials_with_placeholders_does_not_leak() -> None:
 
     class Unreadable:
         @property
-        def __signature__(self) -> Any:
+        def __signature__(self) -> Any:  # noqa: ANN401 - a signature under test
             raise RuntimeError("unreadable")
 
-        def __call__(self, *arguments: Any) -> None: ...
+        def __call__(self, *arguments: Any) -> None: ...  # noqa: ANN401 - a signature under test
 
     many: Any = {}
     exec(f"def many({', '.join(f'a{index}' for index in range(40))}, /): pass", many)  # nosec: B102
@@ -1234,33 +1245,33 @@ def test_checking_partials_with_placeholders_does_not_leak() -> None:
     many_holes: list[Any] = [Placeholder] * 20 + [0] * 20
     # an attribute of their own keeps functools from merging them with the outer partials
     inner_named = functools.partial(named, third=b"")
-    inner_named.kept = True
-    inner_holed = functools.partial(three, Placeholder, Placeholder, b"")
-    inner_holed.kept = True
+    inner_named.kept = True  # ty: ignore[missing-attribute]
+    inner_holed = functools.partial(three, Placeholder, Placeholder, b"")  # ty: ignore[invalid-argument-type]
+    inner_holed.kept = True  # ty: ignore[missing-attribute]
 
     refusing = functools.partial(named)
-    refusing.keywords[1] = 0  # pyright: ignore[reportArgumentType]
+    refusing.keywords[1] = 0  # ty: ignore[invalid-assignment]
     looping = functools.partial(three, 0)
-    looping.__setstate__((looping, (), {}, None))
+    looping.__setstate__((looping, (), {}, None))  # ty: ignore[missing-attribute]
 
     def operation() -> None:
-        Holding(function=functools.partial(three, Placeholder, Placeholder, b""))
-        Holding(function=functools.partial(variadic, Placeholder, Placeholder, 0))
+        Holding(function=functools.partial(three, Placeholder, Placeholder, b""))  # ty: ignore[invalid-argument-type]
+        Holding(function=functools.partial(variadic, Placeholder, Placeholder, 0))  # ty: ignore[invalid-argument-type]
         Holding(function=functools.partial(Constructed, Placeholder, Placeholder, b""))
         Holding(function=functools.partial(many["many"], *two_holes))
         _swallow(lambda: Holding(function=functools.partial(many["many"], *many_holes)))
         Holding(function=functools.partial(inner_named, third=b"joined"))
-        Holding(function=functools.partial(inner_holed))
-        _swallow(lambda: Holding(function=functools.partial(inner_holed, Placeholder, "")))
-        _swallow(lambda: Holding(function=functools.partial(three, Placeholder, "", b"")))
-        _swallow(lambda: Holding(function=functools.partial(named, Placeholder, "", first=1)))
+        Holding(function=functools.partial(inner_holed))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Holding(function=functools.partial(inner_holed, Placeholder, "")))  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+        _swallow(lambda: Holding(function=functools.partial(three, Placeholder, "", b"")))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Holding(function=functools.partial(named, Placeholder, "", first=1)))  # ty: ignore[invalid-argument-type, parameter-already-assigned]
         _swallow(lambda: Holding(function=functools.partial(Constructed, 1, Placeholder, b"")))
-        _swallow(lambda: Holding(function=functools.partial(Unreadable(), Placeholder, 0)))  # pyright: ignore[reportArgumentType]
-        Holding(function=MethodType(functools.partial(variadic, Placeholder, 0), 1))
+        _swallow(lambda: Holding(function=functools.partial(Unreadable(), Placeholder, 0)))
+        Holding(function=MethodType(functools.partial(variadic, Placeholder, 0), 1))  # ty: ignore[invalid-argument-type]
         Holding(function=MethodType(Constructed, 1))
         _swallow(lambda: Holding(function=MethodType(functools.partial(three, 1), 1)))
-        _swallow(lambda: Holding(function=refusing))
-        _swallow(lambda: Holding(function=looping))
+        _swallow(lambda: Holding(function=refusing))  # ty: ignore[invalid-argument-type]
+        _swallow(lambda: Holding(function=looping))  # ty: ignore[invalid-argument-type]
 
     _assert_no_leak(operation)
 
@@ -1295,15 +1306,15 @@ def test_functions_are_checked_from_many_threads_at_once() -> None:
             for _ in range(200):
                 assert Holding(handler=exact).handler is exact
                 assert Holding(handler=functools.partial(exact, timeout=index)) is not None
-                Holding(handler=Constructed)  # pyright: ignore[reportArgumentType]
-                Holding(handler=functools.partial(Constructed, timeout=index))  # pyright: ignore[reportArgumentType]
-                Holding(handler=functools.partial(based, Placeholder, index))
+                Holding(handler=Constructed)  # ty: ignore[invalid-argument-type]
+                Holding(handler=functools.partial(Constructed, timeout=index))
+                Holding(handler=functools.partial(based, Placeholder, index))  # ty: ignore[invalid-argument-type]
                 Factory(factory=dict)
                 Factory(factory=datetime.now)
                 Factory(factory=date.today)
                 Factory(factory=object)
                 with pytest.raises(ValidationError):
-                    Holding(handler=renamed)  # pyright: ignore[reportArgumentType]
+                    Holding(handler=renamed)  # ty: ignore[invalid-argument-type]
 
         except BaseException as exc:
             failures.append(exc)
@@ -1330,7 +1341,7 @@ def _read_every_tracked_container() -> None:
                 pass
 
 
-def _reading_int(value: Any) -> int:
+def _reading_int(value: SupportsInt) -> int:
     _read_every_tracked_container()
     return int(value)
 
@@ -1352,12 +1363,14 @@ class _Reading:
         _read_every_tracked_container()
         return _Reading()
 
+    @override
     def __hash__(self) -> int:
         _read_every_tracked_container()
         return 0
 
 
 class _ReadingKey(str):
+    @override
     def __str__(self) -> str:
         _read_every_tracked_container()
         return str.__str__(self)
@@ -1367,7 +1380,7 @@ class _ReadingKey(str):
     "build",
     [
         pytest.param(
-            lambda: _ReadingElements(values=({"value": 1}, {"value": 2}, {"value": 3})),
+            lambda: _ReadingElements(values=({"value": 1}, {"value": 2}, {"value": 3})),  # ty: ignore[invalid-argument-type]
             id="validated elements",
         ),
         pytest.param(lambda: _Loose(value=(_Reading(), 1, 2)).to_json(indent=2), id="basic object"),
@@ -1418,7 +1431,7 @@ def test_attributes_being_compiled_are_not_reachable_through_the_collector() -> 
 def test_snapshot_changed_in_place_is_not_reachable_by_code_of_the_user() -> None:
     seen: list[tuple[Any, ...]] = []
 
-    def remembering(value: Any) -> int:
+    def remembering(value: SupportsInt) -> int:
         for found in gc.get_objects():
             if type(found) is tuple and len(found) == len(given) and found[0] is given[0]:
                 seen.append(found)
@@ -1442,7 +1455,8 @@ def test_snapshot_hashed_and_released_by_code_of_the_user_keeps_its_hash() -> No
     hashed: list[int] = []
 
     class Hashing(type):
-        def __instancecheck__(cls, instance: Any) -> bool:
+        @override
+        def __instancecheck__(cls, instance: object) -> bool:
             for found in gc.get_objects():
                 if type(found) is tuple and len(found) == 2 and found[0] is instance:
                     hashed.append(hash(found))
@@ -1460,6 +1474,6 @@ def test_snapshot_hashed_and_released_by_code_of_the_user_keeps_its_hash() -> No
 
     probe = Probed()
     identifier = UUID("12345678-1234-5678-1234-567812345678")
-    held = Holding(values=[probe, str(identifier)])
+    held = Holding(values=[probe, str(identifier)])  # ty: ignore[invalid-argument-type]
     assert held.values == (probe, identifier)
     assert hash(held.values) == hash((probe, identifier))

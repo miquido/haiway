@@ -95,7 +95,7 @@ async def test_schedule_refuses_an_argument_the_job_refuses() -> None:
             await Jobs.schedule(refusing_argument, Request(n=1), key="key", period=1.0)
 
         with raises(ValidationError):  # a State of another class
-            await Jobs.schedule(double, Output(), key="key", period=1.0)  # pyright: ignore[reportArgumentType]
+            await Jobs.schedule(double, Output(), key="key", period=1.0)  # ty: ignore[invalid-argument-type]
 
         await stored_nothing()
 
@@ -136,7 +136,7 @@ async def test_schedules_refuses_a_bare_string_for_keys() -> None:
         await Jobs.schedule(double, Request(), key="key", period=1.0)
 
         with raises(TypeError):
-            await Jobs.schedules(keys="key", pagination=Pagination.of(limit=10))  # pyright: ignore[reportArgumentType]
+            await Jobs.schedules(keys="key", pagination=Pagination.of(limit=10))
 
 
 # listing and unscheduling, nothing runs

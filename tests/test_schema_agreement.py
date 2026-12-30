@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from types import GenericAlias, new_class
-from typing import Annotated, Any, ForwardRef, Literal, NamedTuple, NotRequired, TypedDict, cast
+from typing import Annotated, Any, ForwardRef, Literal, NamedTuple, NotRequired, TypedDict
 from uuid import UUID
 
 import pytest
@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from haiway import Alias, Default, Missing, State, Validator, Verifier
 from haiway.attributes.specification import unique_anchors
+from tests.specifications import nodes_at
 from tests.strict_json import strict_loads
 
 
@@ -51,7 +52,7 @@ class Mode(Enum):
 type Maybe = int | Missing
 
 
-def refuse_missing(value: Any) -> Any:
+def refuse_missing(value: object) -> object:
     if value is Missing:
         raise ValueError("Missing is refused")
 
@@ -66,11 +67,11 @@ NO_DEFAULT: Any = object()
 
 
 def state_of(
-    annotation: Any,
+    annotation: object,
     /,
-    default: Any = NO_DEFAULT,
+    default: object = NO_DEFAULT,
     serializable: bool = False,
-) -> Any:
+) -> Any:  # noqa: ANN401 - a class made at runtime
     def body(namespace: dict[str, Any]) -> None:
         namespace["__module__"] = __name__
         namespace["__annotations__"] = {"v": annotation}
@@ -80,21 +81,21 @@ def state_of(
     return new_class("Subject", (State,), {"serializable": serializable}, body)
 
 
-def schema_of(cls: Any, /) -> Any:
+def schema_of(cls: type[State], /) -> Any:  # noqa: ANN401 - a node of a JSON schema
     return json.loads(cls.json_schema())
 
 
-def raw_property_of(annotation: Any, /) -> Any:
+def raw_property_of(annotation: object, /) -> Any:  # noqa: ANN401 - a node of a JSON schema
     # as the class holds it, before it is written as JSON - which would turn what
     # is no JSON value into one
     return state_of(annotation).__SPECIFICATION__["properties"]["v"]
 
 
-def property_of(annotation: Any, /) -> Any:
+def property_of(annotation: object, /) -> Any:  # noqa: ANN401 - a node of a JSON schema
     return schema_of(state_of(annotation))["properties"]["v"]
 
 
-def accepts_json(cls: Any, document: Any, /) -> bool:
+def accepts_json(cls: type[State], document: object, /) -> bool:
     try:
         cls.from_json(json.dumps(document))
 
@@ -104,11 +105,11 @@ def accepts_json(cls: Any, document: Any, /) -> bool:
     return True
 
 
-def mapping_of(key: Any, /) -> Any:
+def mapping_of(key: object, /) -> object:
     return GenericAlias(Mapping, (key, str))
 
 
-def omittable(cls: Any, /) -> bool:
+def omittable(cls: type[State], /) -> bool:
     return accepts_json(cls, {})
 
 
@@ -123,13 +124,13 @@ def omittable(cls: Any, /) -> bool:
         (int | None | Missing, {"type": ["integer", "null"]}),
         (Box[int] | Missing, None),
         (Sequence[int] | Missing, {"type": "array", "items": {"type": "integer"}}),
-        (Literal["a", "b", Missing], {"type": "string", "enum": ["a", "b"]}),
-        (Literal["a", 1, Missing], {"enum": ["a", 1]}),
+        (Literal["a", "b", Missing], {"type": "string", "enum": ["a", "b"]}),  # ty: ignore[invalid-type-form]
+        (Literal["a", 1, Missing], {"enum": ["a", 1]}),  # ty: ignore[invalid-type-form]
     ],
 )
 def test_missing_is_not_an_alternative_of_the_schema(
-    annotation: Any,
-    expected: Any,
+    annotation: object,
+    expected: object,
 ) -> None:
     result: Any = property_of(annotation)
 
@@ -186,8 +187,8 @@ def test_null_is_refused_where_missing_stood_for_it() -> None:
     ],
 )
 def test_required_attributes_are_the_ones_which_cannot_be_omitted(
-    annotation: Any,
-    default: Any,
+    annotation: object,
+    default: object,
 ) -> None:
     cls: Any = state_of(annotation, default=default)
 
@@ -221,7 +222,7 @@ def test_not_required_attribute_without_default_is_refused() -> None:
         pytest.param(Default(Missing), id="default of missing"),
     ],
 )
-def test_default_of_missing_refused_by_the_annotation_is_reported_as_such(default: Any) -> None:
+def test_default_of_missing_refused_by_the_annotation_is_reported_as_such(default: object) -> None:
     with pytest.raises(TypeError, match=r"defaults to Missing.*\| Missing"):
         state_of(int, default=default)
 
@@ -254,7 +255,7 @@ def test_fixed_tuple_has_its_length() -> None:
     ],
 )
 def test_open_tuple_has_its_minimum_length(
-    annotation: Any,
+    annotation: object,
     minimum: int,
 ) -> None:
     result: Any = property_of(annotation)
@@ -282,14 +283,14 @@ def test_open_tuple_without_fixed_elements_has_no_minimum() -> None:
     ],
 )
 def test_literal_of_enum_members_names_their_values(
-    annotation: Any,
-    expected: Any,
+    annotation: object,
+    expected: object,
 ) -> None:
     result: Any = raw_property_of(annotation)
 
     assert result == expected
     assert [type(element) for element in result["enum"]] == [
-        type(element) for element in expected["enum"]
+        type(element) for element in nodes_at(expected, "enum")
     ]
     assert all(type(element) in (str, int) for element in result["enum"])
 
@@ -302,7 +303,7 @@ def test_literal_of_enum_members_names_their_values(
         Literal[Mode.FULL, "a"],
     ],
 )
-def test_literal_without_json_form_has_no_specification(annotation: Any) -> None:
+def test_literal_without_json_form_has_no_specification(annotation: object) -> None:
     cls: Any = state_of(annotation)
 
     assert cls.__SERIALIZABLE__ is False
@@ -317,7 +318,7 @@ def test_literal_without_json_form_has_no_specification(annotation: Any) -> None
 
 
 @pytest.mark.parametrize("annotation", [Set[int], frozenset[str], Set[Color], Set[bytes | Blank]])
-def test_set_does_not_claim_unique_items(annotation: Any) -> None:
+def test_set_does_not_claim_unique_items(annotation: object) -> None:
     result: Any = property_of(annotation)
 
     assert "uniqueItems" not in result
@@ -353,7 +354,7 @@ def test_set_accepts_what_its_schema_describes() -> None:
     ],
 )
 def test_mapping_keys_are_constrained_to_their_spelling(
-    key: Any,
+    key: object,
     accepted: Sequence[str],
     refused: Sequence[str],
 ) -> None:
@@ -370,7 +371,7 @@ def test_mapping_keys_are_constrained_to_their_spelling(
 
 
 @pytest.mark.parametrize("key", [str, Any, bytes])
-def test_mapping_keys_without_a_spelling_are_not_constrained(key: Any) -> None:
+def test_mapping_keys_without_a_spelling_are_not_constrained(key: object) -> None:
     assert "propertyNames" not in property_of(mapping_of(key))
 
 
@@ -382,8 +383,8 @@ def test_mapping_keys_without_a_spelling_are_not_constrained(key: Any) -> None:
     ],
 )
 def test_names_of_enum_members_are_read_but_not_named_by_the_schema(
-    annotation: Any,
-    member: Any,
+    annotation: object,
+    member: object,
     name: str,
     values: Sequence[Any],
     keys: Sequence[str],
@@ -415,7 +416,7 @@ def test_mapping_of_uuid_keys_names_the_format() -> None:
     ],
 )
 def test_format_is_claimed_only_where_the_output_keeps_it(
-    annotation: Any,
+    annotation: object,
     formatted: bool,
 ) -> None:
     result: Any = property_of(annotation)
@@ -464,9 +465,12 @@ class _Boxed[T](State):
     value: T
 
 
-def _anchored(node: Any, found: dict[str, list[Any]]) -> dict[str, list[Any]]:
+def _anchored(
+    node: Any,  # noqa: ANN401 - any node of a JSON document
+    found: dict[str, list[Any]],
+) -> dict[str, list[Any]]:
     if isinstance(node, dict):
-        entries: dict[str, Any] = cast(dict[str, Any], node)
+        entries: dict[str, Any] = node
         if isinstance(anchor := entries.get("$anchor"), str):
             found.setdefault(anchor, []).append(entries)
 
@@ -474,15 +478,18 @@ def _anchored(node: Any, found: dict[str, list[Any]]) -> dict[str, list[Any]]:
             _anchored(value, found)
 
     elif isinstance(node, list):
-        for element in cast(list[Any], node):
+        for element in node:
             _anchored(element, found)
 
     return found
 
 
-def _references(node: Any, found: list[str]) -> list[str]:
+def _references(
+    node: Any,  # noqa: ANN401 - any node of a JSON document
+    found: list[str],
+) -> list[str]:
     if isinstance(node, dict):
-        entries: dict[str, Any] = cast(dict[str, Any], node)
+        entries: dict[str, Any] = node
         if isinstance(reference := entries.get("$ref"), str):
             found.append(reference.removeprefix("#"))
 
@@ -490,19 +497,19 @@ def _references(node: Any, found: list[str]) -> list[str]:
             _references(value, found)
 
     elif isinstance(node, list):
-        for element in cast(list[Any], node):
+        for element in node:
             _references(element, found)
 
     return found
 
 
-def _recursive_item(module: str, attribute: Any) -> Any:
+def _recursive_item(module: str, attribute: object) -> Any:  # noqa: ANN401 - a class made at runtime
     name: str = "Item"
 
     def body(namespace: dict[str, Any]) -> None:
         namespace["__module__"] = module
         # the class refers to itself by its name, as the one declared in a module would
-        namespace["__annotations__"] = {"value": attribute, "parts": Sequence[ForwardRef(name)]}
+        namespace["__annotations__"] = {"value": attribute, "parts": Sequence[ForwardRef(name)]}  # ty: ignore[invalid-type-form]
         namespace["parts"] = ()
 
     item: Any = new_class(name, (State,), {}, body)
@@ -522,7 +529,7 @@ def test_anchors_are_unique_and_every_reference_resolves() -> None:
         first_item: first
         second_item: second
 
-    schema: Any = json.loads(cast(str, Holder.json_schema()))
+    schema: Any = json.loads(Holder.json_schema())
     anchors: dict[str, list[Any]] = _anchored(schema, {})
     assert all(len(nodes) == 1 for nodes in anchors.values()), anchors.keys()
     assert set(_references(schema, [])) <= set(anchors)
@@ -543,28 +550,25 @@ def test_anchored_definitions_told_apart_by_bool_and_int_are_not_merged() -> Non
         true_item: with_true
         one_item: with_one
 
-    schema: Any = json.loads(cast(str, Holder.json_schema()))
+    schema: Any = json.loads(Holder.json_schema())
     properties: Any = schema["properties"]
     assert "$ref" not in properties["one_item"]
     assert properties["true_item"]["$anchor"] != properties["one_item"]["$anchor"]
 
 
-def _anchored_object(anchor: str, marker: int) -> Any:
+def _anchored_object(anchor: str, marker: int) -> dict[str, object]:
     return {"$anchor": anchor, "const": marker, "properties": {"parts": {"$ref": f"#{anchor}"}}}
 
 
 def test_generated_anchor_names_do_not_collide_with_taken_ones() -> None:
     result: Any = unique_anchors(
-        cast(
-            Any,
-            {
-                "anyOf": [
-                    _anchored_object("Item", 1),
-                    _anchored_object("Item", 2),
-                    _anchored_object("Item_2", 3),
-                ]
-            },
-        )
+        {  # ty: ignore[invalid-argument-type]
+            "anyOf": [
+                _anchored_object("Item", 1),
+                _anchored_object("Item", 2),
+                _anchored_object("Item_2", 3),
+            ]
+        },
     )
 
     anchors: dict[str, list[Any]] = _anchored(result, {})
@@ -580,17 +584,14 @@ def test_generated_anchor_names_do_not_collide_with_taken_ones() -> None:
 def test_values_of_a_user_are_not_searched_for_anchors() -> None:
     fragment: Any = {"$anchor": "Item", "type": "string"}
     result: Any = unique_anchors(
-        cast(
-            Any,
-            {
-                "allOf": [
-                    {"$anchor": "Item", "type": "integer"},
-                    {"enum": [fragment], "const": fragment, "default": fragment},
-                    {"examples": [fragment]},
-                    {"properties": {"default": {"$anchor": "Item", "type": "null"}}},
-                ]
-            },
-        )
+        {  # ty: ignore[invalid-argument-type]
+            "allOf": [
+                {"$anchor": "Item", "type": "integer"},
+                {"enum": [fragment], "const": fragment, "default": fragment},
+                {"examples": [fragment]},
+                {"properties": {"default": {"$anchor": "Item", "type": "null"}}},
+            ]
+        },
     )
 
     assert result["allOf"][1] == {"enum": [fragment], "const": fragment, "default": fragment}
@@ -780,16 +781,16 @@ _AGREEMENTS: Mapping[str, _Agreement] = {
 }
 
 
-def _text_of(agreement: _Agreement, document: Any, /) -> str:
+def _text_of(agreement: _Agreement, document: object, /) -> str:
     return json.dumps({} if document is _OMITTED else {agreement.key: document})
 
 
-def _schema_accepts(cls: Any, text: str, /) -> bool:
-    validator: Draft202012Validator = Draft202012Validator(schema_of(cls), format_checker=_FORMATS)
+def _schema_accepts(cls: type[State], text: str, /) -> bool:
+    validator = Draft202012Validator(schema_of(cls), format_checker=_FORMATS)
     return validator.is_valid(json.loads(text))
 
 
-def _state_accepts(cls: Any, text: str, /) -> bool:
+def _state_accepts(cls: type[State], text: str, /) -> bool:
     try:
         cls.from_json(text)
 
@@ -867,11 +868,11 @@ def test_schema_and_state_accept_the_same_documents(name: str) -> None:
         for index, value in enumerate(agreement.instances)
     ],
 )
-def test_written_instances_conform_to_the_schema_and_read_back(name: str, value: Any) -> None:
+def test_written_instances_conform_to_the_schema_and_read_back(name: str, value: object) -> None:
     cls: Any = state_of(_AGREEMENTS[name].annotation)
-    validator: Draft202012Validator = Draft202012Validator(schema_of(cls), format_checker=_FORMATS)
+    validator = Draft202012Validator(schema_of(cls), format_checker=_FORMATS)
     instance: Any = cls(**{"v": value})
-    text: str = instance.to_json()
+    text = instance.to_json()
 
     validator.validate(strict_loads(text))
     assert cls.from_json(text) == instance
@@ -900,8 +901,8 @@ class _Multi(State):
     trees: Sequence[_Tree]
 
 
-def _multi_document(**changes: Any) -> Any:
-    document: dict[str, Any] = {
+def _multi_document(**changes: object) -> dict[str, object]:
+    document: dict[str, object] = {
         "first_alias": [1, [2]],
         "second_alias": [3, [4]],
         "first_item": {"value": "a", "parts": [{"value": "b"}]},
@@ -929,7 +930,7 @@ _MULTI_DOCUMENTS: Sequence[Any] = (
 
 
 @pytest.mark.parametrize("document", _MULTI_DOCUMENTS, ids=range(len(_MULTI_DOCUMENTS)))
-def test_recursive_definitions_sharing_names_agree_with_the_schema(document: Any) -> None:
+def test_recursive_definitions_sharing_names_agree_with_the_schema(document: object) -> None:
     text: str = json.dumps(document)
 
     assert _schema_accepts(_Multi, text) == _state_accepts(_Multi, text)
@@ -963,18 +964,15 @@ def test_a_name_given_once_keeps_reaching_its_definition() -> None:
     # a specification of the user may refer to an anchor from outside of it - renaming a
     # repeated name takes no name the document spells
     schema: Any = unique_anchors(
-        cast(
-            Any,
-            {
-                "type": "object",
-                "properties": {
-                    "a": _anchored_definition("Item", "integer"),
-                    "b": _anchored_definition("Item", "boolean"),
-                    "c": _anchored_definition("Item_2", "string"),
-                    "d": {"$ref": "#Item_2"},
-                },
+        {  # ty: ignore[invalid-argument-type]
+            "type": "object",
+            "properties": {
+                "a": _anchored_definition("Item", "integer"),
+                "b": _anchored_definition("Item", "boolean"),
+                "c": _anchored_definition("Item_2", "string"),
+                "d": {"$ref": "#Item_2"},
             },
-        )
+        },
     )
     properties: Any = schema["properties"]
     assert properties["c"]["$anchor"] == "Item_2"
@@ -996,10 +994,7 @@ def test_equal_definitions_bound_to_other_definitions_are_kept_apart() -> None:
         }
 
     schema: Any = unique_anchors(
-        cast(
-            Any,
-            {"type": "object", "properties": {"a": holding("string"), "b": holding("integer")}},
-        )
+        {"type": "object", "properties": {"a": holding("string"), "b": holding("integer")}},  # ty: ignore[invalid-argument-type]
     )
     second: Any = schema["properties"]["b"]
     assert second["$anchor"] != "Item"
@@ -1010,7 +1005,7 @@ def test_equal_definitions_bound_to_other_definitions_are_kept_apart() -> None:
 type _GenericTree[T] = T | Sequence[_GenericTree[T]]
 
 
-def _generic_trees() -> Any:
+def _generic_trees() -> type[State]:
     class GenericTrees(State):
         ints: _GenericTree[int]
         texts: _GenericTree[str]
@@ -1034,7 +1029,7 @@ _GENERIC_TREES_DOCUMENTS: Sequence[Any] = (
     ids=range(len(_GENERIC_TREES_DOCUMENTS)),
 )
 def test_a_recursive_generic_alias_given_two_arguments_agrees_with_the_schema(
-    document: Any,
+    document: object,
 ) -> None:
     trees: Any = _generic_trees()
     text: str = json.dumps(document)
@@ -1045,7 +1040,7 @@ def test_a_recursive_generic_alias_given_two_arguments_agrees_with_the_schema(
 def test_a_recursive_generic_alias_given_two_arguments_is_written_to_the_schema() -> None:
     trees: Any = _generic_trees()
     instance: Any = trees.from_json(json.dumps(_GENERIC_TREES_DOCUMENTS[0]))
-    text: str = instance.to_json()
+    text = instance.to_json()
 
     Draft202012Validator(schema_of(trees), format_checker=_FORMATS).validate(strict_loads(text))
     assert trees.from_json(text) == instance

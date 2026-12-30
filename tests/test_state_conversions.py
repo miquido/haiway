@@ -1,10 +1,10 @@
 import enum
 import json
-from collections.abc import Mapping, Set
+from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, override
 from uuid import UUID
 
 import pytest
@@ -70,7 +70,7 @@ def test_raw_spellings_are_converted_to_the_types() -> None:
 )
 def test_raw_spellings_which_do_not_convert_are_reported_by_the_annotation(
     key: str,
-    value: Any,
+    value: object,
 ) -> None:
     with pytest.raises(ValidationError, match=key):
         Raw.validate({**RAW, key: value})
@@ -104,10 +104,10 @@ def test_literal_accepts_its_values_only() -> None:
     assert Choice(mode="slow", number=2).number == 2
 
     with pytest.raises(ValidationError):
-        Choice(mode="medium")  # pyright: ignore[reportArgumentType]
+        Choice(mode="medium")  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValidationError):
-        Choice(mode="fast", number=3)  # pyright: ignore[reportArgumentType]
+        Choice(mode="fast", number=3)  # ty: ignore[invalid-argument-type]
 
 
 # sets
@@ -119,7 +119,7 @@ class Tagged(State):
 
 
 def test_set_is_coerced_to_a_frozenset() -> None:
-    tagged = Tagged(tags=["a", "b", "a"], levels={1, 2})  # pyright: ignore[reportArgumentType]
+    tagged = Tagged(tags=["a", "b", "a"], levels={1, 2})  # ty: ignore[invalid-argument-type]
 
     assert tagged.tags == frozenset({"a", "b"})
     assert isinstance(tagged.tags, frozenset)
@@ -130,7 +130,7 @@ def test_set_is_coerced_to_a_frozenset() -> None:
 
 def test_set_elements_are_validated() -> None:
     with pytest.raises(ValidationError):
-        Tagged(tags=["a", 1])  # pyright: ignore[reportArgumentType]
+        Tagged(tags=["a", 1])  # ty: ignore[invalid-argument-type]
 
 
 # unions of what is accepted as it is
@@ -163,7 +163,7 @@ def test_union_takes_what_one_of_its_alternatives_accepts() -> None:
     assert Mixed(value=1, stamp=None).stamp is None
 
     with pytest.raises(ValidationError):
-        Mixed(value=object())  # pyright: ignore[reportArgumentType]
+        Mixed(value=object())  # ty: ignore[invalid-argument-type]
 
 
 def test_union_with_missing() -> None:
@@ -177,7 +177,7 @@ def test_union_with_missing() -> None:
 def test_constant_default_does_not_run_user_callables_when_the_class_is_defined() -> None:
     calls: list[Any] = []
 
-    def validate(value: Any) -> Any:
+    def validate(value: object) -> object:
         calls.append(value)
         return value
 
@@ -194,7 +194,7 @@ def test_optional_attribute_accepts_none_and_missing_by_identity() -> None:
         a: int | None
         b: str | Missing
 
-    value = Optional(a=None, b=Missing)  # pyright: ignore[reportArgumentType]
+    value = Optional(a=None, b=Missing)
     assert value.a is None
     assert value.to_mapping() == {"a": None}
 
@@ -234,7 +234,8 @@ class _Lenient(enum.StrEnum):
     KNOWN = "known"
 
     @classmethod
-    def _missing_(cls, value: object) -> Any:
+    @override
+    def _missing_(cls, value: object) -> object:
         return cls.KNOWN if isinstance(value, str) and value.upper() == "KNOWN" else None
 
 
@@ -294,6 +295,7 @@ def test_states_from_dicts_through_unions_and_sequences() -> None:
 class _Overriding(State):
     value: int
 
+    @override
     def to_mapping(self, recursive: bool = True) -> Mapping[str, Any]:
         return {"overridden": True}
 
@@ -313,7 +315,9 @@ class _Nesting(State):
     ),
     ids=("tuple", "list", "set", "frozenset", "mapping"),
 )
-def test_nested_state_converts_the_same_in_every_container(container: Any) -> None:
+def test_nested_state_converts_the_same_in_every_container(
+    container: Callable[[_Overriding], object],
+) -> None:
     # the extension converts a State, an override of `to_mapping` included, in one way
     # whichever container holds it - the ones it walks itself and the ones it hands over
     converted: Any = _Nesting(nested=container(_Overriding(value=1))).to_mapping()["nested"]
@@ -351,20 +355,23 @@ class _Encoder(json.JSONEncoder):
 
 
 @pytest.mark.parametrize("key", _KEYS, ids=repr)
-def test_every_kind_of_key_is_spelled_the_same_by_each_conversion(key: Any) -> None:
+def test_every_kind_of_key_is_spelled_the_same_by_each_conversion(key: object) -> None:
     holder = _AnyKeyed(values={key: 1})
-    spelled: str = basic_key(key)
+    spelled: object = basic_key(key)
 
-    assert tuple(holder.to_basic_object()["values"]) == (spelled,)
+    basic: Any = holder.to_basic_object()
+    assert tuple(basic["values"]) == (spelled,)
     assert tuple(json.loads(holder.to_json())["values"]) == (spelled,)
     # written by the encoder of the standard library from the basic object
     assert tuple(json.loads(holder.to_json(indent=2))["values"]) == (spelled,)
     assert tuple(json.loads(holder.to_json(encoder_class=_Encoder))["values"]) == (spelled,)
     # within a container which is converted by the fallback of the extension
     nested = _AnyKeyed(values={"inner": ({key: 1},)})
-    assert tuple(nested.to_basic_object()["values"]["inner"][0]) == (spelled,)
+    nested_basic: Any = nested.to_basic_object()
+    assert tuple(nested_basic["values"]["inner"][0]) == (spelled,)
     # the fallback of Python, which no value of a `State` reaches natively
-    assert tuple(_dataclass_keyed({key: 1}).to_basic_object()["values"]["values"]) == (spelled,)
+    fallback_basic: Any = _dataclass_keyed({key: 1}).to_basic_object()
+    assert tuple(fallback_basic["values"]["values"]) == (spelled,)
 
 
 @dataclass(frozen=True)
@@ -388,7 +395,7 @@ def _dataclass_keyed(values: Mapping[Any, Any]) -> _AnyKeyed:
     ),
     ids=repr,
 )
-def test_keys_spelled_alike_collide_in_each_conversion(keys: Any) -> None:
+def test_keys_spelled_alike_collide_in_each_conversion(keys: Mapping[Any, Any]) -> None:
     for holder in (
         _AnyKeyed(values=keys),
         _AnyKeyed(values=({"k": keys},)),

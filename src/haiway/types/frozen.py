@@ -15,7 +15,7 @@ assign: Callable[[object, str, Any], None] = object.__setattr__
 def refuse_assignment(
     self: object,
     name: str,
-    value: Any,
+    value: object,
     /,
 ) -> NoReturn:
     """Guard making an instance refuse to rebind its attributes.

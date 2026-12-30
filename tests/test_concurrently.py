@@ -13,7 +13,7 @@ class FakeException(Exception):
 
 
 @mark.asyncio
-async def test_processes_all_coroutines():
+async def test_processes_all_coroutines() -> None:
     async def coro1() -> int:
         return 10
 
@@ -29,7 +29,7 @@ async def test_processes_all_coroutines():
 
 
 @mark.asyncio
-async def test_preserves_order():
+async def test_preserves_order() -> None:
     async def fast_coro(value: int) -> int:
         await sleep(0.05)
         return value * 2
@@ -52,13 +52,13 @@ async def test_preserves_order():
 
 
 @mark.asyncio
-async def test_handles_empty_collection():
+async def test_handles_empty_collection() -> None:
     results = await concurrently([])
     assert list(results) == []
 
 
 @mark.asyncio
-async def test_propagates_coroutine_exceptions():
+async def test_propagates_coroutine_exceptions() -> None:
     async def good_coro() -> int:
         return 42
 
@@ -71,7 +71,7 @@ async def test_propagates_coroutine_exceptions():
 
 
 @mark.asyncio
-async def test_cancelled_task_does_not_mask_failure():
+async def test_cancelled_task_does_not_mask_failure() -> None:
     async def cancelled_coro() -> int:
         task = current_task()
         assert task is not None
@@ -89,7 +89,7 @@ async def test_cancelled_task_does_not_mask_failure():
 
 
 @mark.asyncio
-async def test_returns_exceptions_when_configured():
+async def test_returns_exceptions_when_configured() -> None:
     async def good_coro(value: int) -> int:
         return value * 2
 
@@ -120,7 +120,7 @@ async def test_returns_exceptions_when_configured():
 
 
 @mark.asyncio
-async def test_return_exceptions_inside_scope_task_group():
+async def test_return_exceptions_inside_scope_task_group() -> None:
     async def good(value: int) -> int:
         return value * 10
 
@@ -139,7 +139,7 @@ async def test_return_exceptions_inside_scope_task_group():
 
 
 @mark.asyncio
-async def test_cancels_running_tasks_on_cancellation():
+async def test_cancels_running_tasks_on_cancellation() -> None:
     started: list[int] = []
     completed: list[int] = []
 
@@ -171,7 +171,7 @@ async def test_cancels_running_tasks_on_cancellation():
 
 
 @mark.asyncio
-async def test_respects_concurrency_limit():
+async def test_respects_concurrency_limit() -> None:
     currently_running: set[int] = set()
     max_concurrent: int = 0
 
@@ -191,7 +191,7 @@ async def test_respects_concurrency_limit():
 
 
 @mark.asyncio
-async def test_works_with_different_return_types():
+async def test_works_with_different_return_types() -> None:
     async def int_coro() -> int:
         return 42
 
@@ -209,7 +209,7 @@ async def test_works_with_different_return_types():
 
 
 @mark.asyncio
-async def test_handles_mixed_success_and_failure():
+async def test_handles_mixed_success_and_failure() -> None:
     async def success_coro(value: int) -> str:
         return f"Success: {value}"
 
@@ -236,9 +236,9 @@ async def test_handles_mixed_success_and_failure():
 
 
 @mark.asyncio
-async def test_exception_details_preserved():
+async def test_exception_details_preserved() -> None:
     class CustomError(Exception):
-        def __init__(self, code: int, message: str):
+        def __init__(self, code: int, message: str) -> None:
             self.code = code
             super().__init__(message)
 
@@ -259,11 +259,11 @@ async def test_exception_details_preserved():
 
 
 @mark.asyncio
-async def test_works_with_async_generators_as_source():
-    async def make_coro(value: int):
+async def test_works_with_async_generators_as_source() -> None:
+    async def make_coro(value: int) -> int:
         return value * 2
 
-    async def async_generator():
+    async def async_generator() -> AsyncGenerator[Coroutine[None, None, int]]:
         for i in range(5):
             yield make_coro(i)
 
@@ -272,7 +272,7 @@ async def test_works_with_async_generators_as_source():
 
 
 @mark.asyncio
-async def test_single_coroutine():
+async def test_single_coroutine() -> None:
     async def single_coro() -> str:
         await sleep(0.01)
         return "single result"
@@ -282,21 +282,21 @@ async def test_single_coroutine():
 
 
 @mark.asyncio
-async def test_no_tasks_with_return_exceptions_false():
+async def test_no_tasks_with_return_exceptions_false() -> None:
     """Test the edge case where no tasks are spawned with return_exceptions=False"""
     results = await concurrently([], return_exceptions=False)
     assert list(results) == []
 
 
 @mark.asyncio
-async def test_no_tasks_with_return_exceptions_true():
+async def test_no_tasks_with_return_exceptions_true() -> None:
     """Test the edge case where no tasks are spawned with return_exceptions=True"""
     results = await concurrently([], return_exceptions=True)
     assert list(results) == []
 
 
 @mark.asyncio
-async def test_concurrent_limit_larger_than_coroutines():
+async def test_concurrent_limit_larger_than_coroutines() -> None:
     """Test when concurrent_tasks is larger than the number of coroutines"""
 
     async def simple_coro(value: int) -> int:
@@ -308,7 +308,7 @@ async def test_concurrent_limit_larger_than_coroutines():
 
 
 @mark.asyncio
-async def test_all_coroutines_fail_with_return_exceptions():
+async def test_all_coroutines_fail_with_return_exceptions() -> None:
     """Test when all coroutines fail but return_exceptions=True"""
 
     async def failing_coro(value: int) -> int:
@@ -324,7 +324,7 @@ async def test_all_coroutines_fail_with_return_exceptions():
 
 
 @mark.asyncio
-async def test_closes_the_source_when_exhausted():
+async def test_closes_the_source_when_exhausted() -> None:
     closed: list[str] = []
 
     async def value(element: int) -> int:
@@ -343,7 +343,7 @@ async def test_closes_the_source_when_exhausted():
 
 
 @mark.asyncio
-async def test_closes_the_source_when_a_coroutine_fails():
+async def test_closes_the_source_when_a_coroutine_fails() -> None:
     closed: list[str] = []
 
     async def failing() -> int:
@@ -366,7 +366,7 @@ async def test_closes_the_source_when_a_coroutine_fails():
 
 
 @mark.asyncio
-async def test_rejects_coroutines_which_can_not_be_released():
+async def test_rejects_coroutines_which_can_not_be_released() -> None:
     async def coro() -> int:
         return 1
 
@@ -382,12 +382,12 @@ async def test_rejects_coroutines_which_can_not_be_released():
     # iterating it rejects the source, typing rejects it ahead of runtime
     with raises(TypeError):
         await concurrently(
-            AsyncIterableSource(),  # pyright: ignore[reportArgumentType]
+            AsyncIterableSource(),  # ty: ignore[invalid-argument-type]
         )
 
 
 @mark.asyncio
-async def test_raises_coroutine_error_while_awaiting_a_slow_source():
+async def test_raises_coroutine_error_while_awaiting_a_slow_source() -> None:
     async def handler(element: int) -> int:
         if element == 0:
             raise FakeException("coroutine failed")
@@ -407,7 +407,7 @@ async def test_raises_coroutine_error_while_awaiting_a_slow_source():
 
 
 @mark.asyncio
-async def test_rejects_no_concurrent_tasks_before_anything_starts():
+async def test_rejects_no_concurrent_tasks_before_anything_starts() -> None:
     async def coro() -> int:
         return 1
 

@@ -3,7 +3,7 @@ from asyncio import CancelledError, Event, Task, create_task, timeout, wait
 from collections.abc import Coroutine, Generator, Mapping, Sequence
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any, Literal
+from typing import Any, Literal, Never, override
 from uuid import UUID
 
 import pytest
@@ -24,7 +24,7 @@ from haiway.postgres import (
 )
 from haiway.postgres import client as client_module
 from haiway.postgres.client import (
-    _ConnectionContext,  # pyright: ignore[reportPrivateUsage]
+    _ConnectionContext,
 )
 from haiway.postgres.jobs import statements as statements_module
 
@@ -63,7 +63,7 @@ class _DriverConnection(_ConnectionProxy):
     async def fetch(
         self,
         statement: str,
-        *args: Any,
+        *args: object,
     ) -> Sequence[Mapping[str, Any]]:
         self.events.append("fetch")
         if statement == self.hanging:
@@ -76,7 +76,7 @@ class _DriverConnection(_ConnectionProxy):
     async def execute(
         self,
         statement: str,
-        *args: Any,
+        *args: object,
     ) -> str:
         self.events.append(statement)
         if statement == self.hanging:
@@ -87,7 +87,7 @@ class _DriverConnection(_ConnectionProxy):
 
     def transaction(
         self,
-        **options: Any,
+        **options: object,
     ) -> _DriverTransaction:
         return _DriverTransaction(self)
 
@@ -141,7 +141,7 @@ class _AcquireContext:
     ) -> None:
         self._connection: _DriverConnection = connection
 
-    async def __aenter__(self) -> Any:
+    async def __aenter__(self) -> _DriverConnection:
         return self._connection
 
     async def __aexit__(
@@ -179,7 +179,7 @@ class _Pool:
         self,
         *,
         timeout: float | None = None,
-    ) -> Any:
+    ) -> object:
         return _AcquireContext(self._connection)
 
     def get_size(self) -> int:
@@ -192,9 +192,9 @@ class _Pool:
 def _connection_context(
     connection: _DriverConnection,
     cancelled_fetch: Literal["release", "terminate"] = "release",
-) -> Any:
+) -> _ConnectionContext:
     return _ConnectionContext(
-        _pool=_Pool(connection),  # pyright: ignore[reportArgumentType]
+        _pool=_Pool(connection),  # ty: ignore[invalid-argument-type] - a fake
         _acquire_timeout=None,
         _cancelled_fetch=cancelled_fetch,
     )
@@ -206,7 +206,7 @@ def _connection_pool(
     *,
     acquire_timeout: float = 30.0,
 ) -> PostgresConnectionPool:
-    def create_pool(*_: Any, **__: Any) -> _Pool:
+    def create_pool(*_: object, **__: object) -> _Pool:
         return _Pool(connection)
 
     monkeypatch.setattr(client_module, "create_pool", create_pool)
@@ -336,6 +336,7 @@ async def test_outer_transaction_cannot_commit_after_a_cancelled_savepoint() -> 
 @mark.asyncio
 async def test_failed_termination_does_not_replace_the_cancellation() -> None:
     class _BrokenConnection(_DriverConnection):
+        @override
         def terminate(self) -> None:
             raise RuntimeError("terminate boom")
 
@@ -531,6 +532,7 @@ async def test_pool_acquisition_chooses_what_a_cancelled_fetch_does_with_its_con
 @mark.asyncio
 async def test_failed_fetch_termination_does_not_replace_the_cancellation() -> None:
     class _BrokenConnection(_DriverConnection):
+        @override
         def terminate(self) -> None:
             raise RuntimeError("terminate boom")
 
@@ -552,6 +554,7 @@ async def test_fetch_detached_by_a_lost_connection_keeps_the_cancellation() -> N
     # asyncpg detaches the proxy when the connection is lost, so every call on it raises -
     # the lost connection has nothing left to terminate
     class _DetachedConnection(_DriverConnection):
+        @override
         def is_in_transaction(self) -> bool:
             raise InterfaceError(
                 "cannot call Connection.is_in_transaction():"
@@ -647,10 +650,11 @@ async def test_listening_connection_failing_to_stop_listening_is_terminated(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     class _FailingConnection(_DriverConnection):
+        @override
         async def execute(
             self,
             statement: str,
-            *args: Any,
+            *args: object,
         ) -> str:
             self.events.append(statement)
             raise ConnectionResetError("reset by peer")
@@ -711,10 +715,11 @@ async def test_listening_connection_lost_meanwhile_is_released_without_a_warning
 ) -> None:
     # asyncpg detaches the proxy of a lost connection, so every call on it raises
     class _LostConnection(_DriverConnection):
+        @override
         async def execute(
             self,
             statement: str,
-            *args: Any,
+            *args: object,
         ) -> str:
             self.events.append(statement)
             raise InterfaceError(
@@ -754,15 +759,16 @@ async def test_listening_connection_not_acquired_in_time_raises(
     monkeypatch: MonkeyPatch,
 ) -> None:
     class _ExhaustedPool(_Pool):
+        @override
         def acquire(
             self,
             *,
             timeout: float | None = None,
-        ) -> Any:
+        ) -> object:
             return _ExhaustedAcquireContext()
 
     class _ExhaustedAcquireContext:
-        async def __aenter__(self) -> Any:
+        async def __aenter__(self) -> Never:
             raise TimeoutError()
 
     connection = _DriverConnection(stalled=False)

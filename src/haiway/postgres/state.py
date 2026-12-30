@@ -7,7 +7,7 @@ from pathlib import Path
 from random import uniform
 from time import monotonic
 from types import ModuleType
-from typing import Final, NamedTuple
+from typing import Final, NamedTuple, final
 
 from haiway.attributes import State
 from haiway.context import ctx
@@ -156,6 +156,7 @@ async def _executed[Result](
         )
 
 
+@final
 class PostgresConnection(State):
     """Contextual API bound to a single acquired Postgres connection.
 
@@ -383,6 +384,7 @@ class PostgresConnection(State):
         )
 
 
+@final
 class Postgres(State):
     """High-level Postgres service exposed as Haiway state.
 
@@ -787,8 +789,8 @@ def _provided_migration(
     migration: PostgresMigrating,
 ) -> _Migration:
     # migrations are structurally typed, dunder metadata is best effort here
-    module_name: str = getattr(migration, "__module__", "")
-    qualified_name: str = getattr(migration, "__qualname__", type(migration).__qualname__)
+    module_name: str = getattr(migration, "__module__", "")  # ty: ignore[unsound-assignment] - an attribute looked up by name is Any
+    qualified_name: str = getattr(migration, "__qualname__", type(migration).__qualname__)  # ty: ignore[unsound-assignment] - an attribute looked up by name is Any
     return _Migration(
         identifier=f"{module_name}.{qualified_name}" if module_name else qualified_name,
         # only file based discovery has a source file to hash
@@ -800,7 +802,7 @@ def _provided_migration(
 def _module_checksum(
     module: ModuleType,
 ) -> str | None:
-    source_path: str | None = getattr(module, "__file__", None)
+    source_path: str | None = getattr(module, "__file__", None)  # ty: ignore[unsound-assignment] - an attribute looked up by name is Any
     if source_path is None:
         ctx.log_warning(f"...migration module {module.__name__} has no source file to hash...")
         return None
@@ -846,7 +848,7 @@ def _validate_migration_names(
         discovered[number] = module_name
 
     for idx in range(len(discovered)):
-        if migration := discovered.get(idx):
+        if (migration := discovered.get(idx)) is not None:
             yield migration
 
         else:

@@ -11,7 +11,7 @@ from asyncpg import (
     InterfaceError,
     Pool,
     PostgresError,
-    create_pool,  # pyright: ignore[reportUnknownVariableType]
+    create_pool,
 )
 from asyncpg.pool import (
     PoolAcquireContext,
@@ -353,7 +353,7 @@ class PostgresConnectionPool:
         )
 
         def prepare_pool() -> Pool:
-            return create_pool(
+            return create_pool(  # ty: ignore[unsound-return] - asyncpg is untyped
                 **connection_arguments,
                 min_size=1,
                 max_size=self._connection_limit,
@@ -677,7 +677,7 @@ class _TransactionContext:
         # whether that completion succeeded is only known below
         outcome: _TransactionOutcome = "rolled_back" if exc_val is not None else "committed"
         try:
-            await self._transaction_context.__aexit__(  # pyright: ignore[reportUnknownMemberType]
+            await self._transaction_context.__aexit__(
                 exc_type,
                 exc_val,
                 exc_tb,
@@ -747,8 +747,8 @@ class _ConnectionContext:
             attributes=operation_attributes("acquire_connection"),
         )
         try:
-            idle: int = self._pool.get_idle_size()
-            used: int = self._pool.get_size() - idle
+            idle: int = self._pool.get_idle_size()  # ty: ignore[unsound-assignment] - asyncpg is untyped
+            used: int = self._pool.get_size() - idle  # ty: ignore[unsound-assignment] - asyncpg is untyped
 
         except Exception:
             # occupancy is introspection, not part of acquiring a connection, so a
@@ -778,12 +778,12 @@ class _ConnectionContext:
         reports anyway.
         """
         started: float = monotonic()
-        pool_context: PoolAcquireContext = self._pool.acquire(  # pyright: ignore[reportUnknownMemberType]
+        pool_context: PoolAcquireContext = self._pool.acquire(  # ty: ignore[unsound-assignment] - asyncpg is untyped
             timeout=self._acquire_timeout,
         )
         acquired_connection: PoolConnectionProxy
         try:
-            acquired_connection = await pool_context.__aenter__()  # pyright: ignore[reportUnknownVariableType]
+            acquired_connection = await pool_context.__aenter__()  # ty: ignore[unsound-assignment] - asyncpg is untyped
 
         except Exception as exc:
             if isinstance(exc, TimeoutError):
@@ -814,7 +814,7 @@ class _ConnectionContext:
 
         self._pool_context = pool_context
         self._record_acquired(started)
-        return acquired_connection  # pyright: ignore[reportUnknownVariableType]
+        return acquired_connection  # ty: ignore[unsound-return] - asyncpg is untyped
 
     @asynccontextmanager
     async def listening(self) -> AsyncGenerator[Connection]:
@@ -884,7 +884,7 @@ class _ConnectionContext:
             # for the extended one otherwise - either way it returns the command
             # tag rather than decoding a result set
             try:
-                return await acquired_connection.execute(
+                return await acquired_connection.execute(  # ty: ignore[unsound-return] - asyncpg is untyped
                     statement,
                     *args,
                 )
@@ -1006,7 +1006,7 @@ def _terminate_outside_transaction(
     try:
         # asyncpg reads it from the last ReadyForQuery, so it is the state before the
         # cancelled statement
-        in_transaction: bool = connection.is_in_transaction()
+        in_transaction: bool = connection.is_in_transaction()  # ty: ignore[unsound-assignment] - asyncpg is untyped
 
     except InterfaceError:
         return  # released back to the pool when it was lost, nothing left to terminate

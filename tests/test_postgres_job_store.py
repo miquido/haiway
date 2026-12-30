@@ -2,12 +2,12 @@ import asyncio
 import contextvars
 import re
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, Generator, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from json import dumps
 from types import TracebackType
-from typing import Any
+from typing import Any, Literal, override
 from uuid import UUID
 
 import pytest
@@ -76,10 +76,10 @@ class _Record:
     def __init__(self, values: Mapping[str, Any]) -> None:
         self._values: Mapping[str, Any] = values
 
-    def get(self, key: str, default: Any = None) -> Any:
+    def get(self, key: str, default: object = None) -> object:
         return self._values.get(key, default)
 
-    def __getitem__(self, key: str) -> Any:
+    def __getitem__(self, key: str) -> object:
         return self._values[key]
 
 
@@ -126,7 +126,7 @@ class _Connection:
             if fragment in statement:
                 raise error
 
-    async def fetch(self, statement: str, *args: Any) -> list[_Record]:
+    async def fetch(self, statement: str, *args: object) -> list[_Record]:
         # the schema check of opening names every table: neither scripted errors nor the hold
         # are meant for it
         if statement == statements_module.JOBS_SCHEMA_CHECK_STATEMENT:
@@ -139,11 +139,11 @@ class _Connection:
 
         return [_Record(row) for row in self.answers.get(statement, self.rows)]
 
-    async def execute(self, statement: str, *args: Any) -> str:
+    async def execute(self, statement: str, *args: object) -> str:
         self._answer(statement, args)
         return "OK"
 
-    def transaction(self, **_: Any) -> _Transaction:
+    def transaction(self, **_: object) -> _Transaction:
         return _Transaction(self)
 
 
@@ -155,7 +155,7 @@ class _Acquire:
         self.pool.acquired += 1
         return self.pool.connection
 
-    async def __aexit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         self.pool.released += 1
 
 
@@ -197,7 +197,7 @@ def _pool(
 ) -> tuple[PostgresConnectionPool, _Pool]:
     pool = _Pool()
 
-    def create_pool(*_: Any, **__: Any) -> _Pool:
+    def create_pool(*_: object, **__: object) -> _Pool:
         return pool
 
     monkeypatch.setattr(client_module, "create_pool", create_pool)
@@ -772,36 +772,47 @@ async def test_query_writes_its_limits_as_literals(
 
 class _HostileLimit(int):
     # compares, converts and renders as something else than the int it holds
+    @override
     def __int__(self) -> int:
         return 5
 
+    @override
     def __index__(self) -> int:
         return 5
 
+    @override
     def __eq__(self, other: object) -> bool:
         return True
 
+    @override
     def __ne__(self, other: object) -> bool:
         return False
 
+    @override
     def __hash__(self) -> int:
         return 5
 
+    @override
     def __lt__(self, other: object) -> bool:
         return False
 
+    @override
     def __le__(self, other: object) -> bool:
         return True
 
+    @override
     def __gt__(self, other: object) -> bool:
         return False
 
+    @override
     def __ge__(self, other: object) -> bool:
         return True
 
+    @override
     def __repr__(self) -> str:
         return "5; DROP TABLE haiway_jobs"
 
+    @override
     def __format__(self, format_spec: str) -> str:
         return "5; DROP TABLE haiway_jobs"
 
@@ -956,7 +967,7 @@ def recording_waits(
         if len(delays) == after:
             pool.connection.rows = [answered]
 
-    monkeypatch.setattr(waking_module._Waiter, "woken", woken)
+    monkeypatch.setattr(waking_module._Waiter, "woken", woken)  # noqa: SLF001
     return delays
 
 
@@ -1190,7 +1201,7 @@ async def test_query_groups_attempts_and_hands_a_token_for_a_full_page_only(
         page = await session.query(JobQuery(pagination=Pagination.of(limit=2)))
         assert [summary.identifier for summary in page] == [IDENTIFIER, other]
         assert [len(summary.attempts) for summary in page] == [2, 0]
-        assert page.token == store_module._encode_token(NOW, other)  # pyright: ignore[reportPrivateUsage]
+        assert page.token == store_module._encode_token(NOW, other)  # noqa: SLF001
 
         page = await session.query(JobQuery(pagination=Pagination.of(limit=3)))
         assert page.token is None
@@ -1643,7 +1654,7 @@ async def test_release_of_a_job_of_a_schedule_chains_in_its_transaction_when_it_
 )
 async def test_cancel_chains_in_its_transaction_only_a_job_of_a_schedule_it_cancelled(
     monkeypatch: MonkeyPatch,
-    rows: list[dict[str, Any]],
+    rows: list[Mapping[str, Any]],
     chained: bool,
 ) -> None:
     store, pool = _store(monkeypatch)
@@ -1812,7 +1823,7 @@ async def test_schedule_of_content_the_database_cannot_hold_is_rejected_without_
 # waking by notifications
 
 
-def _wakes(monkeypatch: MonkeyPatch) -> Any:
+def _wakes(monkeypatch: MonkeyPatch) -> waking_module.Wakes:
     # the wakes of a session whose listening connection is never acquired: its notifications
     # are given by hand
     @asynccontextmanager
@@ -1829,7 +1840,9 @@ def _wakes(monkeypatch: MonkeyPatch) -> Any:
     )
 
 
-async def _woken(waiter: Any) -> Any:
+async def _woken(
+    waiter: waking_module._Waiter,
+) -> Literal["read", "due", "notified"] | float | None:
     # what woke the waiter, None when nothing did
     return await waiter.woken(0)
 
@@ -1838,12 +1851,12 @@ async def _woken(waiter: Any) -> Any:
 RELATION = 16384
 
 
-def _claimable(wakes: Any, payload: str, relation: int = RELATION) -> None:
-    wakes._notified(None, 1, statements_module.JOBS_CLAIMABLE_CHANNEL, f"{relation} {payload}")
+def _claimable(wakes: waking_module.Wakes, payload: str, relation: int = RELATION) -> None:
+    wakes._notified(None, 1, statements_module.JOBS_CLAIMABLE_CHANNEL, f"{relation} {payload}")  # noqa: SLF001
 
 
-def _settled(wakes: Any, payload: str, relation: int = RELATION) -> None:
-    wakes._notified(None, 1, statements_module.JOBS_SETTLED_CHANNEL, f"{relation} {payload}")
+def _settled(wakes: waking_module.Wakes, payload: str, relation: int = RELATION) -> None:
+    wakes._notified(None, 1, statements_module.JOBS_SETTLED_CHANNEL, f"{relation} {payload}")  # noqa: SLF001
 
 
 @pytest.mark.asyncio
@@ -1884,7 +1897,7 @@ async def test_notifications_before_a_wait_looks_merge_into_what_covers_them(
         assert await _woken(waiter) == "due"
 
         _claimable(wakes, "0 a")
-        wakes._wake_every()
+        wakes._wake_every()  # noqa: SLF001
         _claimable(wakes, "0 a")
         assert await _woken(waiter) == "read"
 
@@ -1932,11 +1945,11 @@ async def test_notification_without_the_oid_of_a_table_wakes_every_wait_of_its_c
 ) -> None:
     wakes = _wakes(monkeypatch)
     with wakes.claim_waiting(["a"]) as claim, wakes.outcome_waiting(IDENTIFIER) as outcome:
-        wakes._notified(None, 1, statements_module.JOBS_CLAIMABLE_CHANNEL, payload)
+        wakes._notified(None, 1, statements_module.JOBS_CLAIMABLE_CHANNEL, payload)  # noqa: SLF001
         assert await _woken(claim) == "notified"
         assert await _woken(outcome) is None
 
-        wakes._notified(None, 1, statements_module.JOBS_SETTLED_CHANNEL, payload)
+        wakes._notified(None, 1, statements_module.JOBS_SETTLED_CHANNEL, payload)  # noqa: SLF001
         assert await _woken(outcome) == "notified"
         assert await _woken(claim) is None
 
@@ -1967,14 +1980,14 @@ async def test_notifications_which_do_not_parse_wake_each_wait_once_for_all_rece
     monkeypatch: MonkeyPatch,
 ) -> None:
     wakes = _wakes(monkeypatch)
-    woken: list[Any] = []
-    waking: Any = waking_module._Waiter.wake
+    woken: list[object] = []
+    waking: Any = waking_module._Waiter.wake  # noqa: SLF001
 
-    def wake(self: Any, cause: Any, /) -> None:
+    def wake(self: waking_module._Waiter, cause: object, /) -> None:
         woken.append(cause)
         waking(self, cause)
 
-    monkeypatch.setattr(waking_module._Waiter, "wake", wake)
+    monkeypatch.setattr(waking_module._Waiter, "wake", wake)  # noqa: SLF001
     identifiers = [UUID(int=number) for number in range(3)]
     with (
         wakes.outcome_waiting(identifiers[0]),
@@ -2047,14 +2060,14 @@ async def test_waits_ended_or_cancelled_leave_no_registration(
 
     task = asyncio.create_task(waiting())
     await asyncio.sleep(0)
-    assert wakes._claimable.waiters and wakes._settled.waiters and wakes._waiters
+    assert wakes._claimable.waiters and wakes._settled.waiters and wakes._waiters  # noqa: SLF001
     task.cancel()
     with raises(asyncio.CancelledError):
         await task
 
-    assert wakes._claimable.waiters == {}
-    assert wakes._settled.waiters == {}
-    assert wakes._waiters == set()
+    assert wakes._claimable.waiters == {}  # noqa: SLF001
+    assert wakes._settled.waiters == {}  # noqa: SLF001
+    assert wakes._waiters == set()  # noqa: SLF001
     await wakes.close()
 
 
@@ -2064,7 +2077,8 @@ async def test_closing_wakes_every_wait_and_stops_the_listening(
 ) -> None:
     wakes = _wakes(monkeypatch)
     with wakes.claim_waiting(["a"]) as claim, wakes.outcome_waiting(IDENTIFIER) as outcome:
-        supervisor = wakes._state.supervisor
+        assert isinstance(wakes._state, waking_module._Supervised)  # noqa: SLF001
+        supervisor = wakes._state.supervisor  # noqa: SLF001
         await asyncio.sleep(0)
         await wakes.close()
         for waiter in (claim, outcome, claim):  # and keeps raising
@@ -2087,22 +2101,22 @@ class _Listening:
 
     def __init__(self) -> None:
         self.channels: set[str] = set()
-        self.termination: set[Any] = set()
+        self.termination: set[Callable[[object], None]] = set()
         self.unlistening: asyncio.Event = asyncio.Event()
         self.unlistened: asyncio.Event = asyncio.Event()  # released to end UNLISTEN
         self.unlistened.set()
         self.left: list[type[BaseException] | None] = []
 
-    def add_termination_listener(self, callback: Any) -> None:
+    def add_termination_listener(self, callback: Callable[[object], None]) -> None:
         self.termination.add(callback)
 
-    def remove_termination_listener(self, callback: Any) -> None:
+    def remove_termination_listener(self, callback: Callable[[object], None]) -> None:
         self.termination.discard(callback)
 
-    async def add_listener(self, channel: str, callback: Any) -> None:
+    async def add_listener(self, channel: str, callback: object) -> None:
         self.channels.add(channel)
 
-    async def remove_listener(self, channel: str, callback: Any) -> None:
+    async def remove_listener(self, channel: str, callback: object) -> None:
         self.unlistening.set()
         await self.unlistened.wait()
         self.channels.discard(channel)
@@ -2111,7 +2125,7 @@ class _Listening:
         return "SELECT 1"
 
 
-def _listened(monkeypatch: MonkeyPatch, connection: _Listening) -> Any:
+def _listened(monkeypatch: MonkeyPatch, connection: _Listening) -> waking_module.Wakes:
     # the wakes of a session whose listening connection is the one given
     @asynccontextmanager
     async def lent(_: PostgresConnectionPool) -> AsyncGenerator[_Listening]:
@@ -2133,7 +2147,7 @@ def _listened(monkeypatch: MonkeyPatch, connection: _Listening) -> Any:
     )
 
 
-async def _listening_to(wakes: Any, channel: str) -> None:
+async def _listening_to(wakes: waking_module.Wakes, channel: statements_module.Channel) -> None:
     async with asyncio.timeout(1):
         while not wakes.listening(channel):
             await asyncio.sleep(0)
@@ -2147,7 +2161,8 @@ async def test_closing_returns_the_listening_connection_listening_to_nothing(
     wakes = _listened(monkeypatch, connection)
     with wakes.claim_waiting(["a"]), wakes.outcome_waiting(IDENTIFIER):
         await _listening_to(wakes, statements_module.JOBS_SETTLED_CHANNEL)
-        supervisor = wakes._state.supervisor
+        assert isinstance(wakes._state, waking_module._Supervised)  # noqa: SLF001
+        supervisor = wakes._state.supervisor  # noqa: SLF001
         assert connection.channels == {
             statements_module.JOBS_CLAIMABLE_CHANNEL,
             statements_module.JOBS_SETTLED_CHANNEL,
@@ -2171,7 +2186,8 @@ async def test_closing_cancelled_terminates_the_listening_connection(
     wakes = _listened(monkeypatch, connection)
     with wakes.claim_waiting(["a"]):
         await _listening_to(wakes, statements_module.JOBS_CLAIMABLE_CHANNEL)
-        supervisor = wakes._state.supervisor
+        assert isinstance(wakes._state, waking_module._Supervised)  # noqa: SLF001
+        supervisor = wakes._state.supervisor  # noqa: SLF001
         closing = asyncio.create_task(wakes.close())
         await asyncio.wait_for(connection.unlistening.wait(), 1)
         closing.cancel()
@@ -2190,7 +2206,8 @@ async def test_listening_cancelled_from_outside_terminates_the_listening_connect
     wakes = _listened(monkeypatch, connection)
     with wakes.claim_waiting(["a"]):
         await _listening_to(wakes, statements_module.JOBS_CLAIMABLE_CHANNEL)
-        supervisor = wakes._state.supervisor
+        assert isinstance(wakes._state, waking_module._Supervised)  # noqa: SLF001
+        supervisor = wakes._state.supervisor  # noqa: SLF001
         supervisor.cancel()
         await asyncio.wait((supervisor,))
         assert connection.left == [asyncio.CancelledError]
@@ -2208,7 +2225,8 @@ async def test_closing_while_pausing_before_another_connection_cancels_the_liste
     wakes = _listened(monkeypatch, connection)
     with wakes.claim_waiting(["a"]):
         await _listening_to(wakes, statements_module.JOBS_CLAIMABLE_CHANNEL)
-        supervisor = wakes._state.supervisor
+        assert isinstance(wakes._state, waking_module._Supervised)  # noqa: SLF001
+        supervisor = wakes._state.supervisor  # noqa: SLF001
         for callback in tuple(connection.termination):
             callback(connection)  # lost: left, then a pause before the next one
 

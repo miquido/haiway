@@ -9,7 +9,7 @@ standalone immutable containers.
 
 The package groups into four areas:
 
-- JSON-like value aliases: `RawValue`, `BasicValue`, `BasicObject`, `FlatObject`
+- JSON-like value aliases: `RawValue`, `BasicValue`, `BasicObject`, `FlatObject`, `ConvertibleValue`
 - Sentinel and defaults: `Missing`, `Default`, `DefaultFactory`, `DefaultEnv`, `DefaultValue`
   (`ConstantDefault | ComputedDefault`)
 - Immutable containers: `Map`, `Meta`
@@ -25,6 +25,10 @@ Use the aliases from `haiway.types.basic` when you need precise public types for
 - `BasicValue` is recursive: raw values, nested mappings, and nested sequences
 - `BasicObject` is `Mapping[str, BasicValue]`
 - `FlatObject` is `Mapping[str, RawValue]`
+- `ConvertibleValue` is what converts to a `BasicValue`: raw values, the types of the table below,
+  and nested mappings, sequences and sets of these. It is what the functions building `Meta` accept.
+  Type checkers do not check the keys of nested mappings, a key which has no spelling raises
+  `TypeError`
 
 `FlatObject` is useful for headers, message attributes, and similar payloads where nested structures
 are intentionally forbidden.
@@ -280,16 +284,20 @@ adds:
   `.merged_with(...)`, and `.excluding(...)`
 
 ```python
+from datetime import UTC, datetime
+
 from haiway import Meta
 
 meta = Meta.of(
     kind="dataset",
     tags=("exports", "pii"),
+    created=datetime(2026, 1, 2, tzinfo=UTC),
     payload={"owner": "ops", "versions": [1, 2]},
 )
 
 assert meta.tags == ("exports", "pii")
 assert meta["payload"]["versions"] == (1, 2)
+assert meta["created"] == "2026-01-02T00:00:00+00:00"
 ```
 
 Normalization rules:
@@ -362,7 +370,10 @@ thin typed wrapper around one of those shapes so it can be attached inside `typi
 
 This is intentionally lightweight:
 
-- Haiway keeps the structure typed
+- Haiway keeps the structure typed, with the constraints of JSON Schema for each type: `minimum`,
+  `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and `multipleOf` of numbers, `minLength`,
+  `maxLength` and `pattern` of strings, `minItems`, `maxItems` and `uniqueItems` of arrays,
+  `minProperties` and `maxProperties` of objects. Type checkers refuse any other keyword
 - schema fragments are composed by the attribute system
 - `Specification(...)` does not deeply validate every schema keyword
 

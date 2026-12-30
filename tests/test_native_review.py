@@ -41,9 +41,9 @@ class Literals(State):
         ("text", Color.RED),  # a member, but equal to none of the literals
     ],
 )
-def test_literal_refuses_a_value_which_is_only_equal(name: str, value: Any) -> None:
+def test_literal_refuses_a_value_which_is_only_equal(name: str, value: object) -> None:
     with raises(ValidationError):
-        Literals(**{name: value})
+        Literals(**{name: value})  # ty: ignore[invalid-argument-type]
 
 
 class Letter(StrEnum):
@@ -51,7 +51,7 @@ class Letter(StrEnum):
 
 
 def test_literal_of_plain_value_reads_an_enum_member_as_the_literal() -> None:
-    literals = Literals(number=Level.LOW, text=Letter.A)
+    literals = Literals(number=Level.LOW, text=Letter.A)  # ty: ignore[invalid-argument-type]
     assert type(literals.number) is int
     assert literals.number == 1
     assert type(literals.text) is str
@@ -60,7 +60,7 @@ def test_literal_of_plain_value_reads_an_enum_member_as_the_literal() -> None:
 
 def test_literal_of_enum_member_refuses_a_member_of_another_enum() -> None:
     with raises(ValidationError):
-        Literals(color=StrEnum("Other", {"RED": "red"}).RED)
+        Literals(color=StrEnum("Other", {"RED": "red"}).RED)  # ty: ignore[invalid-argument-type]
 
 
 def test_literal_keeps_a_value_of_its_type() -> None:
@@ -101,7 +101,7 @@ class PlainFirst(State):
 
 @mark.parametrize("cls", [MemberFirst, PlainFirst])
 def test_literal_prefers_a_literal_of_the_very_type_whatever_the_order(
-    cls: type[Any],
+    cls: type[MemberFirst | PlainFirst],
 ) -> None:
     assert type(cls(value=1).value) is int
     assert cls(value=Code.ONE).value is Code.ONE
@@ -275,7 +275,7 @@ _FREE_THREADED: bool = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
             marks=mark.skipif(_FREE_THREADED, reason="the class holds the default"),
         ),
         param(
-            lambda: Described(name="a", meta={"key": "value", "nested": {"a": [1, 2]}}),
+            lambda: Described(name="a", meta={"key": "value", "nested": {"a": [1, 2]}}),  # ty: ignore[invalid-argument-type]
             id="validated",
         ),
         param(
@@ -317,7 +317,7 @@ _ANY: Any = (native.Kind.ANY, None, None, None, None, None, ())
         (native.Kind.OPEN_TUPLE, None, None, None, None, 1 << 70, (_ANY,)),
     ],
 )
-def test_malformed_description_is_refused(description: Any) -> None:
+def test_malformed_description_is_refused(description: tuple[object, ...]) -> None:
     with raises(TypeError):
         nstruct.compile_spec(description)
 
@@ -333,7 +333,7 @@ class Aliased(State):
 def test_mapping_is_read_before_any_value_is_validated() -> None:
     source: dict[str, Any] = {"first": 1, "second": 2}
 
-    def tamper(value: Any) -> Any:
+    def tamper(value: object) -> object:
         source["second"] = "tampered"
         return value
 
@@ -356,7 +356,7 @@ def test_mapping_refuses_attribute_given_by_name_and_alias() -> None:
 
 def test_mapping_with_a_key_which_is_not_a_str_is_refused() -> None:
     with raises(TypeError, match="Unexpected attribute"):
-        Aliased.from_mapping({"first": 1, 2: "b"})  # pyright: ignore[reportArgumentType]
+        Aliased.from_mapping({"first": 1, 2: "b"})  # ty: ignore[invalid-argument-type]
 
 
 def test_mapping_keys_in_any_order_and_by_alias() -> None:

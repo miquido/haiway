@@ -1,5 +1,5 @@
 try:
-    import starlette  # pyright: ignore[reportUnusedImport]
+    import starlette
 
 except ImportError as exc:  # pragma: no cover
     raise ImportError(

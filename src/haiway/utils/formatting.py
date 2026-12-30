@@ -110,7 +110,7 @@ def format_log_message(
 
 
 def format_str(  # noqa: PLR0911 PLR0912 C901
-    value: Any,
+    value: object,
     /,
     *,
     indent: int = 0,
@@ -225,7 +225,7 @@ def _attribute_str(
 
 def _element_str(
     *,
-    key: Any,
+    key: object,
     value: str,
     indent: int,
 ) -> str:

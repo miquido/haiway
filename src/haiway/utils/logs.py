@@ -4,7 +4,7 @@ from logging import Formatter, LogRecord
 from logging.config import dictConfig
 from traceback import format_exception_only, format_tb
 from types import TracebackType
-from typing import Any, Final, final
+from typing import Any, Final, final, override
 
 from haiway.utils.env import getenv_bool
 
@@ -129,6 +129,7 @@ class JSONLogFormatter(Formatter):
 "request_id": "req-7"}
     """
 
+    @override
     def format(
         self,
         record: LogRecord,
@@ -179,13 +180,13 @@ class JSONLogFormatter(Formatter):
         # `logging`, where `Logger._log` normalizes only a true value into an exception
         # triple. A record made with `exc_info=False` keeps the bool, which has no
         # exception to render and no place in the payload
-        if record.exc_info:
+        if record.exc_info:  # ty: ignore[truthiness-test-of-none-union] - as described above
             payload["exc_info"] = self.formatException(record.exc_info)
 
         return dumps(payload, default=_resolved_value)
 
 
-def _resolved_value(value: Any) -> Any:
+def _resolved_value(value: Any) -> str:  # noqa: ANN401 - whatever the encoder was given
     """
     Resolve a value which is not natively JSON serializable to a readable representation.
 
@@ -196,7 +197,7 @@ def _resolved_value(value: Any) -> Any:
 
     Returns
     -------
-    Any
+    str
         Readable representation of the value, free of memory addresses where possible.
     """
 

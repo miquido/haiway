@@ -12,7 +12,12 @@ from haiway.postgres import (
     PostgresErrorCode,
     PostgresException,
 )
-from haiway.postgres.types import PostgresRow, PostgresValue
+from haiway.postgres.types import (
+    PostgresConnectionContext,
+    PostgresRow,
+    PostgresTransactionContext,
+    PostgresValue,
+)
 
 
 def _connection(
@@ -42,13 +47,15 @@ def _connection(
         attempt(statement)
         return "FAKE"
 
-    def transaction(**kwargs: object) -> object:  # pragma: no cover - unused here
+    def transaction(
+        **kwargs: object,
+    ) -> PostgresTransactionContext:  # pragma: no cover - unused here
         raise NotImplementedError
 
     return PostgresConnection(
         statement_fetching=fetch,
         statement_executing=execute,
-        transaction_preparing=transaction,  # pyright: ignore[reportArgumentType]
+        transaction_preparing=transaction,
     )
 
 
@@ -150,10 +157,12 @@ async def test_retries_reach_the_driver_through_the_service_helpers() -> None:
     attempts: list[str] = []
     connection = _connection([_serialization_failure()], attempts)
 
-    def acquire() -> object:  # pragma: no cover - a contextual connection is used
+    def acquire() -> (
+        PostgresConnectionContext
+    ):  # pragma: no cover - a contextual connection is used
         raise NotImplementedError
 
-    async with ctx.scope("test", Postgres(connection_acquiring=acquire), connection):  # pyright: ignore[reportArgumentType]
+    async with ctx.scope("test", Postgres(connection_acquiring=acquire), connection):
         await Postgres.fetch_one("SELECT 1", retries=1)
 
     assert len(attempts) == 2

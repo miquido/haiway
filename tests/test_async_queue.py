@@ -11,7 +11,7 @@ class FakeException(Exception):
 
 
 @mark.asyncio
-async def test_fails_when_stream_fails():
+async def test_fails_when_stream_fails() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     stream.enqueue(0)
     stream.finish(exception=FakeException())
@@ -24,7 +24,7 @@ async def test_fails_when_stream_fails():
 
 
 @mark.asyncio
-async def test_cancels_when_iteration_cancels():
+async def test_cancels_when_iteration_cancels() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     elements: int = 0
     with raises(CancelledError):
@@ -36,7 +36,7 @@ async def test_cancels_when_iteration_cancels():
 
 
 @mark.asyncio
-async def test_ends_when_stream_ends():
+async def test_ends_when_stream_ends() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     stream.finish()
     elements: int = 0
@@ -47,7 +47,7 @@ async def test_ends_when_stream_ends():
 
 
 @mark.asyncio
-async def test_buffers_values_when_not_reading():
+async def test_buffers_values_when_not_reading() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     stream.enqueue(0)
     stream.enqueue(1)
@@ -63,7 +63,7 @@ async def test_buffers_values_when_not_reading():
 
 
 @mark.asyncio
-async def test_delivers_buffer_when_streaming_fails():
+async def test_delivers_buffer_when_streaming_fails() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     stream.enqueue(0)
     stream.enqueue(1)
@@ -80,7 +80,7 @@ async def test_delivers_buffer_when_streaming_fails():
 
 
 @mark.asyncio
-async def test_delivers_updates_when_sending():
+async def test_delivers_updates_when_sending() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     stream.enqueue(0)
 
@@ -97,7 +97,7 @@ async def test_delivers_updates_when_sending():
 
 
 @mark.asyncio
-async def test_fails_when_sending_to_finished():
+async def test_fails_when_sending_to_finished() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     stream.finish()
 
@@ -106,14 +106,14 @@ async def test_fails_when_sending_to_finished():
 
 
 @mark.asyncio
-async def test_ignores_when_finishing_when_finished():
+async def test_ignores_when_finishing_when_finished() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     stream.finish()
     stream.finish()  # should not raise
 
 
 @mark.asyncio
-async def test_pending_next_returns_buffered_element():
+async def test_pending_next_returns_buffered_element() -> None:
     stream: AsyncQueue[int] = AsyncQueue(1, 2)
 
     assert stream.pending_next() == 1
@@ -121,7 +121,7 @@ async def test_pending_next_returns_buffered_element():
 
 
 @mark.asyncio
-async def test_pending_next_raises_when_queue_is_empty():
+async def test_pending_next_raises_when_queue_is_empty() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
 
     with raises(AsyncQueueEmpty):
@@ -129,7 +129,7 @@ async def test_pending_next_raises_when_queue_is_empty():
 
 
 @mark.asyncio
-async def test_pending_next_re_raises_finish_reason():
+async def test_pending_next_re_raises_finish_reason() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
     stream.finish(exception=FakeException())
 
@@ -138,14 +138,14 @@ async def test_pending_next_re_raises_finish_reason():
 
 
 @mark.asyncio
-async def test_next_returns_buffered_element():
+async def test_next_returns_buffered_element() -> None:
     stream: AsyncQueue[int] = AsyncQueue(42)
 
     assert await stream.next() == 42
 
 
 @mark.asyncio
-async def test_cancel_finishes_queue_with_cancelled_error():
+async def test_cancel_finishes_queue_with_cancelled_error() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
 
     stream.cancel()
@@ -156,7 +156,7 @@ async def test_cancel_finishes_queue_with_cancelled_error():
 
 
 @mark.asyncio
-async def test_clear_removes_buffered_elements():
+async def test_clear_removes_buffered_elements() -> None:
     stream: AsyncQueue[int] = AsyncQueue(1, 2, 3)
 
     stream.clear()
@@ -166,7 +166,7 @@ async def test_clear_removes_buffered_elements():
 
 
 @mark.asyncio
-async def test_clear_does_not_drop_waiting_consumer_result():
+async def test_clear_does_not_drop_waiting_consumer_result() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
 
     consumer = create_task(stream.next())
@@ -179,32 +179,32 @@ async def test_clear_does_not_drop_waiting_consumer_result():
 
 
 @mark.asyncio
-async def test_queue_is_immutable():
+async def test_queue_is_immutable() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
 
     with raises(AttributeError):
-        stream._queue = []  # pyright: ignore[reportAttributeAccessIssue]
+        stream._queue = []  # ty: ignore[invalid-assignment]  # noqa: SLF001
 
     with raises(AttributeError):
-        del stream._queue  # pyright: ignore[reportAttributeAccessIssue]
+        del stream._queue  # ty: ignore[invalid-assignment]  # noqa: SLF001
 
 
 @mark.asyncio
-async def test_limit_none_when_unbounded():
+async def test_limit_none_when_unbounded() -> None:
     stream: AsyncQueue[int] = AsyncQueue()
 
     assert stream.limit is None
 
 
 @mark.asyncio
-async def test_limit_property_returns_configured_value():
+async def test_limit_property_returns_configured_value() -> None:
     stream: AsyncQueue[int] = AsyncQueue(limit=5)
 
     assert stream.limit == 5
 
 
 @mark.asyncio
-async def test_drops_oldest_when_limit_exceeded():
+async def test_drops_oldest_when_limit_exceeded() -> None:
     stream: AsyncQueue[int] = AsyncQueue(limit=3)
     for i in range(5):
         stream.enqueue(i)
@@ -218,7 +218,7 @@ async def test_drops_oldest_when_limit_exceeded():
 
 
 @mark.asyncio
-async def test_initial_elements_trimmed_to_limit():
+async def test_initial_elements_trimmed_to_limit() -> None:
     stream: AsyncQueue[int] = AsyncQueue(1, 2, 3, 4, 5, limit=3)
     stream.finish()
 
@@ -230,7 +230,7 @@ async def test_initial_elements_trimmed_to_limit():
 
 
 @mark.asyncio
-async def test_waiting_consumer_bypasses_limit():
+async def test_waiting_consumer_bypasses_limit() -> None:
     # Elements delivered directly to a waiting consumer do not count against
     # the limit, so no item should be dropped when the buffer is empty.
     stream: AsyncQueue[int] = AsyncQueue(limit=1)
@@ -247,7 +247,7 @@ async def test_waiting_consumer_bypasses_limit():
 
 
 @mark.asyncio
-async def test_limited_queue_does_not_drop_when_below_limit():
+async def test_limited_queue_does_not_drop_when_below_limit() -> None:
     stream: AsyncQueue[int] = AsyncQueue(limit=3)
     stream.enqueue(10)
     stream.enqueue(20)
@@ -261,7 +261,7 @@ async def test_limited_queue_does_not_drop_when_below_limit():
 
 
 @mark.asyncio
-async def test_aclose_ends_the_iteration():
+async def test_aclose_ends_the_iteration() -> None:
     queue: AsyncQueue[int] = AsyncQueue(1, 2, 3)
 
     await queue.aclose()
@@ -279,7 +279,7 @@ async def test_aclose_ends_the_iteration():
 
 
 @mark.asyncio
-async def test_finish_keeps_buffered_elements_available():
+async def test_finish_keeps_buffered_elements_available() -> None:
     queue: AsyncQueue[int] = AsyncQueue(1, 2, 3)
 
     # unlike `aclose`, finishing is the producer saying it has nothing more to
@@ -295,7 +295,7 @@ async def test_finish_keeps_buffered_elements_available():
 
 
 @mark.asyncio
-async def test_aclose_rejects_further_elements():
+async def test_aclose_rejects_further_elements() -> None:
     queue: AsyncQueue[int] = AsyncQueue()
 
     await queue.aclose()
@@ -305,7 +305,7 @@ async def test_aclose_rejects_further_elements():
 
 
 @mark.asyncio
-async def test_aclose_is_idempotent():
+async def test_aclose_is_idempotent() -> None:
     queue: AsyncQueue[int] = AsyncQueue(1)
 
     await queue.aclose()
@@ -316,7 +316,7 @@ async def test_aclose_is_idempotent():
 
 
 @mark.asyncio
-async def test_athrow_drops_buffered_elements():
+async def test_athrow_drops_buffered_elements() -> None:
     queue: AsyncQueue[int] = AsyncQueue(1, 2, 3)
 
     with raises(FakeException):
@@ -329,21 +329,21 @@ async def test_athrow_drops_buffered_elements():
 
 
 @mark.asyncio
-async def test_asend_resumes_iteration_and_rejects_values():
+async def test_asend_resumes_iteration_and_rejects_values() -> None:
     queue: AsyncQueue[int] = AsyncQueue(7)
 
     assert await queue.asend() == 7
 
     with raises(AssertionError):
-        await queue.asend(1)  # pyright: ignore[reportArgumentType]
+        await queue.asend(1)  # ty: ignore[invalid-argument-type]
 
 
 @mark.asyncio
-async def test_aclosing_ends_the_queue():
+async def test_aclosing_ends_the_queue() -> None:
     queue: AsyncQueue[int] = AsyncQueue(1, 2)
 
     async with ctx.closing(queue) as elements:
-        assert await elements.asend() == 1
+        assert await elements.asend() == 1  # ty: ignore[missing-argument]
 
     assert queue.is_finished
     # leaving the iteration drops the element which was left buffered - there is
@@ -353,7 +353,7 @@ async def test_aclosing_ends_the_queue():
 
 
 @mark.asyncio
-async def test_cancelled_consumer_does_not_lose_delivered_element():
+async def test_cancelled_consumer_does_not_lose_delivered_element() -> None:
     queue = AsyncQueue[int]()
     consumer = create_task(queue.next())
     await sleep(0)  # consumer waits
@@ -370,7 +370,7 @@ async def test_cancelled_consumer_does_not_lose_delivered_element():
 
 @mark.asyncio
 @mark.parametrize("closing", ["aclose", "athrow"])
-async def test_closed_queue_does_not_restore_delivered_element(closing: str):
+async def test_closed_queue_does_not_restore_delivered_element(closing: str) -> None:
     queue = AsyncQueue[int]()
     consumer = create_task(queue.next())
     await sleep(0)  # consumer waits
@@ -393,7 +393,7 @@ async def test_closed_queue_does_not_restore_delivered_element(closing: str):
 
 
 @mark.asyncio
-async def test_finished_queue_restores_delivered_element():
+async def test_finished_queue_restores_delivered_element() -> None:
     queue = AsyncQueue[int]()
     consumer = create_task(queue.next())
     await sleep(0)
@@ -410,7 +410,7 @@ async def test_finished_queue_restores_delivered_element():
 
 
 @mark.asyncio
-async def test_finish_from_another_thread_releases_waiting_consumer():
+async def test_finish_from_another_thread_releases_waiting_consumer() -> None:
     queue = AsyncQueue[int]()
     consumer = create_task(queue.next())
     await sleep(0)
@@ -424,7 +424,7 @@ async def test_finish_from_another_thread_releases_waiting_consumer():
 
 
 @mark.asyncio
-async def test_finish_without_running_loop_is_immediate():
+async def test_finish_without_running_loop_is_immediate() -> None:
     queue = AsyncQueue[int]()
     queue.finish()  # the loop of the queue is running, here - same thread
     assert queue.is_finished
@@ -473,7 +473,7 @@ class _MultiArgError(Exception):
 
 
 @mark.asyncio
-async def test_finish_reason_is_raised_unchanged_for_uncopyable_exception():
+async def test_finish_reason_is_raised_unchanged_for_uncopyable_exception() -> None:
     queue = AsyncQueue[int]()
     queue.finish(_MultiArgError(1, 2))
 
@@ -483,7 +483,7 @@ async def test_finish_reason_is_raised_unchanged_for_uncopyable_exception():
 
 
 @mark.asyncio
-async def test_finish_reason_keeps_cause_and_traceback_does_not_grow():
+async def test_finish_reason_keeps_cause_and_traceback_does_not_grow() -> None:
     queue = AsyncQueue[int]()
     cause = KeyError("cause")
     error = ValueError("failed")
@@ -508,7 +508,7 @@ async def test_finish_reason_keeps_cause_and_traceback_does_not_grow():
 
 
 @mark.asyncio
-async def test_aclose_after_finish_drops_buffer():
+async def test_aclose_after_finish_drops_buffer() -> None:
     queue = AsyncQueue[int](1, 2)
     queue.finish()
     await queue.aclose()
@@ -518,7 +518,7 @@ async def test_aclose_after_finish_drops_buffer():
 
 
 @mark.asyncio
-async def test_aclose_of_finished_queue_releases_the_consumer_handed_an_element():
+async def test_aclose_of_finished_queue_releases_the_consumer_handed_an_element() -> None:
     queue = AsyncQueue[int]()
     consumer: Task[int] = create_task(queue.next())
     await sleep(0)  # the consumer is waiting

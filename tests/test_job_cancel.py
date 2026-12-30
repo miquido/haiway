@@ -203,4 +203,4 @@ async def test_query_by_identifiers() -> None:
         assert list(empty) == []
         assert [item.identifier for item in everything] == [first.identifier, second.identifier]
         with raises(TypeError):
-            await Jobs.query(identifiers="x", pagination=Pagination.of(limit=1))  # pyright: ignore[reportArgumentType]
+            await Jobs.query(identifiers="x", pagination=Pagination.of(limit=1))  # ty: ignore[invalid-argument-type]

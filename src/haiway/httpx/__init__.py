@@ -1,5 +1,5 @@
 try:
-    import httpx2  # pyright: ignore[reportUnusedImport]
+    import httpx2
 
 except ImportError as exc:  # pragma: no cover - covered via guard tests
     raise ImportError(

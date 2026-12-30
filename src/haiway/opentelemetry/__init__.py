@@ -1,5 +1,5 @@
 try:
-    import opentelemetry  # pyright: ignore[reportUnusedImport]
+    import opentelemetry
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "haiway.opentelemetry requires the 'opentelemetry' extra. "

@@ -7,7 +7,7 @@ from asyncio import (
 from collections import deque
 from collections.abc import AsyncGenerator
 from types import TracebackType
-from typing import Any, NoReturn, final
+from typing import Any, NoReturn, final, override
 
 from haiway.types import assign
 from haiway.utils.exceptions import finish_exception, thrown_exception
@@ -84,6 +84,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             None,
         )
 
+    @override
     def __setattr__(
         self,
         name: str,
@@ -94,6 +95,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             f" attribute - '{name}' cannot be modified"
         )
 
+    @override
     def __delattr__(
         self,
         name: str,
@@ -154,7 +156,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             self._waiting.set_result(element)
 
         else:  # otherwise wait pending
-            consumed: Future[None] = self._loop.create_future()
+            consumed: Future[None] = self._loop.create_future()  # ty: ignore[unsound-assignment] - a future of anything by its stub
             self._pending.append((consumed, element))
             await consumed
 
@@ -218,6 +220,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
         """
         self.finish(exception=CancelledError())
 
+    @override
     async def __anext__(self) -> Element:
         """
         Get the next element from the stream.
@@ -255,7 +258,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             consumed.set_result(None)
             return pending
 
-        waiting: Future[Element] = self._loop.create_future()
+        waiting: Future[Element] = self._loop.create_future()  # ty: ignore[unsound-assignment] - a future of anything by its stub
         try:
             assign(
                 self,
@@ -279,6 +282,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
             # holds what it raised through this frame - kept by a local, it would keep itself
             del waiting
 
+    @override
     async def asend(
         self,
         value: None = None,
@@ -306,6 +310,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
 
         return await self.__anext__()
 
+    @override
     async def athrow(
         self,
         typ: type[BaseException] | BaseException,
@@ -338,6 +343,7 @@ class AsyncStream[Element](AsyncGenerator[Element]):
         self.finish(exception=exception)
         raise exception
 
+    @override
     async def aclose(self) -> None:
         """
         Finish the stream, ending the iteration.

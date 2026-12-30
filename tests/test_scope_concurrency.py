@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from types import TracebackType
+from typing import override
 from uuid import UUID
 
 from pytest import LogCaptureFixture, mark, raises
@@ -21,7 +22,7 @@ class FakeException(Exception):
 
 
 @mark.asyncio
-async def test_failed_task_does_not_cancel_scope_body():
+async def test_failed_task_does_not_cancel_scope_body() -> None:
     body_completed = False
 
     async def failing() -> None:
@@ -38,7 +39,7 @@ async def test_failed_task_does_not_cancel_scope_body():
 
 
 @mark.asyncio
-async def test_failed_task_can_be_handled_by_the_body_awaiting_it():
+async def test_failed_task_can_be_handled_by_the_body_awaiting_it() -> None:
     handled = False
 
     async def failing() -> None:
@@ -57,7 +58,7 @@ async def test_failed_task_can_be_handled_by_the_body_awaiting_it():
 
 
 @mark.asyncio
-async def test_failed_task_does_not_cancel_sibling_tasks():
+async def test_failed_task_does_not_cancel_sibling_tasks() -> None:
     sibling_completed = asyncio.Event()
 
     async def failing() -> None:
@@ -76,7 +77,7 @@ async def test_failed_task_does_not_cancel_sibling_tasks():
 
 
 @mark.asyncio
-async def test_failed_task_errors_are_all_surfaced_on_exit():
+async def test_failed_task_errors_are_all_surfaced_on_exit() -> None:
     async def failing(tag: str) -> None:
         await asyncio.sleep(0)
         raise FakeException(tag)
@@ -91,7 +92,7 @@ async def test_failed_task_errors_are_all_surfaced_on_exit():
 
 
 @mark.asyncio
-async def test_task_failure_does_not_cancel_enclosing_scope_body():
+async def test_task_failure_does_not_cancel_enclosing_scope_body() -> None:
     parent_completed = False
 
     async def failing() -> None:
@@ -110,7 +111,7 @@ async def test_task_failure_does_not_cancel_enclosing_scope_body():
 
 
 @mark.asyncio
-async def test_body_error_takes_precedence_over_task_errors():
+async def test_body_error_takes_precedence_over_task_errors() -> None:
     async def failing() -> None:
         raise ValueError("task failure")
 
@@ -124,7 +125,7 @@ async def test_body_error_takes_precedence_over_task_errors():
 
 
 @mark.asyncio
-async def test_cancelled_scope_cancels_running_tasks():
+async def test_cancelled_scope_cancels_running_tasks() -> None:
     cancelled = asyncio.Event()
     started = asyncio.Event()
 
@@ -181,7 +182,7 @@ class SpawningDisposable:
 
 
 @mark.asyncio
-async def test_spawn_within_scope_body_works_after_disposables_prepared():
+async def test_spawn_within_scope_body_works_after_disposables_prepared() -> None:
     disposable = SpawningDisposable()
     completed = asyncio.Event()
 
@@ -195,7 +196,7 @@ async def test_spawn_within_scope_body_works_after_disposables_prepared():
 
 
 @mark.asyncio
-async def test_spawn_while_disposables_are_prepared_belongs_to_the_enclosing_scope():
+async def test_spawn_while_disposables_are_prepared_belongs_to_the_enclosing_scope() -> None:
     disposable = SpawningDisposable()
     completed = asyncio.Event()
 
@@ -203,6 +204,7 @@ async def test_spawn_while_disposables_are_prepared_belongs_to_the_enclosing_sco
         completed.set()
 
     class Spawning(SpawningDisposable):
+        @override
         async def __aenter__(self) -> ExampleState:
             ctx.spawn(worker)
             return ExampleState()
@@ -240,7 +242,7 @@ class SlowDisposable:
 
 
 @mark.asyncio
-async def test_disposal_completes_when_cancelled_during_exit():
+async def test_disposal_completes_when_cancelled_during_exit() -> None:
     log: list[str] = []
     entered = asyncio.Event()
 
@@ -263,7 +265,7 @@ async def test_disposal_completes_when_cancelled_during_exit():
 
 
 @mark.asyncio
-async def test_disposal_completes_when_cancelled_repeatedly_during_exit():
+async def test_disposal_completes_when_cancelled_repeatedly_during_exit() -> None:
     log: list[str] = []
     entered = asyncio.Event()
 
@@ -288,7 +290,7 @@ async def test_disposal_completes_when_cancelled_repeatedly_during_exit():
 
 
 @mark.asyncio
-async def test_disposal_completes_when_the_scope_body_is_cancelled():
+async def test_disposal_completes_when_the_scope_body_is_cancelled() -> None:
     log: list[str] = []
     started = asyncio.Event()
 
@@ -319,7 +321,7 @@ async def test_disposal_completes_when_the_scope_body_is_cancelled():
 
 
 @mark.asyncio
-async def test_closing_completes_with_scope_id_when_scope_body_fails():
+async def test_closing_completes_with_scope_id_when_scope_body_fails() -> None:
     closing: asyncio.Future[UUID] | None = None
 
     with raises(FakeException):
@@ -334,7 +336,7 @@ async def test_closing_completes_with_scope_id_when_scope_body_fails():
 
 
 @mark.asyncio
-async def test_closing_completes_with_scope_id_when_scope_is_cancelled():
+async def test_closing_completes_with_scope_id_when_scope_is_cancelled() -> None:
     closing: asyncio.Future[UUID] | None = None
     started = asyncio.Event()
 
@@ -358,7 +360,7 @@ async def test_closing_completes_with_scope_id_when_scope_is_cancelled():
 
 
 @mark.asyncio
-async def test_closing_waiter_is_released_when_scope_body_fails():
+async def test_closing_waiter_is_released_when_scope_body_fails() -> None:
     released = asyncio.Event()
 
     async def waiting() -> None:
@@ -382,7 +384,7 @@ async def test_closing_waiter_is_released_when_scope_body_fails():
 
 
 @mark.asyncio
-async def test_isolated_scope_tasks_survive_cancellation_of_the_host():
+async def test_isolated_scope_tasks_survive_cancellation_of_the_host() -> None:
     started = asyncio.Event()
     completed = asyncio.Event()
     cancelled = asyncio.Event()
@@ -415,7 +417,7 @@ async def test_isolated_scope_tasks_survive_cancellation_of_the_host():
 
 
 @mark.asyncio
-async def test_non_isolated_scope_tasks_are_cancelled_with_the_host():
+async def test_non_isolated_scope_tasks_are_cancelled_with_the_host() -> None:
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -444,7 +446,7 @@ async def test_non_isolated_scope_tasks_are_cancelled_with_the_host():
 
 
 @mark.asyncio
-async def test_isolated_scope_task_errors_stay_within_the_isolated_scope():
+async def test_isolated_scope_task_errors_stay_within_the_isolated_scope() -> None:
     parent_completed = False
 
     async def failing() -> None:
@@ -463,7 +465,7 @@ async def test_isolated_scope_task_errors_stay_within_the_isolated_scope():
 @mark.asyncio
 async def test_disposal_errors_are_logged_when_cancellation_takes_precedence(
     caplog: LogCaptureFixture,
-):
+) -> None:
     entered = asyncio.Event()
 
     class FailingDisposable:
@@ -492,13 +494,13 @@ async def test_disposal_errors_are_logged_when_cancellation_takes_precedence(
         await host
 
     assert any(
-        record.exc_info is not None and isinstance(record.exc_info[1], FakeException)
+        record.exc_info is not None and isinstance(record.exc_info[1], FakeException)  # ty: ignore[not-subscriptable]
         for record in caplog.records
     )
 
 
 @mark.asyncio
-async def test_reraised_task_error_is_not_its_own_cause():
+async def test_reraised_task_error_is_not_its_own_cause() -> None:
     async def failing() -> None:
         raise FakeException("task failure")
 
@@ -510,7 +512,7 @@ async def test_reraised_task_error_is_not_its_own_cause():
 
 
 @mark.asyncio
-async def test_reraised_task_error_within_group_is_not_its_own_cause():
+async def test_reraised_task_error_within_group_is_not_its_own_cause() -> None:
     async def failing(tag: str) -> None:
         raise FakeException(tag)
 
@@ -524,7 +526,7 @@ async def test_reraised_task_error_within_group_is_not_its_own_cause():
 
 
 @mark.asyncio
-async def test_failures_of_long_living_scope_are_bounded_and_counted():
+async def test_failures_of_long_living_scope_are_bounded_and_counted() -> None:
     async def failing() -> None:
         raise FakeException("task failure")
 
@@ -540,7 +542,7 @@ async def test_failures_of_long_living_scope_are_bounded_and_counted():
 
 
 @mark.asyncio
-async def test_failed_task_is_logged_once(caplog: LogCaptureFixture):
+async def test_failed_task_is_logged_once(caplog: LogCaptureFixture) -> None:
     async def failing() -> None:
         raise FakeException("task failure")
 
@@ -552,7 +554,7 @@ async def test_failed_task_is_logged_once(caplog: LogCaptureFixture):
         record
         for record in caplog.records
         if record.exc_info is not None
-        and isinstance(record.exc_info[1], FakeException)
+        and isinstance(record.exc_info[1], FakeException)  # ty: ignore[not-subscriptable]
         and "Context" in record.getMessage()
         and "task" in record.getMessage()
     ]

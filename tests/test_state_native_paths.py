@@ -52,21 +52,21 @@ def test_class_is_called_with_a_keyword_which_is_not_the_interned_name() -> None
 
 
 def test_alias_and_name_are_both_accepted_but_not_together() -> None:
-    assert Aliased(id=1) == Aliased(identifier=1)  # pyright: ignore[reportCallIssue]
+    assert Aliased(id=1) == Aliased(identifier=1)  # ty: ignore[missing-argument, unknown-argument]
 
     with pytest.raises(TypeError, match="Duplicate attribute"):
-        Aliased(id=1, identifier=2)  # pyright: ignore[reportCallIssue]
+        Aliased(id=1, identifier=2)  # ty: ignore[unknown-argument]
 
 
 def test_unexpected_keywords_and_positionals_are_refused() -> None:
     with pytest.raises(TypeError, match="Unexpected attribute 'z' for Point"):
-        Point(x=1, z=2)  # pyright: ignore[reportCallIssue]
+        Point(x=1, z=2)  # ty: ignore[unknown-argument]
 
     with pytest.raises(TypeError):
-        Point(1)  # pyright: ignore[reportCallIssue]
+        Point(1)  # ty: ignore[missing-argument, too-many-positional-arguments]
 
     with pytest.raises(ValidationError, match="Missing"):
-        Point()  # pyright: ignore[reportCallIssue]
+        Point()  # ty: ignore[missing-argument]
 
 
 def test_more_keywords_than_the_fast_path_takes_are_still_accepted() -> None:
@@ -110,24 +110,24 @@ def test_updating_by_keywords_by_alias_and_by_unpacking() -> None:
     assert point.updating(x=3) == Point(x=3, y=2)
     assert point.updating(**updates) == Point(x=1, y=5)
     assert point.updating() is point
-    assert Aliased(id=1).updating(id=2) == Aliased(id=2)  # pyright: ignore[reportCallIssue]
-    assert Aliased(id=1).updating(identifier=2) == Aliased(id=2)  # pyright: ignore[reportCallIssue]
+    assert Aliased(id=1).updating(id=2) == Aliased(id=2)  # ty: ignore[missing-argument, unknown-argument]
+    assert Aliased(id=1).updating(identifier=2) == Aliased(id=2)  # ty: ignore[missing-argument, unknown-argument]
 
 
 def test_updating_refuses_what_it_can_not_apply() -> None:
     point = Point(x=1)
 
     with pytest.raises(TypeError, match="Unexpected attribute 'z' for Point"):
-        point.updating(z=1)  # pyright: ignore[reportCallIssue]
+        point.updating(z=1)
 
     with pytest.raises(TypeError, match="Duplicate attribute"):
-        Aliased(id=1).updating(id=2, identifier=3)  # pyright: ignore[reportCallIssue]
+        Aliased(id=1).updating(id=2, identifier=3)  # ty: ignore[missing-argument, unknown-argument]
 
     with pytest.raises(TypeError):
-        point.updating(1)  # pyright: ignore[reportCallIssue]
+        point.updating(1)  # ty: ignore[too-many-positional-arguments]
 
     with pytest.raises(ValidationError):
-        point.updating(x="x")  # pyright: ignore[reportArgumentType]
+        point.updating(x="x")
 
 
 # validating a mapping
@@ -170,7 +170,7 @@ class Rich(State):
     values: Sequence[int]
 
 
-def _rich(**overrides: Any) -> Rich:
+def _rich(**overrides: object) -> Rich:
     values: dict[str, Any] = {
         "identifier": uuid4(),
         "created": datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
@@ -305,8 +305,8 @@ class Renamed(State):
 
 
 def test_validate_calls_a_class_which_constructs_itself() -> None:
-    assert Renamed(3)._value == 3  # pyright: ignore[reportPrivateUsage]
-    assert Renamed.validate(Renamed(4))._value == 4  # pyright: ignore[reportPrivateUsage]
+    assert Renamed(3)._value == 3  # noqa: SLF001
+    assert Renamed.validate(Renamed(4))._value == 4  # noqa: SLF001
 
     # the keys are given to its own constructor, which does not know them by these names
     with pytest.raises(TypeError):

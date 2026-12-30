@@ -1,8 +1,6 @@
-from typing import Final
-
 __all__ = ("Missing",)
 
-Missing: Final = sentinel("Missing")
+Missing = sentinel("Missing")
 """
 The absence of a value, as opposed to ``None`` - a value which was not provided.
 

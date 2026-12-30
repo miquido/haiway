@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any, Optional
 
 import pytest
@@ -36,7 +37,9 @@ class Referenced(State):
 
 
 @pytest.mark.parametrize("holder", [Quoted, Referenced])
-def test_forward_references_of_same_named_classes_resolve_to_their_own(holder: Any) -> None:
+def test_forward_references_of_same_named_classes_resolve_to_their_own(
+    holder: Callable[..., State],
+) -> None:
     value: Any = holder(first={"value": {"number": 1}}, second={"value": {"number": "a"}})
 
     assert type(value.first.value) is ItemA

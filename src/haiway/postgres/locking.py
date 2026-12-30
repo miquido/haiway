@@ -87,8 +87,8 @@ async def _locked_session(
         # here must not replace the error leaving the block. Releasing the connection to a pool
         # with connection_reset="full" unlocks and resets the session anyway, one with
         # "minimal" keeps whatever this cleanup fails to undo
-        if not cancelled:
-            if locked:
+        if not cancelled:  # ty: ignore[redundant-condition-strict] - set when cancelled, above
+            if locked:  # ty: ignore[redundant-condition-strict] - unset when acquiring failed
                 try:
                     await connection.execute(MIGRATIONS_ADVISORY_UNLOCK_STATEMENT, key)
 

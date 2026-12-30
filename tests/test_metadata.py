@@ -13,7 +13,7 @@ from pytest import raises
 from haiway.types import Map, Meta
 
 
-def test_meta_empty_is_singleton():
+def test_meta_empty_is_singleton() -> None:
     # Meta.empty is only returned for None, not empty dict
     assert Meta.of(None) is Meta.empty
     assert not Meta.empty
@@ -25,7 +25,7 @@ def test_meta_empty_is_singleton():
     assert len(empty_from_dict) == 0
 
 
-def test_meta_basic_construction():
+def test_meta_basic_construction() -> None:
     meta = Meta({"kind": "test", "name": "example"})
     assert meta["kind"] == "test"
     assert meta["name"] == "example"
@@ -33,37 +33,37 @@ def test_meta_basic_construction():
     assert bool(meta) is True
 
 
-def test_meta_construction_validates_values():
+def test_meta_construction_validates_values() -> None:
     # Direct constructor doesn't validate - use of() or from_mapping()
     meta = Meta.from_mapping({"tags": ["a", "b"], "nested": {"key": "value"}})
     assert meta["tags"] == ("a", "b")  # converted to tuple
     assert meta["nested"] == {"key": "value"}
 
 
-def test_meta_of_with_none_returns_empty():
+def test_meta_of_with_none_returns_empty() -> None:
     result = Meta.of(None)
     assert result is Meta.empty
 
 
-def test_meta_of_with_existing_meta_returns_same():
+def test_meta_of_with_existing_meta_returns_same() -> None:
     original = Meta({"kind": "test"})
     result = Meta.of(original)
     assert result is original
 
 
-def test_meta_of_with_mapping_validates():
+def test_meta_of_with_mapping_validates() -> None:
     result = Meta.of({"tags": ["a", "b"], "active": True})
     assert result["tags"] == ("a", "b")
     assert result["active"] is True
 
 
-def test_meta_from_mapping():
+def test_meta_from_mapping() -> None:
     result = Meta.from_mapping({"kind": "user", "count": 42})
     assert result.kind == "user"
     assert result["count"] == 42
 
 
-def test_meta_from_json_valid():
+def test_meta_from_json_valid() -> None:
     json_data = '{"kind": "test", "tags": ["a", "b"], "active": true}'
     result = Meta.from_json(json_data)
     assert result.kind == "test"
@@ -71,33 +71,33 @@ def test_meta_from_json_valid():
     assert result["active"] is True
 
 
-def test_meta_from_json_invalid():
+def test_meta_from_json_invalid() -> None:
     with raises(ValueError, match="Invalid Meta json - decoded 'str', expected object"):
         Meta.from_json('"not an object"')
 
 
-def test_meta_from_json_invalid_does_not_leak_payload():
+def test_meta_from_json_invalid_does_not_leak_payload() -> None:
     with raises(ValueError) as exception_info:
         Meta.from_json('"sk-live-SECRET"')
 
     assert "sk-live-SECRET" not in str(exception_info.value)
 
 
-def test_meta_to_json():
+def test_meta_to_json() -> None:
     meta = Meta({"kind": "test", "active": True})
     json_str = meta.to_json()
     assert "kind" in json_str
     assert "test" in json_str
 
 
-def test_meta_to_json_is_compact():
+def test_meta_to_json_is_compact() -> None:
     meta = Meta({"kind": "test", "tags": ("a", "b"), "nested": Map({"x": 1})})
 
     assert meta.to_json() == '{"kind":"test","tags":["a","b"],"nested":{"x":1}}'
 
 
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
-def test_meta_to_json_refuses_non_finite_floats(value: float):
+def test_meta_to_json_refuses_non_finite_floats(value: float) -> None:
     with raises(ValueError):
         Meta({"value": value}).to_json()
 
@@ -106,7 +106,7 @@ def test_meta_to_json_refuses_non_finite_floats(value: float):
     "payload",
     ['{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}'],
 )
-def test_meta_from_json_refuses_non_finite_tokens(payload: str):
+def test_meta_from_json_refuses_non_finite_tokens(payload: str) -> None:
     with raises(ValueError):
         Meta.from_json(payload)
 
@@ -118,11 +118,11 @@ def test_meta_from_json_refuses_non_finite_tokens(payload: str):
 def test_meta_from_json_reads_overflowing_numbers_as_infinity(
     payload: str,
     expected: float,
-):
+) -> None:
     assert Meta.from_json(payload)["a"] == expected
 
 
-def test_meta_kind_property():
+def test_meta_kind_property() -> None:
     meta = Meta({"kind": "user"})
     assert meta.kind == "user"
 
@@ -134,7 +134,7 @@ def test_meta_kind_property():
         _ = invalid_meta.kind
 
 
-def test_meta_with_kind():
+def test_meta_with_kind() -> None:
     meta = Meta({"name": "test"})
     updated = meta.with_kind("user")
     assert updated.kind == "user"
@@ -142,7 +142,7 @@ def test_meta_with_kind():
     assert meta.kind is None  # original unchanged
 
 
-def test_meta_name_property():
+def test_meta_name_property() -> None:
     meta = Meta({"name": "John"})
     assert meta.name == "John"
 
@@ -150,14 +150,14 @@ def test_meta_name_property():
     assert empty_meta.name is None
 
 
-def test_meta_with_name():
+def test_meta_with_name() -> None:
     meta = Meta({"kind": "user"})
     updated = meta.with_name("Jane")
     assert updated.name == "Jane"
     assert updated.kind == "user"
 
 
-def test_meta_description_property():
+def test_meta_description_property() -> None:
     meta = Meta({"description": "A test object"})
     assert meta.description == "A test object"
 
@@ -165,14 +165,14 @@ def test_meta_description_property():
     assert empty_meta.description is None
 
 
-def test_meta_with_description():
+def test_meta_with_description() -> None:
     meta = Meta({"name": "test"})
     updated = meta.with_description("Test description")
     assert updated.description == "Test description"
     assert updated.name == "test"
 
 
-def test_meta_identifier_property():
+def test_meta_identifier_property() -> None:
     test_uuid = uuid4()
     meta = Meta({"identifier": str(test_uuid)})
     assert meta.identifier == test_uuid
@@ -185,7 +185,7 @@ def test_meta_identifier_property():
         _ = invalid_meta.identifier
 
 
-def test_meta_with_identifier():
+def test_meta_with_identifier() -> None:
     test_uuid = uuid4()
     meta = Meta({"name": "test"})
     updated = meta.with_identifier(test_uuid)
@@ -193,7 +193,7 @@ def test_meta_with_identifier():
     assert updated["identifier"] == str(test_uuid)
 
 
-def test_meta_tags_property():
+def test_meta_tags_property() -> None:
     meta = Meta({"tags": ["active", "verified"]})
     assert meta.tags == ("active", "verified")
 
@@ -205,13 +205,13 @@ def test_meta_tags_property():
         _ = mixed_meta.tags
 
 
-def test_meta_with_tags_new():
+def test_meta_with_tags_new() -> None:
     meta = Meta({})
     updated = meta.with_tags(["new", "tags"])
     assert updated.tags == ("new", "tags")
 
 
-def test_meta_with_tags_isolated_from_source_mutation():
+def test_meta_with_tags_isolated_from_source_mutation() -> None:
     tags = ["ui"]
     meta = Meta.of()
 
@@ -221,7 +221,7 @@ def test_meta_with_tags_isolated_from_source_mutation():
     assert updated.tags == ("ui",)
 
 
-def test_meta_with_mapping_isolated_from_source_mutation():
+def test_meta_with_mapping_isolated_from_source_mutation() -> None:
     payload = {"a": "value", "nested": {"items": ["one"]}}
     meta = Meta.of({"payload": payload})
 
@@ -231,20 +231,20 @@ def test_meta_with_mapping_isolated_from_source_mutation():
     stored_payload = meta["payload"]
     assert isinstance(stored_payload, Map)
     assert stored_payload["a"] == "value"
-    assert stored_payload["nested"]["items"] == ("one",)
+    assert stored_payload["nested"]["items"] == ("one",)  # ty: ignore[invalid-argument-type, not-subscriptable]
 
     with raises(AttributeError, match="Can't modify immutable"):
-        stored_payload["a"] = "other"  # type: ignore[index]
+        stored_payload["a"] = "other"
 
 
-def test_meta_with_tags_append():
+def test_meta_with_tags_append() -> None:
     meta = Meta({"tags": ["existing"]})
     updated = meta.with_tags(["new", "existing"])  # existing should be deduplicated
     assert "existing" in updated.tags
     assert "new" in updated.tags
 
 
-def test_meta_with_tags_accepts_any_collection():
+def test_meta_with_tags_accepts_any_collection() -> None:
     meta = Meta({})
     updated = meta.with_tags({"single"})
     assert updated.tags == ("single",)
@@ -252,17 +252,17 @@ def test_meta_with_tags_accepts_any_collection():
     assert sorted(Meta({}).with_tags(frozenset({"a", "b"})).tags) == ["a", "b"]
 
 
-def test_meta_with_tags_deduplicates_within_argument():
+def test_meta_with_tags_deduplicates_within_argument() -> None:
     assert Meta({}).with_tags(["dup", "dup", "other"]).tags == ("dup", "other")
     assert Meta({"tags": ["existing"]}).with_tags(["new", "new"]).tags == ("existing", "new")
 
 
-def test_meta_with_tags_validates_elements():
+def test_meta_with_tags_validates_elements() -> None:
     with raises(TypeError, match="Unexpected value 'int' for tag, expected 'str'"):
-        _ = Meta({}).with_tags(["valid", 123])  # pyright: ignore[reportArgumentType]
+        _ = Meta({}).with_tags(["valid", 123])  # ty: ignore[invalid-argument-type]
 
 
-def test_meta_has_tags():
+def test_meta_has_tags() -> None:
     meta = Meta({"tags": ["active", "verified", "premium"]})
     assert meta.has_tags(["active"]) is True
     assert meta.has_tags(["active", "verified"]) is True
@@ -273,10 +273,11 @@ def test_meta_has_tags():
     assert Meta({}).has_tags(["any"]) is False
 
 
-def test_meta_created_property():
+def test_meta_created_property() -> None:
     now = datetime.now()
     meta = Meta({"created": now.isoformat()})
     # Compare by converting both back to isoformat to handle precision
+    assert meta.created is not None
     assert meta.created.isoformat() == now.isoformat()
 
     empty_meta = Meta({})
@@ -287,7 +288,7 @@ def test_meta_created_property():
         _ = invalid_meta.created
 
 
-def test_meta_with_created():
+def test_meta_with_created() -> None:
     now = datetime.now()
     meta = Meta({})
     updated = meta.with_created(now)
@@ -295,7 +296,7 @@ def test_meta_with_created():
     assert updated["created"] == now.isoformat()
 
 
-def test_meta_merged_with():
+def test_meta_merged_with() -> None:
     original = Meta({"name": "original", "kind": "test"})
     updates = {"name": "updated", "description": "merged"}
 
@@ -305,13 +306,13 @@ def test_meta_merged_with():
     assert merged["description"] == "merged"  # added
 
 
-def test_meta_merged_with_none():
+def test_meta_merged_with_none() -> None:
     original = Meta({"name": "test"})
     result = original.merged_with(None)
     assert result is original  # same instance returned
 
 
-def test_meta_merged_with_meta_instance():
+def test_meta_merged_with_meta_instance() -> None:
     original = Meta({"name": "original"})
     other = Meta({"name": "updated", "kind": "test"})
 
@@ -320,7 +321,7 @@ def test_meta_merged_with_meta_instance():
     assert merged["kind"] == "test"
 
 
-def test_meta_excluding():
+def test_meta_excluding() -> None:
     original = Meta({"name": "test", "kind": "user", "description": "desc"})
 
     result = original.excluding("kind", "description")
@@ -329,36 +330,36 @@ def test_meta_excluding():
     assert "description" not in result
 
 
-def test_meta_excluding_none():
+def test_meta_excluding_none() -> None:
     original = Meta({"name": "test"})
     result = original.excluding()
     assert result is original  # same instance
 
 
-def test_meta_updating():
+def test_meta_updating() -> None:
     original = Meta({"name": "original"})
     updated = original.updating(name="updated", kind="test")
     assert updated["name"] == "updated"
     assert updated["kind"] == "test"
 
 
-def test_meta_immutability():
+def test_meta_immutability() -> None:
     meta = Meta({"name": "test"})
 
     with raises(AttributeError, match="Can't modify immutable"):
-        meta.name = "changed"  # type: ignore
+        meta.name = "changed"  # ty: ignore[invalid-assignment]
 
     with raises(AttributeError, match="Can't modify immutable"):
-        del meta.name  # type: ignore
+        del meta.name  # ty: ignore[invalid-assignment]
 
     with raises(AttributeError, match="Can't modify immutable"):
-        meta["name"] = "changed"  # type: ignore
+        meta["name"] = "changed"
 
     with raises(AttributeError, match="Can't modify immutable"):
-        del meta["name"]  # type: ignore
+        del meta["name"]
 
 
-def test_meta_mapping_interface():
+def test_meta_mapping_interface() -> None:
     meta = Meta({"a": 1, "b": 2, "c": 3})
 
     # Test iteration
@@ -375,26 +376,26 @@ def test_meta_mapping_interface():
     assert meta.get("d", "default") == "default"
 
 
-def test_meta_copy_returns_same_instance():
+def test_meta_copy_returns_same_instance() -> None:
     meta = Meta({"name": "test"})
     assert copy(meta) is meta
     assert deepcopy(meta) is meta
 
 
-def test_meta_get_str_without_default():
+def test_meta_get_str_without_default() -> None:
     meta = Meta({"name": "test", "description": "example"})
     assert meta.get_str("name") == "test"
     assert meta.get_str("description") == "example"
     assert meta.get_str("missing") is None
 
 
-def test_meta_get_str_with_default():
+def test_meta_get_str_with_default() -> None:
     meta = Meta({"name": "test"})
     assert meta.get_str("name", default="fallback") == "test"
     assert meta.get_str("missing", default="fallback") == "fallback"
 
 
-def test_meta_get_str_with_wrong_type():
+def test_meta_get_str_with_wrong_type() -> None:
     meta = Meta({"count": 42, "active": True})
     with raises(TypeError, match="Unexpected value 'int' for count, expected 'str'"):
         meta.get_str("count")
@@ -402,20 +403,20 @@ def test_meta_get_str_with_wrong_type():
         meta.get_str("active")
 
 
-def test_meta_get_int_without_default():
+def test_meta_get_int_without_default() -> None:
     meta = Meta({"count": 42, "index": 0})
     assert meta.get_int("count") == 42
     assert meta.get_int("index") == 0
     assert meta.get_int("missing") is None
 
 
-def test_meta_get_int_with_default():
+def test_meta_get_int_with_default() -> None:
     meta = Meta({"count": 42})
     assert meta.get_int("count", default=100) == 42
     assert meta.get_int("missing", default=100) == 100
 
 
-def test_meta_get_int_with_wrong_type():
+def test_meta_get_int_with_wrong_type() -> None:
     meta = Meta({"name": "test", "ratio": 3.14})
     with raises(TypeError, match="Unexpected value 'str' for name, expected 'int'"):
         meta.get_int("name")
@@ -424,27 +425,27 @@ def test_meta_get_int_with_wrong_type():
     # Note: bool is a subclass of int in Python, so True/False are valid int values
 
 
-def test_meta_get_int_with_bool_values():
+def test_meta_get_int_with_bool_values() -> None:
     # Test that boolean values work with get_int since bool is a subclass of int
     meta = Meta({"active": True, "disabled": False})
     assert meta.get_int("active") == 1  # True converts to 1
     assert meta.get_int("disabled") == 0  # False converts to 0
 
 
-def test_meta_get_float_without_default():
+def test_meta_get_float_without_default() -> None:
     meta = Meta({"ratio": 3.14, "percentage": 0.5})
     assert meta.get_float("ratio") == 3.14
     assert meta.get_float("percentage") == 0.5
     assert meta.get_float("missing") is None
 
 
-def test_meta_get_float_with_default():
+def test_meta_get_float_with_default() -> None:
     meta = Meta({"ratio": 3.14})
     assert meta.get_float("ratio", default=2.0) == 3.14
     assert meta.get_float("missing", default=2.0) == 2.0
 
 
-def test_meta_get_float_with_wrong_type():
+def test_meta_get_float_with_wrong_type() -> None:
     meta = Meta({"name": "test", "count": 42, "active": True})
     with raises(TypeError, match="Unexpected value 'str' for name, expected 'float'"):
         meta.get_float("name")
@@ -454,20 +455,20 @@ def test_meta_get_float_with_wrong_type():
         meta.get_float("active")
 
 
-def test_meta_get_bool_without_default():
+def test_meta_get_bool_without_default() -> None:
     meta = Meta({"active": True, "enabled": False})
     assert meta.get_bool("active") is True
     assert meta.get_bool("enabled") is False
     assert meta.get_bool("missing") is None
 
 
-def test_meta_get_bool_with_default():
+def test_meta_get_bool_with_default() -> None:
     meta = Meta({"active": True})
     assert meta.get_bool("active", default=False) is True
     assert meta.get_bool("missing", default=False) is False
 
 
-def test_meta_get_bool_with_wrong_type():
+def test_meta_get_bool_with_wrong_type() -> None:
     meta = Meta({"name": "test", "count": 42, "ratio": 3.14})
     with raises(TypeError, match="Unexpected value 'str' for name, expected 'bool'"):
         meta.get_bool("name")
@@ -521,7 +522,7 @@ def test_meta_coerces_nested_values_and_keys() -> None:
 
 def test_meta_still_rejects_values_without_a_basic_spelling() -> None:
     with raises(TypeError, match="Can't convert 'Decimal'"):
-        Meta.of({"amount": Decimal("1.5")})
+        Meta.of({"amount": Decimal("1.5")})  # ty: ignore[invalid-argument-type]
 
 
 def test_meta_keys_stay_strictly_str() -> None:
@@ -672,10 +673,10 @@ def test_meta_or_with_non_mapping_is_unsupported() -> None:
     meta = Meta({"a": 1})
 
     with raises(TypeError):
-        meta | 1  # pyright: ignore[reportUnusedExpression, reportOperatorIssue]
+        meta | 1
 
     with raises(TypeError):
-        1 | meta  # pyright: ignore[reportUnusedExpression, reportOperatorIssue]
+        1 | meta
 
 
 @pytest.mark.skipif(
@@ -693,11 +694,11 @@ def test_meta_or_and_ror_reject_non_str_keys() -> None:
     meta = Meta({"a": 1})
 
     with raises(TypeError, match="Invalid Meta key"):
-        meta | {1: "x"}  # pyright: ignore[reportUnusedExpression, reportOperatorIssue]
+        meta | {1: "x"}
 
     if not hasattr(builtins, "frozendict"):  # otherwise dict.__or__ answers it
         with raises(TypeError, match="Invalid Meta key"):
-            {1: "x"} | meta  # pyright: ignore[reportUnusedExpression, reportOperatorIssue]
+            {1: "x"} | meta
 
 
 def test_meta_hash_follows_contents() -> None:
@@ -729,10 +730,10 @@ def test_dict_or_meta_is_a_plain_dict_where_meta_is_a_frozendict() -> None:
 @pytest.mark.parametrize(
     "making",
     [
-        lambda: Meta.of({1: "value"}),  # pyright: ignore[reportArgumentType]
+        lambda: Meta.of({1: "value"}),  # ty: ignore[invalid-argument-type]
         lambda: Meta.validate({1: "value"}),
-        lambda: Meta.from_mapping({1: "value"}),  # pyright: ignore[reportArgumentType]
-        lambda: Meta.empty.merged_with({1: "value"}),  # pyright: ignore[reportArgumentType]
+        lambda: Meta.from_mapping({1: "value"}),  # ty: ignore[invalid-argument-type]
+        lambda: Meta.empty.merged_with({1: "value"}),  # ty: ignore[invalid-argument-type]
     ],
     ids=["of", "validate", "from_mapping", "merged_with"],
 )
@@ -744,10 +745,10 @@ def test_meta_rejects_keys_which_are_not_strings(making: Callable[[], Meta]) -> 
 def test_meta_of_rejects_values_given_together_with_metadata() -> None:
     # raised rather than asserted - an optimized build would drop the values silently
     with pytest.raises(ValueError):
-        Meta.of({"name": "value"}, other="value")
+        Meta.of({"name": "value"}, other="value")  # ty: ignore[no-matching-overload]
 
     with pytest.raises(ValueError):
-        Meta.of(Meta.of({"name": "value"}), other="value")
+        Meta.of(Meta.of({"name": "value"}), other="value")  # ty: ignore[no-matching-overload]
 
     with pytest.raises(TypeError):
-        Meta.of(["not", "a", "mapping"])  # pyright: ignore[reportArgumentType]
+        Meta.of(["not", "a", "mapping"])  # ty: ignore[invalid-argument-type]

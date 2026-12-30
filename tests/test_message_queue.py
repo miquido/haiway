@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from logging import DEBUG, Handler, LogRecord, getLogger
-from typing import Any
+from typing import Any, override
 
 import pytest
 
@@ -15,6 +15,7 @@ class _Collecting(Handler):
         super().__init__()
         self.messages: list[str] = []
 
+    @override
     def emit(self, record: LogRecord) -> None:
         self.messages.append(record.getMessage())
 
@@ -24,10 +25,10 @@ class Recorder:
         self.acknowledged: list[dict[str, Any]] = []
         self.rejected: list[dict[str, Any]] = []
 
-    async def acknowledge(self, **extra: Any) -> None:
+    async def acknowledge(self, **extra: object) -> None:
         self.acknowledged.append(extra)
 
-    async def reject(self, **extra: Any) -> None:
+    async def reject(self, **extra: object) -> None:
         self.rejected.append(extra)
 
     def message[Content](self, content: Content) -> MQMessage[Content]:
@@ -123,13 +124,13 @@ class FakeBroker:
         self,
         message: str,
         attributes: FlatObject | None,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         self.published.append((message, attributes, extra))
 
     async def consuming(
         self,
-        **extra: Any,
+        **extra: object,
     ) -> AbstractAsyncContextManager[AsyncGenerator[MQMessage[str]]]:
         self.consumer_options.append(extra)
         return self._consumer()
@@ -180,11 +181,11 @@ async def test_publish_on_class_uses_context_state() -> None:
 
 @pytest.mark.asyncio
 async def test_publish_propagates_backend_errors() -> None:
-    async def failing(message: str, attributes: FlatObject | None, **extra: Any) -> None:
+    async def failing(message: str, attributes: FlatObject | None, **extra: object) -> None:
         raise ConnectionError("broker down")
 
     async def unused(
-        **extra: Any,
+        **extra: object,
     ) -> AbstractAsyncContextManager[AsyncGenerator[MQMessage[str]]]:
         raise AssertionError("not consumed")
 

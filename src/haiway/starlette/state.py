@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from typing import final
+from typing import final, override
 
 from starlette.background import BackgroundTask
 from starlette.responses import Response
@@ -64,6 +64,7 @@ class StateResponse(Response):
             background=background,
         )
 
+    @override
     def render(
         self,
         content: State | Sequence[State],

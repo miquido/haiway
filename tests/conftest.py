@@ -38,9 +38,9 @@ def restore_job_registry() -> Generator[None]:
     The registry of jobs is global, so a job a test registers locally has to be gone when
     the test ends.
     """
-    registered = dict(JobsRegistry._registry)  # pyright: ignore[reportPrivateUsage]
+    registered = dict(JobsRegistry._registry)  # noqa: SLF001
     yield
-    JobsRegistry._registry = registered  # pyright: ignore[reportPrivateUsage]
+    JobsRegistry._registry = registered  # noqa: SLF001
 
 
 # every POSTGRES_* variable resolves when a pool is constructed, so the ambient

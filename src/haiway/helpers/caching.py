@@ -288,7 +288,8 @@ class _LocalCache[**Args, Result]:
         # ago may be gone by the next one, which is tolerated instead of locking
         entry: _CacheEntry[Result] | None = self._cached.get(key)
         if entry is not None:
-            if (expire := entry[1]) and expire < monotonic():
+            expire: float | None = entry[1]
+            if expire is not None and expire < monotonic():
                 self._cached.pop(key, None)  # continue the same way as if empty
 
             else:

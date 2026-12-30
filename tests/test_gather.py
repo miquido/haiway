@@ -37,7 +37,7 @@ class Marker(State):
         (0.0, 0.0, 0.0, 0.0),
     ],
 )
-async def test_returns_results_in_argument_order(delays: Sequence[float]):
+async def test_returns_results_in_argument_order(delays: Sequence[float]) -> None:
     async def delayed(value: int, delay: float) -> int:
         await sleep(delay)
         return value
@@ -50,7 +50,7 @@ async def test_returns_results_in_argument_order(delays: Sequence[float]):
 
 
 @mark.asyncio
-async def test_returns_immutable_tuple():
+async def test_returns_immutable_tuple() -> None:
     async def value() -> int:
         return 1
 
@@ -58,12 +58,12 @@ async def test_returns_immutable_tuple():
 
 
 @mark.asyncio
-async def test_returns_empty_without_coroutines():
+async def test_returns_empty_without_coroutines() -> None:
     assert await gather() == ()
 
 
 @mark.asyncio
-async def test_preserves_none_and_falsy_results():
+async def test_preserves_none_and_falsy_results() -> None:
     async def value[Result](result: Result) -> Result:
         return result
 
@@ -72,7 +72,7 @@ async def test_preserves_none_and_falsy_results():
 
 
 @mark.asyncio
-async def test_runs_coroutines_concurrently():
+async def test_runs_coroutines_concurrently() -> None:
     first: Event = Event()
     second: Event = Event()
 
@@ -91,7 +91,7 @@ async def test_runs_coroutines_concurrently():
 
 
 @mark.asyncio
-async def test_does_not_limit_concurrent_tasks():
+async def test_does_not_limit_concurrent_tasks() -> None:
     count: int = 25
     barrier: Barrier = Barrier(count)
 
@@ -104,7 +104,7 @@ async def test_does_not_limit_concurrent_tasks():
 
 
 @mark.asyncio
-async def test_raises_single_failure_as_is():
+async def test_raises_single_failure_as_is() -> None:
     error: FakeException = FakeException("failure")
 
     async def failing() -> int:
@@ -121,7 +121,7 @@ async def test_raises_single_failure_as_is():
 
 
 @mark.asyncio
-async def test_keeps_the_cause_of_a_failure():
+async def test_keeps_the_cause_of_a_failure() -> None:
     cause: ValueError = ValueError("cause")
 
     async def failing() -> int:
@@ -134,7 +134,7 @@ async def test_keeps_the_cause_of_a_failure():
 
 
 @mark.asyncio
-async def test_failure_cancels_and_awaits_the_rest_before_raising():
+async def test_failure_cancels_and_awaits_the_rest_before_raising() -> None:
     started: Event = Event()
     cleaned_up: Event = Event()
 
@@ -160,7 +160,7 @@ async def test_failure_cancels_and_awaits_the_rest_before_raising():
 
 
 @mark.asyncio
-async def test_failure_leaves_no_task_running():
+async def test_failure_leaves_no_task_running() -> None:
     before = all_tasks()
 
     async def failing() -> int:
@@ -178,7 +178,7 @@ async def test_failure_leaves_no_task_running():
 
 
 @mark.asyncio
-async def test_failure_does_not_wait_for_slow_coroutines():
+async def test_failure_does_not_wait_for_slow_coroutines() -> None:
     async def failing() -> int:
         raise FakeException()
 
@@ -192,7 +192,7 @@ async def test_failure_does_not_wait_for_slow_coroutines():
 
 
 @mark.asyncio
-async def test_multiple_failures_are_raised_as_group():
+async def test_multiple_failures_are_raised_as_group() -> None:
     barrier: Barrier = Barrier(2)
 
     async def failing(value: int) -> int:
@@ -207,7 +207,7 @@ async def test_multiple_failures_are_raised_as_group():
 
 
 @mark.asyncio
-async def test_caller_cancellation_cancels_all_tasks():
+async def test_caller_cancellation_cancels_all_tasks() -> None:
     running: Barrier = Barrier(3)
     cancelled: list[int] = []
 
@@ -237,7 +237,7 @@ async def test_caller_cancellation_cancels_all_tasks():
 
 
 @mark.asyncio
-async def test_tasks_inherit_context_variables():
+async def test_tasks_inherit_context_variables() -> None:
     variable: ContextVar[str] = ContextVar("variable", default="unset")
 
     async def read() -> str:
@@ -252,7 +252,7 @@ async def test_tasks_inherit_context_variables():
 
 
 @mark.asyncio
-async def test_tasks_do_not_leak_context_changes():
+async def test_tasks_do_not_leak_context_changes() -> None:
     variable: ContextVar[str] = ContextVar("variable", default="unset")
 
     async def write(value: str) -> str:
@@ -264,7 +264,7 @@ async def test_tasks_do_not_leak_context_changes():
 
 
 @mark.asyncio
-async def test_tasks_access_the_scope_state():
+async def test_tasks_access_the_scope_state() -> None:
     async def read() -> str:
         return ctx.state(Marker).value
 
@@ -273,7 +273,7 @@ async def test_tasks_access_the_scope_state():
 
 
 @mark.asyncio
-async def test_runs_coroutines_in_separate_tasks():
+async def test_runs_coroutines_in_separate_tasks() -> None:
     async def task_of() -> object:
         return current_task()
 
@@ -285,7 +285,7 @@ async def test_runs_coroutines_in_separate_tasks():
 
 @mark.asyncio
 @mark.filterwarnings("error")
-async def test_closes_coroutines_left_without_task(monkeypatch: MonkeyPatch):
+async def test_closes_coroutines_left_without_task(monkeypatch: MonkeyPatch) -> None:
     original = ContextTaskGroup.run
     calls: list[int] = []
 

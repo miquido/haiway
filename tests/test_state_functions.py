@@ -1,6 +1,6 @@
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
-from typing import Annotated, Any, ClassVar, Protocol, runtime_checkable
+from typing import Annotated, ClassVar, Protocol, runtime_checkable
 
 from pytest import mark, raises
 
@@ -51,7 +51,7 @@ def test_function_is_stored_as_is() -> None:
 def test_function_is_not_bound_to_the_instance() -> None:
     operation = Operation(apply=double)
 
-    assert not hasattr(operation.apply, "__self__")  # pyright: ignore[reportFunctionMemberAccess]
+    assert not hasattr(operation.apply, "__self__")
 
 
 def test_lambda_default_is_a_plain_function() -> None:
@@ -78,9 +78,9 @@ def test_callable_objects_and_builtins_are_accepted() -> None:
 
 
 @mark.parametrize("value", [3, "text", None, object()])
-def test_non_callable_is_rejected(value: Any) -> None:
+def test_non_callable_is_rejected(value: object) -> None:
     with raises(ValidationError, match=r"\.apply"):
-        Operation(apply=value)
+        Operation(apply=value)  # ty: ignore[invalid-argument-type]
 
 
 def test_updating_validates_functions() -> None:
@@ -172,7 +172,7 @@ def test_optional_function_attribute() -> None:
     assert Optional(apply=double).apply is double
 
     with raises(ValidationError):
-        Optional(apply=3)  # pyright: ignore[reportArgumentType]
+        Optional(apply=3)  # ty: ignore[invalid-argument-type]
 
 
 def test_function_attribute_may_hold_a_serializable_override_specification() -> None:
@@ -215,10 +215,10 @@ def test_runtime_protocol_attribute_accepts_matching_objects() -> None:
     assert Holder(runner=impl).runner is impl
 
     with raises(ValidationError, match=r"\.runner"):
-        Holder(runner=3)  # pyright: ignore[reportArgumentType]
+        Holder(runner=3)  # ty: ignore[invalid-argument-type]
 
     with raises(ValidationError):
-        Holder(runner=object())  # pyright: ignore[reportArgumentType]
+        Holder(runner=object())  # ty: ignore[invalid-argument-type]
 
 
 def test_runtime_protocol_attribute_is_not_serializable() -> None:
@@ -240,8 +240,8 @@ def test_protocol_attribute_is_checked_by_specialized_instance_check() -> None:
     class Box[T](State):
         value: T
 
-    assert isinstance(Box(value=Impl()), Box[Runner])  # pyright: ignore[reportArgumentType]
-    assert not isinstance(Box(value=3), Box[Runner])  # pyright: ignore[reportArgumentType]
+    assert isinstance(Box(value=Impl()), Box[Runner])
+    assert not isinstance(Box(value=3), Box[Runner])
 
 
 def test_callable_protocol_attribute_holds_functions() -> None:
@@ -258,7 +258,7 @@ def test_callable_protocol_attribute_holds_functions() -> None:
     assert holder.updating(handler=async_double) == holder
 
     with raises(ValidationError, match=r"\.handler"):
-        Holder(handler=3)  # pyright: ignore[reportArgumentType]
+        Holder(handler=3)  # ty: ignore[invalid-argument-type]
 
 
 @mark.asyncio

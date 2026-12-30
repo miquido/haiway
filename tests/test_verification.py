@@ -105,7 +105,7 @@ VERIFIED_CASES: Sequence[tuple[str, Any, Any, Any]] = (
 )
 
 
-def annotation_of(annotation: Any) -> AttributeAnnotation:
+def annotation_of(annotation: object) -> AttributeAnnotation:
     return resolve_annotation_attribute(
         annotation,
         module=__name__,
@@ -119,17 +119,17 @@ def annotation_of(annotation: Any) -> AttributeAnnotation:
     ids=[case[0] for case in VERIFIED_CASES],
 )
 def test_verifier_receives_the_validated_value(
-    annotation: Any,
-    value: Any,
-    expected: Any,
+    annotation: object,
+    value: object,
+    expected: object,
 ) -> None:
     verified: MutableSequence[Any] = []
 
-    def verify(value: Any) -> Any:
+    def verify(value: object) -> object:
         verified.append(value)
         return value
 
-    attribute: AttributeAnnotation = annotation_of(Annotated[annotation, Verifier(verify)])
+    attribute: AttributeAnnotation = annotation_of(Annotated[annotation, Verifier(verify)])  # ty: ignore[invalid-type-form]
 
     assert native.validate(native.compile(attribute), value) == expected
     assert verified == [expected]
@@ -141,13 +141,13 @@ def test_verifier_receives_the_validated_value(
     ids=[case[0] for case in VERIFIED_CASES],
 )
 def test_verifier_failure_is_reported_instead_of_the_conversion(
-    annotation: Any,
-    value: Any,
+    annotation: object,
+    value: object,
 ) -> None:
-    def reject(value: Any) -> Any:
+    def reject(value: object) -> object:
         raise ValueError("refused")
 
-    attribute: AttributeAnnotation = annotation_of(Annotated[annotation, Verifier(reject)])
+    attribute: AttributeAnnotation = annotation_of(Annotated[annotation, Verifier(reject)])  # ty: ignore[invalid-type-form]
 
     # the verification failure is the failure of the attribute - a conversion
     # which succeeded before it can't report a failure of its own instead

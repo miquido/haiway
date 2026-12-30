@@ -9,10 +9,12 @@ from inspect import (
     isfunction,
     isgeneratorfunction,
     ismethod,
+    markcoroutinefunction,
     signature,
     unwrap,
 )
-from typing import Any, cast, get_type_hints, overload
+from types import FunctionType, MethodType
+from typing import Any, get_type_hints, overload
 
 from haiway.attributes import native
 from haiway.attributes.annotations import (
@@ -69,7 +71,9 @@ class Function[**Args, Result]:
     The return value is validated only when the return annotation is
     ``typing.Annotated``: it is resolved like a parameter, so its validators and
     verifiers apply to the result. For a coroutine function the awaited result
-    is validated. A plain return annotation is not checked. Generator and async
+    is validated. A plain return annotation is not checked. The wrapper of a
+    coroutine function is recognized as one by ``inspect.iscoroutinefunction``,
+    its arguments are validated when it is called. Generator and async
     generator functions with an ``Annotated`` return are not supported and
     raise ``TypeError`` at construction.
     """
@@ -132,7 +136,7 @@ class Function[**Args, Result]:
                     )
                     self._positional_arguments.append(resolved)
                     self._keyword_arguments[parameter.name] = resolved
-                    if resolved.alias:
+                    if resolved.alias is not None:
                         self._aliased_keyword_arguments[resolved.alias] = resolved
 
                 case InspectParameter.KEYWORD_ONLY:
@@ -143,7 +147,7 @@ class Function[**Args, Result]:
                         type_hint=type_hints.get(parameter.name),
                     )
                     self._keyword_arguments[parameter.name] = resolved
-                    if resolved.alias:
+                    if resolved.alias is not None:
                         self._aliased_keyword_arguments[resolved.alias] = resolved
 
                 case InspectParameter.VAR_POSITIONAL:
@@ -173,7 +177,7 @@ class Function[**Args, Result]:
 
         self._result_attribute = _resolve_result(function, type_hints.get("return"))
 
-        update_wrapper(self, function)
+        _present_as(self, function)
 
     @overload
     def attribute_annotations(
@@ -243,7 +247,10 @@ class Function[**Args, Result]:
             if attribute is not None and attribute.name == name:
                 return attribute
 
-        raise KeyError(f"Function {self._call.__qualname__} has no parameter named '{name}'")
+        raise KeyError(
+            f"Function {self._call.__qualname__}"  # ty: ignore[missing-attribute] - a function or a method, as asserted
+            f" has no parameter named '{name}'"
+        )
 
     def validate_arguments(
         self,
@@ -346,7 +353,7 @@ class Function[**Args, Result]:
         **kwargs: Args.kwargs,
     ) -> Result:
         validated_args, validated_kwargs = self.validate_arguments(*args, **kwargs)
-        return self._invoke(*validated_args, **validated_kwargs)  # pyright: ignore[reportCallIssue]
+        return self._invoke(*validated_args, **validated_kwargs)
 
     def _invoke(
         self,
@@ -359,25 +366,23 @@ class Function[**Args, Result]:
             return result
 
         if self._asynchronous or (self._wrapping_coroutine and isawaitable(result)):
-            return cast(
-                Result,
-                self._validated_awaiting(self._result_attribute, cast(Awaitable[Any], result)),
-            )
+            awaitable: Any = result
+            return self._validated_awaiting(self._result_attribute, awaitable)  # ty: ignore[invalid-explicit-return] - awaited to the result
 
-        return cast(Result, _validated(self._result_attribute, "return", result))
+        return _validated(self._result_attribute, "return", result)  # ty: ignore[invalid-explicit-return] - validated to be what is returned
 
     async def _validated_awaiting(
         self,
         attribute: Attribute,
         awaitable: Awaitable[Any],
         /,
-    ) -> Any:
+    ) -> object:
         return _validated(attribute, "return", await awaitable)
 
 
 def _resolve_result(
-    function: Callable[..., Any],
-    type_hint: Any,
+    function: FunctionType | MethodType,
+    type_hint: object,
     /,
 ) -> Attribute | None:
     if not is_annotated(type_hint):
@@ -423,6 +428,17 @@ def _consume(
         consumed_args.add(attribute.alias)
 
 
+def _present_as(
+    wrapper: Callable[..., object],
+    function: Callable[..., object],
+    /,
+) -> None:
+    update_wrapper(wrapper, function)
+    if iscoroutinefunction(function):
+        # calling the wrapper returns the coroutine, keep it recognizable as one
+        markcoroutinefunction(wrapper)
+
+
 def _refuse_unreachable_aliases(
     positional: Sequence[Attribute],
     keyword: Mapping[str, Attribute],
@@ -441,9 +457,9 @@ def _refuse_unreachable_aliases(
 def _validated(
     attribute: Attribute,
     name: str,
-    value: Any,
+    value: object,
     /,
-) -> Any:
+) -> object:
     try:
         return attribute.validate(value)
 
@@ -459,7 +475,7 @@ def _resolve_parameter(
     *,
     module: str,
     owner: str,
-    type_hint: Any,
+    type_hint: object,
 ) -> Attribute:
     if parameter.annotation is InspectParameter.empty or type_hint is None:
         raise TypeError(f"Untyped argument {parameter.name}")
@@ -479,8 +495,8 @@ def _resolve_attribute(
     *,
     module: str,
     owner: str,
-    type_hint: Any,
-    default: Any = InspectParameter.empty,
+    type_hint: object,
+    default: object = InspectParameter.empty,
 ) -> Attribute:
     try:
         attribute: AttributeAnnotation = resolve_annotation_attribute(

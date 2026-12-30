@@ -1,6 +1,6 @@
-from collections.abc import Iterator
+from collections.abc import Generator
 from types import TracebackType
-from typing import Any
+from typing import Never
 
 import pytest
 
@@ -15,30 +15,30 @@ from pytest import MonkeyPatch, fixture, mark, raises
 from haiway import ctx
 from haiway.opentelemetry import OpenTelemetry, observability
 from haiway.postgres import PostgresException
-from tests.test_postgres_client import _pool_connection_context  # pyright: ignore[reportPrivateUsage]
+from tests.test_postgres_client import _pool_connection_context
 
 
 @fixture
-def logs(monkeypatch: MonkeyPatch) -> Iterator[InMemoryLogRecordExporter]:
+def logs(monkeypatch: MonkeyPatch) -> Generator[InMemoryLogRecordExporter]:
     exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider(shutdown_on_exit=False)
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     monkeypatch.setattr(observability, "get_logger_provider", lambda: provider)
     snapshot = (
-        OpenTelemetry._tracer_provider,
-        OpenTelemetry._meter_provider,
-        OpenTelemetry._logger_provider,
-        OpenTelemetry._logger,
+        OpenTelemetry._tracer_provider,  # noqa: SLF001
+        OpenTelemetry._meter_provider,  # noqa: SLF001
+        OpenTelemetry._logger_provider,  # noqa: SLF001
+        OpenTelemetry._logger,  # noqa: SLF001
     )
     OpenTelemetry.autoconfigure()
 
     yield exporter
 
     (
-        OpenTelemetry._tracer_provider,
-        OpenTelemetry._meter_provider,
-        OpenTelemetry._logger_provider,
-        OpenTelemetry._logger,
+        OpenTelemetry._tracer_provider,  # noqa: SLF001
+        OpenTelemetry._meter_provider,  # noqa: SLF001
+        OpenTelemetry._logger_provider,  # noqa: SLF001
+        OpenTelemetry._logger,  # noqa: SLF001
     ) = snapshot
     provider.shutdown()
 
@@ -54,12 +54,12 @@ async def test_values_quoted_by_the_driver_never_reach_exported_telemetry(
     secret: str = "-".join(("hunter", "2"))
 
     class _FailingDriverConnection:
-        async def fetch(self, statement: str, /, *args: Any) -> Any:
+        async def fetch(self, statement: str, /, *args: object) -> Never:
             raise InvalidTextRepresentationError(
                 f'invalid input syntax for type integer: "{secret}"'
             )
 
-        async def execute(self, statement: str, /, *args: Any) -> str:
+        async def execute(self, statement: str, /, *args: object) -> str:
             raise InvalidTextRepresentationError(
                 f'invalid input syntax for type integer: "{secret}"'
             )

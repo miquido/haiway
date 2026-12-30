@@ -125,7 +125,7 @@ class _Waiter:
         # seconds passed first, when given - raising once its session closed
         if self._woken is None:
             loop = get_running_loop()
-            waiting: Future[None] = loop.create_future()
+            waiting: Future[None] = loop.create_future()  # ty: ignore[unsound-assignment] - create_future is typed Any
             timer = None if after is None else loop.call_later(after, _resolve, waiting)
             self._waiting = waiting
             try:
@@ -207,7 +207,7 @@ async def claimable_woken(
                 return ended
 
             case "due" | "read":
-                return woken
+                return woken  # ty: ignore[invalid-explicit-return] - ty keeps float here
 
             case "notified":
                 reading = wakes.claim_pacing.ready if reading is None else reading
@@ -618,7 +618,7 @@ class Wakes:
         loop = get_running_loop()
         reconnection: _Reconnection = _Reconnection()
         while True:  # until the closing
-            closing: Future[None] = loop.create_future()
+            closing: Future[None] = loop.create_future()  # ty: ignore[unsound-assignment] - create_future is typed Any
             try:
                 # a connection of the pool, kept while it listens: returned to it listening to
                 # nothing once the closing asks for it, terminated when it is left by a failure
@@ -663,7 +663,7 @@ class Wakes:
         # closing, which leaves it listening to nothing, raises when a statement fails or a probe
         # is not answered in time
         loop = get_running_loop()
-        lost: Future[None] = loop.create_future()
+        lost: Future[None] = loop.create_future()  # ty: ignore[unsound-assignment] - create_future is typed Any
 
         def terminated(_connection: object) -> None:
             _resolve(lost)
@@ -695,7 +695,7 @@ class Wakes:
                 self._wake_every()
                 continue  # a channel needed meanwhile is listened to before the wait
 
-            needing: Future[None] = loop.create_future()
+            needing: Future[None] = loop.create_future()  # ty: ignore[unsound-assignment] - create_future is typed Any
             supervised.needing = needing
             try:
                 await wait(

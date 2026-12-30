@@ -34,7 +34,7 @@ def narrow_job(
     job: JobFunction[Argument, State],
 ) -> JobFunction[Argument, Result]:
     # negative control: a job of any result is not a job of this result
-    return job  # pyright: ignore[reportReturnType]
+    return job  # ty: ignore[invalid-explicit-return]
 
 
 def test_registered_jobs_keep_their_argument_and_result() -> None:
@@ -48,7 +48,7 @@ def accept_handle(handle: Job[State]) -> Job[State]:
 
 def narrow_handle(handle: Job[State]) -> Job[Result]:
     # negative control: a handle of any result is not a handle of this result
-    return handle  # pyright: ignore[reportReturnType]
+    return handle  # ty: ignore[invalid-explicit-return]
 
 
 async def spawn_gives_the_result_of_the_job() -> Job[Result]:
@@ -71,7 +71,7 @@ async def schedule_gives_the_schedule() -> JobSchedule:
 
 async def schedule_takes_the_argument_of_the_job() -> JobSchedule:
     # negative control: an argument of another type is not the argument of the job
-    return await Jobs.schedule(returning, Result(x=1), key="typing", period=1.0)  # pyright: ignore[reportArgumentType]
+    return await Jobs.schedule(returning, Result(x=1), key="typing", period=1.0)  # ty: ignore[invalid-argument-type]
 
 
 async def unschedule_gives_the_schedule_or_missing() -> JobSchedule | Missing:

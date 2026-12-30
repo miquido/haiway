@@ -2,7 +2,7 @@ from collections.abc import Callable, MutableMapping
 from functools import update_wrapper
 from inspect import iscoroutinefunction, markcoroutinefunction
 from types import MethodType
-from typing import Any, Concatenate
+from typing import Concatenate, overload
 
 from haiway.attributes import State
 from haiway.context.state import ContextState
@@ -10,7 +10,7 @@ from haiway.context.state import ContextState
 __all__ = ("statemethod",)
 
 
-class statemethod[Subject: State, **Arguments, Result]:
+class statemethod[Signature = object]:
     """
     Descriptor that always calls the wrapped function with an instance of the State.
 
@@ -40,6 +40,31 @@ class statemethod[Subject: State, **Arguments, Result]:
     >>> # Called on an instance: uses that instance
     >>> inst = Example(do=lambda: "ok")
     >>> _ = inst.do_stuff()
+
+    A type checker reads the parameters and the result of the calls from the method. It can't
+    carry type parameters of the method itself, or its overloads, through a decorator - declare
+    the calls of such a method with a protocol, whose ``__call__`` is written as the method is
+    called, without the state:
+
+    >>> class Loading(Protocol):
+    ...     async def __call__[Loaded: State](self, state: type[Loaded], /) -> Loaded | None: ...
+    >>>
+    >>> class Repository(State):
+    ...     @statemethod[Loading]
+    ...     async def load[Loaded: State](self, state: type[Loaded], /) -> Loaded | None: ...
+
+    ``Self`` as the result is lost the same way - name the class instead.
+
+    Parameters
+    ----------
+    method : Callable[Concatenate[Subject, Arguments], Result]
+        The function to call, taking the instance of the State as its first parameter.
+
+    Notes
+    -----
+    ``Signature`` is the type of what the access gives, and changes nothing at runtime. It is
+    inferred unless given explicitly. The method is not checked against an explicit one - keep
+    both in step, and cover the calls with a typing test.
     """
 
     __slots__ = (
@@ -50,31 +75,44 @@ class statemethod[Subject: State, **Arguments, Result]:
         "_owner_method",
     )
 
+    @overload
+    def __init__[Subject: State, **Arguments, Result](
+        self: statemethod[Callable[Arguments, Result]],
+        method: Callable[Concatenate[Subject, Arguments], Result],
+    ) -> None: ...
+
+    # for an explicit `Signature` - without one it is an `object`, which refuses to be called
+    @overload
     def __init__(
         self,
-        method: Callable[Concatenate[Subject, Arguments], Result],
+        method: Callable[..., object],
+    ) -> None: ...
+
+    def __init__(
+        self,
+        method: Callable[..., object],
     ) -> None:
         self._name: str | None = None
-        self._method: Callable[Concatenate[Subject, Arguments], Result] = method
-        self._class_cache: MutableMapping[type[State], Callable[Arguments, Result]] = {}
+        self._method: Callable[..., object] = method
+        self._class_cache: MutableMapping[type[State], Signature] = {}
         # the class it is defined in, and what is called through it - the common access,
         # answered without the lookup the classes inheriting it need
-        self._owner: type[Any] | None = None
-        self._owner_method: Callable[Arguments, Result] | None = None
+        self._owner: type[State] | None = None
+        self._owner_method: Signature | None = None
 
     def _bind_class_method(
         self,
-        owner: type[Subject],
-    ) -> Callable[Arguments, Result]:
+        owner: type[State],
+    ) -> Signature:
         assert issubclass(owner, State)  # nosec: B101
 
-        method: Callable[Concatenate[Subject, Arguments], Result] = self._method
-        resolve: Callable[[type[Subject]], Subject] = ContextState.state
+        method: Callable[..., object] = self._method
+        resolve = ContextState.state  # looked up once, not in each call
 
         def class_method(
-            *args: Arguments.args,
-            **kwargs: Arguments.kwargs,
-        ) -> Result:
+            *args: object,
+            **kwargs: object,
+        ) -> object:
             return method(resolve(owner), *args, **kwargs)
 
         update_wrapper(class_method, self._method)
@@ -82,11 +120,12 @@ class statemethod[Subject: State, **Arguments, Result]:
             # the closure returns the coroutine of the method, keep it recognizable as one
             markcoroutinefunction(class_method)
 
-        return class_method
+        # `Signature` is what the method is called with, which only its declaration tells
+        return class_method  # ty: ignore[invalid-explicit-return]
 
     def __set_name__(
         self,
-        owner: type[Any],
+        owner: type[State],
         name: str,
     ) -> None:
         self._name = name
@@ -95,13 +134,13 @@ class statemethod[Subject: State, **Arguments, Result]:
 
     def __get__(
         self,
-        obj: Subject | None,
-        owner: type[Subject] | None = None,
-    ) -> Callable[Arguments, Result]:
+        obj: State | None,
+        owner: type[State] | None = None,
+    ) -> Signature:
         if obj is not None:
             # Instance access
-            bound: Callable[Arguments, Result] = MethodType(self._method, obj)
-            return bound
+            # typed by the declaration, as the class access is
+            return MethodType(self._method, obj)  # ty: ignore[invalid-explicit-return]
 
         if owner is self._owner and self._owner_method is not None:
             return self._owner_method
@@ -109,11 +148,11 @@ class statemethod[Subject: State, **Arguments, Result]:
         assert owner is not None  # nosec: B101
 
         # Class access: resolve instance from current ctx
-        cached: Callable[Arguments, Result] | None = self._class_cache.get(owner)
+        cached: Signature | None = self._class_cache.get(owner)
         if cached is not None:
             return cached
 
         # Bind classmethod and cache
-        class_method = self._bind_class_method(owner)
+        class_method: Signature = self._bind_class_method(owner)
         self._class_cache[owner] = class_method
         return class_method

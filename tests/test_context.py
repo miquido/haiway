@@ -2,8 +2,9 @@ import asyncio
 import gc
 import logging
 import warnings
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import override
 from uuid import UUID, uuid4
 
 from pytest import mark, raises
@@ -36,9 +37,9 @@ class DisposableBaseError(BaseException):
 
 def disposable_that_raises(
     exc_factory: Callable[[], BaseException],
-):
+) -> AbstractAsyncContextManager[ExampleState]:
     @asynccontextmanager
-    async def managed():
+    async def managed() -> AsyncGenerator[ExampleState]:
         try:
             yield ExampleState()
         finally:
@@ -48,7 +49,7 @@ def disposable_that_raises(
 
 
 @mark.asyncio
-async def test_state_is_available_according_to_context():
+async def test_state_is_available_according_to_context() -> None:
     # Outside of context, require explicit default
     assert ctx.state(ExampleState, default=ExampleState()).state == "default"
 
@@ -70,7 +71,7 @@ async def test_state_is_available_according_to_context():
 
 
 @mark.asyncio
-async def test_state_update_updates_local_context():
+async def test_state_update_updates_local_context() -> None:
     # Outside of context, require explicit default
     assert ctx.state(ExampleState, default=ExampleState()).state == "default"
 
@@ -92,20 +93,20 @@ async def test_state_update_updates_local_context():
 
 
 @mark.asyncio
-async def test_exceptions_are_propagated():
+async def test_exceptions_are_propagated() -> None:
     with raises(FakeException):
         async with ctx.scope("outer"):
             async with ctx.scope("inner"):
                 raise FakeException()
 
 
-def test_state_context_outside_scope_with_default_constructor():
+def test_state_context_outside_scope_with_default_constructor() -> None:
     """Test that ContextState.state() requires explicit default outside of any context."""
     with raises(ContextMissing, match="ContextState requested but not defined"):
         ContextState.state(ExampleState)
 
 
-def test_state_context_outside_scope_with_default_parameter():
+def test_state_context_outside_scope_with_default_parameter() -> None:
     """Test that ContextState.state() uses default parameter outside of any context."""
     default_state = ExampleState(state="custom_default")
 
@@ -115,7 +116,7 @@ def test_state_context_outside_scope_with_default_parameter():
     assert state.state == "custom_default"
 
 
-def test_state_context_outside_scope_fails_without_default():
+def test_state_context_outside_scope_fails_without_default() -> None:
     """Test that ContextState.state() raises ContextMissing for non-instantiable states."""
     # StateThatFailsInit requires parameters, so instantiation should fail
     # and ContextMissing should be raised
@@ -123,7 +124,7 @@ def test_state_context_outside_scope_fails_without_default():
         ContextState.state(StateThatFailsInit)
 
 
-def test_ctx_state_outside_scope_fails_without_default():
+def test_ctx_state_outside_scope_fails_without_default() -> None:
     """Test that ctx.state() raises ContextMissing for non-instantiable states."""
     # StateThatFailsInit requires parameters, so instantiation should fail
     # and ContextMissing should be raised
@@ -131,7 +132,7 @@ def test_ctx_state_outside_scope_fails_without_default():
         ctx.state(StateThatFailsInit)
 
 
-def test_state_context_outside_scope_works_with_explicit_default():
+def test_state_context_outside_scope_works_with_explicit_default() -> None:
     """Test that ContextState.state() uses provided default for non-instantiable states."""
     default_state = StateThatFailsInit(required_param="test_value")
 
@@ -142,7 +143,7 @@ def test_state_context_outside_scope_works_with_explicit_default():
 
 
 @mark.asyncio
-async def test_state_that_fails_init_works_within_context():
+async def test_state_that_fails_init_works_within_context() -> None:
     """Test that StateThatFailsInit works when provided explicitly in context scope."""
     test_state = StateThatFailsInit(required_param="context_value")
 
@@ -153,14 +154,14 @@ async def test_state_that_fails_init_works_within_context():
         assert state.required_param == "context_value"
 
 
-def test_check_state_outside_scope():
+def test_check_state_outside_scope() -> None:
     """Test that ContextState.contains() returns False outside of any context."""
     # Outside of any context, should return False
     assert not ContextState.contains(ExampleState)
     assert not ContextState.contains(StateThatFailsInit)
 
 
-def test_current_state_outside_scope():
+def test_current_state_outside_scope() -> None:
     """Test that ContextState.snapshot() returns empty tuple outside of any context."""
     # Outside of any context, should return empty tuple
     current = ContextState.snapshot()
@@ -169,7 +170,7 @@ def test_current_state_outside_scope():
 
 
 @mark.asyncio
-async def test_scope_task_group_waits_for_spawned_tasks():
+async def test_scope_task_group_waits_for_spawned_tasks() -> None:
     completed = asyncio.Event()
 
     async def worker() -> None:
@@ -183,20 +184,20 @@ async def test_scope_task_group_waits_for_spawned_tasks():
 
 
 @mark.asyncio
-async def test_nested_scope_uses_own_task_group():
+async def test_nested_scope_uses_own_task_group() -> None:
     async with ctx.scope("parent"):
-        parent_group = ScopeTaskGroup._context.get()
+        parent_group = ScopeTaskGroup._context.get()  # noqa: SLF001
 
         async with ctx.scope("child"):
-            child_group = ScopeTaskGroup._context.get()
+            child_group = ScopeTaskGroup._context.get()  # noqa: SLF001
             assert child_group is not parent_group
 
         # parent task group context should be restored after nested scope exit
-        assert ScopeTaskGroup._context.get() is parent_group
+        assert ScopeTaskGroup._context.get() is parent_group  # noqa: SLF001
 
 
 @mark.asyncio
-async def test_nested_scope_awaits_own_spawned_tasks():
+async def test_nested_scope_awaits_own_spawned_tasks() -> None:
     completion = asyncio.Event()
 
     async def worker() -> None:
@@ -212,9 +213,9 @@ async def test_nested_scope_awaits_own_spawned_tasks():
 
 
 @mark.asyncio
-async def test_isolated_scope_uses_separate_task_group():
+async def test_isolated_scope_uses_separate_task_group() -> None:
     async with ctx.scope("parent"):
-        parent_group = ScopeTaskGroup._context.get()
+        parent_group = ScopeTaskGroup._context.get()  # noqa: SLF001
         completion = asyncio.Event()
 
         async def worker() -> None:
@@ -222,17 +223,17 @@ async def test_isolated_scope_uses_separate_task_group():
             completion.set()
 
         async with ctx.scope("child", isolated=True):
-            isolated_group = ScopeTaskGroup._context.get()
+            isolated_group = ScopeTaskGroup._context.get()  # noqa: SLF001
             assert isolated_group is not parent_group
             ctx.spawn(worker)
 
         assert completion.is_set()
         # Parent task group context should be restored after isolated scope exit
-        assert ScopeTaskGroup._context.get() is parent_group
+        assert ScopeTaskGroup._context.get() is parent_group  # noqa: SLF001
 
 
 @mark.asyncio
-async def test_scope_task_group_cancels_subtasks_on_parent_failure():
+async def test_scope_task_group_cancels_subtasks_on_parent_failure() -> None:
     started = 0
     started_event = asyncio.Event()
     lock = asyncio.Lock()
@@ -263,7 +264,7 @@ async def test_scope_task_group_cancels_subtasks_on_parent_failure():
 
 
 @mark.asyncio
-async def test_scope_task_group_exit_propagates_spawned_task_error():
+async def test_scope_task_group_exit_propagates_spawned_task_error() -> None:
     async def worker() -> None:
         await asyncio.sleep(0)
         raise FakeException()
@@ -275,7 +276,7 @@ async def test_scope_task_group_exit_propagates_spawned_task_error():
 
 
 @mark.asyncio
-async def test_scope_task_group_exit_groups_multiple_spawned_task_errors():
+async def test_scope_task_group_exit_groups_multiple_spawned_task_errors() -> None:
     async def worker(tag: str) -> None:
         await asyncio.sleep(0)
         raise FakeException(tag)
@@ -291,7 +292,7 @@ async def test_scope_task_group_exit_groups_multiple_spawned_task_errors():
 
 
 @mark.asyncio
-async def test_scope_task_group_exit_preserves_spawned_task_error_chain():
+async def test_scope_task_group_exit_preserves_spawned_task_error_chain() -> None:
     async def worker() -> None:
         await asyncio.sleep(0)
         raise FakeException("failure") from ValueError("cause")
@@ -308,7 +309,7 @@ async def test_scope_task_group_exit_preserves_spawned_task_error_chain():
 
 
 @mark.asyncio
-async def test_scope_task_group_exit_chains_spawned_task_errors_to_body_error():
+async def test_scope_task_group_exit_chains_spawned_task_errors_to_body_error() -> None:
     async def worker() -> None:
         raise ValueError("task failure")
 
@@ -324,7 +325,7 @@ async def test_scope_task_group_exit_chains_spawned_task_errors_to_body_error():
 
 
 @mark.asyncio
-async def test_context_task_group_runs_tasks_spawned_during_exit():
+async def test_context_task_group_runs_tasks_spawned_during_exit() -> None:
     finished: list[str] = []
     body_ended = asyncio.Event()
 
@@ -345,7 +346,7 @@ async def test_context_task_group_runs_tasks_spawned_during_exit():
 
 
 @mark.asyncio
-async def test_scope_task_group_exit_propagates_cancelled_error():
+async def test_scope_task_group_exit_propagates_cancelled_error() -> None:
     cancellation = asyncio.Event()
     started = asyncio.Event()
 
@@ -371,7 +372,7 @@ async def test_scope_task_group_exit_propagates_cancelled_error():
 
 
 @mark.asyncio
-async def test_spawned_task_error_is_recorded_on_task():
+async def test_spawned_task_error_is_recorded_on_task() -> None:
     async def failing_task() -> None:
         await asyncio.sleep(0)
         raise FakeException()
@@ -391,7 +392,7 @@ async def test_spawned_task_error_is_recorded_on_task():
 
 
 @mark.asyncio
-async def test_scope_disposables_error_is_propagated():
+async def test_scope_disposables_error_is_propagated() -> None:
     with raises(RuntimeError, match="dispose failed"):
         async with ctx.scope(
             "disposable-error",
@@ -401,7 +402,7 @@ async def test_scope_disposables_error_is_propagated():
 
 
 @mark.asyncio
-async def test_scope_disposables_base_exception_group_contains_all_errors():
+async def test_scope_disposables_base_exception_group_contains_all_errors() -> None:
     with raises(BaseExceptionGroup) as excinfo:
         async with ctx.scope(
             "disposable-errors",
@@ -418,7 +419,7 @@ async def test_scope_disposables_base_exception_group_contains_all_errors():
 
 
 @mark.asyncio
-async def test_spawned_task_error_propagates_out_of_scope():
+async def test_spawned_task_error_propagates_out_of_scope() -> None:
     async def failing() -> None:
         raise ValueError("spawned failure")
 
@@ -434,7 +435,7 @@ async def test_spawned_task_error_propagates_out_of_scope():
 
 
 @mark.asyncio
-async def test_spawned_task_error_is_visible_to_enclosing_task_group():
+async def test_spawned_task_error_is_visible_to_enclosing_task_group() -> None:
     async def failing() -> None:
         raise ValueError("spawned failure")
 
@@ -455,6 +456,7 @@ async def test_record_outside_of_scope_is_silent() -> None:
     records: list[logging.LogRecord] = []
 
     class CapturingHandler(logging.Handler):
+        @override
         def emit(self, record: logging.LogRecord) -> None:
             records.append(record)
 
@@ -575,7 +577,7 @@ async def test_trace_context_encoding_failure_is_reported() -> None:
 async def test_scope_within_generator_exit_from_a_different_context_fails() -> None:
     unwound: bool = False
 
-    async def source():
+    async def source() -> AsyncGenerator[int]:
         nonlocal unwound
         try:
             async with ctx.scope("generator"):
@@ -619,6 +621,7 @@ async def test_propagating_exception_is_not_reported_as_scope_exit_failure() -> 
     records: list[logging.LogRecord] = []
 
     class CapturingHandler(logging.Handler):
+        @override
         def emit(self, record: logging.LogRecord) -> None:
             records.append(record)
 
@@ -645,6 +648,7 @@ async def test_failing_scope_exit_is_reported() -> None:
     records: list[logging.LogRecord] = []
 
     class CapturingHandler(logging.Handler):
+        @override
         def emit(self, record: logging.LogRecord) -> None:
             records.append(record)
 
@@ -686,7 +690,7 @@ async def test_observability_scope_exits_when_released_from_a_different_context(
 
     observability = Observability(
         trace_identifying=trace_identifying,
-        log_recording=lambda scope, /, level, message, *, exception: None,
+        log_recording=lambda scope, /, level, message, *, exception: None,  # ty: ignore[invalid-argument-type]
         metric_recording=lambda scope, /, level, **kwargs: None,
         event_recording=lambda scope, /, level, **kwargs: None,
         attributes_recording=lambda scope, /, level, attributes: None,
@@ -694,7 +698,7 @@ async def test_observability_scope_exits_when_released_from_a_different_context(
         scope_exiting=scope_exiting,
     )
 
-    async def source():
+    async def source() -> AsyncGenerator[int]:
         async with ctx.scope("generator", observability=observability):
             for element in range(100):
                 yield element

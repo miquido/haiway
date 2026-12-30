@@ -367,6 +367,10 @@ only, it is covariant, which is all an immutable State can do with a value. Used
 callable attribute it is contravariant, and used both ways it is invariant - neither variant is a
 subclass of the other.
 
+This is the relation at runtime. The type checker ty takes `Box[T]` as invariant
+([ty#2666](https://github.com/astral-sh/ty/issues/2666)) unless the attributes reading `T` are
+declared `Final`, as in `content: Final[T]`, which changes nothing at runtime.
+
 ### State Classes Are Final
 
 A `State` class that declares attributes cannot be inherited from:

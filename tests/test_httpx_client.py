@@ -1,6 +1,6 @@
 import asyncio
-from collections.abc import AsyncIterator, MutableSequence
-from typing import Any
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, MutableSequence, Sequence
+from typing import override
 
 import pytest
 
@@ -30,7 +30,7 @@ from haiway.httpx import HTTPXClient
 
 
 def _transport(
-    handler: Any,
+    handler: Callable[[Request], Response],
     /,
 ) -> MockTransport:
     return MockTransport(handler)
@@ -48,10 +48,12 @@ class _TrackingStream(AsyncByteStream):
         self.closed = False
         self.close_error = close_error
 
+    @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for chunk in self.chunks:
             yield chunk
 
+    @override
     async def aclose(self) -> None:
         self.closed = True
         if self.close_error is not None:
@@ -70,6 +72,7 @@ class _BlockingStream(_TrackingStream):
         self.block_at = block_at
         self.parked = asyncio.Event()
 
+    @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for index, chunk in enumerate(self.chunks):
             if index == self.block_at:
@@ -86,6 +89,7 @@ class _TrackingTransport(AsyncBaseTransport):
     ) -> None:
         self.stream = stream
 
+    @override
     async def handle_async_request(
         self,
         request: Request,
@@ -97,9 +101,9 @@ def _echo_handler(
     *,
     status_code: int = 200,
     chunks: tuple[bytes, ...] = (b"payload",),
-    headers: Any = None,
+    headers: Sequence[tuple[str, str]] | None = None,
     captured: MutableSequence[Request] | None = None,
-) -> Any:
+) -> Callable[[Request], Response]:
     def handler(request: Request) -> Response:
         if captured is not None:
             captured.append(request)
@@ -120,9 +124,17 @@ def _echo_handler(
 async def _request(
     client: HTTPXClient,
     /,
-    **kwargs: Any,
+    timeout: float | None = None,
+    follow_redirects: bool | None = None,
+    stream: bool = False,
 ) -> HTTPResponse:
-    return await client.request("GET", url="/resource", **kwargs)
+    return await client.request(
+        "GET",
+        url="/resource",
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        stream=stream,
+    )
 
 
 @mark.asyncio
@@ -518,6 +530,7 @@ class _RequestStreamConsumingTransport(AsyncBaseTransport):
         self.redirect = redirect
         self.received: MutableSequence[bytes] = []
 
+    @override
     async def handle_async_request(
         self,
         request: Request,
@@ -535,7 +548,7 @@ class _RequestStreamConsumingTransport(AsyncBaseTransport):
 
 async def _chunks(
     *parts: bytes,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes]:
     for part in parts:
         yield part
 

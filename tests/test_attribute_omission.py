@@ -1,13 +1,15 @@
 from collections.abc import Iterable
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict, override
 
 import pytest
 
 from haiway import Function, Missing, State, ValidationError, Validator, Verifier
 from haiway._native import nstruct
+from haiway.attributes.validation import Validating, Verifying
+from tests.specifications import node_at, nodes_at
 
 type _Alias = int | Missing
-type _Recursive = int | _Recursive | Missing | None
+type _Recursive = int | _Recursive | Missing | None  # ty: ignore[cyclic-type-alias-definition]
 
 
 class _Plain(State):
@@ -17,18 +19,20 @@ class _Plain(State):
 class _Validating(State):
     value: int
 
+    @override
     @classmethod
-    def validate(cls, value: Any) -> _Validating:
+    def validate(cls, value: object) -> _Validating:
         return cls(value=1)
 
 
 class _Validated:
     @classmethod
-    def validate(cls, value: Any) -> _Validated:
+    def validate(cls, value: object) -> _Validated:
         return cls()
 
 
 class _MissingMatchingMeta(type):
+    @override
     def __instancecheck__(cls, instance: object) -> bool:
         return instance is Missing
 
@@ -46,7 +50,7 @@ class _Holder(State):
     alias: _Alias
     recursive: _Recursive
     literal: Literal[1, 2]
-    literal_missing: Literal[1, Missing]
+    literal_missing: Literal[1, Missing]  # ty: ignore[invalid-type-form]
     custom: _Custom | None
     plain: _Plain
     plain_optional: _Plain | Missing
@@ -62,9 +66,9 @@ class _Holder(State):
     verified_any: Annotated[Any, Verifier(lambda value: value)]
     verified_any_nullable: Annotated[Any | None, Verifier(lambda value: value)]
     verified_int_any: Annotated[int | Any, Verifier(lambda value: value)]
-    verified_literal_missing: Annotated[Literal[1, Missing], Verifier(lambda value: value)]
+    verified_literal_missing: Annotated[Literal[1, Missing], Verifier(lambda value: value)]  # ty: ignore[invalid-type-form]
     verified_literals: Annotated[
-        Literal[1] | Literal[Missing],
+        Literal[1] | Literal[Missing],  # ty: ignore[invalid-type-form]  # noqa: PYI030 - the spelling under test
         Verifier(lambda value: value),
     ]
     verified_custom: Annotated[_Custom | None, Verifier(lambda value: value)]
@@ -100,18 +104,18 @@ def test_an_attribute_is_omittable_when_its_spec_accepts_missing(name: str) -> N
 
 @pytest.mark.parametrize(
     "annotation",
-    (Any | None, int | Any, Literal[1, Missing], Literal[1] | Literal[Missing], _Custom | None),
+    (Any | None, int | Any, Literal[1, Missing], Literal[1] | Literal[Missing], _Custom | None),  # ty: ignore[invalid-type-form]  # noqa: PYI030 - the spelling under test
 )
 @pytest.mark.parametrize("source", ("explicit", "omitted", "mapping", "json"))
 @pytest.mark.parametrize("reject", (False, True))
 def test_missing_runs_the_verifier_without_an_explicit_missing_alternative(
-    annotation: Any,
+    annotation: object,
     source: Literal["explicit", "omitted", "mapping", "json"],
     reject: bool,
 ) -> None:
     seen: list[Any] = []
 
-    def verify(value: Any) -> Any:
+    def verify(value: object) -> object:
         seen.append(value)
         if reject:
             raise ValueError("Missing refused by verifier")
@@ -121,7 +125,7 @@ def test_missing_runs_the_verifier_without_an_explicit_missing_alternative(
     config: type[State] = type(
         "Checked",
         (State,),
-        {"__annotations__": {"value": Annotated[annotation, Verifier(verify)]}},
+        {"__annotations__": {"value": Annotated[annotation, Verifier(verify)]}},  # ty: ignore[invalid-type-form]
     )
 
     assert config.__FIELDS__[0].required
@@ -155,7 +159,7 @@ def test_a_validator_can_replace_missing_without_an_explicit_missing_alternative
     validated: list[Any] = []
     verified: list[int] = []
 
-    def validate(value: Any) -> int:
+    def validate(value: int | Missing) -> int:
         validated.append(value)
         return 7 if value is Missing else int(value)
 
@@ -168,9 +172,9 @@ def test_a_validator_can_replace_missing_without_an_explicit_missing_alternative
 
     match source:
         case "explicit":
-            result = Config(value=Missing)
+            result = Config(value=Missing)  # ty: ignore[invalid-argument-type]
         case "omitted":
-            result = Config()
+            result = Config()  # ty: ignore[missing-argument]
         case "mapping":
             result = Config.from_mapping({})
         case "json":
@@ -183,7 +187,7 @@ def test_a_validator_can_replace_missing_without_an_explicit_missing_alternative
 
 class _Described(State):
     literal: Literal[1, 2]
-    literal_missing: Literal[1, 2, Missing]
+    literal_missing: Literal[1, 2, Missing]  # ty: ignore[invalid-type-form]
     optional: int | Missing
     nullable: int | None
     required: int
@@ -191,7 +195,7 @@ class _Described(State):
 
 class _Specified(State):
     literal: Literal[1, 2]
-    literal_missing: Literal[1, 2, Missing]
+    literal_missing: Literal[1, 2, Missing]  # ty: ignore[invalid-type-form]
     optional: int | Missing
     nullable: int | None
     required: int
@@ -208,10 +212,13 @@ def test_the_signature_follows_the_spec() -> None:
 
 
 def test_the_schema_follows_the_spec() -> None:
-    specification: Any = _Specified.__SPECIFICATION__
+    specification = _Specified.__SPECIFICATION__
 
-    assert set(specification["required"]) == {"literal", "nullable", "required"}
-    assert specification["properties"]["literal_missing"] == {"type": "integer", "enum": [1, 2]}
+    assert set(nodes_at(specification, "required")) == {"literal", "nullable", "required"}
+    assert node_at(specification, "properties", "literal_missing") == {
+        "type": "integer",
+        "enum": [1, 2],
+    }
 
 
 def _positive(value: int) -> int:
@@ -221,7 +228,7 @@ def _positive(value: int) -> int:
     return value
 
 
-def _checked(seen: list[Any]) -> Any:
+def _checked(seen: list[Any]) -> Verifying[int]:
     def verify(value: int) -> int:
         seen.append(value)
         return _positive(value)
@@ -229,8 +236,8 @@ def _checked(seen: list[Any]) -> Any:
     return verify
 
 
-def _coerced(seen: list[Any]) -> Any:
-    def coerce(value: Any) -> Any:
+def _coerced(seen: list[Any]) -> Validating[int]:
+    def coerce(value: int | str) -> int:
         seen.append(value)
         return int(value)
 
@@ -258,7 +265,7 @@ def test_an_optional_attribute_with_a_verifier_may_be_left_out_without_a_default
     class Config(State):
         max_turns: Annotated[int | Missing, Verifier(_checked(seen))]
 
-    assert Config().max_turns is Missing
+    assert Config().max_turns is Missing  # ty: ignore[missing-argument]
     assert seen == []
 
 
@@ -271,7 +278,7 @@ def test_an_attribute_with_a_validator_skips_missing_only() -> None:
     assert Config().max_turns is Missing
     assert Config(max_turns=Missing).max_turns is Missing
     assert seen == []
-    assert Config(max_turns="7").max_turns == 7
+    assert Config(max_turns="7").max_turns == 7  # ty: ignore[invalid-argument-type]
     assert seen == ["7"]
 
 
@@ -289,7 +296,7 @@ def test_a_validator_and_a_verifier_both_skip_missing() -> None:
     assert Config().max_turns is Missing
     assert Config(max_turns=Missing).max_turns is Missing
     assert (validated, verified) == ([], [])
-    assert Config(max_turns="3").max_turns == 3
+    assert Config(max_turns="3").max_turns == 3  # ty: ignore[invalid-argument-type]
     assert (validated, verified) == (["3"], [3])
 
 
@@ -317,9 +324,9 @@ def test_a_validator_mapping_to_missing_skips_the_verifier() -> None:
             Verifier(_checked(seen)),
         ] = Missing
 
-    assert Config(max_turns="none").max_turns is Missing
+    assert Config(max_turns="none").max_turns is Missing  # ty: ignore[invalid-argument-type]
     assert seen == []
-    assert Config(max_turns="5").max_turns == 5
+    assert Config(max_turns="5").max_turns == 5  # ty: ignore[invalid-argument-type]
     assert seen == [5]
 
 
@@ -341,7 +348,9 @@ def test_the_schema_of_an_optional_attribute_is_the_same_with_a_verifier() -> No
     class Plain(State):
         max_turns: int | Missing = Missing
 
-    assert Checked.__SPECIFICATION__["properties"] == Plain.__SPECIFICATION__["properties"]
+    assert node_at(Checked.__SPECIFICATION__, "properties") == node_at(
+        Plain.__SPECIFICATION__, "properties"
+    )
     assert Checked.__SPECIFICATION__.get("required") == Plain.__SPECIFICATION__.get("required")
 
 
@@ -349,12 +358,12 @@ def test_a_default_of_missing_is_refused_without_missing_in_the_union() -> None:
     with pytest.raises(TypeError, match="defaults to Missing"):
 
         class Verified(State):
-            value: Annotated[int, Verifier(_positive)] = Missing
+            value: Annotated[int, Verifier(_positive)] = Missing  # ty: ignore[invalid-assignment]
 
     with pytest.raises(TypeError, match="defaults to Missing"):
 
         class Validated(State):
-            value: Annotated[int, Validator(_positive)] = Missing
+            value: Annotated[int, Validator(_positive)] = Missing  # ty: ignore[invalid-assignment]
 
     with pytest.raises(TypeError, match="defaults to Missing"):
 
@@ -364,7 +373,7 @@ def test_a_default_of_missing_is_refused_without_missing_in_the_union() -> None:
     with pytest.raises(TypeError, match="defaults to Missing"):
 
         class Nullable(State):
-            value: Annotated[int | None, Verifier(_positive)] = Missing
+            value: Annotated[int | None, Verifier(_positive)] = Missing  # ty: ignore[invalid-assignment]
 
     with pytest.raises(TypeError, match="defaults to Missing"):
 
@@ -379,45 +388,45 @@ def test_a_default_of_missing_is_refused_without_missing_in_the_union() -> None:
     with pytest.raises(TypeError, match="defaults to Missing"):
 
         class LiteralWithMissing(State):
-            value: Annotated[Literal[1, Missing], Verifier(_positive)] = Missing
+            value: Annotated[Literal[1, Missing], Verifier(_positive)] = Missing  # ty: ignore[invalid-type-form]
 
     with pytest.raises(TypeError, match="defaults to Missing"):
 
         class LiteralAlternatives(State):
-            value: Annotated[Literal[1] | Literal[Missing], Verifier(_positive)] = Missing
+            value: Annotated[Literal[1] | Literal[Missing], Verifier(_positive)] = Missing  # ty: ignore[invalid-type-form]  # noqa: PYI030 - the spelling under test
 
     with pytest.raises(TypeError, match="defaults to Missing"):
 
         class NullableCustom(State):
-            value: Annotated[_Custom | None, Verifier(_positive)] = Missing
+            value: Annotated[_Custom | None, Verifier(_positive)] = Missing  # ty: ignore[invalid-assignment]
 
 
 def test_the_hint_of_a_refused_default_names_the_place_of_missing() -> None:
     with pytest.raises(TypeError, match=r"inside `Annotated` when present"):
 
         class Verified(State):
-            value: Annotated[int, Verifier(_positive)] = Missing
+            value: Annotated[int, Verifier(_positive)] = Missing  # ty: ignore[invalid-assignment]
 
     with pytest.raises(TypeError, match=r"add `\| Missing` to its type"):
 
         class Plain(State):
-            value: int = Missing
+            value: int = Missing  # ty: ignore[invalid-assignment]
 
     with pytest.raises(TypeError, match=r"inside `Annotated` when present"):
 
         class Validated(State):
-            value: Annotated[int, Validator(_positive)] = Missing
+            value: Annotated[int, Validator(_positive)] = Missing  # ty: ignore[invalid-assignment]
 
     with pytest.raises(TypeError, match=r"add `\| Missing` to its type"):
 
         class PlainIterable(State):
-            value: Iterable[int] = Missing
+            value: Iterable[int] = Missing  # ty: ignore[invalid-assignment]
 
 
 def test_a_none_default_runs_the_verifier_like_any_value() -> None:
     seen: list[Any] = []
 
-    def verify(value: Any) -> Any:
+    def verify(value: object) -> object:
         seen.append(value)
         return value
 
@@ -448,7 +457,7 @@ def test_a_function_parameter_accepts_missing_under_a_verifier() -> None:
 
     def run(
         turns: Annotated[int | Missing, Verifier(_checked(seen))] = Missing,
-    ) -> Any:
+    ) -> Any:  # noqa: ANN401 - the signature under test
         return turns
 
     function: Any = Function(run)

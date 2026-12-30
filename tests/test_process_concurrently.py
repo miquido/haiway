@@ -20,7 +20,7 @@ async def elements_source(
     elements: Iterable[int] | None = None,
     exception: Exception | None = None,
 ) -> AsyncGenerator[int]:
-    pending = deque(elements or [])
+    pending: deque[int] = deque(elements or [])
     while pending:
         yield pending.popleft()
 
@@ -29,7 +29,7 @@ async def elements_source(
 
 
 @mark.asyncio
-async def test_processes_all_elements():
+async def test_processes_all_elements() -> None:
     processed: list[int] = []
 
     async def handler(element: int) -> None:
@@ -41,7 +41,7 @@ async def test_processes_all_elements():
 
 
 @mark.asyncio
-async def test_processes_elements_concurrently():
+async def test_processes_elements_concurrently() -> None:
     processed: list[int] = []
     completion_order: list[int] = []
 
@@ -59,7 +59,7 @@ async def test_processes_elements_concurrently():
 
 
 @mark.asyncio
-async def test_handles_empty_source():
+async def test_handles_empty_source() -> None:
     processed: list[int] = []
 
     async def handler(element: int) -> None:
@@ -71,7 +71,7 @@ async def test_handles_empty_source():
 
 
 @mark.asyncio
-async def test_propagates_handler_exceptions():
+async def test_propagates_handler_exceptions() -> None:
     async def handler(element: int) -> None:
         if element == 3:
             raise FakeException("Test exception")
@@ -82,7 +82,7 @@ async def test_propagates_handler_exceptions():
 
 
 @mark.asyncio
-async def test_cancelled_task_does_not_mask_failure():
+async def test_cancelled_task_does_not_mask_failure() -> None:
     async def handler(element: int) -> None:
         if element == 0:
             task = current_task()
@@ -99,7 +99,7 @@ async def test_cancelled_task_does_not_mask_failure():
 
 
 @mark.asyncio
-async def test_ignores_handler_exceptions_when_configured():
+async def test_ignores_handler_exceptions_when_configured() -> None:
     processed: list[int] = []
 
     async def handler(element: int) -> None:
@@ -113,7 +113,7 @@ async def test_ignores_handler_exceptions_when_configured():
 
 
 @mark.asyncio
-async def test_ignore_exceptions_inside_scope_task_group():
+async def test_ignore_exceptions_inside_scope_task_group() -> None:
     processed: list[int] = []
 
     async def handler(element: int) -> None:
@@ -130,7 +130,7 @@ async def test_ignore_exceptions_inside_scope_task_group():
 
 
 @mark.asyncio
-async def test_handles_source_exception():
+async def test_handles_source_exception() -> None:
     processed: list[int] = []
 
     async def handler(element: int) -> None:
@@ -144,7 +144,7 @@ async def test_handles_source_exception():
 
 
 @mark.asyncio
-async def test_cancels_running_tasks_on_cancellation():
+async def test_cancels_running_tasks_on_cancellation() -> None:
     processed: list[int] = []
     started: list[int] = []
     first_started = Event()
@@ -177,7 +177,7 @@ async def test_cancels_running_tasks_on_cancellation():
 
 
 @mark.asyncio
-async def test_respects_concurrency_limit():
+async def test_respects_concurrency_limit() -> None:
     # Test that only the specified number of tasks run concurrently
     currently_running: set[int] = set()
     max_concurrent: int = 0
@@ -199,7 +199,7 @@ async def test_respects_concurrency_limit():
 
 
 @mark.asyncio
-async def test_processes_elements_from_queue():
+async def test_processes_elements_from_queue() -> None:
     queue = AsyncQueue[int]()
     processed: list[int] = []
 
@@ -219,7 +219,7 @@ async def test_processes_elements_from_queue():
 
 
 @mark.asyncio
-async def test_closes_the_source_when_exhausted():
+async def test_closes_the_source_when_exhausted() -> None:
     closed: list[str] = []
 
     async def tracked_source() -> AsyncGenerator[int]:
@@ -238,7 +238,7 @@ async def test_closes_the_source_when_exhausted():
 
 
 @mark.asyncio
-async def test_closes_the_source_when_a_handler_fails():
+async def test_closes_the_source_when_a_handler_fails() -> None:
     closed: list[str] = []
 
     async def tracked_source() -> AsyncGenerator[int]:
@@ -263,7 +263,7 @@ async def test_closes_the_source_when_a_handler_fails():
 
 
 @mark.asyncio
-async def test_closes_the_source_when_cancelled():
+async def test_closes_the_source_when_cancelled() -> None:
     closed: list[str] = []
     started = Event()
 
@@ -290,7 +290,7 @@ async def test_closes_the_source_when_cancelled():
 
 
 @mark.asyncio
-async def test_rejects_source_which_can_not_be_released():
+async def test_rejects_source_which_can_not_be_released() -> None:
     class AsyncIterableSource:
         """An async source without `aclose`, which could not be released."""
 
@@ -306,13 +306,13 @@ async def test_rejects_source_which_can_not_be_released():
     # iterating it rejects the source, typing rejects it ahead of runtime
     with raises(TypeError):
         await process_concurrently(
-            AsyncIterableSource(),  # pyright: ignore[reportArgumentType]
+            AsyncIterableSource(),  # ty: ignore[invalid-argument-type]
             handler,
         )
 
 
 @mark.asyncio
-async def test_raises_handler_error_while_awaiting_a_slow_source():
+async def test_raises_handler_error_while_awaiting_a_slow_source() -> None:
     async def slow_source() -> AsyncGenerator[int]:
         for element in range(10):
             await sleep(0.01)  # suspends between the elements
@@ -331,7 +331,7 @@ async def test_raises_handler_error_while_awaiting_a_slow_source():
 
 
 @mark.asyncio
-async def test_releases_completed_tasks_while_processing():
+async def test_releases_completed_tasks_while_processing() -> None:
     finished: list[ref[Task[Any]]] = []
     remaining_alive: list[int] = []
 
@@ -354,7 +354,7 @@ async def test_releases_completed_tasks_while_processing():
 
 
 @mark.asyncio
-async def test_rejects_no_concurrent_tasks_before_anything_starts():
+async def test_rejects_no_concurrent_tasks_before_anything_starts() -> None:
     pulled: list[int] = []
     handled: list[int] = []
 
@@ -375,7 +375,7 @@ async def test_rejects_no_concurrent_tasks_before_anything_starts():
 
 
 @mark.asyncio
-async def test_logs_ignored_handler_error_without_its_message(caplog: LogCaptureFixture):
+async def test_logs_ignored_handler_error_without_its_message(caplog: LogCaptureFixture) -> None:
     async def handler(element: int) -> None:
         raise FakeException("sensitive detail")
 
@@ -385,7 +385,7 @@ async def test_logs_ignored_handler_error_without_its_message(caplog: LogCapture
     logged: list[logging.LogRecord] = [
         record
         for record in caplog.records
-        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)
+        if record.exc_info is not None and isinstance(record.exc_info[1], FakeException)  # ty: ignore[not-subscriptable]
     ]
     # the type only - the message of an error may carry what must not be logged, while the
     # exception itself stays attached for the backend to handle

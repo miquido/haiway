@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import copy
 import ctypes
 import errno
@@ -16,33 +15,42 @@ import traceback
 import tracemalloc
 import warnings
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import FrameType, ModuleType, TracebackType
-from typing import Any
+from typing import Any, Never
 from uuid import uuid4
 
 import pytest
 
 from haiway import Observability, ObservabilityLevel, Subprocess, ctx
+from haiway.context import ContextIdentifier
 from haiway.helpers import SubprocessException, SubprocessMarker
 from haiway.helpers import processes as processes_module
-
-if sys.platform != "win32":
-    import resource
-
-
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX")
-
-inspectable = pytest.mark.skipif(
-    sys.platform not in ("darwin", "linux"),
-    reason="requires an inspectable process table",
+from tests.process_helpers import (
+    ENVIRONMENT,
+    GRANDCHILD,
+    SLEEPING,
+    inspectable,
+    kill,
+    python,
+    signalled,
+    table,
+    undiscoverable,
+    unstoppable,
 )
+
+if sys.platform == "win32":
+    pytest.skip("requires POSIX", allow_module_level=True)
+
+import resource
+
+# macOS and Linux each define what the other lacks, where an ignore would be unused
+processes_module: ModuleType
 
 ZOMBIE = 5  # SZOMB of <sys/proc.h>
 
-ENVIRONMENT: Mapping[str, str] = {"PASSED": "value"}
 # above the identifier limits of Linux (2**22) and macOS (99999): never names a process
 FREE_PID = 2**30
 # bounds the discovery of the process table, which takes tens of milliseconds on a busy host and
@@ -50,24 +58,7 @@ FREE_PID = 2**30
 GRACE = 0.5
 
 
-def python(
-    code: str,
-    /,
-    *,
-    environment: Mapping[str, str] = ENVIRONMENT,
-    **parameters: Any,
-) -> Any:
-    return Subprocess.running(
-        sys.executable,
-        "-c",
-        code,
-        environment=environment,
-        directory=os.getcwd(),
-        **parameters,
-    )
-
-
-def alive(pid: int) -> bool:
+def alive(pid: int) -> object:  # truthy while it runs, libproc is not typed
     try:
         os.kill(pid, 0)
 
@@ -76,9 +67,13 @@ def alive(pid: int) -> bool:
 
     # Zombies are already stopped; an orphan may await collection by init.
     if sys.platform == "darwin":
-        info = processes_module._ProcBsdInfo()
-        size = processes_module._libproc().proc_pidinfo(
-            pid, processes_module._PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)
+        info = processes_module._ProcBsdInfo()  # noqa: SLF001
+        size = processes_module._libproc().proc_pidinfo(  # noqa: SLF001
+            pid,
+            processes_module._PROC_PIDTBSDINFO,  # noqa: SLF001
+            0,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
         )
         return size == ctypes.sizeof(info) and info.pbi_status != ZOMBIE
 
@@ -87,11 +82,6 @@ def alive(pid: int) -> bool:
         return content[content.rindex(")") + 2 :].split()[0] != "Z"
     except FileNotFoundError, ProcessLookupError:
         return False
-
-
-def kill(pid: int, /) -> None:
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGKILL)
 
 
 async def gone(pid: int, /, *, timeout: float = 5.0) -> bool:
@@ -111,16 +101,6 @@ ECHO = (
     "    sys.stdout.buffer.write(line.upper())\n"
     "    sys.stdout.buffer.flush()\n"
 )
-# a descendant in its own session holding the output, the process stays alive
-GRANDCHILD = """
-import subprocess, sys, time
-child = subprocess.Popen(
-    [sys.executable, "-c", "import time; time.sleep(60)"],
-    start_new_session=True,
-)
-print(child.pid, flush=True)
-{after}
-"""
 
 
 @pytest.mark.asyncio
@@ -231,34 +211,6 @@ async def test_child_in_own_session_is_stopped() -> None:
             kill(pid)
 
 
-def table(entries: Mapping[int, Any] = {}, *, protected: frozenset[int] = frozenset()) -> Any:
-    return processes_module._Table(
-        entries=dict(entries), protected=protected, marked={}, unreadable=0, refused=0
-    )
-
-
-def undiscoverable(monkeypatch: pytest.MonkeyPatch) -> None:
-    # as on a system without a process table: nothing is discovered, the group alone is stopped
-    monkeypatch.setattr(processes_module, "_table", lambda markers: table())
-
-
-def signalled(monkeypatch: pytest.MonkeyPatch, *, deliver: bool = True) -> asyncio.Event:
-    # set once SIGTERM is sent to a group - delivered, or swallowed when deliver is false
-    loop = asyncio.get_running_loop()
-    terminating = asyncio.Event()
-    original = os.killpg
-
-    def killpg(pgid: int, signum: int) -> None:
-        if signum == signal.SIGTERM:
-            loop.call_soon_threadsafe(terminating.set)
-
-        if deliver:
-            original(pgid, signum)
-
-    monkeypatch.setattr(processes_module.os, "killpg", killpg)
-    return terminating
-
-
 @pytest.mark.asyncio
 async def test_cancellation_and_body_failure_stop_process(monkeypatch: pytest.MonkeyPatch) -> None:
     ready = asyncio.Event()
@@ -285,7 +237,7 @@ async def test_cancellation_and_body_failure_stop_process(monkeypatch: pytest.Mo
             async with python("import time; time.sleep(60)", grace=GRACE) as process:
                 pids.append(process.pid)
                 raise ValueError("body failed")
-        assert not alive(process.pid)
+        assert not alive(pids[1])
 
     finally:
         for pid in pids:
@@ -299,7 +251,7 @@ async def test_cancelled_startup_cleans_up(monkeypatch: pytest.MonkeyPatch) -> N
     original = processes_module.create_subprocess_exec
     pids: list[int] = []
 
-    async def delayed(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+    async def delayed(*args: object, **kwargs: object) -> object:
         process = await original(*args, **kwargs)
         pids.append(process.pid)
         started.set()
@@ -372,13 +324,13 @@ async def test_reused_identifier_is_never_signalled() -> None:
         start_new_session=True,
     )
     try:
-        entry = processes_module._entry(victim.pid)
-        assert isinstance(entry, processes_module._Entry)
+        entry = processes_module._entry(victim.pid)  # noqa: SLF001
+        assert isinstance(entry, processes_module._Entry)  # noqa: SLF001
         stale = entry.identity._replace(started=entry.identity.started + 1)
-        verified = processes_module._kill_verified
-        assert verified([stale], [stale]) == processes_module._Kills(unverified=0, refused=0)
+        verified = processes_module._kill_verified  # noqa: SLF001
+        assert verified([stale], [stale]) == processes_module._Kills(unverified=0, refused=0)  # noqa: SLF001
         assert victim.poll() is None
-        assert verified([entry.identity], []) == processes_module._Kills(unverified=0, refused=0)
+        assert verified([entry.identity], []) == processes_module._Kills(unverified=0, refused=0)  # noqa: SLF001
         assert victim.wait(timeout=5) == -signal.SIGKILL
 
     finally:
@@ -388,8 +340,8 @@ async def test_reused_identifier_is_never_signalled() -> None:
         victim.wait()
 
 
-def identity(pid: int, pgid: int | None = None) -> Any:
-    return processes_module._ProcessIdentity(pid=pid, pgid=pid if pgid is None else pgid, started=1)
+def identity(pid: int, pgid: int | None = None) -> Any:  # noqa: ANN401 - its type depends on the system
+    return processes_module._ProcessIdentity(pid=pid, pgid=pid if pgid is None else pgid, started=1)  # noqa: SLF001
 
 
 @pytest.fixture
@@ -414,12 +366,12 @@ def test_init_and_own_process_tree_are_never_signalled(hits: list[tuple[int, str
         identity(os.getpid()),
         identity(os.getpgrp()),
     ]
-    parent = processes_module._entry(os.getppid())
-    if isinstance(parent, processes_module._Entry):
+    parent = processes_module._entry(os.getppid())  # noqa: SLF001
+    if isinstance(parent, processes_module._Entry):  # noqa: SLF001
         protected.append(parent.identity)
 
     # known ones may take their group, marked ones never do - neither reaches these
-    processes_module._kill_verified(protected, protected)
+    processes_module._kill_verified(protected, protected)  # noqa: SLF001
     assert hits == []
 
 
@@ -446,12 +398,12 @@ def test_own_group_is_never_signalled_for_a_process_in_it(
     try:
         assert child.stdout is not None
         assert child.stdout.readline() == b"ready\n"
-        entry = processes_module._entry(child.pid)
-        assert isinstance(entry, processes_module._Entry)
+        entry = processes_module._entry(child.pid)  # noqa: SLF001
+        assert isinstance(entry, processes_module._Entry)  # noqa: SLF001
         assert entry.identity.pgid == os.getpgrp()
         found = entry.identity._replace(pgid=child.pid) if leaves else entry.identity
         sent = group_signals(monkeypatch)
-        assert processes_module._kill_verified([found], []) == processes_module._Kills(
+        assert processes_module._kill_verified([found], []) == processes_module._Kills(  # noqa: SLF001
             unverified=0, refused=0
         )
         assert child.wait(timeout=5) == -signal.SIGKILL
@@ -467,7 +419,7 @@ def test_own_group_is_never_signalled_for_a_process_in_it(
 @inspectable
 def test_marked_processes_get_no_group_and_known_leaders_do(hits: list[tuple[int, str]]) -> None:
     other = FREE_PID
-    processes_module._kill_verified([identity(other)], [identity(other + 1)])
+    processes_module._kill_verified([identity(other)], [identity(other + 1)])  # noqa: SLF001
     assert hits == [(other, "group"), (other + 1, "process")]
 
 
@@ -540,7 +492,7 @@ async def test_group_of_reaped_program_is_never_signalled(
     reaped: list[int] = []
     sent: list[int] = []
     original_killpg = os.killpg
-    original_entry = processes_module._entry
+    original_entry = processes_module._entry  # noqa: SLF001
 
     def killpg(pgid: int, signum: int) -> None:
         if pgid in reaped:
@@ -548,9 +500,9 @@ async def test_group_of_reaped_program_is_never_signalled(
             pgid = victim.pid
         original_killpg(pgid, signum)
 
-    def entry(pid: int) -> Any:
+    def entry(pid: int) -> object:
         found = original_entry(pid)
-        if reaped and pid == victim.pid and isinstance(found, processes_module._Entry):
+        if reaped and pid == victim.pid and isinstance(found, processes_module._Entry):  # noqa: SLF001
             return found._replace(identity=found.identity._replace(pgid=reaped[0]))
         return found
 
@@ -591,11 +543,10 @@ async def test_stdin_buffer_is_discarded_when_escaped_child_holds_pipe(
         async with asyncio.timeout(1):
             await process.stdin.wait_closed()
     finally:
-        if child is not None and alive(child):
+        if child is not None and alive(child):  # ty: ignore[redundant-condition-strict] - not when the body raised first
             os.kill(child, signal.SIGKILL)
 
 
-SLEEPING = "import time; time.sleep(60)"
 SECRET = "SECRET-VALUE"
 
 
@@ -641,7 +592,9 @@ def reaching(root: object, secret: str, /) -> list[str]:
     found: list[str] = []
     # the namespaces of modules - what every frame and function shares - are not searched
     namespaces: set[int] = {id(sys.modules)} | {
-        id(vars(module)) for module in tuple(sys.modules.values()) if isinstance(module, ModuleType)
+        id(vars(module))
+        for module in tuple(sys.modules.values())
+        if isinstance(module, ModuleType)  # ty: ignore[redundant-condition-strict] - anything can be put into sys.modules
     }
     # kept alive, so the identifier of a visited temporary is never taken by another
     seen: dict[int, object] = {}
@@ -684,12 +637,6 @@ async def test_entering_twice_is_refused() -> None:
 async def test_exit_without_running_is_refused() -> None:
     with pytest.raises(SubprocessException, match="not running"):
         await python("pass").__aexit__(None, None, None)
-
-
-def unstoppable(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
-    # no group signal arrives and nothing else is signalled - the process outlives SIGKILL
-    undiscoverable(monkeypatch)
-    return signalled(monkeypatch, deliver=False)
 
 
 @pytest.mark.asyncio
@@ -772,12 +719,12 @@ async def test_cleanup_failure_under_repeated_cancellation_is_logged(
             kill(pid)
 
 
-def stops(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.Task[Any]]:
+def stops(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.Task[object]]:
     # the tasks which run the stop of a scope
-    recorded: list[asyncio.Task[Any]] = []
-    original = processes_module._stop
+    recorded: list[asyncio.Task[object]] = []
+    original = processes_module._stop  # noqa: SLF001
 
-    async def recording_stop(*args: Any) -> None:
+    async def recording_stop(*args: object) -> None:
         task = asyncio.current_task()
         assert task is not None
         recorded.append(task)
@@ -853,6 +800,7 @@ async def test_denied_group_signal_still_stops_what_it_can(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     denied: list[int] = []
+    started: list[Subprocess] = []
     original_killpg = os.killpg
     original_kill = os.kill
 
@@ -866,7 +814,7 @@ async def test_denied_group_signal_still_stops_what_it_can(
             raise PermissionError(errno.EPERM, "Operation not permitted")
         original_kill(pid, signum)
 
-    def pidfd_send_signal(*args: Any) -> None:
+    def pidfd_send_signal(*args: object) -> None:
         # on Linux the leader carries the marker and is killed through its descriptor
         raise PermissionError(errno.EPERM, "Operation not permitted")
 
@@ -885,6 +833,7 @@ async def test_denied_group_signal_still_stops_what_it_can(
             ),
         ):
             async with python(GRANDCHILD.format(after=SLEEPING), grace=GRACE) as process:
+                started.append(process)
                 denied.append(process.pid)
                 child = int(await process.stdout.readline())
 
@@ -900,7 +849,7 @@ async def test_denied_group_signal_still_stops_what_it_can(
 
         # reaped before the loop of the test closes, which asyncio would warn about later
         async with asyncio.timeout(5):
-            await process.wait()
+            await started[0].wait()
 
 
 def refusing(monkeypatch: pytest.MonkeyPatch, denied: set[int]) -> None:
@@ -926,15 +875,17 @@ def refusing(monkeypatch: pytest.MonkeyPatch, denied: set[int]) -> None:
         original_open = os.pidfd_open
         original_send = signal.pidfd_send_signal
 
-        def pidfd_open(pid: int, *args: Any) -> int:
-            handle = original_open(pid, *args)
+        def pidfd_open(pid: int, flags: int = 0) -> int:
+            handle = original_open(pid, flags)
             opened[handle] = pid
             return handle
 
-        def pidfd_send_signal(handle: int, signum: int, *args: Any) -> None:
+        def pidfd_send_signal(
+            handle: int, signum: int, siginfo: None = None, flags: int = 0
+        ) -> None:
             if opened.get(handle) in denied:
                 raise PermissionError(errno.EPERM, "Operation not permitted")
-            original_send(handle, signum, *args)
+            original_send(handle, signum, siginfo, flags)
 
         monkeypatch.setattr(processes_module.os, "pidfd_open", pidfd_open)
         monkeypatch.setattr(processes_module.signal, "pidfd_send_signal", pidfd_send_signal)
@@ -1011,9 +962,10 @@ async def test_refused_kill_of_cancelled_stop_is_logged(
     stopping = stops(monkeypatch)
     scope = python(GRANDCHILD.format(after=SLEEPING), grace=30)
     process = await scope.__aenter__()
-    child: int | None = None
+    pids: list[int] = []
     try:
         child = int(await process.stdout.readline())
+        pids.append(child)
         denied.add(child)
         with caplog.at_level(logging.WARNING):
             exiting = asyncio.create_task(scope.__aexit__(None, None, None))
@@ -1030,8 +982,8 @@ async def test_refused_kill_of_cancelled_stop_is_logged(
     finally:
         monkeypatch.undo()
         kill(process.pid)
-        if child is not None:
-            kill(child)
+        for started in pids:
+            kill(started)
 
 
 @inspectable
@@ -1050,15 +1002,15 @@ def test_refused_kill_counts_only_running_processes(
         start_new_session=True,
     ) as child:
         try:
-            entry = processes_module._entry(child.pid)
-            assert isinstance(entry, processes_module._Entry)
+            entry = processes_module._entry(child.pid)  # noqa: SLF001
+            assert isinstance(entry, processes_module._Entry)  # noqa: SLF001
             assert not entry.zombie
             if state != "running":
                 assert child.stdin is not None
                 child.stdin.close()
                 os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # exited, not reaped
                 # listed as a zombie on Linux, no longer listed on macOS
-                assert not processes_module._running(entry.identity)
+                assert not processes_module._running(entry.identity)  # noqa: SLF001
 
             if state == "reaped":
                 child.wait()
@@ -1066,7 +1018,7 @@ def test_refused_kill_counts_only_running_processes(
             if refused:
                 refusing(monkeypatch, {child.pid})
 
-            assert processes_module._kill_verified([entry.identity], []) == processes_module._Kills(
+            assert processes_module._kill_verified([entry.identity], []) == processes_module._Kills(  # noqa: SLF001
                 unverified=0, refused=int(refused and state == "running")
             )
 
@@ -1084,16 +1036,16 @@ def test_group_left_with_zombies_only_is_not_refused(monkeypatch: pytest.MonkeyP
         stdin=subprocess.PIPE,
         start_new_session=True,
     ) as child:
-        entry = processes_module._entry(child.pid)
-        assert isinstance(entry, processes_module._Entry)
+        entry = processes_module._entry(child.pid)  # noqa: SLF001
+        assert isinstance(entry, processes_module._Entry)  # noqa: SLF001
         assert child.stdin is not None
         child.stdin.close()
         os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # exited, not reaped
         monkeypatch.setattr(processes_module, "_fresh", lambda identity: identity)
-        assert not processes_module._kill_group(entry.identity)
+        assert not processes_module._kill_group(entry.identity)  # noqa: SLF001
 
 
-def failing_discovery(*args: Any) -> Any:
+def failing_discovery(*args: object) -> Never:
     raise OSError(errno.EIO, "Input/output error")
 
 
@@ -1133,13 +1085,13 @@ async def test_unreadable_processes_are_reported(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    original = processes_module._entry
+    original = processes_module._entry  # noqa: SLF001
     unreadable = FREE_PID
 
-    def pids() -> tuple[int, ...]:
+    def pids() -> object:
         return (os.getpid(), unreadable)
 
-    def entry(pid: int) -> Any:
+    def entry(pid: int) -> object:
         if pid == unreadable:
             raise OSError(errno.EIO, "Input/output error")
         return original(pid)
@@ -1167,25 +1119,26 @@ async def test_slow_discovery_is_bounded(
 ) -> None:
     release = threading.Event()
 
-    def blocked(*args: Any) -> Any:
+    def blocked(*args: object) -> Never:
         release.wait(timeout=10)
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(processes_module, "_table", blocked)
-    pid: int | None = None
+    pids: list[int] = []
     try:
         with caplog.at_level(logging.WARNING):
             async with asyncio.timeout(5):
                 async with python(SLEEPING, grace=0.2) as process:
                     pid = process.pid
+                    pids.append(pid)
 
         assert not alive(pid)
         assert "discovery TimeoutError" in caplog.text
 
     finally:
         release.set()
-        if pid is not None:
-            kill(pid)
+        for started in pids:
+            kill(started)
 
 
 @inspectable
@@ -1195,7 +1148,7 @@ async def test_stopped_without_an_executor(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # a read left waiting by an earlier stop has started: this stop needs a read of its own
-    processes_module._inspector().submit(lambda: None).result(timeout=5)
+    processes_module._inspector().submit(lambda: None).result(timeout=5)  # noqa: SLF001
     executor = ThreadPoolExecutor(max_workers=1)
     executor.shutdown()  # as at interpreter exit
     monkeypatch.setattr(processes_module, "_inspector", lambda: executor)
@@ -1252,19 +1205,20 @@ time.sleep(60)
 @pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="no marker")
 @pytest.mark.asyncio
 async def test_orphaned_child_in_own_session_is_found_by_marker() -> None:
-    child: int | None = None
+    pids: list[int] = []
     try:
         # the program exits first: the grace bounds only the reads, slow under the sanitizers
         async with python(GRANDCHILD.format(after="pass"), grace=5) as process:
             child = int(await process.stdout.readline())
+            pids.append(child)
             async with asyncio.timeout(5):
                 assert await process.wait() == 0  # orphaned before any inspection
 
         assert await gone(child)
 
     finally:
-        if child is not None:
-            kill(child)
+        for started in pids:
+            kill(started)
 
 
 @pytest.mark.asyncio
@@ -1279,11 +1233,11 @@ async def test_marker_is_passed_on_linux_and_macos_only() -> None:
 def test_fresh_markers_differ_and_expose_the_entry_on_linux_and_macos_only() -> None:
     first = SubprocessMarker.fresh()
     second = SubprocessMarker.fresh()
-    assert first._value != second._value
+    assert first._value != second._value  # noqa: SLF001
     for marker in (first, second):
         assert marker.issuer == os.getpid()
         assert marker.environment == (
-            {"HAIWAY_SUBPROCESS": marker._value} if sys.platform in ("darwin", "linux") else {}
+            {"HAIWAY_SUBPROCESS": marker._value} if sys.platform in ("darwin", "linux") else {}  # noqa: SLF001
         )
 
 
@@ -1320,7 +1274,7 @@ async def test_orphan_given_the_marker_by_a_rebuilt_environment_is_stopped(passe
     child: int | None = None
     try:
         # the program exits first: the grace bounds only the reads, slow under the sanitizers
-        async with python(code, grace=5, **({"marker": marker} if passed else {})) as process:
+        async with python(code, grace=5, **({"marker": marker} if passed else {})) as process:  # ty: ignore[invalid-argument-type] - the marker only
             child = int(await process.stdout.readline())
             async with asyncio.timeout(5):
                 assert await process.wait() == 0  # orphaned before any inspection
@@ -1393,7 +1347,7 @@ def started_area(argc: int, *strings: bytes) -> bytes:
     ],
 )
 def test_started_environment_skips_the_arguments(area: bytes, environment: list[bytes]) -> None:
-    assert processes_module._started_environment(area) == environment
+    assert processes_module._started_environment(area) == environment  # noqa: SLF001
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
@@ -1413,7 +1367,7 @@ def test_started_environment_skips_the_arguments(area: bytes, environment: list[
 )
 def test_started_environment_refuses_a_malformed_area(area: bytes) -> None:
     with pytest.raises(ValueError, match="Unexpected arguments area"):
-        processes_module._started_environment(area)
+        processes_module._started_environment(area)  # noqa: SLF001
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
@@ -1428,13 +1382,13 @@ def test_marker_is_read_from_the_environment_only(carried: bool) -> None:
     try:
         assert child.stdout is not None
         child.stdout.readline()  # started, its arguments final
-        found = processes_module._environment_reader({entry.encode()})(child.pid)
+        found = processes_module._environment_reader({entry.encode()})(child.pid)  # noqa: SLF001
         assert found == ({entry.encode()} if carried else set())
 
     finally:
         child.kill()
         child.wait()
-        if child.stdout is not None:
+        if child.stdout is not None:  # ty: ignore[redundant-condition-strict] - not when the body raised first
             child.stdout.close()
 
 
@@ -1451,19 +1405,19 @@ def test_failed_environment_read_is_counted(
     unreadable: int,
 ) -> None:
     # EINVAL is how the kernel refuses a process which is gone, exiting or setuid
-    library = processes_module._libproc()
+    library = processes_module._libproc()  # noqa: SLF001
 
     class Failing:
         proc_pidinfo = library.proc_pidinfo
 
         @staticmethod
-        def sysctl(*args: Any) -> int:
+        def sysctl(*args: object) -> int:
             ctypes.set_errno(code)
             return -1
 
     monkeypatch.setattr(processes_module, "_libproc", Failing)
     monkeypatch.setattr(processes_module, "_pids", lambda: (os.getpid(),))
-    found = processes_module._table(frozenset({uuid4().hex}))
+    found = processes_module._table(frozenset({uuid4().hex}))  # noqa: SLF001
     assert os.getpid() in found.entries
     assert found.marked == {}
     assert (found.refused, found.unreadable) == (refused, unreadable)
@@ -1474,14 +1428,14 @@ def test_environment_read_failing_while_the_exec_completes_is_read_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # the kernel fails to copy the area of a process completing its exec with EIO for a moment
-    library = processes_module._libproc()
+    library = processes_module._libproc()  # noqa: SLF001
     failures = [errno.EIO, errno.EIO]
 
     class Settling:
         proc_pidinfo = library.proc_pidinfo
 
         @staticmethod
-        def sysctl(*args: Any) -> int:
+        def sysctl(*args: object) -> object:
             if failures:
                 ctypes.set_errno(failures.pop())
                 return -1
@@ -1498,37 +1452,43 @@ def test_environment_read_failing_while_the_exec_completes_is_read_again(
         child.stdout.readline()  # started, its exec completed
         monkeypatch.setattr(processes_module, "_libproc", Settling)
         monkeypatch.setattr(processes_module, "_pids", lambda: (child.pid,))
-        found = processes_module._table(frozenset({"settling"}))
+        found = processes_module._table(frozenset({"settling"}))  # noqa: SLF001
         assert [identity.pid for identity in found.marked["settling"]] == [child.pid]
         assert (failures, found.refused, found.unreadable) == ([], 0, 0)
 
     finally:
         child.kill()
         child.wait()
-        if child.stdout is not None:
+        if child.stdout is not None:  # ty: ignore[redundant-condition-strict] - not when the body raised first
             child.stdout.close()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
 def test_environment_area_filling_the_buffer_is_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
     # the kernel fills a buffer too small for the area with its end: not taken as the area
-    library = processes_module._libproc()
+    library = processes_module._libproc()  # noqa: SLF001
     marker = uuid4().hex
 
     class Filling:
         proc_pidinfo = library.proc_pidinfo
 
         @staticmethod
-        def sysctl(name: Any, length: int, buffer: Any, size: Any, *args: Any) -> int:
+        def sysctl(
+            name: object,
+            length: int,
+            buffer: ctypes.Array[ctypes.c_char],
+            size: Any,  # noqa: ANN401 - what byref returns does not tell what it refers to
+            *args: object,
+        ) -> int:
             area = started_area(0, b"/path", f"HAIWAY_SUBPROCESS={marker}".encode())
-            capacity: int = size._obj.value
+            capacity = size._obj.value  # noqa: SLF001
             ctypes.memmove(buffer, area.ljust(capacity, b"\0"), capacity)
-            size._obj.value = capacity
+            size._obj.value = capacity  # noqa: SLF001
             return 0
 
     monkeypatch.setattr(processes_module, "_libproc", Filling)
     monkeypatch.setattr(processes_module, "_pids", lambda: (os.getpid(),))
-    found = processes_module._table(frozenset({marker}))
+    found = processes_module._table(frozenset({marker}))  # noqa: SLF001
     assert found.marked == {}
     assert (found.refused, found.unreadable) == (0, 1)
 
@@ -1651,7 +1611,7 @@ async def test_cancelled_failing_startup_keeps_nothing(
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def failing(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+    async def failing(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
         started.set()
         await release.wait()
         raise ValueError(SECRET)
@@ -1678,7 +1638,7 @@ async def test_start_cancelled_itself_cancels_the_entry_without_leaks(
 ) -> None:
     started = asyncio.Event()
 
-    async def blocked(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+    async def blocked(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
         started.set()
         await asyncio.Event().wait()
         raise AssertionError("never released")
@@ -1714,13 +1674,13 @@ async def test_pipe_setup_failure_is_translated_without_leaks(
     original = os.pipe
     calls: list[None] = []
 
-    def pipe() -> tuple[int, int]:
+    def pipe() -> object:
         calls.append(None)
         if len(calls) == 2:
             raise OSError(errno.EMFILE, "Too many open files")
         return original()
 
-    def fdopen(*args: Any, **kwargs: Any) -> Any:
+    def fdopen(*args: object, **kwargs: object) -> Never:
         raise OSError(errno.EMFILE, "Too many open files")
 
     before = set(os.listdir("/dev/fd"))
@@ -1754,23 +1714,23 @@ def test_descendants_never_pass_through_protected_processes() -> None:
 
     processes = table(
         {
-            pid: processes_module._Entry(ppid=ppid, identity=identity(pid, pgid), zombie=False)
+            pid: processes_module._Entry(ppid=ppid, identity=identity(pid, pgid), zombie=False)  # noqa: SLF001
             for pid, (ppid, pgid) in entries.items()
         },
         protected=frozenset({102}),
     )
     # a process found before which is also a member is listed once
-    found = processes_module._descendants(processes, 100, (identity(101, 100), identity(200)))
+    found = processes_module._descendants(processes, 100, (identity(101, 100), identity(200)))  # noqa: SLF001
     assert sorted(item.pid for item in found) == [101, 200, 201]
     # a process found before is followed only while it is the same one
     stale = identity(200)._replace(started=2)
-    assert processes_module._descendants(processes, None, (stale,)) == ()
+    assert processes_module._descendants(processes, None, (stale,)) == ()  # noqa: SLF001
 
 
 @inspectable
 def test_listed_twice_is_signalled_once(hits: list[tuple[int, str]]) -> None:
     other = FREE_PID
-    processes_module._kill_verified([identity(other), identity(other)], [identity(other)])
+    processes_module._kill_verified([identity(other), identity(other)], [identity(other)])  # noqa: SLF001
     assert hits == [(other, "group")]
 
 
@@ -1779,18 +1739,18 @@ def recording(
     errors: list[str],
 ) -> Observability:
     def log_recording(
-        scope: Any,
+        scope: ContextIdentifier,
         /,
         level: ObservabilityLevel,
         message: str,
-        *args: Any,
+        *args: object,
         exception: BaseException | None,
     ) -> None:
         if level >= ObservabilityLevel.ERROR:
             errors.append(message)
 
     def event_recording(
-        scope: Any,
+        scope: ContextIdentifier,
         /,
         level: ObservabilityLevel,
         *,
@@ -1846,10 +1806,10 @@ async def test_cancelled_stop_propagates_cancellation_when_verification_fails(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    original = processes_module._ancestors
+    original = processes_module._ancestors  # noqa: SLF001
     loop_thread = threading.get_ident()
 
-    def ancestors() -> set[int]:
+    def ancestors() -> object:
         # discovery runs on the inspector thread, the kill after a cancellation on the loop
         if threading.get_ident() == loop_thread:
             raise OSError(errno.EIO, "Input/output error")
@@ -1860,9 +1820,10 @@ async def test_cancelled_stop_propagates_cancellation_when_verification_fails(
     code = GRANDCHILD.replace("start_new_session=True,", "").format(after=SLEEPING)
     scope = python(code, grace=30)
     process = await scope.__aenter__()
-    child: int | None = None
+    pids: list[int] = []
     try:
         child = int(await process.stdout.readline())
+        pids.append(child)
         with caplog.at_level(logging.WARNING):
             exiting = asyncio.create_task(scope.__aexit__(None, None, None))
             await stdin_closed(process)
@@ -1877,15 +1838,15 @@ async def test_cancelled_stop_propagates_cancellation_when_verification_fails(
 
     finally:
         kill(process.pid)
-        if child is not None:
-            kill(child)
+        for started in pids:
+            kill(started)
 
 
 @pytest.mark.asyncio
 async def test_unexpected_start_failure_is_translated_and_recorded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def failing(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+    async def failing(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
         raise TypeError(SECRET)
 
     events: list[tuple[str, dict[str, Any]]] = []
@@ -1957,12 +1918,12 @@ async def test_refused_processes_are_logged_at_debug_only(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    original = processes_module._entry
+    original = processes_module._entry  # noqa: SLF001
     # one which is ours to signal, one which is gone
     child = subprocess.Popen([sys.executable, "-c", SLEEPING])
     refused = (child.pid, FREE_PID)
 
-    def entry(pid: int) -> Any:
+    def entry(pid: int) -> object:
         return "denied" if pid in refused else original(pid)
 
     monkeypatch.setattr(processes_module, "_pids", lambda: (os.getpid(), *refused))
@@ -1997,7 +1958,7 @@ async def test_one_marker_pass_answers_each_marker_and_counts_refusals(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # the environment of each process, as the platform reader would give it
-    environments: dict[int, Any] = {
+    environments: dict[int, set[bytes] | OSError] = {
         10: {needle("a")},
         11: {needle("a"), needle("b")},
         12: PermissionError(errno.EACCES, "Permission denied"),
@@ -2006,7 +1967,7 @@ async def test_one_marker_pass_answers_each_marker_and_counts_refusals(
         15: set(),
     }
 
-    def reader(entries: Any) -> Callable[[int], set[bytes]]:
+    def reader(entries: Iterable[bytes]) -> Callable[[int], set[bytes]]:
         def carried(pid: int) -> set[bytes]:
             match environments[pid]:
                 case BaseException() as error:
@@ -2021,21 +1982,21 @@ async def test_one_marker_pass_answers_each_marker_and_counts_refusals(
     monkeypatch.setattr(
         processes_module,
         "_entry",
-        lambda pid: processes_module._Entry(ppid=1, identity=identity(pid), zombie=False),
+        lambda pid: processes_module._Entry(ppid=1, identity=identity(pid), zombie=False),  # noqa: SLF001
     )
     monkeypatch.setattr(processes_module, "_environment_reader", reader)
-    read = processes_module._table(frozenset({"a", "b", "c"}))
+    read = processes_module._table(frozenset({"a", "b", "c"}))  # noqa: SLF001
     assert read.marked == {"a": [identity(10), identity(11)], "b": [identity(11)]}
     assert sorted(read.entries) == sorted(environments)
     assert (read.refused, read.unreadable) == (1, 1)
     # nothing asked, no environment read
     monkeypatch.setattr(processes_module, "_environment_reader", None)
-    assert processes_module._table(frozenset()).marked == {}
+    assert processes_module._table(frozenset()).marked == {}  # noqa: SLF001
 
     monkeypatch.setattr(processes_module, "_environment_reader", reader)
     issues: list[str] = []
     with caplog.at_level(logging.DEBUG):
-        discovered = await processes_module._discovered("a", 1.0, issues)
+        discovered = await processes_module._discovered("a", 1.0, issues)  # noqa: SLF001
 
     assert discovered is not None
     assert discovered.marked["a"] == [identity(10), identity(11)]
@@ -2049,7 +2010,7 @@ def test_environment_is_scanned_for_whole_entries_in_bounded_chunks(
     tmp_path: Path,
     offset: int,
 ) -> None:
-    chunk = processes_module._ENVIRONMENT_CHUNK
+    chunk = processes_module._ENVIRONMENT_CHUNK  # noqa: SLF001
     wanted = needle("0123456789abcdef0123456789abcdef")
     other = needle("other")
     # the wanted entry starts around the end of the first chunk
@@ -2057,14 +2018,14 @@ def test_environment_is_scanned_for_whole_entries_in_bounded_chunks(
     path = tmp_path / "environ"
     # then one longer than a chunk, which is skipped without being kept
     path.write_bytes(b"\0".join((padding, wanted, b"A" * 3 * chunk, other, b"")))
-    assert processes_module._carried(str(path), {wanted, other}) == {wanted, other}
+    assert processes_module._carried(str(path), {wanted, other}) == {wanted, other}  # noqa: SLF001
     # last and not terminated
     path.write_bytes(padding + b"\0" + wanted)
-    assert processes_module._carried(str(path), {wanted}) == {wanted}
+    assert processes_module._carried(str(path), {wanted}) == {wanted}  # noqa: SLF001
     # only embedded in a longer entry, extended, prefixed or cut - whole entries match only
     decoys = (padding + wanted, wanted + b"X", b"X" + wanted, wanted[:-1], wanted[1:])
     path.write_bytes(b"\0".join(decoys))
-    assert processes_module._carried(str(path), {wanted}) == set()
+    assert processes_module._carried(str(path), {wanted}) == set()  # noqa: SLF001
 
 
 def test_environment_scan_memory_does_not_grow_with_the_entry(tmp_path: Path) -> None:
@@ -2072,7 +2033,7 @@ def test_environment_scan_memory_does_not_grow_with_the_entry(tmp_path: Path) ->
     path.write_bytes(b"A" * 16 * 1024 * 1024 + b"\0" + needle("marker"))
     tracemalloc.start()
     try:
-        assert processes_module._carried(str(path), {needle("marker")}) == {needle("marker")}
+        assert processes_module._carried(str(path), {needle("marker")}) == {needle("marker")}  # noqa: SLF001
         _, peak = tracemalloc.get_traced_memory()
 
     finally:
@@ -2094,18 +2055,18 @@ async def test_members_of_reaped_program_group_are_not_adopted(
     member = identity(FREE_PID, process.pid)
     found_before = identity(FREE_PID + 2)
     entries = {
-        FREE_PID: processes_module._Entry(ppid=FREE_PID + 1, identity=member, zombie=False),
+        FREE_PID: processes_module._Entry(ppid=FREE_PID + 1, identity=member, zombie=False),  # noqa: SLF001
         # found again, and kept once
-        FREE_PID + 2: processes_module._Entry(ppid=1, identity=found_before, zombie=False),
+        FREE_PID + 2: processes_module._Entry(ppid=1, identity=found_before, zombie=False),  # noqa: SLF001
     }
 
     leader = FREE_PID + 4
-    recorded = processes_module._Recorded()
+    recorded = processes_module._Recorded()  # noqa: SLF001
     recorded.record(
         table(
             {
-                leader: processes_module._Entry(ppid=1, identity=identity(leader), zombie=False),
-                FREE_PID + 2: processes_module._Entry(
+                leader: processes_module._Entry(ppid=1, identity=identity(leader), zombie=False),  # noqa: SLF001
+                FREE_PID + 2: processes_module._Entry(  # noqa: SLF001
                     ppid=leader, identity=found_before, zombie=False
                 ),
             }
@@ -2116,12 +2077,12 @@ async def test_members_of_reaped_program_group_are_not_adopted(
     issues: list[str] = []
     reads: list[None] = []
 
-    def read(markers: frozenset[str]) -> Any:
+    def read(markers: frozenset[str]) -> object:
         reads.append(None)
         return table(entries)
 
     monkeypatch.setattr(processes_module, "_table", read)
-    await processes_module._rescanned(process, recorded, 1.0, issues)
+    await processes_module._rescanned(process, recorded, 1.0, issues)  # noqa: SLF001
     assert reads == [None]
     assert issues == []
     assert recorded.identities == (found_before,)
@@ -2133,7 +2094,7 @@ async def test_defect_in_discovery_is_logged_and_cleanup_goes_on(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def defect(*args: Any) -> Any:
+    def defect(*args: object) -> Never:
         raise KeyError("defect")
 
     monkeypatch.setattr(processes_module, "_table", defect)
@@ -2146,8 +2107,9 @@ async def test_defect_in_discovery_is_logged_and_cleanup_goes_on(
         assert not alive(pid)
         (logged, *_) = [record for record in caplog.records if record.levelno == logging.ERROR]
         assert "Subprocess discovery failed" in logged.getMessage()
-        assert logged.exc_info is not None
-        assert isinstance(logged.exc_info[1], KeyError)
+        raised: object = logged.exc_info
+        assert isinstance(raised, tuple)
+        assert isinstance(raised[1], KeyError)
         assert "discovery KeyError" in caplog.text
 
     finally:
@@ -2210,7 +2172,7 @@ async def test_request_made_while_a_read_runs_waits_for_a_read_of_its_own(
     release = threading.Event()
     reads: list[frozenset[str]] = []
 
-    def read(markers: frozenset[str]) -> Any:
+    def read(markers: frozenset[str]) -> object:
         reads.append(markers)
         if len(reads) == 1:
             loop.call_soon_threadsafe(running.set)
@@ -2219,11 +2181,11 @@ async def test_request_made_while_a_read_runs_waits_for_a_read_of_its_own(
         return table()
 
     monkeypatch.setattr(processes_module, "_table", read)
-    first = asyncio.create_task(processes_module._discovered(None, 5.0, []))
+    first = asyncio.create_task(processes_module._discovered(None, 5.0, []))  # noqa: SLF001
     await running.wait()
     # requested while the first read runs: they share the next one, never the running one
     later = [
-        asyncio.create_task(processes_module._discovered(marker, 5.0, []))
+        asyncio.create_task(processes_module._discovered(marker, 5.0, []))  # noqa: SLF001
         for marker in ("a", None, "b")
     ]
     await asyncio.sleep(0)  # each request is made before the task first waits
@@ -2247,7 +2209,7 @@ async def test_blocked_discovery_leaves_the_default_executor_usable(
     blocking = asyncio.Event()
     release = threading.Event()
 
-    def blocked(*args: Any) -> Any:
+    def blocked(*args: object) -> Never:
         loop.call_soon_threadsafe(blocking.set)
         release.wait(timeout=10)
         raise OSError(errno.EIO, "Input/output error")
@@ -2276,9 +2238,9 @@ async def test_clean_stop_reads_the_table_only_while_something_can_be_found(
     reaped: bool,
 ) -> None:
     reads: list[None] = []
-    original = processes_module._table
+    original = processes_module._table  # noqa: SLF001
 
-    def counted(markers: frozenset[str]) -> Any:
+    def counted(markers: frozenset[str]) -> object:
         reads.append(None)
         return original(markers)
 
@@ -2301,9 +2263,9 @@ async def test_clean_stop_reads_the_table_only_while_something_can_be_found(
 @pytest.mark.asyncio
 async def test_verified_kill_runs_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     threads: list[str] = []
-    original = processes_module._kill_verified
+    original = processes_module._kill_verified  # noqa: SLF001
 
-    def recorded(*args: Any) -> Any:
+    def recorded(*args: object) -> object:
         threads.append(threading.current_thread().name)
         return original(*args)
 
@@ -2334,19 +2296,19 @@ async def test_process_table_of_another_namespace_is_not_trusted(
 
     original = os.readlink
 
-    def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+    def readlink(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> str:
         if str(path) == "/proc/self":
             return "1"  # as seen from a /proc mounted for another namespace
-        return original(path, *args, **kwargs)
+        return original(path, dir_fd=dir_fd)
 
-    processes_module._own_namespace.cache_clear()
+    processes_module._own_namespace.cache_clear()  # noqa: SLF001
     if listed_parent:
         own = os.getpid()
-        original_entry = processes_module._entry
+        original_entry = processes_module._entry  # noqa: SLF001
 
-        def entry(pid: int) -> Any:
+        def entry(pid: int) -> object:
             found = original_entry(pid)
-            if pid == own and isinstance(found, processes_module._Entry):
+            if pid == own and isinstance(found, processes_module._Entry):  # noqa: SLF001
                 return found._replace(ppid=FREE_PID)  # another process under our number
             return found
 
@@ -2365,7 +2327,7 @@ async def test_process_table_of_another_namespace_is_not_trusted(
 
     finally:
         monkeypatch.undo()
-        processes_module._own_namespace.cache_clear()
+        processes_module._own_namespace.cache_clear()  # noqa: SLF001
         if pid is not None:
             kill(pid)
 
@@ -2384,10 +2346,10 @@ def test_every_ancestor_is_protected_whatever_leads_the_group() -> None:
         [sys.executable, "-c", leading], capture_output=True, check=True, start_new_session=True
     )
     ancestry: list[int] = []
-    pid: int | None = os.getpid()
+    pid = os.getpid()
     while pid is not None and pid > 1:
         ancestry.append(pid)
-        pid = processes_module._parent(pid)
+        pid = processes_module._parent(pid)  # noqa: SLF001
 
     assert pid is not None  # read up to init, whoever owns the ancestors
     protected = {int(pid) for pid in reported.stdout.split()}
@@ -2398,7 +2360,7 @@ def test_every_ancestor_is_protected_whatever_leads_the_group() -> None:
 @inspectable
 def test_parent_of_a_process_of_another_user_is_read() -> None:
     # init belongs to root: an ancestor of another user (login on macOS) does not end the walk
-    assert processes_module._parent(1) == 0
+    assert processes_module._parent(1) == 0  # noqa: SLF001
 
 
 @pytest.mark.asyncio
@@ -2427,7 +2389,7 @@ async def test_process_surviving_sigterm_without_sigkill_fails_cleanup(
 @inspectable
 @pytest.mark.asyncio
 async def test_failed_kill_of_descendants_fails_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    def failing(*args: Any) -> int:
+    def failing(*args: object) -> int:
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(processes_module, "_kill_verified", failing)
@@ -2453,7 +2415,7 @@ async def test_stop_cancelled_before_it_ran_kills_the_group(
     scope = python(SLEEPING, grace=30)
     process = await scope.__aenter__()
 
-    def cancelled(coroutine: Any) -> asyncio.Task[Any]:
+    def cancelled(coroutine: Coroutine[None, None, object]) -> asyncio.Task[object]:
         task = asyncio.create_task(coroutine)
         task.cancel()  # before its first step
         return task
@@ -2486,15 +2448,15 @@ async def test_kill_runs_on_the_loop_once_the_inspector_is_shut_down(
     executor = ThreadPoolExecutor(max_workers=1)
     executor.shutdown()  # as at interpreter exit
     monkeypatch.setattr(processes_module, "_inspector", lambda: executor)
-    killed: list[tuple[Any, Any, int]] = []
+    killed: list[tuple[object, object, int]] = []
 
-    def kill_verified(known: Any, marked: Any) -> Any:
+    def kill_verified(known: object, marked: object) -> object:
         killed.append((known, marked, threading.get_ident()))
-        return processes_module._Kills(unverified=1, refused=0)
+        return processes_module._Kills(unverified=1, refused=0)  # noqa: SLF001
 
     monkeypatch.setattr(processes_module, "_kill_verified", kill_verified)
-    identity = processes_module._ProcessIdentity(pid=FREE_PID, pgid=FREE_PID, started=1)
-    assert await processes_module._killed_verified((identity,), (), 1.0) == processes_module._Kills(
+    identity = processes_module._ProcessIdentity(pid=FREE_PID, pgid=FREE_PID, started=1)  # noqa: SLF001
+    assert await processes_module._killed_verified((identity,), (), 1.0) == processes_module._Kills(  # noqa: SLF001
         unverified=1, refused=0
     )
     assert killed == [((identity,), (), threading.get_ident())]
@@ -2502,15 +2464,15 @@ async def test_kill_runs_on_the_loop_once_the_inspector_is_shut_down(
 
 def test_reads_work_in_a_child_of_fork() -> None:
     # the parent's inspector thread is started and a read is left waiting on its lock
-    processes_module._reads.requested(None).result(timeout=5)
-    with processes_module._reads._lock:
+    processes_module._reads.requested(None).result(timeout=5)  # noqa: SLF001
+    with processes_module._reads._lock:  # noqa: SLF001
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)  # forking a threaded process
             child = os.fork()
 
     if child == 0:
         try:
-            processes_module._reads.requested(None).result(timeout=5)
+            processes_module._reads.requested(None).result(timeout=5)  # noqa: SLF001
 
         except BaseException:
             os._exit(1)
@@ -2530,7 +2492,7 @@ def test_markers_work_in_a_child_of_fork() -> None:
     forked = threading.Event()
 
     def hold() -> None:
-        with processes_module._used_markers._lock:
+        with processes_module._used_markers._lock:  # noqa: SLF001
             holding.set()
             forked.wait(timeout=5)
 
@@ -2689,10 +2651,10 @@ async def detached(process: Subprocess, pids: list[int]) -> tuple[int, int]:
     name, grandchild = (await process.stdout.readline()).split()
     assert name == b"grandchild"
     pids.append(int(grandchild))
-    entry = processes_module._entry(int(grandchild))
-    assert isinstance(entry, processes_module._Entry)
+    entry = processes_module._entry(int(grandchild))  # noqa: SLF001
+    assert isinstance(entry, processes_module._Entry)  # noqa: SLF001
     pids.append(entry.ppid)
-    return entry.ppid, int(grandchild)
+    return entry.ppid, int(grandchild)  # ty: ignore[unsound-return] - not typed on every system
 
 
 async def orphan(intermediate: int, grandchild: int) -> None:
@@ -2700,8 +2662,8 @@ async def orphan(intermediate: int, grandchild: int) -> None:
     async with asyncio.timeout(5):
         # reparented, out of the tree of the program - not at once on macOS
         while True:
-            entry = processes_module._entry(grandchild)
-            assert isinstance(entry, processes_module._Entry)
+            entry = processes_module._entry(grandchild)  # noqa: SLF001
+            assert isinstance(entry, processes_module._Entry)  # noqa: SLF001
             if entry.ppid != intermediate:
                 return
 
@@ -2712,8 +2674,8 @@ def warnings_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
-def recorded(process: Subprocess) -> list[Any]:
-    return list(process._recorded.identities)
+def recorded(process: Any) -> list[Any]:  # noqa: ANN401 - what it keeps depends on the system
+    return list(process._recorded.identities)  # noqa: SLF001
 
 
 def gated_reads(
@@ -2723,10 +2685,10 @@ def gated_reads(
     # the first reads wait for their gate, bounded so a failure cannot hold the inspector, and
     # return the table given for them, or what a given function makes of the real read. Later
     # reads are real. Returns one item per read started
-    original = processes_module._table
+    original = processes_module._table  # noqa: SLF001
     started: list[None] = []
 
-    def read(markers: frozenset[str]) -> Any:
+    def read(markers: frozenset[str]) -> object:
         index = len(started)
         started.append(None)
         if index < len(results):
@@ -2811,7 +2773,7 @@ async def test_failed_snapshot_is_logged_not_raised(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def failing(markers: frozenset[str]) -> Any:
+    def failing(markers: frozenset[str]) -> Never:
         raise OSError(errno.EIO, "Input/output error")
 
     pid: int | None = None
@@ -2831,11 +2793,11 @@ async def test_failed_snapshot_is_logged_not_raised(
             kill(pid)
 
 
-def listing(*found: Any) -> Any:
+def listing(*found: Any) -> object:  # noqa: ANN401 - identities, see above
     # a read listing the given identities as children of their group leader
     return table(
         {
-            item.pid: processes_module._Entry(ppid=item.pgid, identity=item, zombie=False)
+            item.pid: processes_module._Entry(ppid=item.pgid, identity=item, zombie=False)  # noqa: SLF001
             for item in found
         }
     )
@@ -2852,7 +2814,7 @@ async def test_concurrent_and_cancelled_snapshots_lose_nothing(
         async with python(SLEEPING, grace=GRACE) as process:
             pid = process.pid
             first, second, dropped = (
-                processes_module._ProcessIdentity(pid=FREE_PID + offset, pgid=pid, started=1)
+                processes_module._ProcessIdentity(pid=FREE_PID + offset, pgid=pid, started=1)  # noqa: SLF001
                 for offset in range(3)
             )
             started = gated_reads(
@@ -2912,7 +2874,7 @@ async def test_snapshot_reading_when_exit_begins_still_records(
             intermediate, grandchild = await detached(process, pids)
             await orphan(intermediate, grandchild)
 
-            def adopted(found: Any) -> Any:
+            def adopted(found: Any) -> object:  # noqa: ANN401 - a table, whose type depends on the system
                 # the orphan listed in the tree, as if read before it was orphaned
                 entry = found.entries[grandchild]
                 found.entries[grandchild] = entry._replace(ppid=process.pid)
@@ -2958,11 +2920,11 @@ async def test_recorded_process_is_verified_before_the_kill(
 
                 else:
                     # its identifier now names a process started at another time
-                    original = processes_module._entry
+                    original = processes_module._entry  # noqa: SLF001
 
-                    def entry(pid: int) -> Any:
+                    def entry(pid: int) -> object:
                         found = original(pid)
-                        if pid == grandchild and isinstance(found, processes_module._Entry):
+                        if pid == grandchild and isinstance(found, processes_module._Entry):  # noqa: SLF001
                             return found._replace(
                                 identity=found.identity._replace(started=found.identity.started + 1)
                             )

@@ -247,7 +247,7 @@ def cases() -> Mapping[str, Callable[[], object]]:
         # reading
         "read/attribute": lambda: simple.number,
         "read/nested attribute": lambda: outer.middle.inner.number,
-        "read/path (State._.attribute)": lambda: Simple._.number(simple),  # pyright: ignore[reportAttributeAccessIssue, reportCallIssue]
+        "read/path (State._.attribute)": lambda: Simple._.number(simple),  # ty: ignore[not-callable]
         # comparison and identity
         "equal/simple": lambda: simple == simple_equal,
         "equal/rich": lambda: rich == rich_equal,
@@ -359,7 +359,7 @@ def main() -> int:
 
 
 def measure_all(arguments: argparse.Namespace) -> int:
-    baseline: Mapping[str, float] = (
+    baseline: Mapping[str, float] = (  # ty: ignore[unsound-assignment]
         json.loads(arguments.compare.read_text()) if arguments.compare else {}
     )
     results: dict[str, float] = {}

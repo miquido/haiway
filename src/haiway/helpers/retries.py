@@ -1,9 +1,9 @@
 from asyncio import sleep
 from collections.abc import Callable, Coroutine
-from functools import wraps
+from functools import partial, wraps
 from inspect import iscoroutinefunction
 from time import sleep as sleep_sync
-from typing import cast, overload
+from typing import Any, TypeGuard, overload
 
 from haiway.context import ctx
 from haiway.utils.retrying import retry_catching_predicate, retry_delay_function
@@ -140,15 +140,13 @@ def retry[**Args, Result](
         function: Callable[Args, Result],
         /,
     ) -> Callable[Args, Result]:
-        if iscoroutinefunction(function):
-            return cast(
-                Callable[Args, Result],
-                _wrap_async(
-                    function,
-                    limit=limit,
-                    delay=make_delay,
-                    catching=catch_check,
-                ),
+        if _is_asynchronous(function):
+            # called it returns the coroutine, which is the `Result` of a coroutine function
+            return _wrap_async(  # ty: ignore[invalid-explicit-return]
+                function,
+                limit=limit,
+                delay=make_delay,
+                catching=catch_check,
             )
 
         else:
@@ -190,7 +188,7 @@ def _wrap_sync[**Args, Result](
                     attempt += 1
                     ctx.log_error(
                         "Attempting to retry %s which failed due to an error",
-                        function.__name__,
+                        _logged_name(function),
                         exception=exc,
                     )
 
@@ -228,7 +226,7 @@ def _wrap_async[**Args, Result](
                     attempt += 1
                     ctx.log_error(
                         "Attempting to retry %s which failed due to an error",
-                        function.__name__,
+                        _logged_name(function),
                         exception=exc,
                     )
 
@@ -240,3 +238,23 @@ def _wrap_async[**Args, Result](
                     raise
 
     return wrapped
+
+
+def _is_asynchronous[**Args](
+    function: Callable[Args, object],
+    /,
+) -> TypeGuard[Callable[Args, Coroutine[None, None, Any]]]:
+    called: Callable[..., object] = function
+    while isinstance(called, partial):
+        called = called.func
+
+    # an object is called through its class - calling a class itself gives an instance,
+    # whichever way that instance is called
+    return iscoroutinefunction(called) or iscoroutinefunction(type(called).__call__)  # ty: ignore[unsound-return] - a partial holds a function of unknown type
+
+
+def _logged_name(function: Callable[..., object], /) -> str:
+    # a partial or a callable object has no name of its own, while its representation would
+    # log the arguments bound to it
+    name: str = getattr(function, "__name__", type(function).__qualname__)  # ty: ignore[unsound-assignment] - a name is a str
+    return name

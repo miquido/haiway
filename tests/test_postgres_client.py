@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from types import TracebackType
-from typing import Any
+from typing import Never
 
 import pytest
 from pytest import mark, raises
@@ -20,10 +20,10 @@ from haiway.postgres import (
 # the connection context is where driver calls are actually translated, so the
 # translation tests below drive it directly rather than through a stub
 from haiway.postgres.client import (
-    _ConnectionContext as _PoolConnectionContext,  # pyright: ignore[reportPrivateUsage]
+    _ConnectionContext as _PoolConnectionContext,
 )
 from haiway.postgres.client import (
-    _TransactionContext,  # pyright: ignore[reportPrivateUsage]
+    _TransactionContext,
 )
 from haiway.postgres.configuration import PostgresConfigurationRepository
 from haiway.postgres.types import PostgresRow, PostgresValue
@@ -101,16 +101,16 @@ class _FakePool:
 
     def __init__(
         self,
-        *pool_contexts: Any,
+        *pool_contexts: object,
     ) -> None:
-        self.pool_contexts: list[Any] = list(pool_contexts)
+        self.pool_contexts: list[object] = list(pool_contexts)
         self.acquired: int = 0
 
     def acquire(
         self,
         *,
         timeout: float | None = None,
-    ) -> Any:
+    ) -> object:
         self.acquired += 1
         return self.pool_contexts.pop(0)
 
@@ -123,11 +123,11 @@ class _FakePool:
 
 
 def _pool_connection_context(
-    *pool_contexts: Any,
-) -> Any:
+    *pool_contexts: object,
+) -> _PoolConnectionContext:
     """Build the real connection context over fake acquire contexts."""
     return _PoolConnectionContext(
-        _pool=_FakePool(*pool_contexts),
+        _pool=_FakePool(*pool_contexts),  # ty: ignore[invalid-argument-type] - a fake
         _acquire_timeout=None,
         _cancelled_fetch="release",
     )
@@ -260,15 +260,15 @@ async def test_driver_error_arrives_as_postgres_exception_with_sqlstate() -> Non
             self,
             statement: str,
             /,
-            *args: Any,
-        ) -> Any:
+            *args: object,
+        ) -> Never:
             raise UniqueViolationError("duplicate key value violates unique constraint")
 
         async def execute(
             self,
             statement: str,
             /,
-            *args: Any,
+            *args: object,
         ) -> str:
             raise UniqueViolationError("duplicate key value violates unique constraint")
 
@@ -344,14 +344,14 @@ class _FailingCleanupConnection:
 
     def transaction(
         self,
-        **options: Any,
+        **options: object,
     ) -> _FailingCleanupTransaction:
         return _FailingCleanupTransaction()
 
 
 def _failing_cleanup_transaction() -> _TransactionContext:
     return _TransactionContext(
-        _FailingCleanupConnection(),  # pyright: ignore[reportArgumentType]
+        _FailingCleanupConnection(),  # ty: ignore[invalid-argument-type] - a fake
         isolation=None,
         readonly=False,
         deferrable=False,
@@ -382,14 +382,14 @@ async def test_rollback_failure_does_not_mask_the_body_exception() -> None:
 class _FailingReleasePoolContext:
     """asyncpg pool acquisition whose release always fails."""
 
-    async def __aenter__(self) -> Any:
+    async def __aenter__(self) -> object:
         class _DriverConnection:
             async def fetch(
                 self,
                 statement: str,
                 /,
-                *args: Any,
-            ) -> Any:
+                *args: object,
+            ) -> tuple[()]:
                 return ()
 
         return _DriverConnection()
@@ -433,8 +433,8 @@ class _TaggingPoolContext:
                 self,
                 statement: str,
                 /,
-                *args: Any,
-            ) -> Any:
+                *args: object,
+            ) -> tuple[()]:
                 context.fetched.append(statement)
                 return ()
 
@@ -442,14 +442,14 @@ class _TaggingPoolContext:
                 self,
                 statement: str,
                 /,
-                *args: Any,
+                *args: object,
             ) -> str:
                 context.executed.append(statement)
                 return "UPDATE 3"
 
-        self.connection: Any = _DriverConnection()
+        self.connection: object = _DriverConnection()
 
-    async def __aenter__(self) -> Any:
+    async def __aenter__(self) -> object:
         return self.connection
 
     async def __aexit__(
@@ -511,8 +511,8 @@ async def test_fetch_one_takes_the_first_row_and_drops_the_rest() -> None:
                     self,
                     statement: str,
                     /,
-                    *args: Any,
-                ) -> Any:
+                    *args: object,
+                ) -> tuple[dict[str, int], ...]:
                     context.fetched.append(statement)
                     return ({"id": 1}, {"id": 2}, {"id": 3})
 

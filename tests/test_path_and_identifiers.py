@@ -1,5 +1,6 @@
 import multiprocessing
 import random
+import sys
 import uuid
 from collections.abc import Mapping, Sequence
 
@@ -20,16 +21,16 @@ class Branch(State):
 
 
 def test_path_reached_the_same_way_is_the_same_path() -> None:
-    assert Branch._.leaf is Branch._.leaf  # pyright: ignore[reportAttributeAccessIssue]
-    assert Branch._.leaf.number is Branch._.leaf.number  # pyright: ignore[reportAttributeAccessIssue]
-    assert Branch._.leaves[0] is Branch._.leaves[0]  # pyright: ignore[reportAttributeAccessIssue]
-    assert Branch._.named["a"].number is Branch._.named["a"].number  # pyright: ignore[reportAttributeAccessIssue]
+    assert Branch._.leaf is Branch._.leaf
+    assert Branch._.leaf.number is Branch._.leaf.number
+    assert Branch._.leaves[0] is Branch._.leaves[0]
+    assert Branch._.named["a"].number is Branch._.named["a"].number
 
 
 def test_paths_which_differ_are_different_paths() -> None:
-    assert Branch._.leaves[0] is not Branch._.leaves[1]  # pyright: ignore[reportAttributeAccessIssue]
-    assert Branch._.named["1"] is not Branch._.named[1]  # pyright: ignore[reportAttributeAccessIssue]
-    assert Branch._.leaf is not Branch._.leaves  # pyright: ignore[reportAttributeAccessIssue]
+    assert Branch._.leaves[0] is not Branch._.leaves[1]
+    assert Branch._.named["1"] is not Branch._.named[1]  # ty: ignore[invalid-argument-type]
+    assert Branch._.leaf is not Branch._.leaves
 
 
 def test_cached_path_reads_and_updates_every_time() -> None:
@@ -38,22 +39,22 @@ def test_cached_path_reads_and_updates_every_time() -> None:
         leaves=[Leaf(number=2), Leaf(number=3)],
         named={"a": Leaf(number=4)},
     )
-    path = Branch._.leaves[1].number  # pyright: ignore[reportAttributeAccessIssue]
+    path = Branch._.leaves[1].number
 
-    assert path(branch) == 3
-    assert Branch._.leaves[1].number(branch) == 3  # pyright: ignore[reportAttributeAccessIssue]
+    assert path(branch) == 3  # ty: ignore[not-callable]
+    assert Branch._.leaves[1].number(branch) == 3  # ty: ignore[not-callable]
 
-    updated = path(branch, 30)
+    updated = path(branch, 30)  # ty: ignore[not-callable]
 
     assert updated.leaves[1].number == 30
     assert branch.leaves[1].number == 3
-    assert Branch._.leaves[1].number(updated) == 30  # pyright: ignore[reportAttributeAccessIssue]
-    assert str(Branch._.named["a"].number) == "named[a].number"  # pyright: ignore[reportAttributeAccessIssue]
+    assert Branch._.leaves[1].number(updated) == 30  # ty: ignore[not-callable]
+    assert str(Branch._.named["a"].number) == "named[a].number"
 
 
 def test_path_still_refuses_what_is_not_an_attribute() -> None:
     with pytest.raises(AttributeError, match="has no attribute 'missing'"):
-        Branch._.missing  # noqa: B018  # pyright: ignore[reportAttributeAccessIssue]
+        Branch._.missing  # ty: ignore[missing-attribute]  # noqa: B018
 
 
 def test_random_identifier_is_a_version_four_uuid() -> None:
@@ -91,6 +92,7 @@ def test_scope_identifiers_do_not_repeat_when_random_is_reseeded() -> None:
     reason="the process has to be forked",
 )
 def test_identifiers_of_a_forked_process_do_not_continue_its_parents() -> None:
+    assert sys.platform != "win32"  # skipped there, and no context of it has a `Process`
     context = multiprocessing.get_context("fork")
     receiving, sending = context.Pipe(duplex=False)
 
@@ -99,7 +101,7 @@ def test_identifiers_of_a_forked_process_do_not_continue_its_parents() -> None:
 
     process = context.Process(target=child)
     process.start()
-    forked: list[uuid.UUID] = receiving.recv()
+    forked = receiving.recv()
     process.join()
     own: list[uuid.UUID] = [random_identifier() for _ in range(5)]
 
@@ -108,15 +110,15 @@ def test_identifiers_of_a_forked_process_do_not_continue_its_parents() -> None:
 
 
 def test_paths_reached_by_items_are_kept_up_to_a_limit() -> None:
-    leaves = Branch._.leaves  # pyright: ignore[reportAttributeAccessIssue]
+    leaves = Branch._.leaves
     paths = [leaves[index] for index in range(1_000)]
 
-    assert len(leaves.__children__) <= 256
+    assert len(leaves.__children__) <= 256  # ty: ignore[missing-attribute]
     # a path which was not kept works as well as the ones which were
     branch = Branch(
         leaf=Leaf(number=0),
         leaves=[Leaf(number=index) for index in range(1_000)],
         named={},
     )
-    assert paths[999].number(branch) == 999
+    assert paths[999].number(branch) == 999  # ty: ignore[not-callable]
     assert paths[1] is leaves[1]

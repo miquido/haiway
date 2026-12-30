@@ -12,6 +12,7 @@ from typing import (
     get_origin,
     get_type_hints,
     overload,
+    override,
     runtime_checkable,
 )
 
@@ -84,9 +85,9 @@ class AttributePathComponent(Protocol):
     @abstractmethod
     def access(
         self,
-        subject: Any,
+        subject: object,
         /,
-    ) -> Any:
+    ) -> object:
         """
         Access the property value from the subject.
 
@@ -109,10 +110,10 @@ class AttributePathComponent(Protocol):
     @abstractmethod
     def assigning(
         self,
-        subject: Any,
+        subject: object,
         /,
-        value: Any,
-    ) -> Any:
+        value: object,
+    ) -> object:
         """
         Create a new object with an updated value at this path component.
 
@@ -189,9 +190,9 @@ class PropertyAttributePathComponent:
 
     def access(
         self,
-        subject: Any,
+        subject: object,
         /,
-    ) -> Any:
+    ) -> object:
         """
         Access the property value from the subject.
 
@@ -217,10 +218,10 @@ class PropertyAttributePathComponent:
 
     def assigning(
         self,
-        subject: Any,
+        subject: object,
         /,
-        value: Any,
-    ) -> Any:
+        value: object,
+    ) -> object:
         """
         Create a new subject with an updated property value.
 
@@ -304,9 +305,9 @@ class SequenceItemAttributePathComponent:
 
     def access(
         self,
-        subject: Any,
+        subject: Any,  # noqa: ANN401 - checked below to be what the path declares
         /,
-    ) -> Any:
+    ) -> object:
         """
         Access the sequence item from the subject.
 
@@ -332,10 +333,10 @@ class SequenceItemAttributePathComponent:
 
     def assigning(
         self,
-        subject: Any,
+        subject: Any,  # noqa: ANN401 - checked below to be what the path declares
         /,
-        value: Any,
-    ) -> Any:
+        value: object,
+    ) -> object:
         """
         Create a new sequence with an updated item value.
 
@@ -409,9 +410,9 @@ class MappingItemAttributePathComponent:
 
     def access(
         self,
-        subject: Any,
+        subject: Any,  # noqa: ANN401 - checked below to be what the path declares
         /,
-    ) -> Any:
+    ) -> object:
         """
         Access the mapping item from the subject.
 
@@ -437,10 +438,10 @@ class MappingItemAttributePathComponent:
 
     def assigning(
         self,
-        subject: Any,
+        subject: Any,  # noqa: ANN401 - checked below to be what the path declares
         /,
-        value: Any,
-    ) -> Any:
+        value: object,
+    ) -> object:
         """
         Create a new mapping with an updated item value.
 
@@ -479,7 +480,7 @@ def _nominal(expected: type[Any], /) -> type[Any]:
 
 
 def _expect_subject(
-    subject: Any,
+    subject: object,
     expected: type[Any],
     component: str | int,
     /,
@@ -605,6 +606,7 @@ class AttributePath[Root, Attribute]:
         """
         return tuple(component.serialized() for component in self.__components__)
 
+    @override
     def __str__(self) -> str:
         """
         Get a string representation of this path.
@@ -622,6 +624,7 @@ class AttributePath[Root, Attribute]:
 
         return path
 
+    @override
     def __repr__(self) -> str:
         """
         Get a detailed string representation of this path.
@@ -642,7 +645,7 @@ class AttributePath[Root, Attribute]:
     def __getattr__(
         self,
         name: str,
-    ) -> Any:
+    ) -> AttributePath[Root, Any]:
         """
         Extend the path with property access to the specified attribute.
 
@@ -699,7 +702,7 @@ class AttributePath[Root, Attribute]:
     def __getitem__(
         self,
         key: str | int,
-    ) -> Any:
+    ) -> AttributePath[Root, Any]:
         """
         Extend the path with item access using the specified key.
 
@@ -853,14 +856,14 @@ class AttributePath[Root, Attribute]:
 
                     raise error from exc.cause
 
-            return updated_value
+            return updated_value  # ty: ignore[invalid-explicit-return] - made anew from the root
 
         else:
             resolved: Any = root
             for component in self.__components__:
                 resolved = component.access(resolved)
 
-            return resolved
+            return resolved  # ty: ignore[invalid-explicit-return] - typed by the path, reached dynamically
 
 
 def _segment(component: AttributePathComponent, /) -> str:
@@ -1082,7 +1085,7 @@ def _custom_attribute(
 
 class _Replaceable(Protocol):
     # `copy.replace` support - what State implements
-    def __replace__(self, **changes: Any) -> Self: ...
+    def __replace__(self, **changes: object) -> Self: ...
 
 
 def _replaceable(value: object, /) -> TypeIs[_Replaceable]:

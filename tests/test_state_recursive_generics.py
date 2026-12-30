@@ -107,15 +107,15 @@ def _identity(value: int) -> int:
     return value
 
 
-def _child(state: Any) -> Any:
+def _child(state: Any) -> Any:  # noqa: ANN401 - of a class specialized at runtime
     return state.children[0]
 
 
-def _next(state: Any) -> Any:
+def _next(state: Any) -> Any:  # noqa: ANN401 - of a class specialized at runtime
     return state.next
 
 
-def _mapped(state: Any) -> Any:
+def _mapped(state: Any) -> Any:  # noqa: ANN401 - of a class specialized at runtime
     return state.children["a"]
 
 
@@ -232,7 +232,7 @@ def test_schema_refers_to_the_class_by_anchor(shape: Shape) -> None:
 
 @shapes
 def test_schema_has_the_shape_of_the_one_declared_with_self(shape: Shape) -> None:
-    def named(schema: str, generic: Any) -> str:
+    def named(schema: str, generic: type) -> str:
         return schema.replace(generic.__name__, "Name")
 
     assert named(shape.generic[*shape.arguments].json_schema(), shape.generic) == named(
@@ -320,7 +320,7 @@ def test_self_and_the_class_with_its_parameters_are_one_attribute() -> None:
     }
     specialized: Any = MixedTree[int]
     state: Any = specialized(**payload)
-    schema: str = specialized.json_schema()
+    schema: str = specialized.json_schema()  # ty: ignore[unsound-assignment]
 
     assert type(state.by_self[0]) is specialized
     assert type(state.by_name[0]) is specialized
@@ -484,7 +484,7 @@ def test_own_parameters_of_a_variadic_generic_with_a_leading_parameter() -> None
     with pytest.raises(ValidationError):
         specialized(**invalid)
 
-    assert type(HeadAndRest(**payload).children[0]) is HeadAndRest
+    assert type(HeadAndRest(**payload).children[0]) is HeadAndRest  # ty: ignore[invalid-argument-type]
 
 
 def test_own_parameters_of_a_parameter_specification_with_a_leading_parameter() -> None:
@@ -530,7 +530,11 @@ Head = TypeVar("Head")
 Rest = TypeVarTuple("Rest")
 
 
-def _declare_variadic(name: str, parameters: Any, annotation: str) -> Any:
+def _declare_variadic(
+    name: str,
+    parameters: Any,  # noqa: ANN401 - a base made at runtime
+    annotation: str,
+) -> object:
     # declared dynamically, the self-references are what a type checker has no form for
     return types.new_class(
         name,
@@ -555,7 +559,7 @@ def _declare_variadic(name: str, parameters: Any, annotation: str) -> Any:
     ids=["trailing argument", "leading argument", "leading parameter dropped", "variadic only"],
 )
 def test_open_specializations_of_a_variadic_generic_are_refused(
-    parameters: Any,
+    parameters: object,
     reference: str,
 ) -> None:
     with pytest.raises(TypeError, match=r"Open can't be specialized within its own declaration"):

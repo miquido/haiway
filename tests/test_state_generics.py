@@ -79,7 +79,7 @@ def test_variants_share_the_attribute_names_of_their_origin() -> None:
 
 def test_specializing_with_type_variable_returns_alias() -> None:
     parameter = TypeVar("parameter")
-    alias = Box[parameter]  # pyright: ignore[reportGeneralTypeIssues]
+    alias = Box[parameter]
 
     assert isinstance(alias, GenericAlias)
     assert alias.__origin__ is Box
@@ -88,13 +88,13 @@ def test_specializing_with_type_variable_returns_alias() -> None:
 @mark.parametrize(
     "specialize",
     [
-        lambda: Pair[int],  # pyright: ignore[reportInvalidTypeArguments]
-        lambda: Box[int][str],  # pyright: ignore[reportInvalidTypeArguments]
-        lambda: State[int],  # pyright: ignore[reportInvalidTypeArguments]
+        lambda: Pair[int],  # ty: ignore[invalid-type-arguments]
+        lambda: Box[int][str],  # ty: ignore[not-subscriptable]
+        lambda: State[int],
     ],
     ids=["wrong-arity", "re-specialization", "non-generic"],
 )
-def test_invalid_specialization_is_rejected(specialize: Any) -> None:
+def test_invalid_specialization_is_rejected(specialize: Callable[[], object]) -> None:
     with raises(TypeError, match=r"specialize|type arguments"):
         specialize()
 
@@ -114,8 +114,8 @@ def test_specialization_cache_does_not_keep_dynamic_classes_alive() -> None:
 
 
 def test_specialization_with_unhashable_argument_is_not_cached() -> None:
-    first = Box[Literal[[1]]]  # pyright: ignore[reportInvalidTypeForm]
-    second = Box[Literal[[1]]]  # pyright: ignore[reportInvalidTypeForm]
+    first = Box[Literal[[1]]]  # ty: ignore[invalid-type-form]
+    second = Box[Literal[[1]]]  # ty: ignore[invalid-type-form]
 
     assert first(value=[1]).value == [1]
     assert first is not second
@@ -147,15 +147,15 @@ def test_instances_of_different_variants_are_not_equal() -> None:
 
 
 def test_variant_validates_values_against_its_arguments() -> None:
-    assert Box[int](value=5.0).value == 5  # pyright: ignore[reportArgumentType]
+    assert Box[int](value=5.0).value == 5  # ty: ignore[invalid-argument-type]
 
     with raises(ValidationError):
-        Box[int](value="x")  # pyright: ignore[reportArgumentType]
+        Box[int](value="x")  # ty: ignore[invalid-argument-type]
 
     with raises(ValidationError):
-        Box[Dog](value=Animal())  # pyright: ignore[reportArgumentType]
+        Box[Dog](value=Animal())  # ty: ignore[invalid-argument-type]
 
-    assert isinstance(Box[Dog](value=Puppy()).value, Puppy)  # pyright: ignore[reportArgumentType]
+    assert isinstance(Box[Dog](value=Puppy()).value, Puppy)
 
 
 def test_unspecialized_generic_accepts_any_value() -> None:
@@ -166,7 +166,7 @@ def test_unspecialized_generic_accepts_any_value() -> None:
 def test_updating_validates_against_arguments() -> None:
     box = Box[int](value=1)
 
-    assert box.updating(value=3.0).value == 3  # pyright: ignore[reportArgumentType]
+    assert box.updating(value=3.0).value == 3
 
     with raises(ValidationError):
         box.updating(value="x")
@@ -197,18 +197,18 @@ def test_validate_rejects_instance_of_wider_or_unrelated_variant() -> None:
 def test_nested_variant_attribute_keeps_the_provided_narrower_variant() -> None:
     dog_box = Box[Dog](value=Dog())
 
-    assert Holder(box=dog_box).box is dog_box  # pyright: ignore[reportArgumentType]
+    assert Holder(box=dog_box).box is dog_box  # ty: ignore[invalid-argument-type]
 
 
 def test_nested_variant_attribute_builds_declared_variant_from_mapping() -> None:
-    holder = Holder(box={"value": Dog()})  # pyright: ignore[reportArgumentType]
+    holder = Holder(box={"value": Dog()})  # ty: ignore[invalid-argument-type]
 
     assert type(holder.box) is Box[Animal]
 
 
 def test_nested_variant_attribute_rejects_unrelated_variant() -> None:
     with raises(ValidationError):
-        Holder(box=Box[int](value=1))  # pyright: ignore[reportArgumentType]
+        Holder(box=Box[int](value=1))  # ty: ignore[invalid-argument-type]
 
 
 # --- relation of parameters is preserved ------------------------------------
@@ -241,8 +241,8 @@ def test_nested_variant_attribute_rejects_unrelated_variant() -> None:
     ],
 )
 def test_subclass_relation_follows_parameters(
-    variant: type[Any],
-    other: type[Any],
+    variant: type[State],
+    other: type[State],
     expected: bool,
 ) -> None:
     assert issubclass(variant, other) is expected
@@ -259,43 +259,43 @@ def test_relation_is_preserved_through_nested_parameters() -> None:
     inner = Box[Dog](value=Dog())
     nested = Box[Box[Dog]](value=inner)
 
-    assert isinstance(nested, Box[Box[Animal]])  # pyright: ignore[reportArgumentType]
-    assert not isinstance(nested, Box[Box[Cat]])  # pyright: ignore[reportArgumentType]
+    assert isinstance(nested, Box[Box[Animal]])
+    assert not isinstance(nested, Box[Box[Cat]])
 
 
 def test_collections_of_variants_accept_narrower_variants() -> None:
     class Shelf(State):
         boxes: Sequence[Box[Animal]]
 
-    shelf = Shelf(boxes=[Box[Dog](value=Dog()), Box[Cat](value=Cat())])
+    shelf = Shelf(boxes=[Box[Dog](value=Dog()), Box[Cat](value=Cat())])  # ty: ignore[invalid-argument-type]
 
     assert [type(box) for box in shelf.boxes] == [Box[Dog], Box[Cat]]
 
     with raises(ValidationError, match=r"\.boxes"):
-        Shelf(boxes=[Box[int](value=1)])  # pyright: ignore[reportArgumentType]
+        Shelf(boxes=[Box[int](value=1)])  # ty: ignore[invalid-argument-type]
 
 
 def test_instance_relation_follows_parameters() -> None:
     dog_box = Box[Dog](value=Dog())
 
-    assert isinstance(dog_box, Box[Dog])  # pyright: ignore[reportArgumentType]
-    assert isinstance(dog_box, Box[Animal])  # pyright: ignore[reportArgumentType]
+    assert isinstance(dog_box, Box[Dog])
+    assert isinstance(dog_box, Box[Animal])
     assert isinstance(dog_box, Box)
-    assert not isinstance(dog_box, Box[Cat])  # pyright: ignore[reportArgumentType]
-    assert not isinstance(Box[Animal](value=Animal()), Box[Dog])  # pyright: ignore[reportArgumentType]
+    assert not isinstance(dog_box, Box[Cat])
+    assert not isinstance(Box[Animal](value=Animal()), Box[Dog])
 
 
 def test_instance_check_inspects_values_of_unspecialized_instances() -> None:
-    assert isinstance(Box(value=1), Box[int])  # pyright: ignore[reportArgumentType]
-    assert isinstance(Box(value=Dog()), Box[Animal])  # pyright: ignore[reportArgumentType]
-    assert not isinstance(Box(value="s"), Box[int])  # pyright: ignore[reportArgumentType]
-    assert not isinstance(Box(value=Animal()), Box[Dog])  # pyright: ignore[reportArgumentType]
+    assert isinstance(Box(value=1), Box[int])
+    assert isinstance(Box(value=Dog()), Box[Animal])
+    assert not isinstance(Box(value="s"), Box[int])
+    assert not isinstance(Box(value=Animal()), Box[Dog])
 
 
 def test_instance_check_of_non_specialized_state_is_nominal() -> None:
-    assert isinstance(Box[int](value=1), State)  # pyright: ignore[reportArgumentType]
-    assert not isinstance(object(), Box[int])  # pyright: ignore[reportArgumentType]
-    assert not isinstance(Holder(box=Box[Animal](value=Animal())), Box[int])  # pyright: ignore[reportArgumentType]
+    assert isinstance(Box[int](value=1), State)
+    assert not isinstance(object(), Box[int])
+    assert not isinstance(Holder(box=Box[Animal](value=Animal())), Box[int])
 
 
 @mark.parametrize(
@@ -314,11 +314,11 @@ def test_instance_check_of_non_specialized_state_is_nominal() -> None:
     ids=lambda value: getattr(value, "__name__", None) or repr(value)[:12],
 )
 def test_instance_check_of_unspecialized_instance_by_argument(
-    argument: Any,
-    good: Any,
-    bad: Any,
+    argument: object,
+    good: object,
+    bad: object,
 ) -> None:
-    variant: type[Any] = Box[argument]
+    variant: type[Any] = Box[argument]  # ty: ignore[invalid-type-form]
 
     assert isinstance(Box(value=good), variant)
     if argument is not Any:
@@ -328,7 +328,7 @@ def test_instance_check_of_unspecialized_instance_by_argument(
 def test_variant_inheriting_class_relation_is_rejected() -> None:
     with raises(TypeError, match="final"):
 
-        class Narrowed(Box[int]):  # pyright: ignore[reportGeneralTypeIssues]
+        class Narrowed(Box[int]):
             pass
 
 
@@ -369,7 +369,7 @@ def test_bounded_parameter_validates_values_against_the_argument() -> None:
     assert isinstance(Bounded[Dog](value=Puppy()).value, Puppy)
 
     with raises(ValidationError):
-        Bounded[Dog](value=Animal())
+        Bounded[Dog](value=Animal())  # ty: ignore[invalid-argument-type]
 
 
 class Bounded[T: Animal](State):
@@ -393,8 +393,8 @@ type IntAlias = int
     [Animal, Dog, Puppy, Any, Dog | Cat, Dog | Puppy, "Animal", DogAlias],
     ids=repr,
 )
-def test_bound_admits_matching_arguments(argument: Any) -> None:
-    assert Bounded[argument].__args__ == (argument,)
+def test_bound_admits_matching_arguments(argument: object) -> None:
+    assert Bounded[argument].__args__ == (argument,)  # ty: ignore[invalid-type-form]
 
 
 @mark.parametrize(
@@ -402,22 +402,23 @@ def test_bound_admits_matching_arguments(argument: Any) -> None:
     [int, object, Animal | int, None, Literal["a"], IntAlias],
     ids=repr,
 )
-def test_bound_refuses_arguments_outside_of_it(argument: Any) -> None:
+def test_bound_refuses_arguments_outside_of_it(argument: object) -> None:
     with raises(TypeError, match="is bound to 'Animal'"):
-        Bounded[argument]
+        Bounded[argument]  # ty: ignore[invalid-type-form]
 
 
 @mark.parametrize("argument", [int, str, Any, Literal["a"], Literal[1]])
-def test_constraints_admit_matching_arguments(argument: Any) -> None:
-    assert Constrained[argument].__args__ == (argument,)
+def test_constraints_admit_matching_arguments(argument: object) -> None:
+    assert Constrained[argument].__args__ == (argument,)  # ty: ignore[invalid-type-form]
 
 
 @mark.parametrize(
-    "argument", [float, bytes, bool, int | str, int | float, None, Literal[1.5], Literal[True]]
+    "argument",
+    [float, bytes, bool, int | str, int | float, None, Literal[1.5], Literal[True]],  # ty: ignore[invalid-type-form]
 )
-def test_constraints_refuse_other_arguments(argument: Any) -> None:
+def test_constraints_refuse_other_arguments(argument: object) -> None:
     with raises(TypeError, match="is constrained to 'int', 'str'"):
-        Constrained[argument]
+        Constrained[argument]  # ty: ignore[invalid-type-form]
 
 
 def test_union_bound_admits_members_and_refuses_others() -> None:
@@ -425,15 +426,15 @@ def test_union_bound_admits_members_and_refuses_others() -> None:
     assert UnionBounded[int | str].__args__ == (int | str,)
 
     with raises(TypeError, match="is bound to"):
-        UnionBounded[float]
+        UnionBounded[float]  # ty: ignore[invalid-type-arguments]
 
 
 def test_bound_violation_names_unions_as_written() -> None:
     with raises(TypeError, match=r"with 'float \| None' - 'T' is bound to 'int \| str'"):
-        UnionBounded[float | None]
+        UnionBounded[float | None]  # ty: ignore[invalid-type-arguments]
 
     with raises(TypeError, match=r"with 'collections.abc.Sequence\[int\] \| None'"):
-        UnionBounded[Sequence[int] | None]
+        UnionBounded[Sequence[int] | None]  # ty: ignore[invalid-type-arguments]
 
 
 def test_bound_of_generic_alias_argument_follows_its_origin() -> None:
@@ -444,7 +445,7 @@ def test_bound_of_generic_alias_argument_follows_its_origin() -> None:
     assert SequenceBounded[list[int]].__args__ == (list[int],)
 
     with raises(TypeError, match="is bound to"):
-        SequenceBounded[dict[str, int]]
+        SequenceBounded[dict[str, int]]  # ty: ignore[invalid-type-arguments]
 
 
 def test_bound_which_can_not_be_decided_on_classes_admits_the_argument() -> None:
@@ -454,15 +455,15 @@ def test_bound_which_can_not_be_decided_on_classes_admits_the_argument() -> None
     class Shaped[T: Shape](State):
         value: T
 
-    assert Shaped[Dog].__args__ == (Dog,)
+    assert Shaped[Dog].__args__ == (Dog,)  # ty: ignore[invalid-type-arguments]
 
 
 def test_refused_specialization_is_not_cached() -> None:
     with raises(TypeError):
-        Bounded[int]
+        Bounded[int]  # ty: ignore[invalid-type-arguments]
 
     with raises(TypeError):
-        Bounded[int]
+        Bounded[int]  # ty: ignore[invalid-type-arguments]
 
 
 def test_multiple_parameters_are_each_checked() -> None:
@@ -473,10 +474,10 @@ def test_multiple_parameters_are_each_checked() -> None:
     assert Mixed[Dog, int].__args__ == (Dog, int)
 
     with raises(TypeError, match="'A' is bound"):
-        Mixed[int, int]
+        Mixed[int, int]  # ty: ignore[invalid-type-arguments]
 
     with raises(TypeError, match="'B' is constrained"):
-        Mixed[Dog, float]
+        Mixed[Dog, float]  # ty: ignore[invalid-type-arguments]
 
 
 def test_unbounded_parameters_accept_anything() -> None:
@@ -496,7 +497,7 @@ def test_defaults_are_carried_over_to_variants() -> None:
 
 def test_variant_refuses_missing_default_its_annotation_does_not_accept() -> None:
     class MissingDefault[T](State):
-        value: T = Missing
+        value: T = Missing  # ty: ignore[invalid-assignment]
 
     assert MissingDefault().value is Missing
     with raises(TypeError, match="defaults to Missing"):
@@ -505,7 +506,7 @@ def test_variant_refuses_missing_default_its_annotation_does_not_accept() -> Non
 
 def test_variant_keeps_declared_default_of_its_origin() -> None:
     class Defaulted[T](State):
-        value: T = Default(3)
+        value: T = Default(3)  # ty: ignore[invalid-assignment]
 
     assert Defaulted[int]().value == 3
 
@@ -518,7 +519,7 @@ def test_variant_calls_factory_default_for_each_instance() -> None:
         return list(calls)
 
     class Produced[T](State):
-        value: T = Default(factory=make)
+        value: T = Default(factory=make)  # ty: ignore[invalid-assignment]
 
     assert Produced[Sequence[int]]().value == (0,)
     assert Produced[Sequence[int]]().value == (0, 1)
@@ -589,8 +590,8 @@ Local: Any = _local_state()
         (typing.ForwardRef("Forward"), "Named[Forward]"),
     ],
 )
-def test_specialization_name_spells_its_arguments(argument: Any, name: str) -> None:
-    assert Named[argument].__name__ == name
+def test_specialization_name_spells_its_arguments(argument: object, name: str) -> None:
+    assert Named[argument].__name__ == name  # ty: ignore[invalid-type-form]
 
 
 @mark.parametrize(
@@ -605,10 +606,10 @@ def test_specialization_name_spells_its_arguments(argument: Any, name: str) -> N
     ],
 )
 def test_specialization_name_spells_the_signature_of_a_parameter_specification(
-    arguments: Any,
+    arguments: object,
     name: str,
 ) -> None:
-    assert Signature[arguments].__name__ == name
+    assert Signature[arguments].__name__ == name  # ty: ignore[invalid-type-form]
 
 
 _UNBOUNDED: Any = tuple[str, ...]
@@ -628,10 +629,10 @@ _UNBOUNDED: Any = tuple[str, ...]
     ],
 )
 def test_specialization_name_spells_the_arguments_of_a_variadic_parameter(
-    arguments: Any,
+    arguments: object,
     name: str,
 ) -> None:
-    assert Variadic[arguments].__name__ == name
+    assert Variadic[arguments].__name__ == name  # ty: ignore[invalid-type-form]
 
 
 class _Held[T](State):

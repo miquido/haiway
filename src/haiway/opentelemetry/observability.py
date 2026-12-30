@@ -8,7 +8,7 @@ from logging import getLogger
 from sys import float_info
 from time import time_ns
 from traceback import format_tb
-from typing import Any, ClassVar, Final, Protocol, Self, cast, final
+from typing import Any, ClassVar, Final, Protocol, Self, final
 from uuid import UUID, uuid4
 
 from grpc import ChannelCredentials
@@ -280,7 +280,9 @@ class ScopeStore:
             method = "HTTP"  # what the conventions name a request of an unknown method
 
         route: AttributeValue | None = attributes.get("http.route")
-        self.span.update_name(f"{method} {route}" if route else str(method))
+        self.span.update_name(
+            f"{method} {route}" if route is not None and route != "" else str(method)
+        )
 
 
 def _exception_message(
@@ -333,7 +335,7 @@ def _exception_attributes(
 
 
 def _sanitized_value(
-    value: Any,
+    value: object,
     /,
 ) -> str | bool | int | float:
     # bool is a subclass of int, both are accepted as is. the type tuple is spelled
@@ -363,10 +365,7 @@ def _sanitized_sequence(
     if any(type(element) is not first_type for element in elements):
         return tuple(str(element) for element in elements)
 
-    return cast(
-        Sequence[str] | Sequence[bool] | Sequence[int] | Sequence[float],
-        tuple(elements),
-    )
+    return tuple(elements)  # ty: ignore[invalid-explicit-return] - all of the type of the first, checked above
 
 
 def _sanitized_attributes(
@@ -385,7 +384,7 @@ def _sanitized_attributes(
         elif isinstance(value, Mapping):
             # mappings are flattened into dotted keys - not part of
             # ObservabilityAttribute, yet a documented convenience of this bridge
-            for name, item in cast(Mapping[str, Any], value).items():
+            for name, item in value.items():
                 if item is None or item is Missing:
                     continue  # skip missing/empty
 
@@ -394,10 +393,10 @@ def _sanitized_attributes(
         # binary values are sequences too, but exporting them element wise would
         # be nonsense - render them like any other unsupported value instead
         elif isinstance(value, (bytes, bytearray, memoryview)):
-            sanitized[key] = str(cast(Any, value))
+            sanitized[key] = str(value)
 
         elif isinstance(value, Sequence):
-            elements: Sequence[Any] | None = _sanitized_sequence(cast(Sequence[Any], value))
+            elements: Sequence[Any] | None = _sanitized_sequence(value)
             if elements is None:
                 continue  # skip missing/empty
 
@@ -508,7 +507,7 @@ def _resolved_logger_provider(
             insecure=insecure,
             credentials=credentials,
         )
-        if endpoint
+        if endpoint is not None
         else ConsoleLogRecordExporter()
     )
     provider: LoggerProvider = LoggerProvider(
@@ -543,7 +542,7 @@ def _resolved_meter_provider(
             insecure=insecure,
             credentials=credentials,
         )
-        if endpoint
+        if endpoint is not None
         else ConsoleMetricExporter()
     )
     provider: SdkMeterProvider = SdkMeterProvider(
@@ -582,7 +581,7 @@ def _resolved_tracer_provider(
             insecure=insecure,
             credentials=credentials,
         )
-        if endpoint
+        if endpoint is not None
         else ConsoleSpanExporter()
     )
     provider: TracerProvider = TracerProvider(
@@ -723,7 +722,7 @@ class _ObservabilityAdapter:
     ) -> Mapping[str, str]:
         store: ScopeStore | None = self._scopes.get(scope.scope_id)
         if store is None:
-            return {}  # nothing to propagate for an untracked scope
+            return {}  # ty: ignore[unsound-return] - ty infers an empty literal with Unknown
 
         # injected from the scope's own context rather than the ambient one, so
         # the propagated position is the scope asking for it in all cases
@@ -745,7 +744,7 @@ class _ObservabilityAdapter:
         /,
         level: ObservabilityLevel,
         message: str,
-        *args: Any,
+        *args: object,
         exception: BaseException | None,
     ) -> None:
         if not self.level_checking(scope, level):
@@ -826,7 +825,7 @@ class _ObservabilityAdapter:
         if recording is None:
             # `kind` is typed as a literal, yet it arrives at runtime through
             # the untyped `Observability` protocol - match it as a plain string
-            match cast(str, kind):
+            match kind:
                 case "counter":
                     recording = self._meter.create_counter(name=metric, unit=resolved_unit).add
 

@@ -11,7 +11,7 @@ import random
 import weakref
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from functools import Placeholder, partial
-from types import BuiltinFunctionType, MethodType
+from types import BuiltinFunctionType, FunctionType, MethodType
 from typing import Any, Concatenate, Protocol, runtime_checkable
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -63,7 +63,7 @@ def _timeout_missing(request: str, /, retries: int) -> str:
     return request
 
 
-def _timeout_by_any_keyword(request: str, /, retries: int, **options: Any) -> str:
+def _timeout_by_any_keyword(request: str, /, retries: int, **options: Any) -> str:  # noqa: ANN401 - a signature under test
     return request
 
 
@@ -81,15 +81,15 @@ def _extra_required(request: str, /, retries: int, *, timeout: float = 1.0, log:
     return request
 
 
-def _anything(*arguments: Any, **keywords: Any) -> str:
+def _anything(*arguments: Any, **keywords: Any) -> str:  # noqa: ANN401 - a signature under test
     return ""
 
 
-def _positional_variadic(*arguments: Any, timeout: float = 1.0) -> str:
+def _positional_variadic(*arguments: Any, timeout: float = 1.0) -> str:  # noqa: ANN401 - a signature under test
     return ""
 
 
-def _variadic_named(*arguments: Any, retries: int, timeout: float = 1.0) -> str:
+def _variadic_named(*arguments: Any, retries: int, timeout: float = 1.0) -> str:  # noqa: ANN401 - a signature under test
     return ""
 
 
@@ -138,7 +138,7 @@ HANDLERS: list[tuple[str, Any, bool]] = [
     ("variadic without the name", _positional_variadic, False),
     # passed by position, retries lands in *args, so the name has no parameter left
     ("variadic with the name", _variadic_named, False),
-    ("lambda", lambda request, /, retries, *, timeout=1.0: request, True),  # pyright: ignore[reportUnknownLambdaType]
+    ("lambda", lambda request, /, retries, *, timeout=1.0: request, True),
     ("bound method", _Service().handle, True),
     ("bound method renamed", _Service().renamed, False),
     ("object", _Service(), True),
@@ -155,16 +155,16 @@ HANDLERS: list[tuple[str, Any, bool]] = [
     [param(value, accepted, id=name) for name, value, accepted in HANDLERS],
 )
 def test_protocol_functions_are_called_the_way_the_protocol_tells(
-    value: Any,
+    value: object,
     accepted: bool,
 ) -> None:
     for _ in range(2):  # read once, then answered from the cache where cached
         if accepted:
-            assert Holding(handler=value).handler is value
+            assert Holding(handler=value).handler is value  # ty: ignore[invalid-argument-type]
             continue
 
         with pytest.raises(ValidationError) as exc:
-            Holding(handler=value)
+            Holding(handler=value)  # ty: ignore[invalid-argument-type]
 
         assert str(exc.value).endswith(
             "it can't be called as Handler(request: str, /, retries: int, *, timeout: float = 1.0)"
@@ -196,7 +196,7 @@ def test_async_protocol_functions_are_checked_the_same() -> None:
 
     assert Holder(handler=_async_value).handler is _async_value
     with pytest.raises(ValidationError):
-        Holder(handler=_async_other)  # pyright: ignore[reportArgumentType]
+        Holder(handler=_async_other)  # ty: ignore[invalid-argument-type]
 
 
 class Transform[T](Protocol):
@@ -214,9 +214,9 @@ def test_generic_protocol_functions_are_checked_by_shape() -> None:
         return value
 
     assert Holder(function=identity).function is identity
-    assert Specialized[str](function=identity).function is identity  # pyright: ignore[reportArgumentType]
+    assert Specialized[str](function=identity).function is identity  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValidationError):
-        Holder(function=lambda: 0)  # pyright: ignore[reportArgumentType]
+        Holder(function=lambda: 0)
 
 
 class Forwarded(Protocol):
@@ -247,7 +247,7 @@ def test_inherited_protocol_functions_are_checked_the_same() -> None:
 
     assert Holder(handler=_exact).handler is _exact
     with pytest.raises(ValidationError):
-        Holder(handler=_renamed)  # pyright: ignore[reportArgumentType]
+        Holder(handler=_renamed)  # ty: ignore[invalid-argument-type]
 
 
 class Static(Protocol):
@@ -262,9 +262,9 @@ def test_static_protocol_functions_are_checked_without_the_instance() -> None:
     def single(value: int) -> int:
         return value
 
-    assert Holder(function=single).function is single
+    assert Holder(function=single).function is single  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValidationError):
-        Holder(function=lambda: 0)  # pyright: ignore[reportArgumentType]
+        Holder(function=lambda: 0)  # ty: ignore[invalid-argument-type]
 
 
 class Specified[**Arguments](Protocol):
@@ -282,7 +282,7 @@ def test_parameter_specification_leaves_what_follows_open() -> None:
 
     assert Holder(function=more).function is more
     with pytest.raises(ValidationError):
-        Holder(function=none)  # pyright: ignore[reportArgumentType]
+        Holder(function=none)  # ty: ignore[invalid-argument-type]
 
 
 @runtime_checkable
@@ -302,7 +302,7 @@ def test_protocols_with_more_than_a_call_are_not_functions() -> None:
         def __call__(self, extra: int) -> None: ...
 
     # checked by its members, as runtime checkable protocols always were - not by a signature
-    assert isinstance(Holder(value=Value()).value, Value)  # pyright: ignore[reportArgumentType]
+    assert isinstance(Holder(value=Value()).value, Value)  # ty: ignore[invalid-argument-type]
 
 
 def test_union_of_protocols_picks_the_one_the_function_fits() -> None:
@@ -320,7 +320,7 @@ def test_union_of_protocols_picks_the_one_the_function_fits() -> None:
 
     assert Holder(function=pair).function is pair
     with pytest.raises(ValidationError):
-        Holder(function=lambda: 0)  # pyright: ignore[reportArgumentType]
+        Holder(function=lambda: 0)  # ty: ignore[invalid-argument-type]
 
 
 def test_callable_of_coroutines_is_checked_by_its_arguments() -> None:
@@ -329,14 +329,14 @@ def test_callable_of_coroutines_is_checked_by_its_arguments() -> None:
 
     assert Holder(function=_async_value).function is _async_value
     with pytest.raises(ValidationError):
-        Holder(function=lambda: None)  # pyright: ignore[reportArgumentType]
+        Holder(function=lambda: None)  # ty: ignore[invalid-argument-type]
 
 
 def test_concatenated_callable_only_checks_what_it_tells() -> None:
     class Holder(State):
         function: Callable[Concatenate[int, ...], None]
 
-    def first(value: int, *rest: Any, flag: bool) -> None: ...
+    def first(value: int, *rest: Any, flag: bool) -> None: ...  # noqa: ANN401 - a signature under test
 
     assert Holder(function=first).function is first
 
@@ -493,7 +493,7 @@ def _calls(told: Sequence[inspect.Parameter]) -> Iterator[tuple[tuple[Any, ...],
                     )
 
 
-def _takes_every_call(value: Any, told: Sequence[inspect.Parameter]) -> bool:
+def _takes_every_call(value: Callable[..., object], told: Sequence[inspect.Parameter]) -> bool:
     for arguments, keywords in _calls(told):
         try:
             value(*arguments, **keywords)
@@ -514,7 +514,7 @@ def _protocol(told: Sequence[inspect.Parameter]) -> type[State]:
         "    value: Told\n",
         namespace,
     )
-    return namespace["Holder"]
+    return namespace["Holder"]  # ty: ignore[unsound-return]
 
 
 def test_functions_are_accepted_exactly_when_they_take_every_call_of_the_protocol() -> None:
@@ -528,7 +528,7 @@ def test_functions_are_accepted_exactly_when_they_take_every_call_of_the_protoco
             for kind, value in _variants(generator, taking):
                 expected: bool = _takes_every_call(value, told)
                 try:
-                    holder(value=value)  # pyright: ignore[reportCallIssue]
+                    holder(value=value)
                     accepted = True
 
                 except ValidationError:
@@ -555,8 +555,8 @@ def test_signatures_read_by_python_are_compared_the_same() -> None:
         taking: list[inspect.Parameter] = _random_parameters(generator)
         function: Callable[..., None] = _function(taking)
         assert nstruct.signature_fits(
-            native._parameters(tuple(inspect.signature(function).parameters.values())),  # pyright: ignore[reportPrivateUsage]
-            native._parameters(told),  # pyright: ignore[reportPrivateUsage]
+            native._parameters(tuple(inspect.signature(function).parameters.values())),  # noqa: SLF001
+            native._parameters(told),  # noqa: SLF001
             False,
         ) == _takes_every_call(function, told), (inspect.Signature(told), inspect.Signature(taking))
 
@@ -571,12 +571,12 @@ def test_signatures_read_by_python_are_compared_the_same() -> None:
         param((("a", 1, 1),), id="default of a number"),
     ],
 )
-def test_malformed_parameters_are_refused(described: Any) -> None:
+def test_malformed_parameters_are_refused(described: object) -> None:
     with pytest.raises((TypeError, ValueError)):
-        nstruct.signature_fits(described, (), False)
+        nstruct.signature_fits(described, (), False)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises((TypeError, ValueError)):
-        nstruct.signature_fits((), described, False)
+        nstruct.signature_fits((), described, False)  # ty: ignore[invalid-argument-type]
 
 
 def test_functions_of_many_parameters_are_read() -> None:
@@ -586,18 +586,18 @@ def test_functions_of_many_parameters_are_read() -> None:
     ]
     holder: type[State] = _protocol(told)
     function: Callable[..., None] = _function(told)
-    assert holder(value=function).value is function  # pyright: ignore[reportCallIssue, reportAttributeAccessIssue]
+    assert holder(value=function).value is function  # ty: ignore[missing-attribute]
     # once passed by name, the last parameter can't be passed by position
     with pytest.raises(ValidationError):
-        holder(value=partial(function, a79=0))  # pyright: ignore[reportCallIssue]
+        holder(value=partial(function, a79=0))
 
     taking_more: Callable[..., None] = _function(
         [*told, inspect.Parameter("more", inspect.Parameter.KEYWORD_ONLY)]
     )
-    assert holder(value=partial(taking_more, more=0)) is not None  # pyright: ignore[reportCallIssue]
+    assert holder(value=partial(taking_more, more=0)) is not None
     renamed: Callable[..., None] = _function([*told[:-1], told[-1].replace(name="other")])
     with pytest.raises(ValidationError):
-        holder(value=renamed)  # pyright: ignore[reportCallIssue]
+        holder(value=renamed)
 
 
 def test_replaced_code_is_read_when_validating() -> None:
@@ -628,7 +628,7 @@ class _TakingTwo(State):
 
 
 @pytest.mark.parametrize("first", [_cached_one, _cached_two])
-def test_wrappers_of_one_kind_are_told_by_what_they_wrap(first: Any) -> None:
+def test_wrappers_of_one_kind_are_told_by_what_they_wrap(first: Callable[..., int]) -> None:
     # whichever is read first, the other is read on its own - not from a cache of its kind
     for value in (first, _cached_two if first is _cached_one else _cached_one):
         if value is _cached_two:
@@ -646,9 +646,9 @@ def test_static_methods_held_are_told_by_what_they_wrap() -> None:
     def one(first: int) -> int:
         return first
 
-    assert _TakingTwo(function=staticmethod(two)).function is not None  # pyright: ignore[reportArgumentType]
+    assert _TakingTwo(function=staticmethod(two)).function is not None
     with pytest.raises(ValidationError):
-        _TakingTwo(function=staticmethod(one))  # pyright: ignore[reportArgumentType]
+        _TakingTwo(function=staticmethod(one))  # ty: ignore[invalid-argument-type]
 
 
 def test_partials_giving_names_twice_are_told_each_on_its_own() -> None:
@@ -660,16 +660,16 @@ def test_partials_giving_names_twice_are_told_each_on_its_own() -> None:
 
     # a partial of a partial, both passing keywords - each read with its own
     inner_taking = partial(three, third=1)
-    inner_taking.kept = True  # an attribute of its own keeps functools from merging them
+    inner_taking.kept = True  # an attribute of its own keeps functools from merging them  # ty: ignore[missing-attribute]
     inner_refused = partial(two, third=1)
-    inner_refused.kept = True
+    inner_refused.kept = True  # ty: ignore[missing-attribute]
     taking = partial(inner_taking, fourth=1)
     refused = partial(inner_refused, fourth=1)
     assert taking.func is inner_taking
     assert refused.func is inner_refused
     assert _TakingTwo(function=taking).function is taking
     with pytest.raises(ValidationError):
-        _TakingTwo(function=refused)
+        _TakingTwo(function=refused)  # ty: ignore[invalid-argument-type]
 
     assert _TakingTwo(function=taking).function is taking
 
@@ -678,7 +678,7 @@ class _Signed:
     def __init__(self, signature: inspect.Signature) -> None:
         self.__signature__ = signature
 
-    def __call__(self, *arguments: Any) -> int:
+    def __call__(self, *arguments: Any) -> int:  # noqa: ANN401 - a signature under test
         return 0
 
 
@@ -687,12 +687,12 @@ def test_objects_with_signatures_of_their_own_are_told_each_on_its_own() -> None
         [inspect.Parameter(name, inspect.Parameter.POSITIONAL_ONLY) for name in ("a", "b")]
     )
     one = inspect.Signature([inspect.Parameter("a", inspect.Parameter.POSITIONAL_ONLY)])
-    assert _TakingTwo(function=_Signed(two)) is not None  # pyright: ignore[reportArgumentType]
-    assert _TakingTwo(function=_Signed(one)) is not None  # pyright: ignore[reportArgumentType]
+    assert _TakingTwo(function=_Signed(two)) is not None
+    assert _TakingTwo(function=_Signed(one)) is not None
 
 
 @pytest.mark.parametrize("mock", [Mock, MagicMock, AsyncMock], ids=["mock", "magic", "async"])
-def test_mocks_are_taken_for_any_function(mock: type[Any]) -> None:
+def test_mocks_are_taken_for_any_function(mock: Callable[[], Mock]) -> None:
     value: Any = mock()
     assert Holding(handler=value).handler is value
     assert _TakingTwo(function=value).function is value
@@ -740,7 +740,7 @@ def test_decorated_functions_are_taken_as_what_they_decorate(
 
 
 def _completes_every_call(
-    value: Any,
+    value: Callable[..., object],
     told: Sequence[inspect.Parameter],
     taking: Sequence[inspect.Parameter],
 ) -> bool:
@@ -794,7 +794,7 @@ def _open_protocol(told: Sequence[inspect.Parameter]) -> type[State]:
         "    value: Told[...]\n",
         namespace,
     )
-    return namespace["Holder"]
+    return namespace["Holder"]  # ty: ignore[unsound-return]
 
 
 def test_functions_are_accepted_exactly_when_they_complete_every_call_of_an_open_protocol() -> None:
@@ -812,7 +812,7 @@ def test_functions_are_accepted_exactly_when_they_complete_every_call_of_an_open
             for kind, value in _variants(generator, taking):
                 expected: bool = _completes_every_call(value, told, taking)
                 try:
-                    holder(value=value)  # pyright: ignore[reportCallIssue]
+                    holder(value=value)
                     accepted = True
 
                 except ValidationError:
@@ -854,9 +854,12 @@ def _random_keywords(
     return dict.fromkeys(chosen, 0)
 
 
-def _random_callee(generator: random.Random, parameters: list[inspect.Parameter]) -> Any:
+def _random_callee(
+    generator: random.Random,
+    parameters: list[inspect.Parameter],
+) -> Callable[..., object]:
     # what the partial calls in the end - read from its code, or by inspect
-    variants: list[tuple[str, Any]] = [
+    variants: list[tuple[str, Callable[..., object]]] = [
         (kind, value)
         for kind, value in _variants(generator, parameters)
         if not isinstance(value, partial)
@@ -864,7 +867,7 @@ def _random_callee(generator: random.Random, parameters: list[inspect.Parameter]
     return generator.choice(variants)[1]
 
 
-def _random_partial(generator: random.Random, parameters: list[inspect.Parameter]) -> Any:
+def _random_partial(generator: random.Random, parameters: list[inspect.Parameter]) -> object:
     positional: int = sum(
         parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
         for parameter in parameters
@@ -910,7 +913,7 @@ def test_partials_are_accepted_exactly_when_they_take_every_call_of_the_protocol
             )
             expected: bool = _takes_every_call(value, told)
             try:
-                holder(value=value)  # pyright: ignore[reportCallIssue]
+                holder(value=value)
                 accepted = True
 
             except ValidationError:
@@ -953,8 +956,8 @@ def test_placeholders_are_given_by_the_call_first() -> None:
     class TakingNone(State):
         function: Callable[[], None]
 
-    holed = partial(pair, Placeholder, 1)
-    assert TakingOne(function=holed).function is holed
+    holed = partial(pair, Placeholder, 1)  # ty: ignore[invalid-argument-type]
+    assert TakingOne(function=holed).function is holed  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValidationError):
         TakingNone(function=holed)
 
@@ -966,7 +969,7 @@ def test_placeholders_are_given_by_the_call_first() -> None:
         function: Named
 
     with pytest.raises(ValidationError):
-        TakingNamed(function=holed)
+        TakingNamed(function=holed)  # ty: ignore[invalid-argument-type]
 
 
 def test_placeholders_within_variadic_arguments_are_given_by_the_call() -> None:
@@ -981,7 +984,7 @@ def test_placeholders_within_variadic_arguments_are_given_by_the_call() -> None:
     class TakingNone(State):
         function: Callable[[], Any]
 
-    for value in (partial(variadic, 1, Placeholder, 3), partial(Constructed, 1, Placeholder, 3)):
+    for value in (partial(variadic, 1, Placeholder, 3), partial(Constructed, 1, Placeholder, 3)):  # ty: ignore[invalid-argument-type]
         assert TakingOne(function=value).function is value
         with pytest.raises(ValidationError):
             TakingNone(function=value)
@@ -991,56 +994,56 @@ def test_many_placeholders_are_read() -> None:
     # more holes than the stack buffer of the extension holds - read into an allocated one
     arguments: list[Any] = [Placeholder] * 30 + [0]
     value = partial(_holed_function(31), *arguments)
-    assert _taking_positional(30)(value=value) is not None  # pyright: ignore[reportCallIssue]
+    assert _taking_positional(30)(value=value) is not None
     with pytest.raises(ValidationError):
-        _taking_positional(29)(value=value)  # pyright: ignore[reportCallIssue]
+        _taking_positional(29)(value=value)
 
     with pytest.raises(ValidationError):
-        _taking_positional(31)(value=value)  # pyright: ignore[reportCallIssue]
+        _taking_positional(31)(value=value)
 
     rest: inspect.Parameter = inspect.Parameter("rest", inspect.Parameter.VAR_POSITIONAL)
     variadic = partial(_function([rest]), *arguments)
-    assert _taking_positional(30)(value=variadic) is not None  # pyright: ignore[reportCallIssue]
+    assert _taking_positional(30)(value=variadic) is not None
     with pytest.raises(ValidationError):
-        _taking_positional(29)(value=variadic)  # pyright: ignore[reportCallIssue]
+        _taking_positional(29)(value=variadic)
 
 
 def test_partials_around_partials_fill_their_placeholders_first() -> None:
     def three(first: int, second: int, third: int, /) -> None: ...
 
-    inner = partial(three, Placeholder, Placeholder, 3)
-    inner.kept = True
-    filled = partial(inner, 1)  # fills the first hole, leaving the second to the call
+    inner = partial(three, Placeholder, Placeholder, 3)  # ty: ignore[invalid-argument-type]
+    inner.kept = True  # ty: ignore[missing-attribute]
+    filled = partial(inner, 1)  # fills the first hole, leaving the second to the call  # ty: ignore[too-many-positional-arguments]
     assert filled.func is inner
-    assert _taking_positional(1)(value=filled) is not None  # pyright: ignore[reportCallIssue]
+    assert _taking_positional(1)(value=filled) is not None
     with pytest.raises(ValidationError):
-        _taking_positional(0)(value=filled)  # pyright: ignore[reportCallIssue]
+        _taking_positional(0)(value=filled)
 
-    full = partial(inner, 1, 2)
-    assert _taking_positional(0)(value=full) is not None  # pyright: ignore[reportCallIssue]
+    full = partial(inner, 1, 2)  # ty: ignore[too-many-positional-arguments]
+    assert _taking_positional(0)(value=full) is not None
     with pytest.raises(ValidationError):
-        _taking_positional(1)(value=full)  # pyright: ignore[reportCallIssue]
+        _taking_positional(1)(value=full)
 
-    holed = partial(inner, Placeholder, 2)  # its own hole, filling the inner one
-    assert _taking_positional(1)(value=holed) is not None  # pyright: ignore[reportCallIssue]
+    holed = partial(inner, Placeholder, 2)  # its own hole, filling the inner one  # ty: ignore[too-many-positional-arguments]
+    assert _taking_positional(1)(value=holed) is not None
 
 
 def test_partials_of_their_own_kind_are_read_by_python() -> None:
-    class Partial(partial):  # pyright: ignore[reportMissingTypeArgument, reportUntypedBaseClass]
+    class Partial(partial):  # ty: ignore[missing-type-argument]
         pass
 
     def pair(first: int, second: int, /) -> None: ...
 
     value: Any = Partial(pair, 1)
-    assert _taking_positional(1)(value=value) is not None  # pyright: ignore[reportCallIssue]
+    assert _taking_positional(1)(value=value) is not None
     with pytest.raises(ValidationError):
-        _taking_positional(2)(value=value)  # pyright: ignore[reportCallIssue]
+        _taking_positional(2)(value=value)
 
 
 # --- cached signatures are keyed by their owner, never by a lookalike ------------------------
 
 
-class _Compiled(weakref.ref):  # pyright: ignore[reportMissingTypeArgument]
+class _Compiled(weakref.ref):  # ty: ignore[missing-type-argument]
     # a C callable exposing its own code, as Cython functions do - all of its class share one
     # __call__ of C, yet each accepts its own parameters
     __slots__ = ("__annotations__", "__code__", "__defaults__", "__kwdefaults__", "__name__")
@@ -1053,7 +1056,7 @@ class _Referred:
 _REFERRED = _Referred()
 
 
-def _compiled(function: Callable[..., Any], /) -> Any:
+def _compiled(function: FunctionType, /) -> Any:  # noqa: ANN401 - callable by its base in C only
     compiled: Any = _Compiled(_REFERRED)
     compiled.__code__ = function.__code__
     compiled.__defaults__ = None
@@ -1198,14 +1201,14 @@ def test_what_is_read_once_is_what_is_read_each_time() -> None:
     corpus: list[Any] = _corpus()
     assert len(corpus) > 3000
     for seed in range(3):
-        native._READ.clear()  # pyright: ignore[reportPrivateUsage]
+        native._READ.clear()  # noqa: SLF001
         shuffled: list[Any] = list(corpus)
         random.Random(seed).shuffle(shuffled)
         for value in shuffled:
             native.parameters(value)
 
         for value in shuffled:
-            assert native.parameters(value) == native._read(value), value  # pyright: ignore[reportPrivateUsage]
+            assert native.parameters(value) == native._read(value), value  # noqa: SLF001
 
 
 class _TakingOne(State):
@@ -1256,30 +1259,30 @@ def test_names_given_by_position_already_are_refused_by_open_protocols() -> None
     class Holder(State):
         value: Told[...]
 
-    def taking(a: int, **keywords: Any) -> None: ...
+    def taking(a: int, **keywords: Any) -> None: ...  # noqa: ANN401 - a signature under test
 
     # once `a` is passed by position, the partial can't pass `a` by name - not even to `**keywords`
     with pytest.raises(ValidationError):
-        Holder(value=partial(taking, 0))  # pyright: ignore[reportArgumentType]
+        Holder(value=partial(taking, 0))  # ty: ignore[invalid-argument-type]
 
     assert Holder(value=taking).value is taking
 
 
 def test_partials_given_names_which_are_not_strings_are_refused() -> None:
-    def taking(first: int, **keywords: Any) -> None: ...
+    def taking(first: int, **keywords: Any) -> None: ...  # noqa: ANN401 - a signature under test
 
     value = partial(taking)
-    value.keywords[1] = 0  # pyright: ignore[reportArgumentType]
+    value.keywords[1] = 0  # ty: ignore[invalid-assignment]
     with pytest.raises(TypeError):
         value(0)
 
     with pytest.raises(ValidationError):
-        _TakingOne(function=value)  # pyright: ignore[reportArgumentType]
+        _TakingOne(function=value)
 
 
 def test_partials_made_to_call_themselves_are_refused() -> None:
     value = partial(_two, 0)
-    value.__setstate__((value, (), {}, None))
+    value.__setstate__((value, (), {}, None))  # ty: ignore[missing-attribute]
     assert value.func is value
     with pytest.raises(ValidationError):
         _TakingOne(function=value)
@@ -1296,7 +1299,7 @@ class _Forwarding[**P](Protocol):
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> None: ...
 
 
-def _variadic[*Ts]() -> Any:
+def _variadic[*Ts]() -> object:
     return Callable[[int, *Ts], None]
 
 
@@ -1312,7 +1315,7 @@ def _variadic[*Ts]() -> Any:
         (_Forwarding[...], None),
     ],
 )
-def test_callable_signature_is_read(annotation: Any, expected: tuple[int, bool] | None) -> None:
+def test_callable_signature_is_read(annotation: object, expected: tuple[int, bool] | None) -> None:
     signature: FunctionSignature | None = FunctionAttribute(base=annotation).signature
     if expected is None:
         assert signature is None

@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
+from typing import Any, override
 from uuid import UUID
 
 from opentelemetry import metrics, trace
@@ -20,7 +20,14 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import ProxyTracerProvider, SpanContext, SpanKind, StatusCode, Tracer
 from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises
 
-from haiway import Observability, ObservabilityLevel, ObservabilityLink, ScopeKind, ctx
+from haiway import (
+    Observability,
+    ObservabilityLevel,
+    ObservabilityLink,
+    ObservabilityMetricKind,
+    ScopeKind,
+    ctx,
+)
 from haiway.context.identifier import ContextIdentifier
 from haiway.opentelemetry import OpenTelemetry, OpenTelemetryException, observability
 from tests.opentelemetry_helpers import in_memory_spans, isolated_configuration
@@ -260,7 +267,7 @@ async def test_heterogeneous_sequence_attribute_is_preserved(
     # the defensive path for values arriving from untyped call sites.
     mixed: Mapping[str, Any] = {"mixed": ["a", 1, True]}
     async with ctx.scope("attributed", observability=OpenTelemetry.observability()):
-        ctx.record_info(attributes=mixed)
+        ctx.record_info(attributes=mixed)  # ty: ignore[invalid-argument-type]
 
     span = _named(spans, "attributed")
     assert span.attributes is not None
@@ -306,11 +313,11 @@ def _instruments(
     reader: InMemoryMetricReader,
     /,
     name: str,
-) -> Sequence[tuple[str, tuple[int, ...]]]:
+) -> Sequence[tuple[str | None, tuple[int, ...]]]:
     data = reader.get_metrics_data()
     assert data is not None
     return [
-        (metric.unit, tuple(point.count for point in metric.data.data_points))  # pyright: ignore
+        (metric.unit, tuple(point.count for point in metric.data.data_points))  # ty: ignore[missing-union-attribute]
         for resource in data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
@@ -326,12 +333,12 @@ def _points(
     data = reader.get_metrics_data()
     assert data is not None
     return [
-        point.value  # pyright: ignore
+        point.value  # ty: ignore[missing-union-attribute]
         for resource in data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
         if metric.name == name
-        for point in metric.data.data_points  # pyright: ignore
+        for point in metric.data.data_points
     ]
 
 
@@ -394,8 +401,8 @@ async def test_unsupported_metric_kind_is_skipped(
     # `Observability` protocol - an unrecognized one must not be cached as a
     # missing instrument, which would break every later recording as well
     async with ctx.scope("metered", observability=OpenTelemetry.observability()):
-        ctx.record_info(metric="latency", value=1, unit="ms", kind="summary")  # pyright: ignore[reportArgumentType]
-        ctx.record_info(metric="latency", value=2, unit="ms", kind="summary")  # pyright: ignore[reportArgumentType]
+        ctx.record_info(metric="latency", value=1, unit="ms", kind="summary")  # ty: ignore[invalid-argument-type]
+        ctx.record_info(metric="latency", value=2, unit="ms", kind="summary")  # ty: ignore[invalid-argument-type]
         ctx.record_info(metric="latency", value=3, unit="ms", kind="histogram")
 
     assert _instruments(metrics_reader, "latency") == [("ms", (1,))]
@@ -494,9 +501,9 @@ def test_configure_adopts_already_installed_providers(monkeypatch: MonkeyPatch) 
 
     # adoption installs no providers of its own, but has to retain the existing
     # ones so force_flush and shutdown still reach spans and metrics
-    assert OpenTelemetry._tracer_provider is installed_tracing
-    assert OpenTelemetry._meter_provider is installed_metering
-    assert OpenTelemetry._logger_provider is installed_logging
+    assert OpenTelemetry._tracer_provider is installed_tracing  # noqa: SLF001
+    assert OpenTelemetry._meter_provider is installed_metering  # noqa: SLF001
+    assert OpenTelemetry._logger_provider is installed_logging  # noqa: SLF001
 
 
 def test_configure_installs_providers_missing_from_a_partial_setup(
@@ -518,14 +525,14 @@ def test_configure_installs_providers_missing_from_a_partial_setup(
         raise AssertionError("an already installed logger provider must not be replaced")
 
     # the fakes have to behave like the real slots, which reflect what was set
-    def get_tracer_provider() -> Any:
+    def get_tracer_provider() -> object:
         return tracing
 
     def set_tracer_provider(provider: TracerProvider) -> None:
         nonlocal tracing
         tracing = provider
 
-    def get_meter_provider() -> Any:
+    def get_meter_provider() -> object:
         return metering
 
     def set_meter_provider(provider: MeterProvider) -> None:
@@ -548,18 +555,18 @@ def test_configure_installs_providers_missing_from_a_partial_setup(
         )
 
         # the externally configured signal is adopted...
-        assert OpenTelemetry._logger_provider is installed_logging
+        assert OpenTelemetry._logger_provider is installed_logging  # noqa: SLF001
         # ...while the missing ones get exporting providers of their own
         assert isinstance(tracing, TracerProvider)
         assert isinstance(metering, MeterProvider)
-        assert OpenTelemetry._tracer_provider is tracing
-        assert OpenTelemetry._meter_provider is metering
+        assert OpenTelemetry._tracer_provider is tracing  # noqa: SLF001
+        assert OpenTelemetry._meter_provider is metering  # noqa: SLF001
 
     finally:
-        if isinstance(tracing, TracerProvider):
+        if isinstance(tracing, TracerProvider):  # ty: ignore[redundant-condition-strict] - the finally also follows a failed assert
             tracing.shutdown()
 
-        if isinstance(metering, MeterProvider):
+        if isinstance(metering, MeterProvider):  # ty: ignore[redundant-condition-strict] - the finally also follows a failed assert
             metering.shutdown()
 
 
@@ -581,7 +588,7 @@ def test_configure_puts_service_details_into_the_exported_resource(
 
     tracing: Any = ProxyTracerProvider()
 
-    def get_tracer_provider() -> Any:
+    def get_tracer_provider() -> object:
         return tracing
 
     def set_tracer_provider(provider: TracerProvider) -> None:
@@ -613,7 +620,7 @@ def test_configure_puts_service_details_into_the_exported_resource(
         assert span.resource.attributes["deployment.environment.name"] == "staging"
 
     finally:
-        if isinstance(tracing, TracerProvider):
+        if isinstance(tracing, TracerProvider):  # ty: ignore[redundant-condition-strict] - the finally also follows a failed assert
             tracing.shutdown()
 
 
@@ -630,7 +637,7 @@ def test_configure_releases_providers_it_could_not_install(
     installed_metering = NoOpMeterProvider()
     built: list[MeterProvider] = []
 
-    def get_meter_provider() -> Any:
+    def get_meter_provider() -> object:
         return installed_metering
 
     def set_meter_provider(provider: MeterProvider) -> None:
@@ -651,10 +658,10 @@ def test_configure_releases_providers_it_could_not_install(
 
     # nothing is retained for a slot this integration does not own, so flushing
     # and shutting down never act on a provider telemetry does not reach
-    assert OpenTelemetry._meter_provider is None
+    assert OpenTelemetry._meter_provider is None  # noqa: SLF001
     # and the provider built for it is released instead of leaking its exporters
     assert len(built) == 1
-    assert built[0]._shutdown is True
+    assert built[0]._shutdown is True  # noqa: SLF001
     assert any(record.levelname == "ERROR" for record in caplog.records)
 
 
@@ -685,11 +692,11 @@ def test_environment_endpoint_selects_otlp_exporters(monkeypatch: MonkeyPatch) -
         )
 
         assert isinstance(tracing, TracerProvider)
-        processors = tracing._active_span_processor._span_processors
-        assert isinstance(processors[0].span_exporter, OTLPSpanExporter)
+        processors = tracing._active_span_processor._span_processors  # noqa: SLF001
+        assert isinstance(processors[0].span_exporter, OTLPSpanExporter)  # ty: ignore[missing-attribute]
 
     finally:
-        if isinstance(tracing, TracerProvider):
+        if isinstance(tracing, TracerProvider):  # ty: ignore[redundant-condition-strict] - the finally also follows a failed assert
             tracing.shutdown()
 
 
@@ -1108,14 +1115,14 @@ async def test_telemetry_is_attributed_to_the_library_not_the_service(
 
     def get_tracer(name: str, *args: object, **kwargs: object) -> Tracer:
         requested.append(name)
-        return stubbed(name, *args, **kwargs)
+        return stubbed(name, *args, **kwargs)  # ty: ignore[invalid-argument-type] - forwarded as given
 
     monkeypatch.setattr(trace, "get_tracer", get_tracer)
     async with ctx.scope("scoped", observability=OpenTelemetry.observability()):
         ctx.log_info("hello")
 
     assert requested == ["haiway"]
-    assert logs.get_finished_logs()[0].instrumentation_scope.name == "haiway"
+    assert logs.get_finished_logs()[0].instrumentation_scope.name == "haiway"  # ty: ignore[missing-union-attribute]
 
 
 @mark.asyncio
@@ -1330,6 +1337,7 @@ async def test_exception_which_fails_to_render_does_not_fail_the_scope(
     logs: InMemoryLogRecordExporter,
 ) -> None:
     class Unprintable(Exception):
+        @override
         def __str__(self) -> str:
             raise RuntimeError("no representation")
 
@@ -1412,7 +1420,7 @@ async def test_recordings_below_the_level_never_reach_the_adapter(
         /,
         level: ObservabilityLevel,
         message: str,
-        *args: Any,
+        *args: object,
         exception: BaseException | None,
     ) -> None:
         reached.append(f"log {level.name}")
@@ -1437,7 +1445,7 @@ async def test_recordings_below_the_level_never_reach_the_adapter(
         metric: str,
         value: float | int,
         unit: str | None,
-        kind: Any,
+        kind: ObservabilityMetricKind,
         attributes: Mapping[str, Any],
     ) -> None:
         reached.append(f"metric {level.name}")

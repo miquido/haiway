@@ -15,7 +15,7 @@ from contextlib import suppress
 from errno import ENOENT, ENOTDIR
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Final, Literal, Protocol, final, overload, runtime_checkable
+from typing import Any, Final, Literal, Protocol, final, runtime_checkable
 
 from haiway.attributes import State
 from haiway.helpers._directories import (
@@ -185,7 +185,7 @@ class FileAccess(Protocol):
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> None:
+    ) -> bool | None:
         """
         Exit the file context and clean up resources.
         Parameters
@@ -229,21 +229,6 @@ class File(State):
     implementations, which are injected when the file is opened.
     """
 
-    @overload
-    @classmethod
-    async def read(
-        cls,
-        *,
-        start: int = 0,
-        length: int | None = None,
-    ) -> bytes: ...
-    @overload
-    async def read(
-        self,
-        *,
-        start: int = 0,
-        length: int | None = None,
-    ) -> bytes: ...
     @statemethod
     async def read(
         self,
@@ -280,19 +265,6 @@ class File(State):
             length=length,
         )
 
-    @overload
-    @classmethod
-    async def write(
-        cls,
-        content: bytes,
-        /,
-    ) -> None: ...
-    @overload
-    async def write(
-        self,
-        content: bytes,
-        /,
-    ) -> None: ...
     @statemethod
     async def write(
         self,
@@ -901,19 +873,6 @@ class Directory(State):
     nested directory, so a custom backend stays in use across a whole subtree.
     """
 
-    @overload
-    @classmethod
-    async def traverse(
-        cls,
-        /,
-        recursive: bool = False,
-    ) -> Sequence[FileAccess | Directory]: ...
-    @overload
-    async def traverse(
-        self,
-        /,
-        recursive: bool = False,
-    ) -> Sequence[FileAccess | Directory]: ...
     @statemethod
     async def traverse(
         self,
@@ -937,25 +896,6 @@ class Directory(State):
             accessing=self._accessing,
         )
 
-    @overload
-    @classmethod
-    def access(  # pyright: ignore[reportInconsistentOverload]
-        cls,
-        name: str,
-        *,
-        create: bool = False,
-        exclusive: bool = False,
-        mode: int = 0o600,
-    ) -> FileAccess: ...
-    @overload
-    def access(
-        self,
-        name: str,
-        *,
-        create: bool = False,
-        exclusive: bool = False,
-        mode: int = 0o600,
-    ) -> FileAccess: ...
     @statemethod
     def access(
         self,
@@ -1059,23 +999,6 @@ class Files(State):
     custom adapters.
     """
 
-    @overload
-    @classmethod
-    async def traverse(
-        cls,
-        /,
-        path: Path | str,
-        *,
-        recursive: bool = False,
-    ) -> Sequence[FileAccess | Directory]: ...
-    @overload
-    async def traverse(
-        self,
-        /,
-        path: Path | str,
-        *,
-        recursive: bool = False,
-    ) -> Sequence[FileAccess | Directory]: ...
     @statemethod
     async def traverse(
         self,
@@ -1103,27 +1026,6 @@ class Files(State):
             accessing=self._accessing,
         )
 
-    @overload
-    @classmethod
-    def access(  # pyright: ignore[reportInconsistentOverload]
-        cls,
-        /,
-        path: Path | str,
-        *,
-        create: bool = False,
-        exclusive: bool = False,
-        mode: int = 0o600,
-    ) -> FileAccess: ...
-    @overload
-    def access(
-        self,
-        /,
-        path: Path | str,
-        *,
-        create: bool = False,
-        exclusive: bool = False,
-        mode: int = 0o600,
-    ) -> FileAccess: ...
     @statemethod
     def access(
         self,

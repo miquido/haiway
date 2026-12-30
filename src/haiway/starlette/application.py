@@ -19,7 +19,7 @@ def application(
     routes: Sequence[BaseRoute] = (),
     middleware: Iterable[Middleware] = (),
     exception_handler: ExceptionHandler | None = None,
-    **extra: Any,
+    **extra: Any,  # noqa: ANN401 - passed as they are to the constructor of the library
 ) -> Starlette:
     """Prepare a Starlette application handling requests within Haiway contexts.
 

@@ -4,11 +4,12 @@ Haiway is a Python framework helping to build high-quality codebases. It focuses
 
 ## Development Toolchain
 
-- Python: 3.15 only (`.python-version`) - ruff and pyright target 3.15, CI tests 3.15. The free-threaded build is not supported yet, but the native code has to stay ready for it (see below)
+- Python: 3.15 only (`.python-version`) - ruff and ty target 3.15, CI tests 3.15. The free-threaded build is not supported yet, but the native code has to stay ready for it (see below)
 - uv: pinned to 0.14.0 (`[tool.uv] required-version`, `UV_VERSION` in `Makefile`)
 - Virtualenv: managed by uv at `./.venv`; `uv sync` installs every dependency group and integration extra it needs. Run tools through make targets or `uv run`, no activation required. Where a free-threaded 3.15t is installed, uv can resolve `.python-version` to it when it creates a fresh environment (a new worktree, `.venv-asan`), even with `UV_PYTHON=3.15`. Check that `uv run python -c "import sysconfig; print(sysconfig.get_config_var('Py_GIL_DISABLED'))"` prints `0`; if it does not, recreate the environment with `UV_PYTHON` set to the absolute path of the GIL interpreter (e.g. `/opt/homebrew/bin/python3.15`)
 - Formatting: Ruff formatter (`make format`), no other formatter
-- Linters/Type-checkers: Ruff, Bandit, Pyright (strict). Run via `make lint`
+- Linters/Type-checkers: Ruff, Bandit, ty (every rule an error, strict analysis, `src`, `tests` and `benchmarks` checked for darwin, linux and win32). Run via `make lint`. ty has no rule for missing or loose annotations - ruff `ANN` requires them and refuses `Any`
+- Suppressions: fix the code first. What is left is a line-level `# ty: ignore[rule]` or `# noqa: RULE` with the reason, which only a test passing a wrong value on purpose may leave out - never a blanket one, and never a ty rule disabled in `pyproject.toml` short of a proven false positive with its issue linked. `# noqa: SLF001` marks access between the modules of haiway, and to the internals a test verifies, and needs no reason. An unused one is an error. `typing.cast` is banned, it is evaluated on each call
 - Tests: using pytest, run using `make test` or targeted `pytest tests/test_...::test_...`
 - Memory safety: `make sanitize` builds the native extension with AddressSanitizer and UBSan, runs the suite against it and rebuilds it the usual way (CI runs it on Linux). Use a separate environment for it (`UV_PROJECT_ENVIRONMENT=.venv-asan`). `HAIWAY_FUZZ_ROUNDS` lengthens the JSON fuzz of `tests/test_native_memory.py`. Any change of the C code has to pass it
 - Native coverage: `make coverage-native` builds the extension with `--coverage`, runs the suite (or `ARGS`), prints the line coverage per C file and leaves the annotated sources (`#####` marks a line never run) in `build/coverage`. Paths it finds unreached go to `tests/test_native_paths.py`
@@ -95,7 +96,10 @@ Apply to every design decision, new or changed code, and review:
 - Linting/type gates must be clean: `make format` then `make lint`
 - Mirror package layout in `tests/`; colocate new tests alongside features and prefer `pytest` parametrization over loops.
 - Test async flows with `pytest.mark.asyncio`; use `ctx.scope` in tests to isolate state and avoid leaking globals.
-- Use `pyright`-style type assertions (e.g., `reveal_type`) only locally and delete them before committing.
+- `reveal_type` is for local use, delete it before committing. The types users rely on are asserted with `assert_type` in `tests/test_*_typing.py` - extend them with the public surface.
+- Tests and benchmarks are checked as strictly as `src`. A value of a wrong type given on purpose takes a `# ty: ignore[rule]` where it is given; `# noqa: ANN401` is for a value which is genuinely dynamic.
+- Type a method called on a State through `@statemethod`. One with type parameters of its own or with overloads needs `@statemethod[Protocol]`, the protocol declaring its calls - a type checker loses those through a decorator - along with a typing test, as the method is not checked against the protocol.
+- A State which declares attributes is `@final` - the runtime refuses to inherit from it, the decorator tells the type checker.
 
 ### Self-verification
 
@@ -128,7 +132,7 @@ Apply to every design decision, new or changed code, and review:
 ## Contribution Checklist
 
 - Build: `make format` succeeds
-- Quality: `make lint` is clean (Ruff, Bandit, Pyright strict)
+- Quality: `make lint` is clean (Ruff, Bandit, ty)
 - Tests: `make test` passes, add/update tests if behavior changes
-- Types: strict, no ignores, no loosening of typing
+- Types: strict, no loosening of typing, no ignores beyond what Suppressions allows
 - API surface: update `src/haiway/__init__.py` for core exports or the relevant integration subpackage exports for optional packages, and update docs if needed

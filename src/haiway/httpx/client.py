@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from types import TracebackType
-from typing import Any, Self, final
+from typing import Any, Self, final, override
 
 from httpx2 import (
     URL,
@@ -138,7 +138,7 @@ class HTTPXClient:
         timeout: float = 5,
         follow_redirects: bool = False,
         max_redirects: int = 20,
-        **extra: Any,
+        **extra: Any,  # noqa: ANN401 - passed as they are to the constructor of the library
     ) -> None:
         def prepare_client() -> AsyncClient:
             return AsyncClient(
@@ -420,14 +420,17 @@ class _ResponseStream(AsyncGenerator[bytes]):
                 # connection error, so closing is translated as well
                 raise _streaming_error(self._response, exc) from exc
 
+    @override
     def __aiter__(self) -> Self:
         return self
 
     # handing over the awaitable of the generator itself, rather than a coroutine
     # awaiting it - a frame less on every chunk, nothing runs until it is awaited
+    @override
     def __anext__(self) -> Coroutine[Any, Any, bytes]:
         return self._generator.asend(None)
 
+    @override
     def asend(
         self,
         value: None = None,
@@ -435,6 +438,7 @@ class _ResponseStream(AsyncGenerator[bytes]):
     ) -> Coroutine[Any, Any, bytes]:
         return self._generator.asend(value)
 
+    @override
     async def athrow(
         self,
         typ: type[BaseException] | BaseException,
@@ -444,6 +448,7 @@ class _ResponseStream(AsyncGenerator[bytes]):
     ) -> bytes:
         return await self._generator.athrow(thrown_exception(typ, val, tb))
 
+    @override
     async def aclose(self) -> None:
         await self._generator.aclose()
         if self._response.is_closed:

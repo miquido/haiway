@@ -11,7 +11,7 @@ class FakeException(Exception):
 
 
 @pytest.mark.asyncio
-async def test_fails_when_stream_fails():
+async def test_fails_when_stream_fails() -> None:
     stream: AsyncStream[int] = AsyncStream()
     Task(stream.send(0))
     elements: int = 0
@@ -24,7 +24,7 @@ async def test_fails_when_stream_fails():
 
 
 @pytest.mark.asyncio
-async def test_cancels_when_iteration_cancels():
+async def test_cancels_when_iteration_cancels() -> None:
     stream: AsyncStream[int] = AsyncStream()
     elements: int = 0
     with raises(CancelledError):
@@ -36,7 +36,7 @@ async def test_cancels_when_iteration_cancels():
 
 
 @pytest.mark.asyncio
-async def test_ends_when_stream_ends():
+async def test_ends_when_stream_ends() -> None:
     stream: AsyncStream[int] = AsyncStream()
     stream.finish()
     elements: int = 0
@@ -47,7 +47,7 @@ async def test_ends_when_stream_ends():
 
 
 @pytest.mark.asyncio
-async def test_finishes_without_buffer():
+async def test_finishes_without_buffer() -> None:
     stream: AsyncStream[int] = AsyncStream()
     Task(stream.send(0))
     Task(stream.send(1))
@@ -63,7 +63,7 @@ async def test_finishes_without_buffer():
 
 
 @pytest.mark.asyncio
-async def test_fails_without_buffer():
+async def test_fails_without_buffer() -> None:
     stream: AsyncStream[int] = AsyncStream()
     Task(stream.send(0))
     Task(stream.send(1))
@@ -80,7 +80,7 @@ async def test_fails_without_buffer():
 
 
 @pytest.mark.asyncio
-async def test_delivers_updates_when_sending():
+async def test_delivers_updates_when_sending() -> None:
     stream: AsyncStream[int] = AsyncStream()
     Task(stream.send(0))
 
@@ -97,7 +97,7 @@ async def test_delivers_updates_when_sending():
 
 
 @pytest.mark.asyncio
-async def test_rejects_when_sending_to_finished():
+async def test_rejects_when_sending_to_finished() -> None:
     stream: AsyncStream[int] = AsyncStream()
     stream.finish()
 
@@ -108,7 +108,7 @@ async def test_rejects_when_sending_to_finished():
 
 
 @pytest.mark.asyncio
-async def test_rejects_when_sending_to_failed():
+async def test_rejects_when_sending_to_failed() -> None:
     stream: AsyncStream[int] = AsyncStream()
     stream.finish(exception=FakeException())
 
@@ -117,14 +117,14 @@ async def test_rejects_when_sending_to_failed():
 
 
 @pytest.mark.asyncio
-async def test_ignores_when_finishing_when_finished():
+async def test_ignores_when_finishing_when_finished() -> None:
     stream: AsyncStream[int] = AsyncStream()
     stream.finish()
     stream.finish()  # should not raise
 
 
 @pytest.mark.asyncio
-async def test_delivers_all_when_sending_async():
+async def test_delivers_all_when_sending_async() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     async def sender() -> None:
@@ -144,7 +144,7 @@ async def test_delivers_all_when_sending_async():
 
 
 @pytest.mark.asyncio
-async def test_multiple_producers_deliver_all_once():
+async def test_multiple_producers_deliver_all_once() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     async def producer(start: int, count: int) -> None:
@@ -174,7 +174,7 @@ async def test_multiple_producers_deliver_all_once():
 
 
 @pytest.mark.asyncio
-async def test_producer_race_on_same_ready():
+async def test_producer_race_on_same_ready() -> None:
     stream: AsyncStream[str] = AsyncStream()
 
     # Start two sends that will race to deliver when consumer is ready
@@ -197,7 +197,7 @@ async def test_producer_race_on_same_ready():
 
 
 @pytest.mark.asyncio
-async def test_delivers_next_element_when_producer_was_cancelled():
+async def test_delivers_next_element_when_producer_was_cancelled() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     abandoned: Task[None] = create_task(stream.send(0))
@@ -215,7 +215,7 @@ async def test_delivers_next_element_when_producer_was_cancelled():
 
 
 @pytest.mark.asyncio
-async def test_finishes_when_producer_was_cancelled():
+async def test_finishes_when_producer_was_cancelled() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     abandoned: Task[None] = create_task(stream.send(0))
@@ -232,7 +232,7 @@ async def test_finishes_when_producer_was_cancelled():
 
 
 @pytest.mark.asyncio
-async def test_aclose_ends_the_iteration():
+async def test_aclose_ends_the_iteration() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     await stream.aclose()
@@ -242,7 +242,7 @@ async def test_aclose_ends_the_iteration():
 
 
 @pytest.mark.asyncio
-async def test_aclose_releases_a_waiting_consumer():
+async def test_aclose_releases_a_waiting_consumer() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     consuming: Task[int] = create_task(anext(stream))
@@ -255,7 +255,7 @@ async def test_aclose_releases_a_waiting_consumer():
 
 
 @pytest.mark.asyncio
-async def test_aclose_releases_a_waiting_producer():
+async def test_aclose_releases_a_waiting_producer() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     delivering: Task[None] = create_task(stream.send(0))
@@ -269,7 +269,7 @@ async def test_aclose_releases_a_waiting_producer():
 
 
 @pytest.mark.asyncio
-async def test_aclose_is_idempotent():
+async def test_aclose_is_idempotent() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     await stream.aclose()
@@ -280,7 +280,7 @@ async def test_aclose_is_idempotent():
 
 
 @pytest.mark.asyncio
-async def test_athrow_finishes_the_stream():
+async def test_athrow_finishes_the_stream() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     with raises(FakeException):
@@ -292,7 +292,7 @@ async def test_athrow_finishes_the_stream():
 
 
 @pytest.mark.asyncio
-async def test_athrow_normalizes_a_type_with_a_value_like_a_generator():
+async def test_athrow_normalizes_a_type_with_a_value_like_a_generator() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     # `Generator.throw` instantiates the type with the value unless the value is
@@ -305,7 +305,7 @@ async def test_athrow_normalizes_a_type_with_a_value_like_a_generator():
 
 
 @pytest.mark.asyncio
-async def test_asend_resumes_iteration_and_rejects_values():
+async def test_asend_resumes_iteration_and_rejects_values() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     delivering: Task[None] = create_task(stream.send(7))
@@ -313,16 +313,16 @@ async def test_asend_resumes_iteration_and_rejects_values():
     await delivering
 
     with raises(AssertionError):
-        await stream.asend(1)  # pyright: ignore[reportArgumentType]
+        await stream.asend(1)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.asyncio
-async def test_aclosing_ends_the_stream():
+async def test_aclosing_ends_the_stream() -> None:
     stream: AsyncStream[int] = AsyncStream()
 
     async with ctx.closing(stream) as elements:
         delivering: Task[None] = create_task(stream.send(1))
-        assert await elements.asend() == 1
+        assert await elements.asend() == 1  # ty: ignore[missing-argument]
         await delivering
 
     with raises(StopAsyncIteration):
@@ -330,7 +330,7 @@ async def test_aclosing_ends_the_stream():
 
 
 @pytest.mark.asyncio
-async def test_finish_from_another_thread_releases_waiting_consumer_and_producer():
+async def test_finish_from_another_thread_releases_waiting_consumer_and_producer() -> None:
     stream = AsyncStream[int]()
     consumer = create_task(stream.__anext__())
     await sleep(0)

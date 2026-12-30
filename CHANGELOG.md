@@ -2,6 +2,61 @@
 
 Notable changes to Haiway. Versions follow the `version` in `pyproject.toml`.
 
+## 0.76.0
+
+### Breaking changes
+
+- `statemethod` takes one explicit type argument, the signature of its calls, instead of three
+  (`Subject`, `Arguments`, `Result`). Migration: `@statemethod` without type arguments is unchanged;
+  replace `statemethod[Subject, Arguments, Result]` with `statemethod[Callable[Arguments, Result]]`.
+  For ty, a method returning `Self` has to name its class instead.
+
+### Added
+
+- `@statemethod[Protocol]` declares the calls of a method with type parameters of its own or with
+  overloads, whose types ty loses through a decorator. The method is not checked against the
+  protocol. At runtime it is the same as `@statemethod`.
+
+### Changed
+
+- Types are checked with [ty](https://docs.astral.sh/ty/), every rule an error, instead of pyright.
+  Ruff requires annotations (`ANN`, `Any` refused without a reason) and flags private access
+  (`SLF`). `# pyright: ignore` comments are gone.
+- Methods called on a `State` through `@statemethod` no longer declare a pair of overloads, ty reads
+  the decorator itself. `ConfigurationRepository.load` and `define`, and `RabbitMQ.queue`, declare
+  their calls with `@statemethod[Protocol]`, which keeps the requested class and the content type.
+- `ConfigurationRepository.load` and `Configuration.load` are typed as giving the configuration,
+  never `None`, with a `default` or `required=True`. The first overload used to take both as extra
+  parameters.
+- The protocols `Disposable`, `PostgresConnectionContext`, `PostgresTransactionContext` and
+  `FileAccess` accept a context manager whose `__aexit__` returns `bool | None`, such as any made
+  with `asynccontextmanager`. They were refused by type checkers only.
+- `Validating` and `Verifying` take their parameter by position only, so a callable is accepted
+  whatever its parameter is named - by type checkers, and by an attribute annotated with one of them,
+  which refused it before.
+- `TypeSpecification` declares the constraints of JSON Schema - `minimum`, `maximum`,
+  `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `pattern`,
+  `minItems`, `maxItems`, `uniqueItems`, `minProperties` and `maxProperties` - so type checkers
+  accept them in a `Specification`. Generated schemas are the same, except that an attribute
+  annotated with `TypeSpecification` itself describes and accepts these keywords as well.
+- `Meta.of`, `Meta.from_mapping`, `merged_with` and `updating` are typed as taking every value they
+  convert - such as a `datetime`, a `UUID`, a `Path` or `bytes` - through the new
+  `ConvertibleValue`. What `Meta` holds is typed as before.
+- `Missing` is declared without `Final`, which ty refuses in annotations
+  ([ty#4737](https://github.com/astral-sh/ty/issues/4737)).
+- Every `State` of Haiway declaring attributes is `@final` for type checkers, as it is at runtime.
+
+### Fixed
+
+- A `Function` wrapping a coroutine function is recognized as one by `inspect.iscoroutinefunction`, so
+  `retry` retries it, `cache` and `throttle` accept it, and `asynchronous` refuses it.
+- `retry` of an object whose `__call__` is asynchronous, or of a `functools.partial` of one, retries
+  it. It was taken for a synchronous function, so an error raised while awaiting was never retried.
+  Such a wrapped object is now a coroutine function: `limit`, `delay` and `catching` apply to it, and
+  it is called when awaited rather than right away.
+- `retry` of a `functools.partial`, or of any other callable without a `__name__`, retries it. The
+  log message of the first failed attempt raised `AttributeError` instead.
+
 ## 0.75.1
 
 ### Breaking changes

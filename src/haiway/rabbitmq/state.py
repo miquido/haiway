@@ -1,6 +1,6 @@
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
-from typing import Any, overload
+from typing import Any, Protocol, final
 
 from haiway.attributes import State
 from haiway.helpers import MQQueue, statemethod
@@ -14,19 +14,21 @@ from haiway.rabbitmq.types import (
 __all__ = ("RabbitMQ",)
 
 
+class _QueueCall(Protocol):
+    async def __call__[Content](
+        self,
+        queue: str,
+        /,
+        content_encoder: Callable[[Content], bytes],
+        content_decoder: Callable[[bytes], Content],
+        prefetch: int | None = None,
+        **extra: object,
+    ) -> AbstractAsyncContextManager[MQQueue[Content]]: ...
+
+
+@final
 class RabbitMQ(State):
-    @overload
-    @classmethod
-    async def queue[Content](
-        cls,
-        queue: str,
-        /,
-        content_encoder: Callable[[Content], bytes],
-        content_decoder: Callable[[bytes], Content],
-        prefetch: int | None = None,
-        **extra: Any,
-    ) -> AbstractAsyncContextManager[MQQueue[Content]]: ...
-    @overload
+    @statemethod[_QueueCall]
     async def queue[Content](
         self,
         queue: str,
@@ -34,17 +36,7 @@ class RabbitMQ(State):
         content_encoder: Callable[[Content], bytes],
         content_decoder: Callable[[bytes], Content],
         prefetch: int | None = None,
-        **extra: Any,
-    ) -> AbstractAsyncContextManager[MQQueue[Content]]: ...
-    @statemethod
-    async def queue[Content](
-        self,
-        queue: str,
-        /,
-        content_encoder: Callable[[Content], bytes],
-        content_decoder: Callable[[bytes], Content],
-        prefetch: int | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> AbstractAsyncContextManager[MQQueue[Content]]:
         """Acquire a typed RabbitMQ queue bound to the current state.
 
@@ -61,7 +53,7 @@ class RabbitMQ(State):
             resolves a bounded value from the ``RABBITMQ_PREFETCH`` environment
             variable; ``0`` means unlimited, which lets the whole backlog
             accumulate in memory.
-        **extra : Any
+        **extra : object
             Reserved. Unsupported options raise ``RabbitMQException`` rather
             than being silently dropped.
 
@@ -111,33 +103,6 @@ class RabbitMQ(State):
             **extra,
         )
 
-    @overload
-    @classmethod
-    async def declare_queue(
-        cls,
-        queue: str,
-        /,
-        *,
-        passive: bool = False,
-        durable: bool = False,
-        exclusive: bool = False,
-        auto_delete: bool = False,
-        arguments: Mapping[str, Any] | None = None,
-        **extra: Any,
-    ) -> None: ...
-    @overload
-    async def declare_queue(
-        self,
-        queue: str,
-        /,
-        *,
-        passive: bool = False,
-        durable: bool = False,
-        exclusive: bool = False,
-        auto_delete: bool = False,
-        arguments: Mapping[str, Any] | None = None,
-        **extra: Any,
-    ) -> None: ...
     @statemethod
     async def declare_queue(
         self,
@@ -149,7 +114,7 @@ class RabbitMQ(State):
         exclusive: bool = False,
         auto_delete: bool = False,
         arguments: Mapping[str, Any] | None = None,
-        **extra: Any,
+        **extra: object,
     ) -> None:
         """Declare the queue, creating it when it does not exist.
 
@@ -167,7 +132,7 @@ class RabbitMQ(State):
             Whether the queue is removed once the last consumer disconnects.
         arguments : Mapping[str, Any] | None, optional
             AMQP queue arguments, such as ``{"x-message-ttl": 60000}``.
-        **extra : Any
+        **extra : object
             Reserved. Unsupported options raise ``RabbitMQException`` rather
             than being taken for queue arguments.
         """
@@ -181,19 +146,6 @@ class RabbitMQ(State):
             **extra,
         )
 
-    @overload
-    @classmethod
-    async def purge_queue(
-        cls,
-        queue: str,
-        /,
-    ) -> None: ...
-    @overload
-    async def purge_queue(
-        self,
-        queue: str,
-        /,
-    ) -> None: ...
     @statemethod
     async def purge_queue(
         self,
@@ -209,25 +161,6 @@ class RabbitMQ(State):
         """
         return await self.queue_purging(queue)
 
-    @overload
-    @classmethod
-    async def delete_queue(
-        cls,
-        queue: str,
-        /,
-        *,
-        if_unused: bool = False,
-        if_empty: bool = False,
-    ) -> None: ...
-    @overload
-    async def delete_queue(
-        self,
-        queue: str,
-        /,
-        *,
-        if_unused: bool = False,
-        if_empty: bool = False,
-    ) -> None: ...
     @statemethod
     async def delete_queue(
         self,

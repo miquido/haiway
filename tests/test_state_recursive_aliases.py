@@ -67,7 +67,9 @@ def test_schema_of_a_class_referring_to_itself_through_an_alias() -> None:
 
 
 @pytest.mark.parametrize("generic", [GTree, RTree], ids=["same parameter", "renamed parameter"])
-def test_a_generic_class_referring_to_itself_through_a_generic_alias(generic: Any) -> None:
+def test_a_generic_class_referring_to_itself_through_a_generic_alias(
+    generic: Any,  # noqa: ANN401 - specialized at runtime
+) -> None:
     specialized: Any = generic[int]
     unspecialized: Any = generic
 
@@ -82,7 +84,7 @@ def test_a_generic_class_referring_to_itself_through_a_generic_alias(generic: An
 
 @pytest.mark.parametrize("generic", [GTree, RTree], ids=["same parameter", "renamed parameter"])
 def test_a_generic_class_referring_to_itself_through_a_generic_alias_converts(
-    generic: Any,
+    generic: Any,  # noqa: ANN401 - specialized at runtime
 ) -> None:
     specialized: Any = generic[int]
     tree: Any = specialized(value=1, children=(NESTED,))
@@ -134,7 +136,7 @@ OldKids = TypeAliasType(  # noqa: UP040 - the old style is what is under test
 )
 
 
-def _declare_kids_then_swapped() -> Any:
+def _declare_kids_then_swapped() -> object:
     class Swapped[A, B](State):
         a: A
         b: B
@@ -144,7 +146,7 @@ def _declare_kids_then_swapped() -> Any:
     return Swapped
 
 
-def _declare_swapped_then_kids() -> Any:
+def _declare_swapped_then_kids() -> object:
     class Swapped[A, B](State):
         a: A
         b: B
@@ -154,7 +156,7 @@ def _declare_swapped_then_kids() -> Any:
     return Swapped
 
 
-def _declare_swapped_alone() -> Any:
+def _declare_swapped_alone() -> object:
     class Swapped[A, B](State):
         a: A
         b: B
@@ -163,7 +165,7 @@ def _declare_swapped_alone() -> Any:
     return Swapped
 
 
-def _declare_polymorphic() -> Any:
+def _declare_polymorphic() -> object:
     class PolyNode[V](State):
         value: V
         kids: Poly[V] = ()
@@ -171,7 +173,7 @@ def _declare_polymorphic() -> Any:
     return PolyNode
 
 
-def _declare_closed() -> Any:
+def _declare_closed() -> object:
     class ClosedNode[V](State):
         value: V
         kids: Closed[V] = ()
@@ -246,7 +248,7 @@ class Vanishing:
     pass
 
 
-def _declare_broken() -> Any:
+def _declare_broken() -> object:
     class Broken(State):
         children: Missing = ()
 
@@ -262,7 +264,7 @@ def test_an_undefined_name_within_an_alias_is_reported_with_the_alias(
         _declare_broken()
 
 
-def _declare_old_pair(rest: str) -> Any:
+def _declare_old_pair(rest: str) -> Any:  # noqa: ANN401 - a class made at runtime
     # declared dynamically, the annotation is what a type checker has no form for
     return types.new_class(
         "OldPair",
@@ -312,7 +314,7 @@ def test_an_alias_used_twice_by_another_is_resolved_once(
     resolutions: list[Any] = []
     resolve: Any = vars(annotations)["_resolve_type_alias"]
 
-    def counting(alias: Any, **kwargs: Any) -> Any:
+    def counting(alias: object, **kwargs: object) -> object:
         resolutions.append(alias)
         return resolve(alias, **kwargs)
 
@@ -351,7 +353,7 @@ class Namespace:
 type Nonexistent = Sequence[Namespace.attribute]
 
 
-def _declare_nonexistent() -> Any:
+def _declare_nonexistent() -> object:
     class Broken(State):
         children: Nonexistent = ()
 
@@ -367,7 +369,7 @@ def test_a_missing_attribute_within_an_alias_is_reported_with_the_alias(
         _declare_nonexistent()
 
 
-def _declare_old_pair_after(direct: tuple[str, Any], rest: str) -> Any:
+def _declare_old_pair_after(direct: tuple[str, Any], rest: str) -> Any:  # noqa: ANN401 - a class made at runtime
     # a reference to the class made in order, then the alias which is the one under test
     return types.new_class(
         "OldPair",
@@ -386,10 +388,10 @@ def _declare_old_pair_after(direct: tuple[str, Any], rest: str) -> Any:
 # function, a type checker has no form for what they say
 def _old_alias(
     name: str,
-    value: Any,
-    *parameters: Any,
-    constructor: Any = TypeAliasType,
-) -> Any:
+    value: object,
+    *parameters: object,
+    constructor: Callable[..., object] = TypeAliasType,
+) -> object:
     return constructor(name, value, type_params=parameters)
 
 
@@ -435,7 +437,7 @@ def test_an_alias_given_the_own_parameters_in_order_works_after_a_reference_in_o
         specialized(a=1, b="s", rest=({"a": "x", "b": "t"},))
 
 
-def _declare_wide() -> Any:
+def _declare_wide() -> Any:  # noqa: ANN401 - a class made at runtime
     # twenty parameters, each of them given to an alias twice
     count: int = 20
     parameters: str = ", ".join(f"T{index}" for index in range(count))
@@ -467,7 +469,7 @@ def test_a_class_with_many_parameters_each_given_to_an_alias_twice() -> None:
 
 type Tree[T] = T | Sequence[Tree[T]]
 type JSONish[T] = T | Sequence[JSONish[T]] | Mapping[str, JSONish[T]]
-type Nest[T] = T | Nest[Sequence[T]]
+type Nest[T] = T | Nest[Sequence[T]]  # ty: ignore[cyclic-type-alias-definition]
 type Swap[A, B] = A | Sequence[Swap[B, A]]
 type Rows[*Ts] = tuple[*Ts] | Sequence[Rows[*Ts]]
 type Calls[**P] = Callable[P, int] | Sequence[Calls[P]]
@@ -483,7 +485,7 @@ OldT = TypeVar("OldT")
 OldTree: Any = _old_alias("OldTree", OldT | SEQUENCE["OldTree[OldT]"], OldT)
 
 
-def _holder(**annotations: Any) -> Any:
+def _holder(**annotations: object) -> object:
     return types.new_class(
         "Holder",
         (State,),
@@ -644,7 +646,7 @@ type Standing[T] = Through[T]
     ],
 )
 def test_a_generic_alias_given_other_arguments_within_its_own_value_is_refused(
-    annotation: Any,
+    annotation: object,
     name: str,
 ) -> None:
     with pytest.raises(TypeError, match=f"{name} can't be given other arguments within its own"):
@@ -654,7 +656,7 @@ def test_a_generic_alias_given_other_arguments_within_its_own_value_is_refused(
 type OtherForest[V] = Sequence[OtherNode[V]]
 
 
-def _declare_other_node() -> Any:
+def _declare_other_node() -> object:
     class OtherNode[V](State):
         value: V
         children: OtherForest[int] = ()
@@ -684,7 +686,7 @@ type BoxedTree[T] = T | _Boxed[BoxedTree[T]]
     ],
 )
 def test_a_generic_class_given_an_alias_within_its_own_value_through_another_is_refused(
-    annotation: Any,
+    annotation: object,
 ) -> None:
     with pytest.raises(TypeError, match="_Box can't be specialized with type alias"):
         _holder(value=annotation)
@@ -699,7 +701,7 @@ class _SelfNumberBox[V: int](State):
 
 
 type SelfBoxed = str | Sequence[_SelfBox[SelfBoxed]]
-type SelfNumberBoxed = int | Sequence[_SelfNumberBox[SelfNumberBoxed]]
+type SelfNumberBoxed = int | Sequence[_SelfNumberBox[SelfNumberBoxed]]  # ty: ignore[invalid-type-arguments]
 
 
 @pytest.mark.parametrize(
@@ -707,7 +709,7 @@ type SelfNumberBoxed = int | Sequence[_SelfNumberBox[SelfNumberBoxed]]
     [
         pytest.param(lambda: _SelfBox[SelfBoxed], id="specialized"),
         pytest.param(lambda: _holder(value=SelfBoxed), id="attribute"),
-        pytest.param(lambda: _SelfNumberBox[SelfNumberBoxed], id="bounded"),
+        pytest.param(lambda: _SelfNumberBox[SelfNumberBoxed], id="bounded"),  # ty: ignore[invalid-type-arguments]
     ],
 )
 def test_a_state_given_an_alias_holding_that_specialization_is_refused(

@@ -3,7 +3,7 @@ from collections.abc import AsyncGenerator, Iterable, MutableMapping, MutableSeq
 from contextlib import asynccontextmanager
 from logging import Handler, Logger, LogRecord
 from types import TracebackType
-from typing import Any, Final
+from typing import Any, Final, override
 
 from starlette.types import ASGIApp, Message, Send
 
@@ -49,9 +49,9 @@ class ExampleDisposable:
 
     async def __aexit__(
         self,
-        exc_type: Any,
-        exc_val: Any,
-        exc_tb: Any,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
     ) -> None:
         self.log.append("exit")
 
@@ -120,7 +120,7 @@ class Result:
                     self.headers[name.decode()] = value.decode()
 
             elif message["type"] == "http.response.body":
-                chunk: bytes = message.get("body", b"")
+                chunk: bytes = message.get("body", b"")  # ty: ignore[unsound-assignment] - messages are untyped
                 self.body += chunk
                 if chunk:
                     self.chunks.append(chunk)
@@ -159,8 +159,8 @@ async def running(
     """Drive the ASGI lifespan of an application for the duration of the block."""
     incoming: Queue[Message] = Queue()
     outgoing: Queue[Message] = Queue()
-    task: Task[None] = create_task(
-        app(
+    task: Task[None] = create_task(  # ty: ignore[unsound-assignment]
+        app(  # ty: ignore[invalid-argument-type] - the application returns a coroutine
             {"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}},
             incoming.get,
             outgoing.put,
@@ -192,10 +192,10 @@ class LogCapture(Handler):
         self.logger: Logger = logger
         self.records: MutableSequence[str] = []
 
+    @override
     def emit(
         self,
         record: LogRecord,
-        /,
     ) -> None:
         self.records.append(record.getMessage())
 

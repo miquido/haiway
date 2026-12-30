@@ -85,8 +85,8 @@ def test_protocols_of_public_signatures_are_exported() -> None:
 
 @pytest.mark.parametrize("method", ["updating", "validate", "__replace__", "__deepcopy__"])
 def test_native_state_methods_are_documented(method: str) -> None:
-    documentation: str | None = getattr(haiway.State, method).__doc__
-    assert documentation
+    documentation: str | None = getattr(haiway.State, method).__doc__  # ty: ignore[unsound-assignment]
+    assert documentation  # ty: ignore[truthiness-test-of-none-union]
     assert not documentation.startswith(method)  # the signature line is read off, not shown
 
 

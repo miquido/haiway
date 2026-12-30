@@ -1,10 +1,10 @@
 import json
 from collections.abc import Collection, Mapping
 from datetime import datetime
-from typing import Any, ClassVar, Self, TypeGuard, cast, final, overload
+from typing import Any, ClassVar, Self, TypeGuard, final, overload, override
 from uuid import UUID
 
-from haiway.types.basic import BasicValue, basic_value
+from haiway.types.basic import BasicValue, ConvertibleValue, basic_value
 from haiway.types.guards import is_mapping
 from haiway.types.mapping_base import (
     MapBase,
@@ -67,7 +67,7 @@ class Meta(MapBase[str, BasicValue]):
     @classmethod
     def validate(
         cls,
-        value: Any,
+        value: object,
     ) -> Self:
         """
         Coerce a mapping-like value into validated metadata.
@@ -98,7 +98,7 @@ class Meta(MapBase[str, BasicValue]):
     @classmethod
     def of(
         cls,
-        meta: Self | MetaValues | None,
+        meta: Self | Mapping[str, ConvertibleValue] | None,
         /,
     ) -> Self: ...
 
@@ -107,15 +107,15 @@ class Meta(MapBase[str, BasicValue]):
     def of(
         cls,
         /,
-        **values: BasicValue,
+        **values: ConvertibleValue,
     ) -> Self: ...
 
     @classmethod
     def of(
         cls,
-        meta: Self | MetaValues | None = None,
+        meta: Self | Mapping[str, ConvertibleValue] | None = None,
         /,
-        **values: BasicValue,
+        **values: ConvertibleValue,
     ) -> Self:
         """
         Create validated metadata from an existing ``Meta``, mapping, or kwargs.
@@ -125,11 +125,11 @@ class Meta(MapBase[str, BasicValue]):
 
         Parameters
         ----------
-        meta : Self | MetaValues | None
+        meta : Self | Mapping[str, ConvertibleValue] | None
             Metadata to wrap. ``None`` returns ``Meta.empty`` when no keyword
             values are provided. Passing an existing ``Meta`` returns it
             unchanged.
-        **values : BasicValue
+        **values : ConvertibleValue
             Metadata values supplied directly as keyword arguments. This form is
             only accepted when ``meta`` is not provided.
 
@@ -148,8 +148,8 @@ class Meta(MapBase[str, BasicValue]):
         elif values:
             raise ValueError("Meta values can't be given together with metadata")
 
-        elif isinstance(meta, Meta):
-            return cast(Self, meta)
+        elif isinstance(meta, cls):
+            return meta
 
         elif is_mapping(meta):
             return cls(_validated_values(meta))
@@ -160,7 +160,7 @@ class Meta(MapBase[str, BasicValue]):
     @classmethod
     def from_mapping(
         cls,
-        mapping: Mapping[str, BasicValue],
+        mapping: Mapping[str, ConvertibleValue],
         /,
     ) -> Self:
         """
@@ -168,7 +168,7 @@ class Meta(MapBase[str, BasicValue]):
 
         Parameters
         ----------
-        mapping : Mapping[str, BasicValue]
+        mapping : Mapping[str, ConvertibleValue]
             Mapping to validate and normalize recursively.
 
         Returns
@@ -658,10 +658,10 @@ class Meta(MapBase[str, BasicValue]):
 
     def merged_with(
         self,
-        values: Self | MetaValues | None,
+        values: Self | Mapping[str, ConvertibleValue] | None,
         /,
     ) -> Self:
-        if not values:
+        if values is None or not values:
             return self  # do not make a copy when nothing will be updated
 
         return self.__class__(
@@ -685,19 +685,20 @@ class Meta(MapBase[str, BasicValue]):
 
     def updating(
         self,
-        **values: BasicValue,
+        **values: ConvertibleValue,
     ) -> Self:
         return self.__replace__(**values)
 
     # a `frozendict` spells itself with the name of its class, which is not how the
     # mapping it replaces has ever been printed. its hash is the one of `frozendict`:
     # as hashable as the contents are, a value which is not raises `TypeError`
+    @override
     def __repr__(self) -> str:
         return plain_repr(self)
 
     def __replace__(
         self,
-        **values: Any,
+        **values: ConvertibleValue,
     ) -> Self:
         return self.merged_with(values)
 
@@ -711,6 +712,7 @@ class Meta(MapBase[str, BasicValue]):
     setdefault = refuse_setdefault
     update = refuse_update
 
+    @override
     def __or__(
         self,
         other: Any,
@@ -725,6 +727,7 @@ class Meta(MapBase[str, BasicValue]):
             }
         )
 
+    @override
     def __ror__(
         self,
         other: Any,
@@ -741,6 +744,7 @@ class Meta(MapBase[str, BasicValue]):
 
     __ior__ = refuse_in_place_union
 
+    @override
     def copy(self) -> Self:
         return self
 
@@ -760,7 +764,7 @@ def _validated_values(values: Mapping[Any, Any], /) -> dict[str, BasicValue]:
     }
 
 
-def _validated_meta_key(value: Any) -> str:
+def _validated_meta_key(value: object) -> str:
     if isinstance(value, str):
         return value
 
@@ -768,7 +772,7 @@ def _validated_meta_key(value: Any) -> str:
         raise TypeError(f"Invalid Meta key: '{type(value).__name__}'")
 
 
-def _validate_tag(tag: Any) -> TypeGuard[str]:
+def _validate_tag(tag: object) -> TypeGuard[str]:
     if not isinstance(tag, str):
         raise TypeError(f"Unexpected value '{type(tag).__name__}' for tag, expected 'str'")
 

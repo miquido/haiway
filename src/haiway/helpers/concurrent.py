@@ -18,7 +18,7 @@ from collections.abc import (
 )
 from contextvars import copy_context
 from types import TracebackType
-from typing import Any, Literal, NoReturn, Self, final, overload
+from typing import Any, Literal, NoReturn, Self, final, overload, override
 
 from haiway.context import ctx
 from haiway.context.tasks import ContextTaskGroup
@@ -89,7 +89,8 @@ async def _spawn_bounded[Element, Result](
             if isinstance(source, AsyncGenerator):
                 try:
                     async for element in source:
-                        await spawn(element)
+                        # narrowed to an iterable which is a generator of anything as well
+                        await spawn(element)  # ty: ignore[invalid-argument-type]
 
                 finally:
                     await source.aclose()
@@ -566,12 +567,15 @@ async def gather[Result](
 class _DummyGenerator[Element](AsyncGenerator[Element]):
     __slots__ = ()
 
+    @override
     def __aiter__(self) -> Self:
         return self
 
+    @override
     async def __anext__(self) -> NoReturn:
         raise StopAsyncIteration
 
+    @override
     async def asend(
         self,
         value: None = None,
@@ -579,6 +583,7 @@ class _DummyGenerator[Element](AsyncGenerator[Element]):
     ) -> NoReturn:
         raise StopAsyncIteration
 
+    @override
     async def athrow(
         self,
         typ: type[BaseException] | BaseException,
@@ -593,6 +598,7 @@ class _DummyGenerator[Element](AsyncGenerator[Element]):
             # its traceback holds this frame - kept by a parameter, it would keep itself
             del typ, val
 
+    @override
     async def aclose(self) -> None:
         pass  # there is nothing left to release
 
@@ -687,7 +693,8 @@ class _StreamMerge[Element]:
             self._draining.add(producer)
             try:
                 async for element in source:
-                    if self.stream.finished:
+                    # finished by another task while this one waited for the element
+                    if self.stream.finished:  # ty: ignore[redundant-condition-strict]
                         break  # the output ended - sending to it is rejected
 
                     # ended while sending, the merge has cancelled this producer already -

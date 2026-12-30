@@ -115,24 +115,24 @@ def test_integer_time_limit_is_kept_as_float() -> None:
     "time_limit",
     (0, -1, -0.5, math.nan, math.inf, -math.inf, True, MAXIMUM_TIME_LIMIT + 1),
 )
-def test_time_limit_out_of_range_is_refused(time_limit: Any) -> None:
+def test_time_limit_out_of_range_is_refused(time_limit: object) -> None:
     with raises(ValueError):
-        Jobs.register(name="refused", time_limit=time_limit)(plain)
+        Jobs.register(name="refused", time_limit=time_limit)(plain)  # ty: ignore[invalid-argument-type]
 
 
 @mark.parametrize("retry_limit", (-1, True, False))
-def test_retry_limit_out_of_range_is_refused(retry_limit: Any) -> None:
+def test_retry_limit_out_of_range_is_refused(retry_limit: object) -> None:
     with raises(ValueError):
-        Jobs.register(name="refused", retry_limit=retry_limit)(plain)
+        Jobs.register(name="refused", retry_limit=retry_limit)(plain)  # ty: ignore[invalid-argument-type]
 
 
 @mark.parametrize(
     "retry_delay",
     (True, False, -1, -0.5, math.nan, math.inf, -math.inf, MAXIMUM_TIME_LIMIT + 1),
 )
-def test_retry_delay_out_of_range_is_refused(retry_delay: Any) -> None:
+def test_retry_delay_out_of_range_is_refused(retry_delay: object) -> None:
     with raises(ValueError):
-        Jobs.register(name="refused", retry_delay=retry_delay)(plain)
+        Jobs.register(name="refused", retry_delay=retry_delay)(plain)  # ty: ignore[invalid-argument-type]
 
 
 def test_a_refused_registration_leaves_the_name_unregistered() -> None:
@@ -170,7 +170,7 @@ async def test_direct_call_of_a_job_declared_with_a_generic_alias() -> None:
 
 @mark.asyncio
 @mark.parametrize("argument", (B(m=1), None, '{"n":1}', 1))
-async def test_direct_call_with_wrong_argument_raises_validation_error(argument: Any) -> None:
+async def test_direct_call_with_wrong_argument_raises_validation_error(argument: object) -> None:
     calling: Any = named
 
     with raises(ValidationError):
@@ -208,7 +208,7 @@ def _non_negative(result: R) -> R:
     return result
 
 
-def _incremented(argument: Any) -> Any:
+def _incremented(argument: object) -> object:
     return A(n=argument.n + 1) if isinstance(argument, A) else argument
 
 
@@ -221,8 +221,8 @@ async def annotated(
 
 def test_annotated_argument_and_result_register() -> None:
     assert JobsRegistry.job("annotated_job") is annotated
-    assert annotated._argument is A  # pyright: ignore[reportPrivateUsage]
-    assert annotated._result is R  # pyright: ignore[reportPrivateUsage]
+    assert annotated._argument is A  # noqa: SLF001
+    assert annotated._result is R  # noqa: SLF001
 
 
 @mark.asyncio
@@ -232,7 +232,7 @@ async def test_annotated_job_applies_validators_on_direct_call() -> None:
         await annotated(A(n=-5))  # refused by the verifier of the result
 
     with raises(ValidationError):
-        await annotated(R(x=1))  # pyright: ignore[reportArgumentType]  # refused as an argument
+        await annotated(R(x=1))  # refused as an argument  # ty: ignore[invalid-argument-type]
 
 
 type _ArgumentOf = Annotated[A, Validator(_incremented)]
@@ -251,9 +251,9 @@ async def plain_alias(argument: A) -> _PlainResultOf:
 
 
 def test_aliases_of_annotated_argument_and_result_register() -> None:
-    assert annotated_alias._argument is A  # pyright: ignore[reportPrivateUsage]
-    assert annotated_alias._result is R  # pyright: ignore[reportPrivateUsage]
-    assert plain_alias._result is R  # pyright: ignore[reportPrivateUsage]
+    assert annotated_alias._argument is A  # noqa: SLF001
+    assert annotated_alias._result is R  # noqa: SLF001
+    assert plain_alias._result is R  # noqa: SLF001
     assert plain_alias.attribute_annotations("return") == ()
 
 
@@ -265,8 +265,8 @@ async def test_alias_of_annotated_result_is_validated() -> None:
 
 
 def test_generic_state_result_keeps_its_specialization() -> None:
-    assert boxed._argument is Box[int]  # pyright: ignore[reportPrivateUsage]
-    assert boxed._result is Box[str]  # pyright: ignore[reportPrivateUsage]
+    assert boxed._argument is Box[int]  # noqa: SLF001
+    assert boxed._result is Box[str]  # noqa: SLF001
 
 
 def test_empty_name_is_refused() -> None:

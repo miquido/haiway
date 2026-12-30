@@ -64,7 +64,7 @@ async def test_cancellation_is_never_uncancelled_so_a_timeout_converts_it() -> N
 
 @pytest.mark.asyncio
 async def test_cancellation_of_the_work_itself_is_not_the_waiters() -> None:
-    work: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    work: asyncio.Future[None] = asyncio.get_running_loop().create_future()  # ty: ignore[unsound-assignment]
     waiter = asyncio.create_task(completed(work))
     await asyncio.sleep(0)
     work.cancel()
@@ -74,7 +74,7 @@ async def test_cancellation_of_the_work_itself_is_not_the_waiters() -> None:
 
 @pytest.mark.asyncio
 async def test_waiter_cancelled_with_the_work_keeps_its_cancellation() -> None:
-    work: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    work: asyncio.Future[None] = asyncio.get_running_loop().create_future()  # ty: ignore[unsound-assignment]
     waiter = asyncio.create_task(completed(work))
     await asyncio.sleep(0)
     work.cancel()
@@ -87,7 +87,7 @@ async def test_waiter_cancelled_with_the_work_keeps_its_cancellation() -> None:
 
 @pytest.mark.asyncio
 async def test_waiter_cancelled_as_the_work_finishes_keeps_its_cancellation() -> None:
-    work: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    work: asyncio.Future[str] = asyncio.get_running_loop().create_future()  # ty: ignore[unsound-assignment]
     waiter = asyncio.create_task(completed(work))
     await asyncio.sleep(0)
     work.set_result("done")
@@ -136,7 +136,7 @@ async def test_failure_of_the_work_is_never_retrieved_by_the_helper() -> None:
     reported: list[dict[str, Any]] = []
     loop.set_exception_handler(lambda _, context: reported.append(context))
     try:
-        work: asyncio.Future[None] = loop.create_future()
+        work: asyncio.Future[None] = loop.create_future()  # ty: ignore[unsound-assignment]
         waiter = asyncio.create_task(completed(work))
         await asyncio.sleep(0)
         work.set_exception(ValueError("work failed"))
@@ -198,7 +198,7 @@ def cancelled(future: asyncio.Future[str], /) -> None:
 async def test_work_done_already_returns_at_once(
     finish: Callable[[asyncio.Future[str]], None],
 ) -> None:
-    work: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    work: asyncio.Future[str] = asyncio.get_running_loop().create_future()  # ty: ignore[unsound-assignment]
     finish(work)
     assert await completed(work) is None
     if not work.cancelled():

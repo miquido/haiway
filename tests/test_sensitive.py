@@ -12,6 +12,7 @@ from haiway import (
     State,
     ctx,
 )
+from haiway.attributes import Attribute
 from haiway.attributes.annotations import TypedDictAttribute
 from haiway.types.sensitive import DEFAULT_REDACTION
 from haiway.utils.formatting import format_str
@@ -75,7 +76,7 @@ def test_sensitive_attributes_keep_their_value() -> None:
 
 def test_sensitive_attributes_keep_validation_and_schema() -> None:
     with pytest.raises(Exception):  # noqa: B017 - any validation failure is fine
-        Credentials(user="alice", api_key=42)  # pyright: ignore[reportArgumentType]
+        Credentials(user="alice", api_key=42)  # ty: ignore[invalid-argument-type]
 
     schema: Any = json.loads(Credentials.json_schema())
 
@@ -196,7 +197,7 @@ async def test_recorded_attributes_of_sensitive_state_are_not_logged() -> None:
 
     handler = Collecting()
     previous_level: int = logger.level
-    logger.addHandler(handler)  # pyright: ignore[reportArgumentType]
+    logger.addHandler(handler)  # ty: ignore[invalid-argument-type] - a fake
     logger.setLevel(DEBUG)
     try:
         async with ctx.scope(
@@ -208,7 +209,7 @@ async def test_recorded_attributes_of_sensitive_state_are_not_logged() -> None:
     finally:
         # remove only what this test added and put the level back - loggers are
         # process wide, and clearing handlers would drop anyone else's
-        logger.removeHandler(handler)  # pyright: ignore[reportArgumentType]
+        logger.removeHandler(handler)  # ty: ignore[invalid-argument-type] - a fake
         logger.setLevel(previous_level)
 
     assert records
@@ -481,16 +482,16 @@ class CycleA(TypedDict):
     label: str
 
 
-def _field(state: type[State], name: str, /) -> Any:
+def _field(state: type[State], name: str, /) -> Attribute:
     return next(field for field in state.__FIELDS__ if field.name == name)
 
 
 def _typeddict_of(state: type[State], key: str, /) -> TypedDictAttribute:
-    attribute = state.__SELF_ATTRIBUTE__.attributes[key]  # pyright: ignore[reportAttributeAccessIssue]
+    attribute = state.__SELF_ATTRIBUTE__.attributes[key]
     while not isinstance(attribute, TypedDictAttribute):
-        attribute = attribute.attribute  # pyright: ignore[reportAttributeAccessIssue]
+        attribute = attribute.attribute  # ty: ignore[missing-union-attribute]
 
-    return attribute
+    return attribute  # ty: ignore[unsound-return]
 
 
 def test_sensitive_keys_are_kept_once_found_for_a_typeddict() -> None:
