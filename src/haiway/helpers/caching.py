@@ -1,12 +1,13 @@
 from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Hashable
 from functools import update_wrapper
-from inspect import iscoroutinefunction, markcoroutinefunction
+from inspect import markcoroutinefunction
 from time import monotonic
 from typing import NamedTuple, Protocol, overload
 
 from haiway.context.access import ctx
 from haiway.context.tasks import ScopeTaskGroup
+from haiway.helpers._callables import is_asynchronous
 
 __all__ = (
     "CacheClear",
@@ -199,13 +200,12 @@ def cache[**Args, Result](
     def _wrap(
         function: Callable[Args, Coroutine[None, None, Result]],
     ) -> Cached[Args, Result]:
-        assert iscoroutinefunction(function)  # nosec: B101
+        assert is_asynchronous(function), "Cache requires an async function"  # nosec: B101
         cached = _LocalCache(
             function,
             limit=limit if limit is not None else 1,
             expiration=expiration,
         )
-        update_wrapper(cached, function)
         # called it returns a coroutine - kept recognizable as a coroutine function, which
         # is what decorators wrapping it, `retry` or `throttle` among them, tell it by
         markcoroutinefunction(cached)
@@ -245,6 +245,9 @@ class _LocalCache[**Args, Result]:
         limit: int,
         expiration: float | None,
     ) -> None:
+        # before anything is set here - it copies the attributes of the function, which may be
+        # another cache, whose state would replace the one of this
+        update_wrapper(self, function)
         self._function: Callable[Args, Coroutine[None, None, Result]] = function
         self._cached: OrderedDict[Hashable, _CacheEntry[Result]] = OrderedDict()
         self._limit: int = limit
@@ -367,7 +370,7 @@ def cache_externally[**Args, Result, Key: Hashable](
     def _wrap(
         function: Callable[Args, Coroutine[None, None, Result]],
     ) -> CachedExternally[Args, Result, Key]:
-        assert iscoroutinefunction(function)  # nosec: B101
+        assert is_asynchronous(function), "Cache requires an async function"  # nosec: B101
         cached = _ExternalCache(
             function,
             make_key=make_key,
@@ -375,7 +378,6 @@ def cache_externally[**Args, Result, Key: Hashable](
             write=write,
             clear=clear,
         )
-        update_wrapper(cached, function)
         markcoroutinefunction(cached)  # recognizable as a coroutine function, as `cache` is
         return cached
 
@@ -392,6 +394,9 @@ class _ExternalCache[**Args, Result, Key: Hashable]:
         write: CacheWrite[Key, Result],
         clear: CacheClear[Key] | None,
     ) -> None:
+        # before anything is set here - it copies the attributes of the function, which may be
+        # another cache, whose state would replace the one of this
+        update_wrapper(self, function)
         self._function: Callable[Args, Coroutine[None, None, Result]] = function
         self._make_key: CacheMakeKey[Args, Key] = make_key
         self._read: CacheRead[Key, Result] = read

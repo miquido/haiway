@@ -423,3 +423,65 @@ async def test_cache_key_tells_apart_types_and_keywords() -> None:
     await function(True)
 
     assert calls == [1, 1.0, 1, True]
+
+
+class _Doubling:
+    def __init__(self) -> None:
+        # named as what the caches keep their own state in
+        self._function: None = None
+        self._limit: int = 0
+        self._read: None = None
+        self.calls: list[int] = []
+
+    async def __call__(self, value: int) -> int:
+        self.calls.append(value)
+        return value * 2
+
+
+@mark.asyncio
+@mark.parametrize("caching", _CACHING)
+async def test_object_with_asynchronous_call_is_cached(caching: Callable[..., Any]) -> None:
+    doubling: _Doubling = _Doubling()
+    cached = caching(doubling)
+    async with ctx.scope("test"):
+        assert await cached(2) == 4
+        await sleep(0)  # the external cache writes in a task of the scope
+        assert await cached(2) == 4
+
+    assert doubling.calls == [2]
+
+
+@mark.asyncio
+async def test_local_cache_keeps_the_external_one_below_it() -> None:
+    used: list[str] = []
+    stored: dict[int, int] = {}
+
+    async def read(key: int) -> int | None:
+        used.append("read")
+        return stored.get(key)
+
+    async def write(key: int, value: int) -> None:
+        used.append("write")
+        stored[key] = value
+
+    def layered() -> Callable[[int], Coroutine[None, None, int]]:
+        @cache(limit=4)
+        @cache_externally(make_key=lambda value: value, read=read, write=write)
+        async def function(value: int) -> int:
+            used.append("call")
+            return value * 2
+
+        return function
+
+    first = layered()
+    assert await first(2) == 4
+    assert await first(2) == 4  # local
+    assert used == ["read", "call", "write"]
+    assert await layered()(2) == 4  # another process, sharing only the external one
+    assert used == ["read", "call", "write", "read"]
+
+
+def test_cache_refuses_what_is_not_asynchronous() -> None:
+    for caching in _CACHING:
+        with raises(AssertionError):
+            caching(abs)

@@ -3,9 +3,9 @@ from collections.abc import Callable, Coroutine
 from concurrent.futures import Executor
 from contextvars import Context
 from functools import partial, update_wrapper
-from inspect import iscoroutinefunction
 from typing import overload
 
+from haiway.helpers._callables import is_asynchronous
 from haiway.types.missing import Missing
 
 __all__ = ("asynchronous",)
@@ -107,7 +107,7 @@ def asynchronous[**Args, Result](
     def wrap(
         wrapped: Callable[Args, Result],
     ) -> Callable[Args, Coroutine[None, None, Result]]:
-        assert not iscoroutinefunction(wrapped), "Cannot wrap async function in executor"  # nosec: B101
+        assert not is_asynchronous(wrapped), "Cannot wrap async function in executor"  # nosec: B101
 
         async def asynchronous(
             *args: Args.args,

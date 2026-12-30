@@ -298,3 +298,15 @@ async def test_slot_a_period_later_fits_at_large_clock_values(
     assert clock.delays == [now + period - now]
     clock.now = now + period
     assert await waiting == now + period
+
+
+@pytest.mark.asyncio
+async def test_object_with_asynchronous_call_is_throttled() -> None:
+    class Doubling:
+        async def __call__(self, value: int) -> int:
+            return value * 2
+
+    throttled = throttle(limit=1, period=0.05)(Doubling())
+    started: float = monotonic()
+    assert [await throttled(1), await throttled(2)] == [2, 4]
+    assert monotonic() - started >= 0.05
